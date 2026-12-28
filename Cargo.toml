@@ -16,6 +16,7 @@ members = [
     "reserved/moqm", # Media
     "reserved/moqn", # Network
     "reserved/moqw", # WebAssembly
+    "reserved/moqx", # X-Async
 ]
 resolver = "2"
 
@@ -39,7 +40,7 @@ moqs = { version = "0.0.1", path = "moqs" }
 moqt = { version = "0.0.1", path = "moqt" }
 
 # common dependencies
-sansio = "1.0.1"
+sansio = "2"
 bytes = "1.12.0"
 byteorder = "1.5.0"
 thiserror = "2.0.18"

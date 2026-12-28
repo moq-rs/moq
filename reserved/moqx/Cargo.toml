@@ -1,0 +1,12 @@
+[package]
+name = "moqx"
+version = "0.0.0"
+authors = ["Rain Liu <y@liu.mx>"]
+edition = "2024"
+description = "Media over QUIC - X"
+license = "MIT OR pache-2.0"
+documentation = "https://docs.rs/moqx"
+homepage = "https://moq.rs"
+repository = "https://github.com/moq-rs/moq"
+
+[dependencies]
