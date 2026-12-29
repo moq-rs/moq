@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
-use crate::{RequestId, StreamId};
+use crate::{DataStreamId, RequestId, StreamId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum TimerId {
@@ -13,6 +13,10 @@ pub(crate) enum TimerId {
     UnknownAlias(StreamId),
     /// PUBLISH_DONE is there, but some of its streams may still come.
     PublishDoneStreamCount(RequestId),
+    /// The data of a stream that we write is too old.
+    DataStream(RequestId, DataStreamId),
+    /// The same after its FIN, until the peer has acknowledged it.
+    Delivery(StreamId),
     /// Everything has ended, but the peer may not have received it yet.
     DrainFlush,
 }
@@ -28,6 +32,9 @@ impl Timers {
     /// Replaces a timer with the same ID. `None`, for a time that is too far
     /// away for the clock: no timer.
     pub(crate) fn arm(&mut self, id: TimerId, at: Option<Instant>) {
+        if self.armed.get(&id).copied() == at {
+            return;
+        }
         self.cancel(id);
         if let Some(at) = at {
             self.armed.insert(id, at);

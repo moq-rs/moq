@@ -69,7 +69,10 @@ pub enum TransportInput {
     BidiStreamCredit {
         additional: u64,
     },
-    /// Bytes of the stream that the transport has accepted so far.
+    /// Bytes of the stream that the transport has accepted so far. An adapter has
+    /// to report this for data streams: the session hands over only a little of
+    /// each at a time, and waits for it. Report bytes when they leave the buffer
+    /// of the adapter, so that little waits where it can no longer time out.
     Written {
         stream_id: StreamId,
         total: u64,
@@ -227,7 +230,9 @@ pub enum Command {
         data_stream_id: DataStreamId,
         at: Instant,
     },
-    /// Whether the application takes more data of this request.
+    /// Whether the application takes more data of this subscription. While it is
+    /// blocked, `poll_read` returns nothing of it, not even its end, and the
+    /// transport stops reading its streams.
     FlowControl {
         request_id: RequestId,
         state: FlowControlState,
@@ -270,7 +275,9 @@ pub enum Event {
         request_id: RequestId,
         code: Option<ResetStreamErrorCode>,
     },
-    /// Whether this stream can take more objects.
+    /// Whether this stream can take more objects. A new stream starts blocked. An
+    /// application that writes to a blocked stream may get `TooFarBehind`; the
+    /// item was not taken then, and may come again after the next `Unblocked`.
     FlowControl {
         request_id: RequestId,
         data_stream_id: DataStreamId,
@@ -299,7 +306,8 @@ pub enum Event {
         request_id: RequestId,
         event: MoQStatsEvent,
     },
-    /// The session reached a `BufferingThresholds` limit, or drained. Optional.
+    /// One direction of the session has reached its limit (`BufferingThresholds`),
+    /// or has room again. In bytes. Optional, with `EventSettings::stats`.
     Buffered { send: usize, receive: usize },
     /// One control message, encoded. For logs, but it may hold authorization
     /// tokens. Optional.

@@ -29,6 +29,9 @@ struct Counts {
     cancelled: usize,
     updates: usize,
     paused: usize,
+    late: usize,
+    blocked: usize,
+    dropped: usize,
 }
 
 struct Random {
@@ -61,6 +64,9 @@ impl Random {
         };
         let mut pair = Pair::new(version, options);
         pair.split = 1 + choices.next(MAX_PIECE);
+        pair.window = [0, 100, 2_000, u64::MAX][choices.next(4)];
+        pair.late_written = choices.next(2) == 0;
+        pair.hold_acknowledgements = choices.next(8) == 0;
         Self {
             pair,
             choices,
@@ -110,6 +116,29 @@ impl Random {
         [None, None, Some(true), Some(false)][self.choices.next(4)]
     }
 
+    /// Most have none.
+    fn timeout(&mut self) -> Option<Duration> {
+        let millis = [0, 50, 500, 5_000].get(self.choices.next(12))?;
+        Some(Duration::from_millis(*millis))
+    }
+
+    fn priority(&mut self) -> Option<u8> {
+        [None, None, Some(1), Some(2)][self.choices.next(4)]
+    }
+
+    /// Of a track, or of the first object of a subgroup.
+    fn timeout_properties(&mut self) -> Extensions {
+        let timeouts = [
+            (property::OBJECT_DELIVERY_TIMEOUT, self.timeout()),
+            (property::SUBGROUP_DELIVERY_TIMEOUT, self.timeout()),
+        ];
+        let properties = timeouts.into_iter().filter_map(|(key, timeout)| {
+            let millis = timeout?.as_millis() as u64;
+            Some((key, PropertyValue::Integer(millis)))
+        });
+        encode_properties(properties).unwrap()
+    }
+
     fn track(&mut self) -> FullTrackName {
         track(["a", "b", "c"][self.choices.next(3)])
     }
@@ -123,6 +152,9 @@ impl Random {
                 let mut subscribe = SubscribeRequest::new(self.track());
                 subscribe.params.filter = self.filter();
                 subscribe.params.forward = self.forward();
+                subscribe.params.priority = self.priority();
+                subscribe.params.object_delivery_timeout = self.timeout();
+                subscribe.params.subgroup_delivery_timeout = self.timeout();
                 let id = RequestId::Local(self.new_id());
                 let _ = self.pair.control(role, id, Message::Subscribe(subscribe));
             }
@@ -152,9 +184,31 @@ impl Random {
                     let mut params = RequestUpdateParameters::default();
                     params.filter = self.filter();
                     params.forward = self.forward();
+                    params.priority = self.priority();
+                    params.object_delivery_timeout = self.timeout();
+                    params.subgroup_delivery_timeout = self.timeout();
                     let update = RequestUpdate::new(existing, params);
                     let id = RequestId::Local(self.new_id());
                     let _ = self.pair.control(role, id, Message::RequestUpdate(update));
+                }
+            }
+            11 | 12 => {
+                if let Some((request_id, _)) = self.pick(&open) {
+                    let states = [FlowControlState::Blocked, FlowControlState::Unblocked];
+                    let state = states[self.choices.next(2)];
+                    let command = Command::FlowControl { request_id, state };
+                    let _ = self.pair.command(role, command);
+                }
+            }
+            13 => {
+                let sending = self.pair.end(role).sending();
+                if let Some((request_id, data_stream_id)) = self.pick(&sending) {
+                    let complete = Command::SubgroupComplete {
+                        request_id,
+                        data_stream_id,
+                        at: self.pair.now,
+                    };
+                    self.pair.command(role, complete).unwrap();
                 }
             }
             _ => self.write(role, &open),
@@ -170,12 +224,15 @@ impl Random {
             Kind::Publisher => {
                 let mut ok = SubscribeOk::default();
                 ok.largest = largest;
+                ok.extensions = self.timeout_properties();
                 Message::SubscribeOk(ok)
             }
             Kind::Subscriber => {
                 let mut ok = PublishOk::default();
                 ok.params.filter = self.filter();
                 ok.params.forward = self.forward();
+                ok.params.priority = self.priority();
+                ok.params.object_delivery_timeout = self.timeout();
                 Message::PublishOk(ok)
             }
             Kind::Update => {
@@ -227,7 +284,16 @@ impl Random {
                     return;
                 };
                 *next += 1 + self.choices.next(8) as u64 / 7;
-                let item = object(stream, *group, *next - 1, length as u64, now);
+                let (group, object_id) = (*group, *next - 1);
+                // Some objects come late.
+                let age = [0, 0, 0, 20, 200][self.choices.next(5)];
+                let at = now.checked_sub(Duration::from_millis(age)).unwrap();
+                let mut item = object(stream, group, object_id, length as u64, at);
+                if let TrackItem::BeginObject { header, .. } = &mut item
+                    && self.choices.next(4) == 0
+                {
+                    header.extensions = self.timeout_properties();
+                }
                 if self.pair.write(role, id, item).is_ok() {
                     // Now and then, the object stays incomplete.
                     let is_complete = self.choices.next(16) > 0;
@@ -249,7 +315,10 @@ impl Random {
                 let reads = self.choices.next(3) > 0;
                 self.pair.set_reads(role, reads);
             }
-            17 => self.pair.lose_datagram(role),
+            17 => {
+                self.pair.lose_datagram(role);
+                self.pair.window = [0, 100, 2_000, u64::MAX][self.choices.next(4)];
+            }
             18 => {
                 let time = [10, 100, 3_000][self.choices.next(3)];
                 self.pair.wait(Duration::from_millis(time));
@@ -283,6 +352,15 @@ impl Random {
                     _ => {}
                 }
             }
+            for event in &end.optional {
+                if let Event::PublisherStats {
+                    event: MoQStatsEvent::DatagramDropped,
+                    ..
+                } = event
+                {
+                    counts.dropped += 1;
+                }
+            }
             for event in &end.events {
                 match event {
                     Event::Control { message, .. } => match message {
@@ -291,6 +369,15 @@ impl Random {
                         _ => {}
                     },
                     Event::Cancel { .. } => counts.cancelled += 1,
+                    Event::DeliveryCancelled { code, .. }
+                        if *code == ResetStreamErrorCode::DELIVERY_TIMEOUT =>
+                    {
+                        counts.late += 1;
+                    }
+                    Event::FlowControl {
+                        state: FlowControlState::Blocked,
+                        ..
+                    } => counts.blocked += 1,
                     _ => {}
                 }
             }
@@ -313,6 +400,8 @@ fn random_applications(
         for role in ROLES {
             random.pair.set_reads(role, true);
         }
+        random.pair.window = u64::MAX;
+        random.pair.hold_acknowledgements = false;
         let closes = random.choices.next(4) == 0;
         if closes {
             // With everything open.
@@ -334,6 +423,11 @@ fn random_applications(
             }
             random.pair.run(&mut random.choices);
             for role in [Server, Client] {
+                // Everything is through, so nobody has to wait any more.
+                let end = random.pair.end(role);
+                for (id, stream) in end.sending() {
+                    assert!(end.is_unblocked(id, stream), "{id:?} {stream:?}");
+                }
                 for (id, kind) in random.pair.end(role).open() {
                     if kind != Kind::Update {
                         random.pair.cancel(role, id).unwrap();
@@ -368,9 +462,14 @@ fn random_applications(
         cancelled,
         updates,
         paused,
+        late,
+        blocked,
+        dropped,
     } = counts;
     let rounds = rounds as usize;
-    let all = [objects, datagrams, done, errors, cancelled, updates, paused];
-    assert!(all.iter().all(|count| *count > rounds / 5), "{all:?}");
-    assert!(objects > 10 * rounds, "{objects}");
+    let all = [
+        objects, datagrams, done, errors, cancelled, updates, paused, late, blocked, dropped,
+    ];
+    assert!(all.iter().all(|count| *count > rounds / 20), "{all:?}");
+    assert!(objects > 8 * rounds, "{objects}");
 }

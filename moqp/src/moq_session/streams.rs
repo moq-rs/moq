@@ -166,10 +166,12 @@ impl MoQSession {
             return self.on_request_stop_sending(request_id, stream_id, code);
         }
         if let Some(&(request_id, data_stream_id)) = self.data_streams.get(&stream_id) {
-            return self.on_data_stop_sending(request_id, data_stream_id, code);
+            return self.end_data_stream_early(request_id, data_stream_id, code);
         }
         // The transport drops what we sent, and will not report that it arrived.
-        self.egress.on_write_complete(stream_id);
+        if !self.reset_sent_stream(stream_id, code) {
+            self.on_write_complete(stream_id);
+        }
         self.check_for_close_on_drain();
     }
 
@@ -394,6 +396,13 @@ impl MoQSession {
             && let Some(request) = self.requests.get(&request_id)
         {
             self.emit_stats(request_id, request.is_publisher(), event);
+        }
+    }
+
+    /// Of a subscription that we served, and that may have ended.
+    pub(super) fn stats_after_end(&mut self, request_id: RequestId, event: MoQStatsEvent) {
+        if self.settings.events.stats {
+            self.emit_stats(request_id, true, event);
         }
     }
 

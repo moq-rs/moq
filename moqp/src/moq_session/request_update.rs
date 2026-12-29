@@ -129,9 +129,7 @@ impl MoQSession {
         let Some(update) = self.next_sent_update(request_id) else {
             return self.violation("a REQUEST_OK without a REQUEST_UPDATE");
         };
-        if let Some(request) = self.requests.get_mut(&request_id) {
-            request.settings.update(&update.params, ok.largest);
-        }
+        self.update_settings(request_id, &update.params, ok.largest);
         if let Some(request_id) = update.request_id {
             self.emit(Event::Control {
                 request_id,
@@ -248,15 +246,19 @@ impl MoQSession {
                 return;
             };
             let is_ok = answer.is_ok();
+            let mut accepted = None;
             let frame = match answer {
                 Ok(ok) => {
-                    request.settings.update(&update.params, ok.largest);
+                    accepted = Some((update.params, ok.largest));
                     Frame::RequestUpdateOk(ok)
                 }
                 Err(error) => Frame::RequestError(error),
             };
             self.updates.remove(&update.request_id);
             self.send_on_request(request_id, frame, false);
+            if let Some((params, largest)) = accepted {
+                self.update_settings(request_id, &params, largest);
+            }
             if !is_ok {
                 self.end_after_failed_update(request_id);
             }
@@ -266,6 +268,19 @@ impl MoQSession {
             && let Some(stream_id) = request.stream_id
         {
             self.read_request_stream(stream_id, false);
+        }
+    }
+
+    fn update_settings(
+        &mut self,
+        request_id: RequestId,
+        params: &RequestUpdateParameters,
+        largest: Option<AbsoluteLocation>,
+    ) {
+        if let Some(request) = self.requests.get_mut(&request_id) {
+            let old_priority = request.settings.priority;
+            request.settings.update(params, largest);
+            self.on_settings_changed(request_id, old_priority);
         }
     }
 
