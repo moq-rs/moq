@@ -140,7 +140,7 @@ impl MoQSession {
         uri: &str,
         mut config: Config,
     ) -> Result<Self, Error> {
-        let uri: MoQUri = uri.parse()?;
+        let mut uri: MoQUri = uri.parse()?;
         let setup = &mut config.setup;
         setup.path.get_or_insert_with(|| uri.path().to_owned());
         setup
@@ -154,6 +154,11 @@ impl MoQSession {
             TransportType::Quic,
         )?;
 
+        // What the application has set in the configuration counts more.
+        let Setup {
+            authority, path, ..
+        } = &config.setup;
+        uri.ask_for(authority.as_deref(), path.as_deref());
         let connection = transport.connect(addr, &uri)?;
         Self::begin(runtime, connection, Role::Client, config).await
     }
@@ -202,7 +207,7 @@ impl MoQSession {
     }
 
     /// The SETUP of the peer. That of a client has the path and the authority that it
-    /// wants. If a server does not have them, it uses `close_with`.
+    /// wants, also if it was WebTransport that has brought them. If a server does not have them, it uses `close_with`.
     pub fn peer_setup(&self) -> &Setup {
         &self.setup
     }

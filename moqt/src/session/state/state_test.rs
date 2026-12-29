@@ -53,7 +53,7 @@ impl Pair {
             let max_items = config.subscription_receive;
             let inner = Arc::new(MoQSessionRef::new(runtime.clone(), max_items));
             let handle = Handle::new(inner.clone());
-            inner.with(|state| state.begin(core));
+            inner.with(|state| state.begin(core, None));
             let side = Side {
                 inner,
                 written: BTreeMap::new(),
@@ -287,7 +287,7 @@ fn a_session_that_nobody_wants_closes_at_once() {
     let (version, quic) = (Version::Draft22, TransportType::Quic);
     let core = config.begin(runtime.now(), version, Role::Client, quic);
     let actions = inner.with(|state| {
-        state.begin(core.unwrap());
+        state.begin(core.unwrap(), None);
         state.take_actions()
     });
     let is_close =

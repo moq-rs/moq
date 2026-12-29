@@ -6,12 +6,26 @@
 //!
 //! Only the modules in here know a transport library.
 
-#[cfg(feature = "transport-quiche")]
-pub mod quiche;
-#[cfg(feature = "transport-quinn")]
-pub mod quinn;
+#[cfg(any(
+    feature = "transport-quiche",
+    feature = "transport-quinn",
+    feature = "web-transport-quiche",
+    feature = "web-transport-quinn"
+))]
+// `transport-quiche` alone needs only the `SendQueue`.
+#[cfg_attr(
+    not(any(
+        feature = "transport-quinn",
+        feature = "web-transport-quiche",
+        feature = "web-transport-quinn"
+    )),
+    allow(dead_code, unused_imports)
+)]
+mod common;
 #[cfg(any(feature = "transport-quiche", feature = "transport-quinn"))]
-mod send_queue;
+pub mod quic;
+#[cfg(any(feature = "web-transport-quiche", feature = "web-transport-quinn"))]
+pub mod web_transport;
 
 use std::fmt::Debug;
 use std::future::poll_fn;
@@ -61,7 +75,7 @@ pub trait Connection: Debug + Send + 'static {
 }
 
 /// What the handshake has settled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Connected {
     /// The one that the two sides have agreed on, by ALPN or by the protocol of
@@ -70,9 +84,13 @@ pub struct Connected {
     pub transport_type: TransportType,
     /// MOQT needs them (6.2).
     pub supports_datagrams: bool,
+    /// What a client wants to have, if the transport has told the server: that of
+    /// WebTransport does. Over QUIC, SETUP says it.
+    pub uri: Option<MoQUri>,
 }
 
 impl Connected {
+    /// Without a `uri`.
     pub const fn new(
         version: Option<Version>,
         transport_type: TransportType,
@@ -82,6 +100,7 @@ impl Connected {
             version,
             transport_type,
             supports_datagrams,
+            uri: None,
         }
     }
 }
@@ -90,6 +109,9 @@ impl Connected {
 /// connections share them.
 pub trait Transport: Debug + Send + Sync + 'static {
     /// Begins to connect. The handshake is up to `Connection::poll_connected`.
+    ///
+    /// The certificate has to be for the host of `uri`. Over WebTransport, the server also
+    /// gets its authority and its path.
     fn connect(
         &self,
         remote: SocketAddr,

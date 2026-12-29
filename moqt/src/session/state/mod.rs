@@ -16,8 +16,8 @@ use sansio::Protocol;
 use tokio::sync::Notify;
 
 use super::events::Events;
-use crate::Runtime;
 use crate::{Error, TransportError};
+use crate::{MoQUri, Runtime};
 
 #[cfg(test)]
 mod state_test;
@@ -132,6 +132,8 @@ pub(crate) struct State {
     core: Option<moqp::MoQSession>,
     /// From the peer. Then the session has begun.
     setup: Option<Arc<Setup>>,
+    /// That a client wants, if the transport knows it.
+    uri: Option<MoQUri>,
     pub(super) handles: usize,
     /// Those of `MoQSession`. Without one, nobody can answer new requests.
     pub(super) sessions: usize,
@@ -240,6 +242,7 @@ impl State {
             now,
             core: None,
             setup: None,
+            uri: None,
             handles: 0,
             sessions: 1,
             next_request_id: FIRST_REQUEST_ID,
@@ -314,7 +317,12 @@ impl State {
 
     fn on_event(&mut self, event: Event) {
         match event {
-            Event::Setup(setup) => {
+            Event::Setup(mut setup) => {
+                // The core has refused them in SETUP if the transport has them.
+                if let Some(uri) = &self.uri {
+                    setup.path = Some(uri.path().to_owned());
+                    setup.authority = Some(uri.authority().to_owned());
+                }
                 self.setup = Some(Arc::new(setup));
                 self.shared.phase_changed.notify_waiters();
             }
@@ -896,8 +904,9 @@ impl State {
     // --- For the driver
 
     /// The handshake is through.
-    pub(crate) fn begin(&mut self, core: moqp::MoQSession) {
+    pub(crate) fn begin(&mut self, core: moqp::MoQSession, uri: Option<MoQUri>) {
         self.core = Some(core);
+        self.uri = uri;
         if self.is_abandoned() {
             let _ = self.command(Command::Drain);
         }

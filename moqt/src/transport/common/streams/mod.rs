@@ -1,8 +1,13 @@
+//! What transports share whose library has async streams.
+
+mod library;
+mod signals;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
@@ -10,61 +15,65 @@ use moqp::{
     ResetStreamErrorCode, SendPriority, SessionCloseErrorCode, StreamId, Timed, TransportAction,
     TransportInput,
 };
-use quinn::{
-    ConnectionError, ReadError, RecvStream, Runtime, SendStream, StoppedError, VarInt, WriteError,
-};
 
-use super::signals::{Signal, Signals, Wait, poll_once};
-use crate::transport::send_queue::SendQueue;
-use crate::{AsyncTimer, TransportError};
+use super::send_queue::SendQueue;
+use crate::{AsyncTimer, Runtime, TransportError};
+
+pub(in crate::transport) use library::{
+    End, Later, Library, Network, ReadError, ReceiveStream, SendEnd, SendStream,
+};
+use signals::{Signal, Signals, Wait};
 
 /// At most this much is read or written at a time. Then it is the turn of
 /// another stream.
 const CHUNK: usize = 4 << 10;
 
-/// Data that `quinn` gets beyond its window. There has to be some, or it would think that
+/// Data that the library gets beyond its window. There has to be some, or it would think that
 /// we have nothing to send. When it is used up, writing goes on after so much is free
 /// again: many small writes are slow.
 const AHEAD: u64 = 4 << 10;
 
-/// Nobody tells us that a stream was reset whose data waits in `quinn`. So we look this
+/// Nobody tells us that a stream was reset whose data waits in the library. So we look this
 /// often.
 const CHECK: Duration = Duration::from_millis(100);
 
-type BothHalves = (SendStream, RecvStream);
+/// A library does not say when it has sent the end of a connection. So we look this often.
+const LOOK: Duration = Duration::from_millis(1);
+
+type BothHalves<L> = (<L as Library>::Send, <L as Library>::Receive);
 
 /// Everything in a connection after its handshake.
 ///
-/// `quinn` sends in the order of a number for each stream, and that can only come close to
+/// A library sends in the order of a number for each stream, and that can only come close to
 /// the order of MOQT. It also cannot take data back that has become too old. So it gets
 /// only a little more than the network can take now. The rest waits here, where the most
 /// important data can overtake it.
 #[derive(Debug)]
-pub(super) struct Streams {
+pub(in crate::transport) struct Streams<L: Library> {
     runtime: Arc<dyn Runtime>,
-    quinn: quinn::Connection,
+    library: L,
     /// We have closed it, or the session knows that it has ended.
     is_over: bool,
     /// It has ended, but the session does not know yet: it gets the data first.
     end: Option<Option<SessionCloseErrorCode>>,
     error: Option<TransportError>,
-    /// Packets that were sent before we have closed it.
-    sent: u64,
+    /// When `poll_told` looks again, and when it gives up.
+    closing: Option<(Pin<Box<dyn AsyncTimer>>, Instant)>,
 
     inputs: VecDeque<TransportInput>,
     signals: Signals,
-    lost: Wait<ConnectionError>,
-    new_uni: Wait<Result<RecvStream, ConnectionError>>,
-    new_bidi: Wait<Result<BothHalves, ConnectionError>>,
-    datagram: Wait<Result<Bytes, ConnectionError>>,
-    /// `quinn` cannot say how many streams the peer allows. So one of each kind is always
+    lost: Wait<End>,
+    new_uni: Wait<Option<L::Receive>>,
+    new_bidi: Wait<Option<BothHalves<L>>>,
+    datagram: Wait<Option<Bytes>>,
+    /// No library says how many streams the peer allows. So one of each kind is always
     /// open already, and the session is told that it may open one more.
-    open_uni: Wait<Result<SendStream, ConnectionError>>,
-    open_bidi: Wait<Result<BothHalves, ConnectionError>>,
-    next_uni: Option<SendStream>,
-    next_bidi: Option<BothHalves>,
+    open_uni: Wait<Option<L::Send>>,
+    open_bidi: Wait<Option<BothHalves<L>>>,
+    next_uni: Option<L::Send>,
+    next_bidi: Option<BothHalves<L>>,
 
-    streams: HashMap<StreamId, Stream>,
+    streams: HashMap<StreamId, Stream<L>>,
     readable: VecDeque<StreamId>,
     /// They have data that the session does not want now. Checked when the timer says so.
     paused: BTreeSet<StreamId>,
@@ -72,43 +81,41 @@ pub(super) struct Streams {
     writable: SendQueue,
     /// When data was written last, by subscriber and publisher priority.
     written_at: BTreeMap<(u8, u8), Instant>,
-    /// Of the network, at the begin of `write`.
+    /// At the begin of `write`.
     now: Instant,
-    congestion_window: u64,
-    /// The window grows by all that is acknowledged.
-    is_slow_start: bool,
-    rtt: Duration,
-    /// What `quinn` has.
+    network: Option<Network>,
+    /// What the library has.
     send_window: Option<u64>,
     max_datagram_size: Option<usize>,
 }
 
 /// `None`: there is no such direction, or it has ended.
 #[derive(Debug)]
-struct Stream {
-    send: Option<SendHalf>,
-    receive: Option<ReceiveHalf>,
+struct Stream<L: Library> {
+    send: Option<SendHalf<L::Send>>,
+    receive: Option<ReceiveHalf<L::Receive>>,
 }
 
 #[derive(Debug)]
-struct SendHalf {
-    stream: SendStream,
+struct SendHalf<S> {
+    stream: S,
     waker: Waker,
-    stopped: Wait<Result<Option<VarInt>, StoppedError>>,
+    /// For `poll_end`. `None`: it was ready.
+    end_waker: Option<Waker>,
     priority: SendPriority,
-    /// What `quinn` has.
+    /// What the library has.
     number: i32,
     /// Not written yet.
     buffer: VecDeque<Bytes>,
     fin: bool,
-    /// `quinn` will say when it can go on.
+    /// The library will say when it can go on.
     is_blocked: bool,
     written: u64,
 }
 
 #[derive(Debug)]
-struct ReceiveHalf {
-    stream: RecvStream,
+struct ReceiveHalf<R> {
+    stream: R,
     waker: Waker,
     /// The session wants to have the data.
     is_enabled: bool,
@@ -116,25 +123,24 @@ struct ReceiveHalf {
     is_queued: bool,
 }
 
-impl SendHalf {
+impl<S> SendHalf<S> {
     fn has_work(&self) -> bool {
         !self.is_blocked && (self.fin || !self.buffer.is_empty())
     }
 }
 
-impl Streams {
-    pub(super) fn new(runtime: Arc<dyn Runtime>, quinn: quinn::Connection) -> Self {
+impl<L: Library> Streams<L> {
+    pub(in crate::transport) fn new(runtime: Arc<dyn Runtime>, library: L) -> Self {
         let signals = Signals::default();
         let mut lost = Wait::new(signals.waker(Signal::Lost));
-        let connection = quinn.clone();
-        lost.set(async move { connection.closed().await });
+        lost.set(library.closed());
         let mut this = Self {
             now: runtime.now(),
             runtime,
             is_over: false,
             end: None,
             error: None,
-            sent: 0,
+            closing: None,
             inputs: VecDeque::new(),
             lost,
             new_uni: Wait::new(signals.waker(Signal::NewUni)),
@@ -151,19 +157,17 @@ impl Streams {
             timer: None,
             writable: SendQueue::default(),
             written_at: BTreeMap::new(),
-            congestion_window: 0,
-            is_slow_start: true,
-            rtt: quinn.rtt(),
+            network: None,
             send_window: None,
             max_datagram_size: None,
-            quinn,
+            library,
         };
         this.wait_for_uni();
         this.wait_for_bidi();
         this.wait_for_datagram();
         this.open_next_uni();
         this.open_next_bidi();
-        // Each has to be polled once, so that `quinn` knows of it.
+        // Each has to be polled once, so that the library knows of it.
         this.handle_signals(&[
             Signal::OpenUni,
             Signal::OpenBidi,
@@ -177,45 +181,55 @@ impl Streams {
     }
 
     /// Why the connection was lost.
-    pub(super) fn error(&self) -> Option<&TransportError> {
+    pub(in crate::transport) fn error(&self) -> Option<&TransportError> {
         self.error.as_ref()
     }
 
-    pub(super) fn quinn(&self) -> &quinn::Connection {
-        &self.quinn
+    pub(in crate::transport) fn library(&self) -> &L {
+        &self.library
     }
 
-    /// After `CloseSession`: a packet that says so has left.
-    pub(super) fn has_told(&self) -> bool {
-        self.quinn.stats().udp_tx.datagrams > self.sent
+    /// After `CloseSession`: ready when the peer has been told, or when it is too late.
+    pub(in crate::transport) fn poll_told(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.error.is_some() {
+            return Poll::Ready(());
+        }
+        let runtime = &self.runtime;
+        let (timer, give_up) = self.closing.get_or_insert_with(|| {
+            let now = runtime.now();
+            let give_up = now + self.library.patience();
+            (runtime.new_timer(now + LOOK), give_up)
+        });
+        loop {
+            ready!(timer.as_mut().poll(cx));
+            let now = runtime.now();
+            if self.library.has_told() || now >= *give_up {
+                return Poll::Ready(());
+            }
+            timer.as_mut().reset(now + LOOK);
+        }
     }
 
-    // --- What `quinn` waits for
+    // --- What the library waits for
 
     fn wait_for_uni(&mut self) {
-        let quinn = self.quinn.clone();
-        self.new_uni.set(async move { quinn.accept_uni().await });
+        self.new_uni.set(self.library.accept_uni());
     }
 
     fn wait_for_bidi(&mut self) {
-        let quinn = self.quinn.clone();
-        self.new_bidi.set(async move { quinn.accept_bi().await });
+        self.new_bidi.set(self.library.accept_bidi());
     }
 
     fn wait_for_datagram(&mut self) {
-        let quinn = self.quinn.clone();
-        self.datagram
-            .set(async move { quinn.read_datagram().await });
+        self.datagram.set(self.library.read_datagram());
     }
 
     fn open_next_uni(&mut self) {
-        let quinn = self.quinn.clone();
-        self.open_uni.set(async move { quinn.open_uni().await });
+        self.open_uni.set(self.library.open_uni());
     }
 
     fn open_next_bidi(&mut self) {
-        let quinn = self.quinn.clone();
-        self.open_bidi.set(async move { quinn.open_bi().await });
+        self.open_bidi.set(self.library.open_bidi());
     }
 
     fn handle_signals(&mut self, signals: &[Signal]) {
@@ -224,9 +238,9 @@ impl Streams {
         }
     }
 
-    /// It changes when the path does, and `quinn` does not say so. Returns whether it has.
+    /// It changes when the path does, and nobody says so. Returns whether it has.
     fn check_datagram_size(&mut self) -> bool {
-        let size = self.quinn.max_datagram_size();
+        let size = self.library.max_datagram_size();
         if self.max_datagram_size != size {
             self.max_datagram_size = size;
             self.inputs.push_back(TransportInput::MaxDatagramSize(size));
@@ -238,7 +252,7 @@ impl Streams {
     fn handle_signal(&mut self, signal: Signal) {
         match signal {
             Signal::OpenUni => {
-                if let Some(Ok(stream)) = self.open_uni.poll() {
+                if let Some(Some(stream)) = self.open_uni.poll() {
                     self.next_uni = Some(stream);
                     let additional = 1;
                     let credit = TransportInput::UniStreamCredit { additional };
@@ -246,7 +260,7 @@ impl Streams {
                 }
             }
             Signal::OpenBidi => {
-                if let Some(Ok(halves)) = self.open_bidi.poll() {
+                if let Some(Some(halves)) = self.open_bidi.poll() {
                     self.next_bidi = Some(halves);
                     let additional = 1;
                     let credit = TransportInput::BidiStreamCredit { additional };
@@ -254,8 +268,8 @@ impl Streams {
                 }
             }
             Signal::NewUni => {
-                while let Some(Ok(receive)) = self.new_uni.poll() {
-                    let stream_id = peer(receive.id());
+                while let Some(Some(receive)) = self.new_uni.poll() {
+                    let stream_id = StreamId::Peer(receive.id());
                     self.add_stream(stream_id, None, Some(receive), SendPriority::Request);
                     self.inputs
                         .push_back(TransportInput::NewUniStream { stream_id });
@@ -264,8 +278,8 @@ impl Streams {
                 }
             }
             Signal::NewBidi => {
-                while let Some(Ok((send, receive))) = self.new_bidi.poll() {
-                    let stream_id = peer(receive.id());
+                while let Some(Some((send, receive))) = self.new_bidi.poll() {
+                    let stream_id = StreamId::Peer(receive.id());
                     let priority = SendPriority::Request;
                     self.add_stream(stream_id, Some(send), Some(receive), priority);
                     self.inputs
@@ -275,14 +289,14 @@ impl Streams {
                 }
             }
             Signal::Datagram => {
-                while let Some(Ok(datagram)) = self.datagram.poll() {
+                while let Some(Some(datagram)) = self.datagram.poll() {
                     self.inputs.push_back(TransportInput::Datagram(datagram));
                     self.wait_for_datagram();
                 }
             }
             Signal::Lost => {
-                if let Some(reason) = self.lost.poll() {
-                    self.on_lost(reason);
+                if let Some(end) = self.lost.poll() {
+                    self.on_lost(end);
                 }
             }
             Signal::Read(stream_id) => self.queue_read(stream_id),
@@ -300,36 +314,40 @@ impl Streams {
         let Some(send) = self.send_half(stream_id) else {
             return;
         };
-        match send.stopped.poll() {
-            Some(Ok(Some(code))) => {
-                let code = ResetStreamErrorCode::new(code.into_inner());
+        let Some(waker) = &send.end_waker else {
+            return;
+        };
+        let end = send.stream.poll_end(&mut Context::from_waker(waker));
+        let Poll::Ready(end) = end else {
+            return;
+        };
+        send.end_waker = None;
+        match end {
+            SendEnd::Stopped(code) => {
+                let code = ResetStreamErrorCode::new(code);
                 self.inputs
                     .push_back(TransportInput::StopSending { stream_id, code });
             }
-            // The peer has all of it.
-            Some(Ok(None)) => {
+            SendEnd::Acknowledged => {
                 self.end_send(stream_id);
                 self.inputs
                     .push_back(TransportInput::Finished { stream_id });
             }
-            Some(Err(_)) | None => {} // See `on_lost`.
+            SendEnd::Sent => {
+                self.end_send(stream_id);
+            }
+            SendEnd::Lost => {} // See `on_lost`.
         }
     }
 
     /// The session gets what is here before it learns of this.
-    fn on_lost(&mut self, reason: ConnectionError) {
+    fn on_lost(&mut self, end: End) {
         if self.is_over || self.end.is_some() {
             return;
         }
-        let code = match &reason {
-            ConnectionError::ApplicationClosed(close) => {
-                Some(SessionCloseErrorCode::new(close.error_code.into_inner()))
-            }
-            _ => None,
-        };
-        log::debug!("the connection has ended: {reason}");
-        self.error = Some(TransportError::new(reason));
-        self.end = Some(code);
+        log::debug!("the connection has ended: {}", end.error);
+        self.error = Some(end.error);
+        self.end = Some(end.code);
         for signal in [Signal::NewUni, Signal::NewBidi, Signal::Datagram] {
             self.handle_signal(signal);
         }
@@ -342,36 +360,32 @@ impl Streams {
 
     // --- Streams
 
-    fn send_half(&mut self, stream_id: StreamId) -> Option<&mut SendHalf> {
+    fn send_half(&mut self, stream_id: StreamId) -> Option<&mut SendHalf<L::Send>> {
         self.streams.get_mut(&stream_id)?.send.as_mut()
     }
 
-    fn receive_half(&mut self, stream_id: StreamId) -> Option<&mut ReceiveHalf> {
+    fn receive_half(&mut self, stream_id: StreamId) -> Option<&mut ReceiveHalf<L::Receive>> {
         self.streams.get_mut(&stream_id)?.receive.as_mut()
     }
 
     fn add_stream(
         &mut self,
         stream_id: StreamId,
-        send: Option<SendStream>,
-        receive: Option<RecvStream>,
+        send: Option<L::Send>,
+        receive: Option<L::Receive>,
         priority: SendPriority,
     ) {
         let has_send = send.is_some();
-        let send = send.map(|stream| {
-            let mut stopped = Wait::new(self.signals.waker(Signal::Stopped(stream_id)));
-            stopped.set(stream.stopped());
-            SendHalf {
-                stream,
-                waker: self.signals.waker(Signal::Write(stream_id)),
-                stopped,
-                priority,
-                number: 0,
-                buffer: VecDeque::new(),
-                fin: false,
-                is_blocked: false,
-                written: 0,
-            }
+        let send = send.map(|stream| SendHalf {
+            stream,
+            waker: self.signals.waker(Signal::Write(stream_id)),
+            end_waker: Some(self.signals.waker(Signal::Stopped(stream_id))),
+            priority,
+            number: 0,
+            buffer: VecDeque::new(),
+            fin: false,
+            is_blocked: false,
+            written: 0,
         });
         let receive = receive.map(|stream| ReceiveHalf {
             stream,
@@ -386,21 +400,21 @@ impl Streams {
         }
     }
 
-    /// So that `quinn` knows that we wait for news of it. These come after the news that
+    /// So that the library knows that we wait for news of it. These come after the news that
     /// there is a stream.
     fn begin_to_wait(&mut self, stream_id: StreamId) {
         self.on_stopped(stream_id);
         self.queue_read(stream_id);
     }
 
-    fn end_send(&mut self, stream_id: StreamId) -> Option<SendHalf> {
+    fn end_send(&mut self, stream_id: StreamId) -> Option<SendHalf<L::Send>> {
         let send = self.streams.get_mut(&stream_id)?.send.take()?;
         self.writable.close(stream_id, &send.priority);
         self.forget_ended(stream_id);
         Some(send)
     }
 
-    fn end_receive(&mut self, stream_id: StreamId) -> Option<ReceiveHalf> {
+    fn end_receive(&mut self, stream_id: StreamId) -> Option<ReceiveHalf<L::Receive>> {
         let receive = self.streams.get_mut(&stream_id)?.receive.take();
         self.paused.remove(&stream_id);
         self.forget_ended(stream_id);
@@ -435,24 +449,25 @@ impl Streams {
             };
             receive.is_queued = false;
             // The data can wait, but not the news that there will be no more. An empty read
-            // finds that. `received_reset` would also wake us, but until version 0.11.12,
-            // `quinn` never forgets its waker if the rest is read without a pause.
+            // finds that.
             let is_enabled = receive.is_enabled;
             let max_length = if is_enabled { CHUNK } else { 0 };
-            let read = receive.stream.read_chunk(max_length, true);
-            let (data, fin) = match poll_once(&receive.waker, read) {
+            let mut cx = Context::from_waker(&receive.waker);
+            let (data, fin) = match receive.stream.poll_read(&mut cx, max_length) {
                 Poll::Pending => continue,
                 Poll::Ready(Ok(Some(_))) if !is_enabled => {
                     self.paused.insert(stream_id);
                     continue;
                 }
-                Poll::Ready(Ok(Some(chunk))) => (chunk.bytes, false),
+                Poll::Ready(Ok(Some(data))) => (data, false),
                 Poll::Ready(Ok(None)) => (Bytes::new(), true),
                 Poll::Ready(Err(ReadError::Reset(code))) => {
-                    return Some(self.on_reset(stream_id, code));
+                    self.end_receive(stream_id);
+                    let code = ResetStreamErrorCode::new(code);
+                    return Some(TransportInput::ResetStream { stream_id, code });
                 }
-                Poll::Ready(Err(ReadError::ConnectionLost(_))) => continue,
-                Poll::Ready(Err(error)) => {
+                Poll::Ready(Err(ReadError::Lost)) => continue,
+                Poll::Ready(Err(ReadError::Other(error))) => {
                     log::debug!("{stream_id:?} cannot be read: {error}");
                     self.end_receive(stream_id);
                     continue;
@@ -491,12 +506,6 @@ impl Streams {
         true
     }
 
-    fn on_reset(&mut self, stream_id: StreamId, code: VarInt) -> TransportInput {
-        self.end_receive(stream_id);
-        let code = ResetStreamErrorCode::new(code.into_inner());
-        TransportInput::ResetStream { stream_id, code }
-    }
-
     // --- Writing
 
     fn queue_write(&mut self, stream_id: StreamId) {
@@ -508,17 +517,17 @@ impl Streams {
         }
     }
 
-    /// How much data `quinn` may hold that is not acknowledged yet.
+    /// How much data the library may hold that is not acknowledged yet.
     ///
-    /// Data that is more important than other data under way gets more room. `quinn` sends
-    /// it first, so it must not wait here until the other data is through. After a loss
+    /// Data that is more important than other data under way gets more room. The library
+    /// sends it first, so it must not wait here until the other data is through. After a loss
     /// that would take long.
-    fn window(&self, is_urgent: bool) -> u64 {
-        let window = self.congestion_window;
+    fn window(network: &Network, is_urgent: bool) -> u64 {
+        let window = network.window;
         // After a loss it also holds what has to be sent again. A larger window does
         // not use a link better, but data gets too old in it.
-        let window = if self.is_slow_start {
-            // `quinn` sends again before this task runs. If it had nothing left then, it
+        let window = if network.is_slow_start {
+            // The library sends again before this task runs. If it had nothing left then, it
             // would not let the window grow.
             window.saturating_mul(2)
         } else {
@@ -532,24 +541,27 @@ impl Streams {
     }
 
     fn set_send_window(&mut self, window: u64) {
-        // Each call wakes a task of `quinn`.
+        // Each call wakes a task of the library.
         if self.send_window != Some(window) {
             self.send_window = Some(window);
-            self.quinn.set_send_window(window);
+            self.library.set_send_window(window);
         }
     }
 
     /// Whether less important data may still be under way.
-    fn is_urgent(&self, level: (u8, u8)) -> bool {
+    fn is_urgent(&self, network: &Network, level: (u8, u8)) -> bool {
         let after = (Bound::Excluded(level), Bound::Unbounded);
         let mut less_important = self.written_at.range(after);
-        less_important.any(|(_, at)| *at + 3 * self.rtt > self.now)
+        less_important.any(|(_, at)| *at + 3 * network.rtt > self.now)
     }
 
     fn note_written(&mut self, level: (u8, u8)) {
+        let Some(network) = &self.network else {
+            return;
+        };
         self.written_at.insert(level, self.now);
         if self.written_at.len() > 16 {
-            let (now, recently) = (self.now, 3 * self.rtt);
+            let (now, recently) = (self.now, 3 * network.rtt);
             self.written_at.retain(|_, at| *at + recently > now);
         }
     }
@@ -560,11 +572,7 @@ impl Streams {
             return;
         }
         self.now = self.runtime.now();
-        let congestion = self.quinn.congestion_state();
-        self.congestion_window = congestion.window();
-        let threshold = congestion.metrics().ssthresh;
-        self.is_slow_start = threshold.is_none_or(|bytes| self.congestion_window < bytes);
-        self.rtt = self.quinn.rtt();
+        self.network = self.library.network();
         while let Some(stream_id) = self.writable.first() {
             let Some(send) = self.send_half(stream_id) else {
                 break;
@@ -573,9 +581,7 @@ impl Streams {
             if send.buffer.is_empty() {
                 // Only the end is missing.
                 send.fin = false;
-                if let Err(error) = send.stream.finish() {
-                    log::debug!("{stream_id:?} cannot be finished: {error}");
-                }
+                send.stream.finish();
                 self.writable.remove(stream_id, &priority);
             } else {
                 self.write_chunk(stream_id, priority);
@@ -583,7 +589,9 @@ impl Streams {
         }
         // It tells which streams can go on. With more room than that, they would be woken
         // all the time, and could not write.
-        self.set_send_window(self.window(false));
+        if let Some(network) = &self.network {
+            self.set_send_window(Self::window(network, false));
+        }
     }
 
     fn write_chunk(&mut self, stream_id: StreamId, priority: SendPriority) {
@@ -595,12 +603,16 @@ impl Streams {
             } => Some((subscriber, publisher)),
             _ => None,
         };
-        let is_urgent = level.is_some_and(|level| self.is_urgent(level));
-        // Control messages and requests are small and have no limit.
-        self.set_send_window(match level {
-            Some(_) => self.window(is_urgent).saturating_add(AHEAD),
-            None => VarInt::MAX.into_inner(),
-        });
+        if let Some(network) = &self.network {
+            self.set_send_window(match level {
+                Some(level) => {
+                    let is_urgent = self.is_urgent(network, level);
+                    Self::window(network, is_urgent).saturating_add(AHEAD)
+                }
+                // Control messages and requests are small and have no limit.
+                None => u64::MAX,
+            });
+        }
         let Some(send) = self.send_half(stream_id) else {
             return;
         };
@@ -614,18 +626,18 @@ impl Streams {
                 break;
             }
         }
-        let result = poll_once(&send.waker, send.stream.write_chunks(&mut chunks));
-        let written = match result {
-            Poll::Ready(Ok(written)) => written.bytes,
+        let mut cx = Context::from_waker(&send.waker);
+        let written = match send.stream.poll_write(&mut cx, &mut chunks) {
+            Poll::Ready(Ok(written)) => written,
             Poll::Pending => {
                 send.is_blocked = true;
                 0
             }
-            Poll::Ready(Err(error)) => {
+            Poll::Ready(Err(end)) => {
                 // The session will reset it, or the connection is lost.
-                log::debug!("{stream_id:?} takes no data: {error}");
+                log::debug!("{stream_id:?} takes no data: {end:?}");
                 send.buffer.clear();
-                send.fin &= matches!(error, WriteError::ConnectionLost(_));
+                send.fin &= end == SendEnd::Lost;
                 send.is_blocked |= send.fin;
                 0
             }
@@ -667,7 +679,7 @@ impl Streams {
         self.number_streams(&new);
     }
 
-    /// For what `quinn` has already.
+    /// For what the library has already.
     fn number_streams(&mut self, priority: &SendPriority) {
         for (stream_id, number) in self.writable.numbers(priority) {
             if let Some(stream) = self.streams.get_mut(&stream_id)
@@ -675,14 +687,17 @@ impl Streams {
                 && send.number != number
             {
                 send.number = number;
-                let _ = send.stream.set_priority(number);
+                send.stream.set_priority(number);
             }
         }
     }
 
     // --- To and from the session
 
-    pub(super) fn poll_input(&mut self, cx: &mut Context<'_>) -> Poll<Timed<TransportInput>> {
+    pub(in crate::transport) fn poll_input(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Timed<TransportInput>> {
         if self.is_over {
             return Poll::Pending; // Nothing comes any more.
         }
@@ -711,7 +726,7 @@ impl Streams {
         Poll::Ready(Timed::new(self.runtime.now(), end))
     }
 
-    pub(super) fn handle_action(&mut self, action: TransportAction) {
+    pub(in crate::transport) fn handle_action(&mut self, action: TransportAction) {
         if self.is_over {
             return;
         }
@@ -759,13 +774,12 @@ impl Streams {
             } => self.set_priority(stream_id, priority),
             TransportAction::ResetStream { stream_id, code } => {
                 if let Some(mut send) = self.end_send(stream_id) {
-                    // An error: it has ended already.
-                    let _ = send.stream.reset(to_var_int(code.0));
+                    send.stream.reset(code.0);
                 }
             }
             TransportAction::StopSending { stream_id, code } => {
                 if let Some(mut receive) = self.end_receive(stream_id) {
-                    let _ = receive.stream.stop(to_var_int(code.0));
+                    receive.stream.stop(code.0);
                 }
             }
             TransportAction::SetReadable { stream_id, enabled } => {
@@ -778,42 +792,33 @@ impl Streams {
             }
             TransportAction::SendDatagram(data) => {
                 // If there is no room, the oldest ones go. They are the least useful.
-                if let Err(error) = self.quinn.send_datagram(data) {
+                if let Err(error) = self.library.send_datagram(data) {
                     log::debug!("a datagram was not sent: {error}");
                 }
             }
             TransportAction::CloseSession { code, reason } => {
-                self.close(to_var_int(code.0), reason.as_bytes());
+                self.close(code, &reason);
             }
             _ => log::error!("an action that this transport does not know"),
         }
     }
 
-    fn close(&mut self, code: VarInt, reason: &[u8]) {
+    fn close(&mut self, code: SessionCloseErrorCode, reason: &str) {
         self.is_over = true;
-        self.sent = self.quinn.stats().udp_tx.datagrams;
-        self.quinn.close(code, reason);
+        self.library.close(code, reason);
     }
 }
 
 /// Without a session. With one, that closes it.
-impl Drop for Streams {
+impl<L: Library> Drop for Streams<L> {
     fn drop(&mut self) {
         if !self.is_over {
-            self.close(to_var_int(SessionCloseErrorCode::NO_ERROR.0), b"");
+            self.close(SessionCloseErrorCode::NO_ERROR, "");
         }
     }
-}
-
-fn peer(id: quinn::StreamId) -> StreamId {
-    StreamId::Peer(VarInt::from(id).into_inner())
 }
 
 fn without_credit(stream_id: StreamId) {
     log::error!("the session opens {stream_id:?} without credit");
     debug_assert!(false, "a stream without credit");
-}
-
-fn to_var_int(code: u64) -> VarInt {
-    VarInt::from_u64(code).unwrap_or(VarInt::MAX)
 }

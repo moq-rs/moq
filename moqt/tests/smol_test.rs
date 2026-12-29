@@ -61,6 +61,27 @@ fn a_session_on_smol_and_quiche(#[values(Version::Draft18, Version::Draft22)] ve
     session(Kind::Quiche, version);
 }
 
+#[cfg(feature = "web-transport-quinn")]
+#[rstest]
+#[timeout(Duration::from_secs(20))]
+fn a_session_on_smol_and_web_transport(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) {
+    session(Kind::QuinnWeb, version);
+}
+
+/// Its library panics without `tokio`. We say it with an error.
+#[cfg(feature = "web-transport-quiche")]
+#[test]
+fn web_transport_on_quiche_needs_tokio() {
+    let client = Certificate::new().client(Kind::QuicheWeb, runtime(), Version::Draft22);
+    let address = "127.0.0.1:4433".parse().unwrap();
+    let uri = format!("moqt://{address}");
+    let session = MoQSession::connect(runtime(), &*client, address, &uri, Config::default());
+    let session = smol::block_on(session);
+    assert!(matches!(session, Err(Error::Transport(_))), "{session:?}");
+}
+
 fn session(kind: Kind, version: Version) {
     // There is no `tokio` around this.
     let runtime = default_runtime().unwrap();

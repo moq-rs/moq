@@ -127,6 +127,10 @@ pub async fn publish(
         Err(Error::DeliveryCancelled(_)) => published.is_cancelled = true,
         Err(error) => return Err(error),
         Ok(()) => {
+            // There, a stream can overtake datagrams, and moxygen's client stops at the end.
+            if cfg!(feature = "web-transport-quiche") {
+                tokio::time::sleep(interval).await;
+            }
             track.publish_done(PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "end"))?
         }
     }

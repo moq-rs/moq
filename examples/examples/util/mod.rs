@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use moqt::proto::Version;
-use moqt::transport::quinn::quinn::ClientConfig;
-use moqt::transport::quinn::rustls::pki_types::pem::PemObject;
-use moqt::transport::quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use moqt::transport::quinn::rustls::{self, RootCertStore};
-use moqt::transport::quinn::{QuinnTransport, client_config, transport_config};
+use moqt::transport::quic::quinn::quinn::ClientConfig;
+use moqt::transport::quic::quinn::rustls::pki_types::pem::PemObject;
+use moqt::transport::quic::quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use moqt::transport::quic::quinn::rustls::{self, RootCertStore};
+use moqt::transport::quic::quinn::{QuinnTransport, client_config, transport_config};
 use moqt::{Config, MoQSession, MoQUri, Runtime, default_runtime};
 use tokio::time::timeout;
 
@@ -36,13 +36,21 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
-pub fn server_tls(cert: &Path, key: &Path) -> Result<rustls::ServerConfig> {
+pub fn certificate(
+    cert: &Path,
+    key: &Path,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
     let private_key = PrivateKeyDer::from_pem_file(key);
     let private_key = private_key.with_context(|| format!("the key in {}", key.display()))?;
+    Ok((certificates(cert)?, private_key))
+}
+
+pub fn server_tls(cert: &Path, key: &Path) -> Result<rustls::ServerConfig> {
+    let (chain, private_key) = certificate(cert, key)?;
     let tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
-        .with_single_cert(certificates(cert)?, private_key)?;
+        .with_single_cert(chain, private_key)?;
     Ok(tls)
 }
 
