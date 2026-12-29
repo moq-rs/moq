@@ -8,20 +8,19 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result};
 use clap::Parser;
+use moqt::MoQUri;
 use moqt::proto::{
-    AbsoluteLocation, Command, ControlMessage, DataStreamId, Event, FullTrackName, LocationFilter,
-    RequestId, SubscribeRequest, Timed, TrackItem, TrackNamespace, Version,
+    AbsoluteLocation, DataStreamId, FullTrackName, LocationFilter, SubscribeRequest, TrackItem,
+    TrackNamespace, Version,
 };
-use moqt::{Connection, UdpOutput};
-use sansio::Protocol;
 
 #[derive(Parser)]
 struct Args {
     /// moqt://host:port/path
     #[arg(long)]
-    connect_url: util::Url,
+    connect_url: MoQUri,
     /// Trust the certificates in this PEM file
     #[arg(long)]
     ca: PathBuf,
@@ -128,49 +127,26 @@ impl TextReceiver {
 async fn main() -> Result<()> {
     env_logger::init();
     let args = Args::parse();
-    let mut handle = util::connect(&args.connect_url, &args.ca, &args.versions).await?;
+    let session = util::connect(&args.connect_url, &args.ca, &args.versions).await?;
+    let mut subscription = session.subscribe(args.subscribe()).await?;
+    log::info!("{:?}", subscription.subscribe_ok());
     let mut receiver = TextReceiver::default();
-    loop {
-        let output = tokio::select! {
-            output = handle.next() => output?,
+    let is_enough = |received| args.objects.is_some_and(|objects| received >= objects);
+    while !is_enough(receiver.received) {
+        tokio::select! {
+            item = subscription.next() => match item? {
+                Some(TrackItem::PublishDone(done)) => log::info!("{done:?}"),
+                Some(item) => receiver.on_item(item)?,
+                None => break,
+            },
+            // Such as a GOAWAY.
+            event = session.next_event() => match event.context("the session has ended")? {
+                Some(event) => log::info!("{event:?}"),
+                None => break,
+            },
             _ = tokio::signal::ctrl_c() => break,
-        };
-        match output {
-            UdpOutput::Event(Timed { message: event, .. }) => match event {
-                Event::Setup(setup) => {
-                    let version = handle.with(|client, _| client.connection().version());
-                    log::info!("connected with {version:?}: {setup:?}");
-                    let command = Command::Control {
-                        request_id: RequestId::Local(0),
-                        message: ControlMessage::Subscribe(args.subscribe()),
-                    };
-                    handle.with(|client, now| client.handle_event(Timed::new(now, command)))?;
-                }
-                Event::Control { message, .. } => match message {
-                    ControlMessage::RequestError(error) => bail!("refused: {error:?}"),
-                    message => log::info!("{message:?}"),
-                },
-                Event::Closed { code, by_peer } => {
-                    let error = handle.with(|client, _| client.connection().error().cloned());
-                    bail!("the session has ended: {code:?}, by the peer: {by_peer}, {error:?}");
-                }
-                other => log::info!("{other:?}"),
-            },
-            UdpOutput::Data(Timed { message: data, .. }) => match data.item {
-                TrackItem::PublishDone(done) => {
-                    log::info!("{done:?}");
-                    break;
-                }
-                item => receiver.on_item(item)?,
-            },
-            _ => {}
-        }
-        if args
-            .objects
-            .is_some_and(|objects| receiver.received >= objects)
-        {
-            break;
         }
     }
-    Ok(handle.close().await?)
+    session.close().await;
+    Ok(())
 }

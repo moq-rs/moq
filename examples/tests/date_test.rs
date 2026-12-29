@@ -9,15 +9,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use moqt::proto::{
-    self, ControlMessage, Event, FullTrackName, MoQSettings, PublishOk, RequestId, RequestUpdate,
-    RequestUpdateParameters, Setup, Timed, TrackData, TrackItem, TrackNamespace, Version,
+    FullTrackName, PublishOk, RequestUpdateParameters, TrackItem, TrackNamespace, Version,
 };
 use moqt::transport::quinn::rustls::{self, pki_types};
 use moqt::transport::quinn::{QuinnTransport, server_config, transport_config};
-use moqt::{Connection, MoQServer, UdpHandle, UdpOutput, default_runtime};
+use moqt::{Config, MoQSession, Request, SubscriptionHandle, Transport, default_runtime};
 use pki_types::pem::PemObject;
 use pki_types::{CertificateDer, PrivateKeyDer};
-use sansio::Protocol;
 
 /// Nothing here takes longer, unless it hangs.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -213,75 +211,42 @@ fn a_version_that_nobody_knows() {
     assert!(log.contains("the versions are 18 and 22"), "{log}");
 }
 
-/// The date server connects to a relay, which is played by this test.
-async fn relay(mut server: UdpHandle<MoQServer<QuinnTransport>>, version: Version) {
+/// How many objects begin until then.
+async fn count_objects(subscription: &mut SubscriptionHandle, most: u64, time: Duration) -> u64 {
     let mut objects = 0;
-    loop {
-        let (session_id, event) = match server.next().await.unwrap() {
-            UdpOutput::Event(event) => event.message,
-            UdpOutput::Data(data) => {
-                let (session_id, TrackData { item, .. }) = data.message;
-                if !matches!(item, TrackItem::BeginObject { .. }) {
-                    continue;
-                }
-                objects += 1;
-                if objects == 2 {
-                    let mut params = RequestUpdateParameters::default();
-                    params.forward = Some(false);
-                    let update = RequestUpdate::new(RequestId::Peer(0), params);
-                    let command = proto::Command::Control {
-                        request_id: RequestId::Local(0),
-                        message: ControlMessage::RequestUpdate(update),
-                    };
-                    let send = |server: &mut MoQServer<_>, now| {
-                        server.handle_event(Timed::new(now, (session_id, command)))
-                    };
-                    server.with(send).unwrap();
-                }
-                continue;
-            }
-            other => panic!("{other:?}"),
-        };
-        match event {
-            Event::Setup(setup) => {
-                assert_eq!(setup.path.as_deref(), Some("/live"));
-                let chosen = |server: &mut MoQServer<QuinnTransport>, _| {
-                    server.connection(session_id).unwrap().version()
-                };
-                assert_eq!(server.with(chosen), Some(version));
-            }
-            Event::Control {
-                request_id,
-                message: ControlMessage::Publish(publish),
-            } => {
-                let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
-                assert_eq!(publish.full_track_name, track);
-                let command = proto::Command::Control {
-                    request_id,
-                    message: ControlMessage::PublishOk(PublishOk::default()),
-                };
-                let send = |server: &mut MoQServer<_>, now| {
-                    server.handle_event(Timed::new(now, (session_id, command)))
-                };
-                server.with(send).unwrap();
-            }
-            Event::Control {
-                message: ControlMessage::RequestUpdateOk(_),
-                ..
-            } => {
-                // Two more would come. One may have been under way.
-                tokio::time::sleep(Duration::from_millis(2200)).await;
-                let mut late = 0;
-                while let Some(data) = server.with(|server, _| server.poll_read()) {
-                    let (_, TrackData { item, .. }) = data.message;
-                    late += usize::from(matches!(item, TrackItem::BeginObject { .. }));
-                }
-                assert!(late <= 1, "{late}");
-                return server.close().await.unwrap();
-            }
-            other => panic!("{other:?}"),
+    let count = async {
+        while objects < most {
+            let item = subscription.next().await.unwrap().unwrap();
+            objects += u64::from(matches!(item, TrackItem::BeginObject { .. }));
         }
-    }
+    };
+    let _ = tokio::time::timeout(time, count).await;
+    objects
+}
+
+/// The date server connects to a relay, which is played by this test.
+async fn relay(transport: QuinnTransport, version: Version) {
+    let connection = transport.accept().await.unwrap();
+    let runtime = default_runtime().unwrap();
+    let session = MoQSession::accept(runtime, connection, Config::default());
+    let session = session.await.unwrap();
+    assert_eq!(session.peer_setup().path.as_deref(), Some("/live"));
+    assert_eq!(session.version(), version);
+    let Some(Request::Publish(publish)) = session.next_request().await.unwrap() else {
+        panic!("not the PUBLISH");
+    };
+    let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
+    assert_eq!(publish.full_track_name, track);
+    let mut subscription = publish.accept(PublishOk::default()).unwrap();
+    assert_eq!(count_objects(&mut subscription, 2, TIMEOUT).await, 2);
+
+    let mut params = RequestUpdateParameters::default();
+    params.forward = Some(false);
+    subscription.request_update(params).await.unwrap();
+    // Two more would come. One may have been under way.
+    let late = count_objects(&mut subscription, 10, Duration::from_millis(2200)).await;
+    assert!(late <= 1, "{late}");
+    session.close().await;
 }
 
 async fn assert_a_relay_gets_the_time(name: &str, version: Version, versions: &str) {
@@ -296,23 +261,19 @@ async fn assert_a_relay_gets_the_time(name: &str, version: Version, versions: &s
         .with_single_cert(vec![cert], key)
         .unwrap();
     let quic = server_config(tls, Version::ALL, transport_config()).unwrap();
-    let now = Instant::now();
-    let adapter = QuinnTransport::server(now, quic);
-    let server = MoQServer::new(now, adapter, Setup::default(), MoQSettings::default()).unwrap();
     let runtime = default_runtime().unwrap();
-    let server = UdpHandle::bind(runtime, "127.0.0.1:0".parse().unwrap(), server).unwrap();
+    let local = "127.0.0.1:0".parse().unwrap();
+    let transport = QuinnTransport::server(runtime, local, quic).unwrap();
+    let address = transport.local_addr().unwrap();
 
     let mut command = example("moq_date_server");
     command
-        .args([
-            "--relay-url",
-            &format!("moqt://{}/live", server.local_addr()),
-        ])
+        .args(["--relay-url", &format!("moqt://{address}/live")])
         .arg("--ca")
         .arg(&certificate.cert)
         .args(["--ns", "clock", "--versions", versions]);
     let program = Program::start(command);
-    let relay = tokio::time::timeout(TIMEOUT, relay(server, version));
+    let relay = tokio::time::timeout(TIMEOUT, relay(transport, version));
     relay.await.expect("the relay waits");
 
     // Without a relay there is nothing to do.

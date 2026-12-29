@@ -1,19 +1,18 @@
-//! What the examples share: certificates, URLs and versions.
+//! What the examples share: certificates, versions and the way to a server.
 
 #![allow(dead_code)] // No example needs everything.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use moqt::proto::{Setup, Version};
+use moqt::proto::Version;
 use moqt::transport::quinn::rustls::pki_types::pem::PemObject;
 use moqt::transport::quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use moqt::transport::quinn::rustls::{self, RootCertStore};
 use moqt::transport::quinn::{QuinnTransport, client_config, transport_config};
-use moqt::{MoQClient, Runtime, UdpHandle, default_runtime};
+use moqt::{Config, MoQSession, MoQUri, Runtime, default_runtime};
 
 /// A `clap` parser: "18,22".
 pub fn parse_versions(text: &str) -> Result<Version> {
@@ -21,44 +20,6 @@ pub fn parse_versions(text: &str) -> Result<Version> {
         "18" => Ok(Version::Draft18),
         "22" => Ok(Version::Draft22),
         _ => bail!("the versions are 18 and 22"),
-    }
-}
-
-/// `moqt://host:port/path`: MOQT directly over QUIC.
-#[derive(Debug, Clone)]
-pub struct Url {
-    pub host: String,
-    pub port: u16,
-    pub path: String,
-}
-
-impl std::str::FromStr for Url {
-    type Err = anyhow::Error;
-
-    fn from_str(url: &str) -> Result<Self> {
-        let rest = url
-            .strip_prefix("moqt://")
-            .context("the URL has to begin with moqt://")?;
-        let (authority, path) = match rest.find('/') {
-            Some(at) => rest.split_at(at),
-            None => (rest, "/"),
-        };
-        let (host, port) = authority.rsplit_once(':').context("no port in the URL")?;
-        Ok(Self {
-            host: host.trim_matches(['[', ']']).to_owned(),
-            port: port.parse().context("the port in the URL")?,
-            path: path.to_owned(),
-        })
-    }
-}
-
-impl Url {
-    /// SETUP of a client says where it wants to go (9.3.1).
-    pub fn setup(&self) -> Setup {
-        let mut setup = Setup::default();
-        setup.path = Some(self.path.clone());
-        setup.authority = Some(format!("{}:{}", self.host, self.port));
-        setup
     }
 }
 
@@ -100,24 +61,21 @@ pub fn runtime() -> Result<Arc<dyn Runtime>> {
     default_runtime().context("moqt was built without a runtime")
 }
 
-/// Begins to connect. The first event is `Event::Setup`.
-pub async fn connect(
-    url: &Url,
-    ca: &Path,
-    versions: &[Version],
-) -> Result<UdpHandle<MoQClient<QuinnTransport>>> {
-    let mut addresses = tokio::net::lookup_host((url.host.as_str(), url.port)).await?;
-    let remote: SocketAddr = addresses.next().context("the host has no address")?;
+/// Returns when the server has answered. The session keeps what it needs of the transport.
+pub async fn connect(uri: &MoQUri, ca: &Path, versions: &[Version]) -> Result<MoQSession> {
+    let runtime = runtime()?;
     let quic = client_config(client_tls(ca)?, versions, transport_config())?;
-    let settings = moqt::proto::MoQSettings::default();
-    let now = Instant::now();
-    let client = MoQClient::new(
-        now,
-        QuinnTransport::client(now, quic),
-        remote,
-        &url.host,
-        url.setup(),
-        settings,
-    )?;
-    Ok(UdpHandle::connect_to(runtime()?, remote, client)?)
+    // Not every system has sockets that can do both.
+    let addresses = runtime.resolve_host(uri.host(), uri.port()).await?;
+    let local: IpAddr = match addresses.first().context("the host has no address")? {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let transport = QuinnTransport::client(runtime.clone(), (local, 0).into(), quic)?;
+    let uri = uri.to_string();
+    let session = MoQSession::connect(runtime, &transport, &uri, Config::default());
+    let session = session.await?;
+    let (version, setup) = (session.version(), session.peer_setup());
+    log::info!("connected with {version:?}: {setup:?}");
+    Ok(session)
 }
