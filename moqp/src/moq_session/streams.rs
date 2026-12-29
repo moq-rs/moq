@@ -3,13 +3,15 @@
 use bytes::Bytes;
 
 use super::MoQSession;
+use super::request_update::check_params;
+use super::track_receive_state::DataStream;
 use crate::moq_codec::{MoQControlCodec, MoQObjectStreamCodec, ObjectStreamItem};
 use crate::moq_framer::{
     Datagram, Frame, FrameType, StreamContext, StreamHeader, parse_datagram, parse_frame,
 };
 use crate::{
-    Direction, Event, MoQStatsEvent, RequestError, RequestErrorCode, RequestId,
-    ResetStreamErrorCode, SessionCloseErrorCode, StreamId, Timed, TransportAction,
+    AuthToken, DataStreamId, Direction, Event, MoQStatsEvent, RequestError, RequestErrorCode,
+    RequestId, ResetStreamErrorCode, SessionCloseErrorCode, StreamId, Timed, TransportAction,
 };
 
 /// Streams that wait for the end of the setup. moxygen has the same number.
@@ -21,8 +23,8 @@ pub(super) enum PeerStream {
     /// Unidirectional. What it is for has not arrived yet.
     Unknown(MoQObjectStreamCodec),
     Control(MoQControlCodec),
-    /// A subgroup or a FETCH response. It waits for the end of the setup.
-    Data(MoQObjectStreamCodec),
+    /// A subgroup.
+    Data(Box<DataStream>),
     /// Its request has not arrived yet, or waits for the end of the setup.
     Request(MoQControlCodec),
     /// Padding, or a request that has ended. What still arrives is thrown away,
@@ -54,7 +56,7 @@ impl EarlyStreams {
             .find(|stream| stream.stream_id == stream_id)
     }
 
-    fn remove(&mut self, stream_id: StreamId) {
+    pub(super) fn remove(&mut self, stream_id: StreamId) {
         let find = |stream: &EarlyStream| stream.stream_id == stream_id;
         if let Some(index) = self.streams.iter().position(find) {
             self.bytes -= self.streams.remove(index).bytes;
@@ -84,11 +86,26 @@ impl MoQSession {
 
     pub(super) fn on_stream_data(&mut self, stream_id: StreamId, data: Bytes, fin: bool) {
         let len = data.len();
-        // A stream that we do not know has ended before.
-        match self.peer_streams.get_mut(&stream_id) {
-            Some(PeerStream::Control(codec) | PeerStream::Request(codec)) => codec.push(data),
-            Some(PeerStream::Unknown(codec) | PeerStream::Data(codec)) => codec.push(data),
-            Some(PeerStream::Discard) | None => {}
+        if let Some(&request_id) = self.request_streams.get(&stream_id) {
+            if let Some(request) = self.requests.get_mut(&request_id) {
+                request.codec.push(data);
+            }
+            // An answer to us that is faster than the peer's SETUP.
+            if !self.is_setup_complete()
+                && self.early_streams.get_mut(stream_id).is_none()
+                && !self.keep_early_stream(stream_id, 0, false)
+            {
+                let code = ResetStreamErrorCode::EXCESSIVE_LOAD;
+                return self.on_request_failed(request_id, code, "too many early streams");
+            }
+        } else {
+            // A stream that we do not know has ended before.
+            match self.peer_streams.get_mut(&stream_id) {
+                Some(PeerStream::Control(codec) | PeerStream::Request(codec)) => codec.push(data),
+                Some(PeerStream::Unknown(codec)) => codec.push(data),
+                Some(PeerStream::Data(stream)) => stream.codec.push(data),
+                Some(PeerStream::Discard) | None => {}
+            }
         }
         if let Some(early) = self.early_streams.get_mut(stream_id) {
             early.bytes += len;
@@ -101,10 +118,13 @@ impl MoQSession {
     }
 
     fn read_stream(&mut self, stream_id: StreamId, fin: bool) {
+        if self.request_streams.contains_key(&stream_id) {
+            return self.read_request_stream(stream_id, fin);
+        }
         match self.peer_streams.get(&stream_id) {
             Some(PeerStream::Unknown(_)) => self.read_stream_type(stream_id, fin),
             Some(PeerStream::Control(_)) => self.read_control_stream(stream_id, fin),
-            Some(PeerStream::Data(_)) => self.refuse_data_stream(stream_id, fin),
+            Some(PeerStream::Data(_)) => self.read_data_stream(stream_id, fin),
             Some(PeerStream::Request(_)) => self.read_request(stream_id, fin),
             Some(PeerStream::Discard) if fin => {
                 self.peer_streams.remove(&stream_id);
@@ -113,10 +133,14 @@ impl MoQSession {
         }
     }
 
-    pub(super) fn on_reset_stream(&mut self, stream_id: StreamId) {
+    pub(super) fn on_reset_stream(&mut self, stream_id: StreamId, code: ResetStreamErrorCode) {
         self.early_streams.remove(stream_id);
+        if let Some(&request_id) = self.request_streams.get(&stream_id) {
+            return self.on_request_reset(request_id, code);
+        }
         match self.peer_streams.get(&stream_id) {
             Some(PeerStream::Control(_)) => self.violation("the control stream was reset"),
+            Some(PeerStream::Data(_)) => self.on_data_stream_reset(stream_id, code),
             Some(PeerStream::Request(_)) => {
                 self.peer_streams.remove(&stream_id);
                 self.act(TransportAction::ResetStream {
@@ -131,12 +155,18 @@ impl MoQSession {
         }
     }
 
-    pub(super) fn on_stop_sending(&mut self, stream_id: StreamId) {
+    pub(super) fn on_stop_sending(&mut self, stream_id: StreamId, code: ResetStreamErrorCode) {
         if self.control_stream == Some(stream_id) {
             return self.violation("the peer does not read our control stream");
         }
         if let Some(PeerStream::Request(_)) = self.peer_streams.get(&stream_id) {
             return self.cancel_request(stream_id, ResetStreamErrorCode::CANCELLED);
+        }
+        if let Some(&request_id) = self.request_streams.get(&stream_id) {
+            return self.on_request_stop_sending(request_id, stream_id, code);
+        }
+        if let Some(&(request_id, data_stream_id)) = self.data_streams.get(&stream_id) {
+            return self.on_data_stop_sending(request_id, data_stream_id, code);
         }
         // The transport drops what we sent, and will not report that it arrived.
         self.egress.on_write_complete(stream_id);
@@ -145,8 +175,13 @@ impl MoQSession {
 
     pub(super) fn on_datagram(&mut self, data: &Bytes) {
         match parse_datagram(data) {
-            // There is no track yet that an object could belong to.
-            Ok(Datagram::Object { .. } | Datagram::Padding) => {}
+            Ok(Datagram::Object {
+                track_alias,
+                header,
+                last_in_group,
+                payload,
+            }) => self.on_object_datagram(track_alias, header, last_in_group, payload),
+            Ok(Datagram::Padding) => {}
             Err(error) => self.close_on(error),
         }
     }
@@ -184,13 +219,21 @@ impl MoQSession {
                     self.peer_streams.insert(stream_id, PeerStream::Discard);
                 }
             }
-            StreamHeader::Subgroup(_) | StreamHeader::Fetch { .. } => {
+            StreamHeader::Subgroup(header) => {
                 let bytes = codec.buffered();
-                self.peer_streams.insert(stream_id, PeerStream::Data(codec));
-                if self.is_setup_complete() || !self.keep_early_stream(stream_id, bytes, fin) {
+                let data_stream_id = DataStreamId::new(self.next_data_stream_id);
+                self.next_data_stream_id += 1;
+                let stream = Box::new(DataStream::new(codec, header, data_stream_id));
+                self.peer_streams
+                    .insert(stream_id, PeerStream::Data(stream));
+                if self.is_setup_complete() {
+                    self.read_data_stream(stream_id, fin);
+                } else if !self.keep_early_stream(stream_id, bytes, fin) {
                     self.refuse_data_stream(stream_id, fin);
                 }
             }
+            // We have sent no FETCH.
+            StreamHeader::Fetch { .. } => self.refuse_data_stream(stream_id, fin),
         }
     }
 
@@ -213,9 +256,9 @@ impl MoQSession {
         }
     }
 
-    /// We have asked for no data, so nobody waits for it: it belongs to a PUBLISH
-    /// that we refuse, or there were too many streams before the setup.
-    fn refuse_data_stream(&mut self, stream_id: StreamId, fin: bool) {
+    /// Nobody waits for it: it belongs to a request that has ended, or there were
+    /// too many streams before the setup.
+    pub(super) fn refuse_data_stream(&mut self, stream_id: StreamId, fin: bool) {
         self.peer_streams.remove(&stream_id);
         if !fin {
             let code = if self.is_setup_complete() {
@@ -231,17 +274,21 @@ impl MoQSession {
 
     pub(super) fn has_open_requests(&self) -> bool {
         let is_open = |stream: &PeerStream| matches!(stream, PeerStream::Request(_));
-        self.peer_streams.values().any(is_open)
+        !self.requests.is_empty() || self.peer_streams.values().any(is_open)
     }
 
     fn read_request(&mut self, stream_id: StreamId, fin: bool) {
-        let Some(PeerStream::Request(codec)) = self.peer_streams.get_mut(&stream_id) else {
+        let Some(PeerStream::Request(mut codec)) = self.peer_streams.remove(&stream_id) else {
             return;
         };
         let (raw, message) = match codec.poll_encoded_frame() {
             Ok(Some(frame)) => frame,
             Ok(None) if fin => return self.violation("a stream ends before its request"),
-            Ok(None) => return,
+            Ok(None) => {
+                self.peer_streams
+                    .insert(stream_id, PeerStream::Request(codec));
+                return;
+            }
             Err(error) => return self.close_on(error),
         };
         self.emit_frame(Direction::Received, stream_id, &message);
@@ -249,35 +296,79 @@ impl MoQSession {
             Ok(frame) => frame,
             Err(error) => return self.close_on(error),
         };
-        let Some((request, request_id)) = frame.request() else {
+        let Some((request, wire_id)) = frame.request() else {
             return self.violation("a request stream does not start with a request");
         };
-        if request_id % 2 != self.role.peer().first_request_id() {
-            return self.close_with(
-                SessionCloseErrorCode::INVALID_REQUEST_ID,
-                "a Request ID of the wrong side",
-            );
+        if !self.check_peer_request_id(wire_id) {
+            return;
         }
-        let next = request_id.checked_add(2).unwrap_or(request_id);
-        self.next_peer_request_id = self.next_peer_request_id.max(next);
-
-        self.reject_request(stream_id, request);
-        if fin {
-            self.peer_streams.remove(&stream_id);
-        } else {
-            self.peer_streams.insert(stream_id, PeerStream::Discard);
+        if self.draining {
+            let error = RequestError::new(RequestErrorCode::GOING_AWAY, "the session is ending");
+            return self.reject_request(stream_id, request, error, fin);
         }
-        self.check_for_close_on_drain();
+        let has_range_filters = match frame {
+            Frame::Subscribe { subscribe, .. } => {
+                return self.on_subscribe(stream_id, codec, fin, subscribe);
+            }
+            Frame::Publish {
+                track_alias,
+                publish,
+                ..
+            } => return self.on_publish(stream_id, codec, fin, track_alias, publish),
+            Frame::Fetch { fetch, .. } => !fetch.params.range_filters.is_empty(),
+            Frame::SubscribeTracks {
+                subscribe_tracks, ..
+            } => !subscribe_tracks.params.range_filters.is_empty(),
+            _ => false,
+        };
+        let error = check_params(has_range_filters, false).err();
+        let not_supported = RequestError::new(RequestErrorCode::NOT_SUPPORTED, "not supported");
+        self.reject_request(stream_id, request, error.unwrap_or(not_supported), fin);
     }
 
-    /// REQUEST_ERROR, then FIN.
-    fn reject_request(&mut self, stream_id: StreamId, request: FrameType) {
-        let error = if self.draining {
-            RequestError::new(RequestErrorCode::GOING_AWAY, "the session is ending")
-        } else {
-            RequestError::new(RequestErrorCode::NOT_SUPPORTED, "not supported")
-        };
-        self.emit_rejected(request, error.error_code);
+    /// `false`: the session is closed.
+    pub(super) fn check_peer_request_id(&mut self, wire_id: u64) -> bool {
+        let is_new = self.peer_request_ids.insert(wire_id);
+        if !is_new {
+            self.close_with(
+                SessionCloseErrorCode::INVALID_REQUEST_ID,
+                "a Request ID of the wrong side, or one that was used before",
+            );
+        }
+        is_new
+    }
+
+    /// We allow no aliases (8.9). `false`: the session is closed.
+    pub(super) fn check_peer_tokens(&mut self, tokens: &[AuthToken]) -> bool {
+        let code = tokens.iter().find_map(|token| match token {
+            AuthToken::UseValue { .. } => None,
+            AuthToken::Register { .. } => Some(SessionCloseErrorCode::AUTH_TOKEN_CACHE_OVERFLOW),
+            AuthToken::UseAlias { .. } | AuthToken::Delete { .. } => {
+                Some(SessionCloseErrorCode::UNKNOWN_AUTH_TOKEN_ALIAS)
+            }
+        });
+        if let Some(code) = code {
+            self.close_with(code, "aliases for tokens are not allowed");
+        }
+        code.is_none()
+    }
+
+    pub(super) fn next_peer_request(&mut self) -> RequestId {
+        let request_id = RequestId::Peer(self.next_peer_request);
+        self.next_peer_request += 1;
+        request_id
+    }
+
+    /// REQUEST_ERROR, then FIN. The application never sees the request.
+    pub(super) fn reject_request(
+        &mut self,
+        stream_id: StreamId,
+        request: FrameType,
+        error: RequestError,
+        fin: bool,
+    ) {
+        let request_id = self.next_peer_request();
+        self.stats_rejected(request_id, request, error.error_code);
         let context = StreamContext::Request {
             request,
             update: false,
@@ -285,27 +376,54 @@ impl MoQSession {
         match self.encode(context, Frame::RequestError(error)) {
             Ok(message) => self.send_message(stream_id, message, true),
             // A code and a short text always fit.
-            Err(_) => self.close_with(SessionCloseErrorCode::INTERNAL_ERROR, "encoding failed"),
+            Err(_) => {
+                return self.close_with(SessionCloseErrorCode::INTERNAL_ERROR, "encoding failed");
+            }
+        }
+        if !fin {
+            self.peer_streams.insert(stream_id, PeerStream::Discard);
+        }
+        self.check_for_close_on_drain();
+    }
+
+    // --- Reports
+
+    /// About a request that is open.
+    pub(super) fn stats(&mut self, request_id: RequestId, event: MoQStatsEvent) {
+        if self.settings.events.stats
+            && let Some(request) = self.requests.get(&request_id)
+        {
+            self.emit_stats(request_id, request.is_publisher(), event);
         }
     }
 
-    fn emit_rejected(&mut self, request: FrameType, code: RequestErrorCode) {
-        let request_id = RequestId::Peer(self.next_peer_request);
-        self.next_peer_request += 1;
-        if !self.settings.events.stats {
-            return;
-        }
-        let publisher = |event| Event::PublisherStats { request_id, event };
-        let subscriber = |event| Event::SubscriberStats { request_id, event };
+    pub(super) fn stats_rejected(
+        &mut self,
+        request_id: RequestId,
+        request: FrameType,
+        code: RequestErrorCode,
+    ) {
         use MoQStatsEvent as Stats;
-        let event = match request {
-            FrameType::Subscribe => publisher(Stats::SubscribeError(code)),
-            FrameType::Fetch => publisher(Stats::FetchError(code)),
-            FrameType::TrackStatus => publisher(Stats::TrackStatus),
-            FrameType::SubscribeNamespace => publisher(Stats::SubscribeNamespaceError(code)),
-            FrameType::SubscribeTracks => publisher(Stats::SubscribeTracksError(code)),
-            FrameType::Publish => subscriber(Stats::PublishError(code)),
-            FrameType::PublishNamespace => subscriber(Stats::PublishNamespaceError(code)),
+        let (by_subscriber, event) = match request {
+            FrameType::Subscribe => (true, Stats::SubscribeError(code)),
+            FrameType::Fetch => (true, Stats::FetchError(code)),
+            FrameType::TrackStatus => (true, Stats::TrackStatus),
+            FrameType::SubscribeNamespace => (true, Stats::SubscribeNamespaceError(code)),
+            FrameType::SubscribeTracks => (true, Stats::SubscribeTracksError(code)),
+            FrameType::Publish => (false, Stats::PublishError(code)),
+            FrameType::PublishNamespace => (false, Stats::PublishNamespaceError(code)),
+        };
+        if self.settings.events.stats {
+            let is_ours = matches!(request_id, RequestId::Local(_));
+            self.emit_stats(request_id, is_ours != by_subscriber, event);
+        }
+    }
+
+    fn emit_stats(&mut self, request_id: RequestId, is_publisher: bool, event: MoQStatsEvent) {
+        let event = if is_publisher {
+            Event::PublisherStats { request_id, event }
+        } else {
+            Event::SubscriberStats { request_id, event }
         };
         self.events.push_optional(Timed::new(self.now, event));
     }
@@ -358,13 +476,14 @@ impl MoQSession {
     pub(super) fn release_early_streams(&mut self) {
         for early in std::mem::take(&mut self.early_streams).streams {
             let stream_id = early.stream_id;
-            self.read_stream(stream_id, early.fin);
-            if early.paused && !early.fin && self.peer_streams.contains_key(&stream_id) {
+            // First, because reading it may show that it has to wait again.
+            if early.paused && !early.fin {
                 self.act(TransportAction::SetReadable {
                     stream_id,
                     enabled: true,
                 });
             }
+            self.read_stream(stream_id, early.fin);
         }
     }
 }

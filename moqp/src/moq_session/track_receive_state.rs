@@ -1,0 +1,1026 @@
+//! The data of our subscriptions: track aliases, subgroup streams, datagrams.
+//!
+//! The header of a stream only has a Track Alias (3.1.3). Several subscriptions
+//! to one track may share it. Each object then goes to those whose filters
+//! select it, and PUBLISH_DONE cannot count the streams of one of them.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+
+use super::MoQSession;
+use super::bidi_stream_control::{Request, Track};
+use super::streams::PeerStream;
+use crate::compat18::{must_trim, object_starts_with_payload};
+use crate::moq_codec::{MoQObjectStreamCodec, ObjectStreamItem};
+use crate::moq_framer::SubgroupHeader;
+use crate::timers::TimerId;
+use crate::{
+    AbsoluteLocation, BeginSubgroupOptions, DataStreamId, FullTrackName, LocationFilter,
+    MoQStatsEvent, ObjectHeader, PublishDone, PublishDoneStatusCode, RequestId,
+    ResetStreamErrorCode, SessionCloseErrorCode, StreamId, SubgroupIdFormat, Timed, TrackData,
+    TrackItem, TrackProperties, TransportAction,
+};
+
+/// Aliases that were in use. What still arrives for them is not wanted.
+const MAX_ENDED_ALIASES: usize = 256;
+
+// Datagrams that nobody can take yet. moxygen has the first two numbers.
+pub(crate) const MAX_HELD_DATAGRAM_ALIASES: usize = 10;
+pub(crate) const MAX_HELD_DATAGRAMS: usize = 30;
+pub(crate) const MAX_HELD_DATAGRAM_BYTES: usize = 1 << 20;
+
+/// What an item counts at least, so that empty objects have a limit too.
+pub(crate) const ITEM_BYTES: usize = 64;
+
+#[derive(Debug, Default)]
+pub(super) struct SubscribeTrackReceiveState {
+    track_alias: Option<u64>,
+    /// Another subscription has, or had, the same alias.
+    shares_alias: bool,
+    /// The peer sends more than we asked for.
+    trims: bool,
+    /// With our alias, whether they have ended or not.
+    streams_received: u64,
+    open_streams: BTreeSet<StreamId>,
+    /// The larger delivery timeout of the track.
+    pub(super) delivery_timeout: Option<Duration>,
+    pub(super) publish_done: Option<PublishDone>,
+    /// From PUBLISH_DONE. `None`: the publisher does not know.
+    pub(super) stream_count: Option<u64>,
+    /// We have waited long enough for new streams. Only the open ones go on.
+    pub(super) is_final: bool,
+}
+
+impl SubscribeTrackReceiveState {
+    pub(super) fn set_properties(&mut self, properties: &TrackProperties) {
+        self.delivery_timeout = properties
+            .object_delivery_timeout
+            .max(properties.subgroup_delivery_timeout);
+    }
+
+    /// Whether every stream that PUBLISH_DONE counted has come and gone. With a
+    /// shared alias, nobody can tell which ones it counted.
+    pub(super) fn is_complete(&self) -> bool {
+        let has_all = |count| self.streams_received >= count;
+        let is_counted = !self.shares_alias && self.stream_count.is_some_and(has_all);
+        self.open_streams.is_empty() && (self.is_final || is_counted)
+    }
+}
+
+/// Which track an alias stands for.
+#[derive(Debug, Default)]
+pub(super) struct TrackAliases {
+    live: HashMap<u64, TrackAlias>,
+    /// And when.
+    ended: VecDeque<(u64, Instant)>,
+}
+
+impl TrackAliases {
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.live.len()
+    }
+}
+
+#[derive(Debug)]
+struct TrackAlias {
+    full_track_name: FullTrackName,
+    /// The subscriptions that share it.
+    requests: Vec<RequestId>,
+}
+
+/// What to do with data that has an alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    /// Somebody takes it.
+    Deliver,
+    /// The application has not accepted the PUBLISH yet.
+    WaitForAnswer,
+    /// The message with the alias may still be under way.
+    WaitForAlias,
+    Discard,
+}
+
+/// A subgroup that the peer sends.
+#[derive(Debug)]
+pub(super) struct DataStream {
+    pub(super) codec: MoQObjectStreamCodec,
+    header: SubgroupHeader,
+    data_stream_id: DataStreamId,
+    /// We have looked up its alias.
+    is_started: bool,
+    /// Nobody can take the data yet, so it is in `held`.
+    is_held: bool,
+    held: VecDeque<(ObjectStreamItem, Instant)>,
+    end: Option<StreamEnd>,
+    /// At draft 18: its payload has not begun.
+    object: Option<(ObjectHeader, u64)>,
+    /// An object was there.
+    has_objects: bool,
+    receivers: Vec<Receiver>,
+    /// Held, or not taken by the application yet.
+    bytes: usize,
+    /// We stopped reading it.
+    paused: bool,
+}
+
+/// A subscription that has seen the beginning of the stream.
+#[derive(Debug)]
+struct Receiver {
+    request_id: RequestId,
+    /// It gets the object that arrives now.
+    takes_object: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum StreamEnd {
+    Fin,
+    Reset(ResetStreamErrorCode),
+}
+
+/// A datagram that nobody can take yet.
+#[derive(Debug)]
+struct HeldDatagram {
+    header: ObjectHeader,
+    payload: Bytes,
+    last_in_group: bool,
+    at: Instant,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct HeldDatagrams {
+    /// By alias, the oldest alias first.
+    aliases: VecDeque<(u64, Vec<HeldDatagram>)>,
+    bytes: usize,
+}
+
+impl HeldDatagrams {
+    fn take(&mut self, alias: u64) -> Vec<HeldDatagram> {
+        let find = |(other, _): &(u64, _)| *other == alias;
+        let Some(index) = self.aliases.iter().position(find) else {
+            return Vec::new();
+        };
+        let datagrams = self.aliases.remove(index).map(|(_, datagrams)| datagrams);
+        let datagrams = datagrams.unwrap_or_default();
+        self.bytes -= datagrams.iter().map(HeldDatagram::bytes).sum::<usize>();
+        datagrams
+    }
+
+    fn retain(&mut self, alias: u64, keep: impl Fn(&HeldDatagram) -> bool) {
+        for (_, datagrams) in self.aliases.iter_mut().filter(|(other, _)| *other == alias) {
+            datagrams.retain(|datagram| {
+                let keep = keep(datagram);
+                if !keep {
+                    self.bytes -= datagram.bytes();
+                }
+                keep
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// `false`: there is no room.
+    fn push(&mut self, alias: u64, datagram: HeldDatagram) -> bool {
+        if self.bytes + datagram.bytes() > MAX_HELD_DATAGRAM_BYTES {
+            return false;
+        }
+        let find = |(other, _): &(u64, _)| *other == alias;
+        let index = match self.aliases.iter().position(find) {
+            Some(index) => index,
+            None => {
+                // The oldest one has waited the longest, and in vain.
+                if self.aliases.len() >= MAX_HELD_DATAGRAM_ALIASES
+                    && let Some(&(oldest, _)) = self.aliases.front()
+                {
+                    self.take(oldest);
+                }
+                self.aliases.push_back((alias, Vec::new()));
+                self.aliases.len() - 1
+            }
+        };
+        let datagrams = &mut self.aliases[index].1;
+        if datagrams.len() >= MAX_HELD_DATAGRAMS {
+            return false;
+        }
+        self.bytes += datagram.bytes();
+        datagrams.push(datagram);
+        true
+    }
+}
+
+impl HeldDatagram {
+    fn bytes(&self) -> usize {
+        ITEM_BYTES + self.payload.len() + self.header.extensions.len()
+    }
+}
+
+/// Data for the application, and which stream it came from.
+#[derive(Debug)]
+pub(super) struct QueuedData {
+    data: Timed<TrackData>,
+    stream_id: Option<StreamId>,
+    bytes: usize,
+}
+
+impl QueuedData {
+    fn bytes_of(item: &TrackItem) -> usize {
+        ITEM_BYTES
+            + match item {
+                TrackItem::BeginObject { header, .. } => header.extensions.len(),
+                TrackItem::ObjectPayload { payload, .. } => payload.len(),
+                TrackItem::Datagram {
+                    header, payload, ..
+                } => header.extensions.len() + payload.len(),
+                _ => 0,
+            }
+    }
+}
+
+fn item_bytes(item: &ObjectStreamItem) -> usize {
+    ITEM_BYTES
+        + match item {
+            ObjectStreamItem::Object { header, .. } => header.extensions.len(),
+            ObjectStreamItem::Payload(payload) => payload.len(),
+            _ => 0,
+        }
+}
+
+impl DataStream {
+    pub(super) fn new(
+        codec: MoQObjectStreamCodec,
+        header: SubgroupHeader,
+        data_stream_id: DataStreamId,
+    ) -> Self {
+        Self {
+            codec,
+            header,
+            data_stream_id,
+            is_started: false,
+            is_held: false,
+            held: VecDeque::new(),
+            end: None,
+            object: None,
+            has_objects: false,
+            receivers: Vec::new(),
+            bytes: 0,
+            paused: false,
+        }
+    }
+}
+
+impl Request {
+    pub(super) fn subscriber(&self) -> Option<&SubscribeTrackReceiveState> {
+        match &self.track {
+            Track::Subscriber(subscriber) => Some(subscriber),
+            Track::Publisher(_) => None,
+        }
+    }
+
+    fn subscriber_mut(&mut self) -> Option<&mut SubscribeTrackReceiveState> {
+        match &mut self.track {
+            Track::Subscriber(subscriber) => Some(subscriber),
+            Track::Publisher(_) => None,
+        }
+    }
+
+    /// Whether we have to look at each object. If the publisher sends more than
+    /// it should for any other reason, that is for the application to see.
+    fn has_to_filter(&self) -> bool {
+        self.subscriber()
+            .is_some_and(|subscriber| subscriber.shares_alias || subscriber.trims)
+    }
+
+    fn is_open_for_streams(&self) -> bool {
+        self.subscriber()
+            .is_some_and(|subscriber| !subscriber.is_final)
+    }
+
+    fn takes(&self, location: AbsoluteLocation) -> bool {
+        self.accepted
+            && (!self.has_to_filter()
+                || self.settings.range.contains(location)
+                || self
+                    .sent_updates
+                    .iter()
+                    .any(|update| update.may_select(location)))
+    }
+}
+
+impl MoQSession {
+    fn subscriber(&mut self, request_id: RequestId) -> Option<&mut SubscribeTrackReceiveState> {
+        self.requests.get_mut(&request_id)?.subscriber_mut()
+    }
+
+    /// We ask for `filter`.
+    pub(super) fn note_filter(&mut self, request_id: RequestId, filter: Option<LocationFilter>) {
+        let trims = filter.is_some_and(|filter| must_trim(self.version, filter));
+        if let Some(subscriber) = self.subscriber(request_id) {
+            subscriber.trims |= trims;
+        }
+    }
+
+    // --- Aliases
+
+    /// Before anything is done with an alias from the peer. `false`: the peer uses the alias for another track, and the session is
+    /// closed.
+    pub(super) fn check_alias(&mut self, alias: u64, full_track_name: &FullTrackName) -> bool {
+        let Some(live) = self.aliases.live.get(&alias) else {
+            return true;
+        };
+        if live.full_track_name == *full_track_name {
+            return true;
+        }
+        // After PUBLISH_DONE, the alias is free again.
+        let requests = live.requests.clone();
+        let is_ending = |id| self.requests.get(id).is_some_and(Request::is_ending);
+        if !requests.iter().all(is_ending) {
+            self.close_with(
+                SessionCloseErrorCode::DUPLICATE_TRACK_ALIAS,
+                "one alias for two tracks",
+            );
+            return false;
+        }
+        for request_id in requests {
+            let code = ResetStreamErrorCode::CANCELLED;
+            // Only if it had none.
+            let done = PublishDone::new(PublishDoneStatusCode::INTERNAL_ERROR, "");
+            self.end_subscription(request_id, code, done);
+            self.remove_request(request_id, code);
+        }
+        true
+    }
+
+    /// `release_alias` has to follow when the subscription is accepted.
+    pub(super) fn add_alias(&mut self, request_id: RequestId, alias: u64) {
+        let Some(request) = self.requests.get(&request_id) else {
+            return;
+        };
+        let full_track_name = request.full_track_name.clone();
+        self.aliases.ended.retain(|(ended, _)| *ended != alias);
+        // What has waited for longer is of a track that had the alias before.
+        let timeout = self.settings.unknown_alias_timeout;
+        let now = self.now;
+        self.held_datagrams
+            .retain(alias, |datagram| now < datagram.at + timeout);
+        let live = self.aliases.live.entry(alias).or_insert(TrackAlias {
+            full_track_name,
+            requests: Vec::new(),
+        });
+        live.requests.push(request_id);
+        let sharing = if live.requests.len() > 1 {
+            live.requests.clone()
+        } else {
+            Vec::new()
+        };
+        if let Some(subscriber) = self.subscriber(request_id) {
+            subscriber.track_alias = Some(alias);
+        }
+        for request_id in sharing {
+            if let Some(subscriber) = self.subscriber(request_id) {
+                subscriber.shares_alias = true;
+            }
+        }
+        // The streams that were waiting for it belong to this request.
+        for stream_id in self.held_streams.clone() {
+            if self.is_stream_of(stream_id, alias) {
+                self.timers.cancel(TimerId::UnknownAlias(stream_id));
+                self.count_stream(stream_id, request_id);
+            }
+        }
+    }
+
+    fn is_stream_of(&self, stream_id: StreamId, alias: u64) -> bool {
+        matches!(
+            self.peer_streams.get(&stream_id),
+            Some(PeerStream::Data(stream)) if stream.header.track_alias == alias
+        )
+    }
+
+    fn count_stream(&mut self, stream_id: StreamId, request_id: RequestId) {
+        if let Some(subscriber) = self.subscriber(request_id)
+            && !subscriber.is_final
+            && subscriber.open_streams.insert(stream_id)
+        {
+            subscriber.streams_received += 1;
+        }
+    }
+
+    /// We do not want this track, so its data can go.
+    pub(super) fn end_alias(&mut self, alias: u64) {
+        if self.aliases.live.contains_key(&alias) {
+            return; // Another subscription to the same track.
+        }
+        self.aliases.ended.retain(|(ended, _)| *ended != alias);
+        self.aliases.ended.push_back((alias, self.now));
+        if self.aliases.ended.len() > MAX_ENDED_ALIASES {
+            self.aliases.ended.pop_front();
+        }
+        self.held_datagrams.take(alias);
+        for stream_id in self.held_streams.clone() {
+            if self.is_stream_of(stream_id, alias) {
+                self.stop_data_stream(stream_id, ResetStreamErrorCode::CANCELLED);
+            }
+        }
+    }
+
+    /// Everything that has waited for the alias or for the application.
+    pub(super) fn release_alias(&mut self, alias: u64) {
+        for datagram in self.held_datagrams.take(alias) {
+            self.deliver_datagram(alias, datagram);
+        }
+        for stream_id in self.held_streams.clone() {
+            if self.is_stream_of(stream_id, alias) {
+                self.release_stream(stream_id);
+            }
+        }
+    }
+
+    pub(super) fn release_track(&mut self, request_id: RequestId) {
+        if let Some(alias) = self
+            .subscriber(request_id)
+            .and_then(|subscriber| subscriber.track_alias)
+        {
+            self.release_alias(alias);
+        }
+    }
+
+    fn destination(&self, alias: u64) -> Destination {
+        if let Some(live) = self.aliases.live.get(&alias) {
+            let is_accepted = |id| {
+                self.requests
+                    .get(id)
+                    .is_some_and(|request| request.accepted)
+            };
+            return if live.requests.iter().any(is_accepted) {
+                Destination::Deliver
+            } else {
+                Destination::WaitForAnswer
+            };
+        }
+        // Late data of a track that has ended is not worth waiting for. But the
+        // publisher may use the alias again, for a SUBSCRIBE that is under way.
+        let has_ended = self.aliases.ended.iter().any(|(ended, at)| {
+            let is_recent = self.now < *at + self.settings.unknown_alias_timeout;
+            *ended == alias && is_recent
+        });
+        let is_unanswered = |(id, request): (&RequestId, &Request)| {
+            matches!(id, RequestId::Local(_)) && !request.is_publisher() && !request.accepted
+        };
+        if has_ended && !self.requests.iter().any(is_unanswered) {
+            Destination::Discard
+        } else {
+            Destination::WaitForAlias
+        }
+    }
+
+    // --- Streams
+
+    fn take_data_stream(&mut self, stream_id: StreamId) -> Option<Box<DataStream>> {
+        if !matches!(self.peer_streams.get(&stream_id), Some(PeerStream::Data(_))) {
+            return None;
+        }
+        match self.peer_streams.remove(&stream_id) {
+            Some(PeerStream::Data(stream)) => Some(stream),
+            _ => None,
+        }
+    }
+
+    /// New bytes are in the codec.
+    pub(super) fn read_data_stream(&mut self, stream_id: StreamId, fin: bool) {
+        let Some(mut stream) = self.take_data_stream(stream_id) else {
+            return;
+        };
+        if !stream.is_started && !self.start_data_stream(stream_id, &mut stream) {
+            return self.refuse_data_stream(stream_id, fin);
+        }
+        loop {
+            match stream.codec.poll_item() {
+                Ok(Some(item)) => self.on_stream_item(&mut stream, stream_id, item),
+                Ok(None) => break,
+                Err(error) => {
+                    self.peer_streams
+                        .insert(stream_id, PeerStream::Data(stream));
+                    return self.close_on(error);
+                }
+            }
+        }
+        if fin && let Err(error) = stream.codec.finish() {
+            self.peer_streams
+                .insert(stream_id, PeerStream::Data(stream));
+            return self.close_on(error);
+        }
+        self.put_back(stream_id, stream, fin.then_some(StreamEnd::Fin));
+    }
+
+    pub(super) fn on_data_stream_reset(&mut self, stream_id: StreamId, code: ResetStreamErrorCode) {
+        if let Some(mut stream) = self.take_data_stream(stream_id)
+            && (stream.is_started || self.start_data_stream(stream_id, &mut stream))
+        {
+            self.put_back(stream_id, stream, Some(StreamEnd::Reset(code)));
+        }
+    }
+
+    fn put_back(
+        &mut self,
+        stream_id: StreamId,
+        mut stream: Box<DataStream>,
+        end: Option<StreamEnd>,
+    ) {
+        stream.end = stream.end.or(end);
+        let end = stream.end;
+        if stream.is_held || end.is_none() {
+            self.limit_data_stream(stream_id, &mut stream);
+            self.peer_streams
+                .insert(stream_id, PeerStream::Data(stream));
+        } else if let Some(end) = end {
+            self.end_data_stream(stream_id, &stream, end);
+        }
+    }
+
+    /// `false`: nobody wants it.
+    fn start_data_stream(&mut self, stream_id: StreamId, stream: &mut DataStream) -> bool {
+        stream.is_started = true;
+        let alias = stream.header.track_alias;
+        let destination = self.destination(alias);
+        match destination {
+            Destination::Discard => return false,
+            Destination::Deliver => {}
+            Destination::WaitForAnswer | Destination::WaitForAlias => {
+                stream.is_held = true;
+                self.held_streams.push(stream_id);
+            }
+        }
+        for request_id in self.requests_of(alias) {
+            self.count_stream(stream_id, request_id);
+        }
+        if destination == Destination::WaitForAlias {
+            let timeout = self.settings.unknown_alias_timeout;
+            self.arm(TimerId::UnknownAlias(stream_id), timeout);
+        }
+        if !stream.is_held {
+            self.begin_unfiltered(stream, stream_id);
+        }
+        true
+    }
+
+    fn requests_of(&self, alias: u64) -> Vec<RequestId> {
+        let live = self.aliases.live.get(&alias);
+        live.map(|live| live.requests.clone()).unwrap_or_default()
+    }
+
+    /// Without a filter, even an empty subgroup is of interest.
+    fn begin_unfiltered(&mut self, stream: &mut DataStream, stream_id: StreamId) {
+        for request_id in self.requests_of(stream.header.track_alias) {
+            if let Some(request) = self.requests.get(&request_id)
+                && request.accepted
+                && !request.has_to_filter()
+                && request.is_open_for_streams()
+            {
+                self.begin_receiver(stream, stream_id, request_id, None);
+            }
+        }
+    }
+
+    /// `subgroup`: its ID, if an object has told us.
+    fn begin_receiver(
+        &mut self,
+        stream: &mut DataStream,
+        stream_id: StreamId,
+        request_id: RequestId,
+        subgroup: Option<u64>,
+    ) {
+        // It may have joined the alias when the stream was open already.
+        self.count_stream(stream_id, request_id);
+        let header = &stream.header;
+        let group = header.group;
+        let mut options: BeginSubgroupOptions = header.options;
+        let mut format = header.subgroup;
+        if stream.has_objects {
+            // This subscription does not get the first object.
+            options.begins_with_first_object = false;
+            if let (SubgroupIdFormat::FirstObject, Some(subgroup)) = (format, subgroup) {
+                format = SubgroupIdFormat::Present(subgroup);
+            }
+        }
+        if let Some(request) = self.requests.get(&request_id)
+            && request.has_to_filter()
+            && !request.takes(AbsoluteLocation::new(group, u64::MAX))
+        {
+            options.contains_last_in_group = false; // Maybe, but not for this one.
+        }
+        let item = TrackItem::BeginSubgroup {
+            data_stream_id: stream.data_stream_id,
+            group,
+            subgroup: format,
+            priority: header.priority,
+            options,
+        };
+        stream.receivers.push(Receiver {
+            request_id,
+            takes_object: false,
+        });
+        self.deliver(Some((stream_id, stream)), request_id, item);
+        self.stats(
+            request_id,
+            MoQStatsEvent::SubscriptionStreamOpened {
+                data_stream_id: stream.data_stream_id,
+            },
+        );
+    }
+
+    /// From the codec: adds the time.
+    fn on_stream_item(
+        &mut self,
+        stream: &mut DataStream,
+        stream_id: StreamId,
+        item: ObjectStreamItem,
+    ) {
+        let now = self.now;
+        match item {
+            ObjectStreamItem::Object { header, length }
+                if length > 0 && object_starts_with_payload(self.version) =>
+            {
+                stream.object = Some((header, length));
+            }
+            item => {
+                if let Some((header, length)) = stream.object.take() {
+                    let object = ObjectStreamItem::Object { header, length };
+                    self.hold_or_deliver(stream, stream_id, object, now);
+                }
+                self.hold_or_deliver(stream, stream_id, item, now);
+            }
+        }
+    }
+
+    fn hold_or_deliver(
+        &mut self,
+        stream: &mut DataStream,
+        stream_id: StreamId,
+        item: ObjectStreamItem,
+        at: Instant,
+    ) {
+        if stream.is_held {
+            let bytes = item_bytes(&item);
+            stream.bytes += bytes;
+            self.received_bytes += bytes;
+            stream.held.push_back((item, at));
+        } else {
+            self.deliver_stream_item(stream, stream_id, item, at);
+        }
+    }
+
+    fn deliver_stream_item(
+        &mut self,
+        stream: &mut DataStream,
+        stream_id: StreamId,
+        item: ObjectStreamItem,
+        at: Instant,
+    ) {
+        let data_stream_id = stream.data_stream_id;
+        match item {
+            ObjectStreamItem::Object { header, length } => {
+                let location = AbsoluteLocation::new(header.group, header.id);
+                for request_id in self.requests_of(stream.header.track_alias) {
+                    let is_receiver = |r: &Receiver| r.request_id == request_id;
+                    let has_begun = stream.receivers.iter().any(is_receiver);
+                    let takes_object = self.requests.get(&request_id).is_some_and(|request| {
+                        request.takes(location) && (has_begun || request.is_open_for_streams())
+                    });
+                    if takes_object && !has_begun {
+                        self.begin_receiver(stream, stream_id, request_id, header.subgroup);
+                    }
+                    if let Some(receiver) = stream
+                        .receivers
+                        .iter_mut()
+                        .find(|receiver| receiver.request_id == request_id)
+                    {
+                        receiver.takes_object = takes_object;
+                    }
+                    if takes_object {
+                        let item = TrackItem::BeginObject {
+                            data_stream_id,
+                            header: header.clone(),
+                            length,
+                            at,
+                        };
+                        self.deliver(Some((stream_id, stream)), request_id, item);
+                    }
+                }
+                stream.has_objects = true;
+            }
+            ObjectStreamItem::Payload(payload) => {
+                for index in 0..stream.receivers.len() {
+                    let receiver = &stream.receivers[index];
+                    if receiver.takes_object {
+                        let item = TrackItem::ObjectPayload {
+                            data_stream_id,
+                            payload: payload.clone(),
+                        };
+                        let request_id = receiver.request_id;
+                        self.deliver(Some((stream_id, stream)), request_id, item);
+                    }
+                }
+            }
+            // The header is through, and the others are only in a FETCH.
+            ObjectStreamItem::Header(_) | ObjectStreamItem::EndOfRange { .. } => {}
+        }
+    }
+
+    /// The stream is in no map any more.
+    fn end_data_stream(&mut self, stream_id: StreamId, stream: &DataStream, end: StreamEnd) {
+        self.paused_streams.remove(&stream_id);
+        let data_stream_id = stream.data_stream_id;
+        for receiver in &stream.receivers {
+            let item = match end {
+                StreamEnd::Fin => TrackItem::EndOfSubgroup { data_stream_id },
+                StreamEnd::Reset(code) => TrackItem::Reset {
+                    data_stream_id,
+                    code,
+                },
+            };
+            self.deliver(None, receiver.request_id, item);
+            self.stats(
+                receiver.request_id,
+                MoQStatsEvent::SubscriptionStreamClosed { data_stream_id },
+            );
+        }
+        for request_id in self.requests_of(stream.header.track_alias) {
+            if let Some(subscriber) = self.subscriber(request_id) {
+                subscriber.open_streams.remove(&stream_id);
+            }
+            self.check_publish_done(request_id);
+        }
+    }
+
+    fn release_stream(&mut self, stream_id: StreamId) {
+        self.held_streams.retain(|held| *held != stream_id);
+        let Some(mut stream) = self.take_data_stream(stream_id) else {
+            return;
+        };
+        stream.is_held = false;
+        self.begin_unfiltered(&mut stream, stream_id);
+        for (item, at) in std::mem::take(&mut stream.held) {
+            let bytes = item_bytes(&item);
+            stream.bytes -= bytes;
+            self.received_bytes -= bytes;
+            self.deliver_stream_item(&mut stream, stream_id, item, at);
+        }
+        self.put_back(stream_id, stream, None);
+    }
+
+    pub(super) fn on_unknown_alias_timeout(&mut self, stream_id: StreamId) {
+        self.stop_data_stream(stream_id, ResetStreamErrorCode::CANCELLED);
+    }
+
+    /// Nobody wants it any more.
+    fn stop_data_stream(&mut self, stream_id: StreamId, code: ResetStreamErrorCode) {
+        self.held_streams.retain(|held| *held != stream_id);
+        self.paused_streams.remove(&stream_id);
+        self.timers.cancel(TimerId::UnknownAlias(stream_id));
+        let Some(stream) = self.take_data_stream(stream_id) else {
+            return;
+        };
+        let held = stream.held.iter().map(|(item, _)| item_bytes(item));
+        self.received_bytes -= held.sum::<usize>();
+        if stream.end.is_none() {
+            self.act(TransportAction::StopSending { stream_id, code });
+        }
+    }
+
+    /// At the end of the session.
+    pub(super) fn drop_held_streams(&mut self) {
+        for stream_id in self.held_streams.clone() {
+            self.stop_data_stream(stream_id, ResetStreamErrorCode::SESSION_CLOSED);
+        }
+    }
+
+    // --- Datagrams
+
+    pub(super) fn on_object_datagram(
+        &mut self,
+        alias: u64,
+        header: ObjectHeader,
+        last_in_group: bool,
+        payload: Bytes,
+    ) {
+        let datagram = HeldDatagram {
+            header,
+            payload,
+            last_in_group,
+            at: self.now,
+        };
+        match self.destination(alias) {
+            Destination::Deliver => self.deliver_datagram(alias, datagram),
+            Destination::WaitForAnswer | Destination::WaitForAlias => {
+                if !self.held_datagrams.push(alias, datagram) {
+                    self.drop_datagram(alias);
+                }
+            }
+            Destination::Discard => {}
+        }
+    }
+
+    fn drop_datagram(&mut self, alias: u64) {
+        for request_id in self.requests_of(alias) {
+            self.stats(request_id, MoQStatsEvent::DatagramDropped);
+        }
+    }
+
+    fn deliver_datagram(&mut self, alias: u64, datagram: HeldDatagram) {
+        // Nobody can hold the sender back, so the rest gets lost.
+        if self.received_bytes >= self.settings.buffering_thresholds.per_session_receive {
+            return self.drop_datagram(alias);
+        }
+        let HeldDatagram {
+            header,
+            payload,
+            last_in_group,
+            at,
+        } = datagram;
+        let location = AbsoluteLocation::new(header.group, header.id);
+        for request_id in self.requests_of(alias) {
+            let request = self.requests.get(&request_id);
+            if request.is_some_and(|request| request.takes(location)) {
+                let item = TrackItem::Datagram {
+                    header: header.clone(),
+                    payload: payload.clone(),
+                    last_in_group,
+                    at,
+                };
+                self.deliver(None, request_id, item);
+            }
+        }
+    }
+
+    // --- To the application
+
+    /// `stream`: the one that it counts for, if it is still open.
+    fn deliver(
+        &mut self,
+        stream: Option<(StreamId, &mut DataStream)>,
+        request_id: RequestId,
+        item: TrackItem,
+    ) {
+        let bytes = QueuedData::bytes_of(&item);
+        let stream_id = stream.map(|(stream_id, stream)| {
+            stream.bytes += bytes;
+            stream_id
+        });
+        self.received_bytes += bytes;
+        self.data.push_back(QueuedData {
+            data: Timed::new(self.now, TrackData::new(request_id, item)),
+            stream_id,
+            bytes,
+        });
+    }
+
+    pub(super) fn deliver_publish_done(&mut self, request_id: RequestId, done: PublishDone) {
+        self.deliver(None, request_id, TrackItem::PublishDone(done));
+    }
+
+    pub(super) fn next_data(&mut self) -> Option<Timed<TrackData>> {
+        let queued = self.data.pop_front()?;
+        self.on_data_taken(queued.stream_id, queued.bytes);
+        if !self.closed && !self.paused_streams.is_empty() {
+            self.resume_data_streams();
+        }
+        Some(queued.data)
+    }
+
+    fn on_data_taken(&mut self, stream_id: Option<StreamId>, bytes: usize) {
+        self.received_bytes -= bytes;
+        if let Some(stream_id) = stream_id
+            && let Some(PeerStream::Data(stream)) = self.peer_streams.get_mut(&stream_id)
+        {
+            stream.bytes -= bytes;
+        }
+    }
+
+    /// The application has cancelled the request.
+    pub(super) fn discard_data(&mut self, request_id: RequestId) {
+        let queue = std::mem::take(&mut self.data);
+        for queued in queue {
+            if queued.data.message.request_id == request_id {
+                self.on_data_taken(queued.stream_id, queued.bytes);
+            } else {
+                self.data.push_back(queued);
+            }
+        }
+        self.resume_data_streams();
+    }
+
+    /// Stops reading a stream that has too much waiting, or that makes all of
+    /// them have too much. One with nothing waiting may always read, so there is
+    /// no deadlock.
+    fn limit_data_stream(&mut self, stream_id: StreamId, stream: &mut DataStream) {
+        let limits = self.settings.buffering_thresholds;
+        if !stream.paused
+            && stream.end.is_none()
+            && stream.bytes > 0
+            && (stream.bytes >= limits.per_stream_receive
+                || self.received_bytes >= limits.per_session_receive)
+        {
+            stream.paused = true;
+            self.paused_streams.insert(stream_id);
+            self.act(TransportAction::SetReadable {
+                stream_id,
+                enabled: false,
+            });
+        }
+    }
+
+    /// At half the limit, so that it does not go back and forth.
+    fn resume_data_streams(&mut self) {
+        let limits = self.settings.buffering_thresholds;
+        let session_has_room = self.received_bytes <= limits.per_session_receive / 2;
+        for stream_id in self.paused_streams.clone() {
+            let Some(PeerStream::Data(stream)) = self.peer_streams.get_mut(&stream_id) else {
+                self.paused_streams.remove(&stream_id);
+                continue;
+            };
+            let has_room = session_has_room && stream.bytes <= limits.per_stream_receive / 2;
+            if stream.bytes == 0 || has_room {
+                stream.paused = false;
+                self.paused_streams.remove(&stream_id);
+                self.act(TransportAction::SetReadable {
+                    stream_id,
+                    enabled: true,
+                });
+            }
+        }
+    }
+
+    // --- The end of a subscription
+
+    /// An accepted subscription ends without PUBLISH_DONE, or without the data
+    /// that belongs to it. The streams end first.
+    pub(super) fn end_subscription(
+        &mut self,
+        request_id: RequestId,
+        code: ResetStreamErrorCode,
+        publish_done: PublishDone,
+    ) {
+        self.reset_receivers(request_id, code);
+        let real = self
+            .subscriber(request_id)
+            .and_then(|subscriber| subscriber.publish_done.take());
+        self.deliver_publish_done(request_id, real.unwrap_or(publish_done));
+    }
+
+    fn reset_receivers(&mut self, request_id: RequestId, code: ResetStreamErrorCode) {
+        let open_streams = self
+            .subscriber(request_id)
+            .map(|subscriber| subscriber.open_streams.clone())
+            .unwrap_or_default();
+        for stream_id in open_streams {
+            let Some(PeerStream::Data(stream)) = self.peer_streams.get_mut(&stream_id) else {
+                continue;
+            };
+            let is_receiver = |receiver: &Receiver| receiver.request_id == request_id;
+            if let Some(index) = stream.receivers.iter().position(is_receiver) {
+                stream.receivers.remove(index);
+                let item = TrackItem::Reset {
+                    data_stream_id: stream.data_stream_id,
+                    code,
+                };
+                self.deliver(None, request_id, item);
+            }
+        }
+    }
+
+    /// Part of `remove_request`. Streams that nobody else wants are stopped.
+    pub(super) fn stop_receiving(&mut self, request_id: RequestId, code: ResetStreamErrorCode) {
+        self.timers
+            .cancel(TimerId::PublishDoneStreamCount(request_id));
+        let Some(subscriber) = self.subscriber(request_id) else {
+            return;
+        };
+        let open_streams = std::mem::take(&mut subscriber.open_streams);
+        let Some(alias) = subscriber.track_alias.take() else {
+            return;
+        };
+        let Some(live) = self.aliases.live.get_mut(&alias) else {
+            return;
+        };
+        live.requests.retain(|other| *other != request_id);
+        if !live.requests.is_empty() {
+            for stream_id in open_streams {
+                if let Some(PeerStream::Data(stream)) = self.peer_streams.get_mut(&stream_id) {
+                    stream.receivers.retain(|r| r.request_id != request_id);
+                }
+            }
+            return;
+        }
+        for stream_id in open_streams {
+            self.stop_data_stream(stream_id, code);
+        }
+        self.aliases.live.remove(&alias);
+        self.end_alias(alias);
+    }
+}

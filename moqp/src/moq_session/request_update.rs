@@ -1,0 +1,293 @@
+//! REQUEST_UPDATE and its answers (9.5), for subscriptions.
+
+use super::bidi_stream_control::check_our_tokens;
+use super::{MoQSession, api_error};
+use crate::compat18::has_max_request_updates;
+use crate::moq_framer::Frame;
+use crate::{
+    AbsoluteLocation, ControlMessage, Error, Event, LocationFilter, MoQStatsEvent, PublishDone,
+    PublishDoneStatusCode, RequestError, RequestErrorCode, RequestId, RequestUpdate,
+    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode,
+    to_subscribe_range,
+};
+
+/// We wait for the answer.
+#[derive(Debug)]
+pub(super) struct SentUpdate {
+    /// `None`: the session sent it on its own, so nobody waits for the answer.
+    pub(super) request_id: Option<RequestId>,
+    params: RequestUpdateParameters,
+}
+
+impl SentUpdate {
+    /// The publisher may have applied it already, so an object that only the new
+    /// filter selects is no surprise.
+    pub(super) fn may_select(&self, location: AbsoluteLocation) -> bool {
+        match self.params.filter {
+            None => false,
+            // Where it starts, only the answer tells.
+            Some(LocationFilter::NextObject | LocationFilter::RelativeStart(_)) => true,
+            Some(filter) => to_subscribe_range(filter, None).contains(location),
+        }
+    }
+}
+
+/// The peer waits for the answer. Answers go out in the order of the updates.
+#[derive(Debug)]
+pub(super) struct ReceivedUpdate {
+    pub(super) request_id: RequestId,
+    params: RequestUpdateParameters,
+    answer: Option<Result<RequestUpdateOk, RequestError>>,
+}
+
+/// What we refuse without asking the application.
+pub(super) fn check_params(has_range_filters: bool, has_fill: bool) -> Result<(), RequestError> {
+    // We sent no MAX_FILTER_RANGES, so the peer may send none.
+    if has_range_filters {
+        let code = RequestErrorCode::INVALID_FILTER;
+        return Err(RequestError::new(code, "too many ranges in a filter"));
+    }
+    if has_fill {
+        let code = RequestErrorCode::NOT_SUPPORTED;
+        return Err(RequestError::new(code, "fills are not supported"));
+    }
+    Ok(())
+}
+
+impl MoQSession {
+    // --- Updates that we send
+
+    pub(super) fn request_update(
+        &mut self,
+        request_id: RequestId,
+        update: RequestUpdate,
+    ) -> Result<(), Error> {
+        self.check_new_id(request_id)?;
+        self.send_request_update(update.existing_request_id, Some(request_id), update.params)
+    }
+
+    /// `update_id`: how the application names it.
+    pub(super) fn send_request_update(
+        &mut self,
+        request_id: RequestId,
+        update_id: Option<RequestId>,
+        params: RequestUpdateParameters,
+    ) -> Result<(), Error> {
+        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let is_ours = matches!(request_id, RequestId::Local(_));
+        if !is_ours && request.is_publisher() {
+            return Err(api_error("only the subscriber changes a SUBSCRIBE"));
+        }
+        if !request.accepted || request.is_ending() || request.send_ended {
+            return Err(api_error("the subscription is not established"));
+        }
+        // The peer's SETUP is there: it has sent the OK, or the request.
+        let limit = self.peer_max_request_updates;
+        if limit > 0 && request.sent_updates.len() as u64 >= limit {
+            return Err(api_error("too many updates wait for an answer"));
+        }
+        check_our_tokens(&params.auth_tokens)?;
+        if params.fill.is_some() {
+            return Err(Error::NotSupported("fills are not built yet"));
+        }
+        if !params.range_filters.is_empty() {
+            return Err(Error::NotSupported("range filters are not built yet"));
+        }
+        let frame = Frame::RequestUpdate {
+            request_id: self.next_request_id,
+            params: params.clone(),
+        };
+        let message = self.encode_on_request(request_id, frame)?;
+        self.use_request_id();
+        self.queue_on_request(request_id, message, false);
+        if let Some(update_id) = update_id {
+            self.updates.insert(update_id, request_id);
+        }
+        self.note_filter(request_id, params.filter);
+        if let Some(request) = self.requests.get_mut(&request_id) {
+            request.sent_updates.push_back(SentUpdate {
+                request_id: update_id,
+                params,
+            });
+        }
+        Ok(())
+    }
+
+    fn next_sent_update(&mut self, request_id: RequestId) -> Option<SentUpdate> {
+        let update = self
+            .requests
+            .get_mut(&request_id)?
+            .sent_updates
+            .pop_front()?;
+        if let Some(update_id) = update.request_id {
+            self.updates.remove(&update_id);
+        }
+        Some(update)
+    }
+
+    pub(super) fn on_request_update_ok(&mut self, request_id: RequestId, ok: RequestUpdateOk) {
+        let Some(update) = self.next_sent_update(request_id) else {
+            return self.violation("a REQUEST_OK without a REQUEST_UPDATE");
+        };
+        if let Some(request) = self.requests.get_mut(&request_id) {
+            request.settings.update(&update.params, ok.largest);
+        }
+        if let Some(request_id) = update.request_id {
+            self.emit(Event::Control {
+                request_id,
+                message: ControlMessage::RequestUpdateOk(ok),
+            });
+        }
+    }
+
+    /// The end of the subscription. The publisher says so with PUBLISH_DONE.
+    pub(super) fn on_request_update_error(&mut self, request_id: RequestId, error: RequestError) {
+        let Some(update) = self.next_sent_update(request_id) else {
+            return self.violation("a REQUEST_ERROR without a request");
+        };
+        if let Some(request_id) = update.request_id {
+            self.emit(Event::Control {
+                request_id,
+                message: ControlMessage::RequestError(error),
+            });
+        }
+        self.end_after_failed_update(request_id);
+    }
+
+    /// No answer will come any more.
+    pub(super) fn fail_sent_updates(&mut self, request_id: RequestId) {
+        while let Some(update) = self.next_sent_update(request_id) {
+            if let Some(update_id) = update.request_id {
+                let reason = "the request has ended";
+                self.emit_request_error(update_id, ResetStreamErrorCode::CANCELLED, reason);
+            }
+        }
+    }
+
+    // --- Updates that we receive
+
+    pub(super) fn on_request_update(
+        &mut self,
+        request_id: RequestId,
+        wire_id: u64,
+        params: RequestUpdateParameters,
+    ) {
+        if !self.check_peer_request_id(wire_id) || !self.check_peer_tokens(&params.auth_tokens) {
+            return;
+        }
+        let update_id = self.next_peer_request();
+        let Some(request) = self.requests.get_mut(&request_id) else {
+            return;
+        };
+        if has_max_request_updates(self.version)
+            && request.received_updates.len() >= self.max_request_updates
+        {
+            return self.close_with(
+                SessionCloseErrorCode::TOO_MANY_REQUEST_UPDATES,
+                "too many updates wait for an answer",
+            );
+        }
+        if request.is_ending() {
+            return; // PUBLISH_DONE will answer it.
+        }
+        let refused = check_params(!params.range_filters.is_empty(), params.fill.is_some()).err();
+        let is_refused = refused.is_some();
+        request.received_updates.push_back(ReceivedUpdate {
+            request_id: update_id,
+            params: params.clone(),
+            answer: refused.map(Err),
+        });
+        self.updates.insert(update_id, request_id);
+        self.stats(request_id, MoQStatsEvent::RequestUpdate);
+        if is_refused {
+            self.send_update_answers(request_id);
+        } else {
+            self.emit(Event::Control {
+                request_id: update_id,
+                message: ControlMessage::RequestUpdate(RequestUpdate::new(request_id, params)),
+            });
+        }
+    }
+
+    pub(super) fn answer_request_update(
+        &mut self,
+        update_id: RequestId,
+        answer: Result<RequestUpdateOk, RequestError>,
+    ) -> Result<(), Error> {
+        let request_id = *self.updates.get(&update_id).ok_or(Error::UnknownId)?;
+        // It may have to wait, but its mistakes are found now.
+        let frame = match &answer {
+            Ok(ok) => Frame::RequestUpdateOk(ok.clone()),
+            Err(error) => Frame::RequestError(error.clone()),
+        };
+        self.encode_on_request(request_id, frame)?;
+        let request = self.requests.get_mut(&request_id);
+        let update = request
+            .and_then(|request| {
+                let mut updates = request.received_updates.iter_mut();
+                updates.find(|update| update.request_id == update_id)
+            })
+            .ok_or(api_error(
+                "we have sent this update, so the peer answers it",
+            ))?;
+        if update.answer.is_some() {
+            return Err(Error::UnknownId); // It is answered already.
+        }
+        update.answer = Some(answer);
+        self.send_update_answers(request_id);
+        Ok(())
+    }
+
+    /// As many as are ready, in their order.
+    fn send_update_answers(&mut self, request_id: RequestId) {
+        while let Some(request) = self.requests.get_mut(&request_id)
+            && let Some(update) = request.received_updates.front_mut()
+            && let Some(answer) = update.answer.take()
+        {
+            let Some(update) = request.received_updates.pop_front() else {
+                return;
+            };
+            let is_ok = answer.is_ok();
+            let frame = match answer {
+                Ok(ok) => {
+                    request.settings.update(&update.params, ok.largest);
+                    Frame::RequestUpdateOk(ok)
+                }
+                Err(error) => Frame::RequestError(error),
+            };
+            self.updates.remove(&update.request_id);
+            self.send_on_request(request_id, frame, false);
+            if !is_ok {
+                self.end_after_failed_update(request_id);
+            }
+        }
+        // At draft 18, more of them may have waited for this.
+        if let Some(request) = self.requests.get(&request_id)
+            && let Some(stream_id) = request.stream_id
+        {
+            self.read_request_stream(stream_id, false);
+        }
+    }
+
+    /// The publisher must end the subscription, whoever has sent the update.
+    fn end_after_failed_update(&mut self, request_id: RequestId) {
+        let Some(request) = self.requests.get(&request_id) else {
+            return;
+        };
+        if !request.is_publisher() {
+            return; // Its PUBLISH_DONE is on the way.
+        }
+        let is_ending = request.is_ending();
+        self.cancel_data_streams(request_id, ResetStreamErrorCode::CANCELLED);
+        if is_ending {
+            self.send_publish_done(request_id);
+        } else {
+            let done = PublishDone::new(PublishDoneStatusCode::UPDATE_FAILED, "an update failed");
+            self.set_publish_done(request_id, done);
+            self.emit(Event::Cancel {
+                request_id,
+                code: Some(ResetStreamErrorCode::CANCELLED),
+            });
+        }
+    }
+}

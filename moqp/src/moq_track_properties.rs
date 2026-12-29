@@ -7,7 +7,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::error::ParseError;
 use crate::moq_varint::{Cursor, write_length_prefixed, write_varint};
-use crate::{Error, GroupOrder, MoQPublishError};
+use crate::{Error, GroupOrder, MoQPublishError, RequestError, RequestErrorCode};
 
 /// The properties of a track or an object, encoded. A relay forwards the ones it
 /// does not know, so they stay as they came. `Properties` reads them,
@@ -280,4 +280,17 @@ impl TryFrom<&Extensions> for TrackProperties {
             Err(_) => Err(MoQPublishError::MalformedTrack("bad properties").into()),
         }
     }
+}
+
+/// Whether we may use a track with these properties (3.7).
+pub(crate) fn check_track(
+    properties: Result<TrackProperties, MoQPublishError>,
+) -> Result<TrackProperties, RequestError> {
+    let properties = properties
+        .map_err(|error| RequestError::new(RequestErrorCode::MALFORMED_TRACK, error.to_string()))?;
+    if properties.unknown_mandatory.is_some() {
+        let code = RequestErrorCode::UNSUPPORTED_EXTENSION;
+        return Err(RequestError::new(code, "an unknown mandatory property"));
+    }
+    Ok(properties)
 }

@@ -1,6 +1,10 @@
 //! What only draft 18 has. Section numbers are those of draft 18.
 
-use crate::{AbsoluteLocation, LocationFilter, Version};
+use crate::moq_session::TrackSettings;
+use crate::{
+    AbsoluteLocation, Error, LocationFilter, PublishDoneStatusCode, PublishOkParameters,
+    RequestUpdateParameters, Version,
+};
 
 /// SUBSCRIPTION_FILTER (5.1.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,4 +132,103 @@ pub(crate) fn fill_to_18(filter: LocationFilter) -> Option<FetchType> {
 /// 22 has no such field: there, every request may still be answered.
 pub(crate) fn goaway_request_id(version: Version, next_peer_request_id: u64) -> Option<u64> {
     (version == Version::Draft18).then_some(next_peer_request_id)
+}
+
+// ---------------------------------------------------------------------------
+// Rules for subscriptions that differ
+
+/// At draft 18, an endpoint has at most one subscription to a track in each
+/// role (5.1).
+pub(crate) fn allows_one_subscription_per_track(version: Version) -> bool {
+    version == Version::Draft18
+}
+
+/// Draft 18 has no limit for the REQUEST_UPDATEs that wait for an answer, so
+/// more than we want is no mistake of the peer.
+pub(crate) fn has_max_request_updates(version: Version) -> bool {
+    version != Version::Draft18
+}
+
+/// Whether the peer sends more than the filter selects. See
+/// `to_subscription_filter`.
+pub(crate) fn must_trim(version: Version, filter: LocationFilter) -> bool {
+    version == Version::Draft18
+        && matches!(filter, LocationFilter::AbsoluteRange { end, .. } if end.object != u64::MAX)
+}
+
+/// When an object has arrived, for its delivery timeouts (5.2): at draft 18 with
+/// the first byte of its payload, at 22 with the end of its header.
+pub(crate) fn object_starts_with_payload(version: Version) -> bool {
+    version == Version::Draft18
+}
+
+/// Draft 22 has no code for a filter that has reached its end, because that does
+/// not end a subscription (3.3.1): the subscriber may still move the end.
+pub(crate) fn check_publish_done(
+    version: Version,
+    status: PublishDoneStatusCode,
+) -> Result<(), Error> {
+    if version != Version::Draft18 && status == PublishDoneStatusCode::SUBSCRIPTION_ENDED {
+        return Err(Error::NotSupported(
+            "the end of the filter does not end a subscription",
+        ));
+    }
+    Ok(())
+}
+
+/// How the subscriber's settings for a PUBLISH reach the publisher: in the
+/// answer at draft 18, in a REQUEST_UPDATE at 22, if there is anything to say.
+/// What the application leaves out stays as the publisher proposed it.
+pub(crate) fn split_publish_ok(
+    version: Version,
+    settings: &mut TrackSettings,
+    mut params: PublishOkParameters,
+) -> Result<(PublishOkParameters, Option<RequestUpdateParameters>), Error> {
+    if version == Version::Draft18 {
+        // Left out, it would mean "on".
+        params.forward.get_or_insert(settings.forward);
+        *settings = TrackSettings::from_publish_ok(&params, None);
+        return Ok((params, None));
+    }
+    let proposed = &*settings; // Until the REQUEST_UPDATE is answered.
+    let group_order = params.group_order;
+    if group_order.is_some() && group_order != proposed.group_order {
+        return Err(Error::NotSupported("only the publisher sets GROUP_ORDER"));
+    }
+    fn changed<T: PartialEq>(new: Option<T>, old: Option<T>) -> Option<T> {
+        if new == old { None } else { new }
+    }
+    let update = RequestUpdateParameters {
+        filter: changed(params.filter, Some(proposed.filter)),
+        forward: changed(params.forward, Some(proposed.forward)),
+        priority: changed(params.priority, Some(proposed.priority)),
+        object_delivery_timeout: changed(
+            params.object_delivery_timeout,
+            proposed.object_delivery_timeout,
+        ),
+        subgroup_delivery_timeout: changed(
+            params.subgroup_delivery_timeout,
+            proposed.subgroup_delivery_timeout,
+        ),
+        new_group_request: params.new_group_request,
+        ..RequestUpdateParameters::default()
+    };
+    let is_empty = update == RequestUpdateParameters::default();
+    Ok((
+        PublishOkParameters::default(),
+        (!is_empty).then_some(update),
+    ))
+}
+
+/// The other side of it. Draft 18 has defaults for what is left out.
+pub(crate) fn apply_publish_ok(
+    version: Version,
+    settings: &mut TrackSettings,
+    params: &mut PublishOkParameters,
+    largest: Option<AbsoluteLocation>,
+) {
+    if version == Version::Draft18 {
+        params.forward.get_or_insert(true);
+        *settings = TrackSettings::from_publish_ok(params, largest);
+    }
 }
