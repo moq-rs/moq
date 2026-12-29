@@ -109,11 +109,14 @@ mod ours {
     }
 }
 
-#[cfg(not(any(
-    feature = "transport-quiche",
-    feature = "web-transport-quiche",
-    feature = "web-transport-quinn"
-)))]
+#[cfg(all(
+    feature = "transport-quinn",
+    not(any(
+        feature = "transport-quiche",
+        feature = "web-transport-quiche",
+        feature = "web-transport-quinn"
+    ))
+))]
 mod ours {
     use moqt::transport::quic::quinn::{
         QuinnTransport, client_config, server_config, transport_config,

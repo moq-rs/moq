@@ -50,7 +50,7 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Test
         run: |
-          cargo test -p moq-interop --test quiche -- --ignored
+          cargo test -p moq-interop --features transport-quinn --test quiche -- --ignored
           cargo test -p moq-interop --features transport-quiche --test quiche -- --ignored
           cargo test -p moq-interop --features web-transport-quinn --test quiche -- --ignored
           cargo test -p moq-interop --features web-transport-quiche --test quiche -- --ignored
@@ -84,7 +84,7 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Test
         run: |
-          cargo test -p moq-interop --test moxygen -- --ignored
+          cargo test -p moq-interop --features transport-quinn --test moxygen -- --ignored
           cargo test -p moq-interop --features transport-quiche --test moxygen -- --ignored
           cargo test -p moq-interop --features web-transport-quinn --test moxygen -- --ignored
           cargo test -p moq-interop --features web-transport-quiche --test moxygen -- --ignored

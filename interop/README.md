@@ -14,16 +14,16 @@ a free port of 127.0.0.1. So a test sees each object, and compares it with what 
 A plain `cargo test` leaves these tests out, because the programs must be built first:
 
     interop/google/quiche/build.sh
-    cargo test -p moq-interop --test quiche -- --ignored
+    cargo test -p moq-interop --features transport-quinn --test quiche -- --ignored
 
     interop/facebookexperimental/moxygen/build.sh
-    cargo test -p moq-interop --test moxygen -- --ignored
+    cargo test -p moq-interop --features transport-quinn --test moxygen -- --ignored
 
 A feature of this crate chooses the transport:
 
 | Feature | Between the peers | Our side is on |
 | --- | --- | --- |
-| none | QUIC | `quinn` |
+| `transport-quinn` (default) | QUIC | `quinn` |
 | `transport-quiche` | QUIC | Cloudflare's `quiche` |
 | `web-transport-quinn` | WebTransport | `quinn` |
 | `web-transport-quiche` | WebTransport | Cloudflare's `quiche` |
