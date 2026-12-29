@@ -14,14 +14,14 @@ use moqt::proto::{
     BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, SubgroupIdFormat,
     SubscribeOk, SubscribeRequest, TrackItem, Version,
 };
-use moqt::{Config, Connection, Error, MoQSession, Request, Runtime, SubscriptionHandle};
+use moqt::{Config, Error, MoQSession, Request, Runtime, SubscriptionHandle, Transport};
 use rstest::rstest;
 
 use crate::handle_tests::join;
 use crate::live::full_track_name;
 use crate::runtime::{Either, Slot, select, timeout};
 use crate::simulation::{
-    CLIENT, LONG, NAME, Options, Reason, SERVER, SLACK, Simulation, address, impatient, reason,
+    CLIENT, LONG, Options, Reason, SERVER, SLACK, Simulation, URI, address, impatient, reason,
     small_windows,
 };
 
@@ -328,7 +328,8 @@ fn a_connection_that_is_dropped_long_after_its_end() {
     let simulation = Simulation::new(&options);
     let runtime = simulation.runtime.clone();
     let nowhere = address("192.0.2.99:4433");
-    let mut lost = simulation.client.open(nowhere, NAME).unwrap();
+    let uri = URI.parse().unwrap();
+    let mut lost = simulation.client.connect(nowhere, &uri).unwrap();
     let result = runtime.block_on(poll_fn(|cx| lost.poll_connected(cx)));
     assert!(result.is_err());
 

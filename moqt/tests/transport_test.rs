@@ -123,7 +123,7 @@ fn write(runtime: &TestRuntime, half: Arc<Half>, data: Bytes, fin: bool) -> BoxF
 // The connection
 
 /// What the handshake says, and when the connection breaks.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Script {
     connected: Connected,
     /// After so many results.
@@ -332,7 +332,7 @@ impl Connection for TestConnection {
         if self.breaks() {
             return Poll::Ready(Err(TransportError::new(CableIsCut)));
         }
-        Poll::Ready(Ok(self.script.connected))
+        Poll::Ready(Ok(self.script.connected.clone()))
     }
 
     fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Timed<TransportInput>> {
@@ -443,7 +443,7 @@ impl Transport for TestTransport {
     ) -> Result<Box<dyn Connection>, TransportError> {
         // A library for WebTransport needs all of it.
         assert_eq!(uri.to_string(), URI);
-        let [mut client, server] = TestConnection::pair(&self.runtime, self.scripts);
+        let [mut client, server] = TestConnection::pair(&self.runtime, self.scripts.clone());
         client.meanwhile = self.meanwhile.clone();
         self.connections.push(server);
         Ok(Box::new(client))
@@ -552,7 +552,7 @@ fn play(scripts: [Script; 2]) -> (Result<(), Error>, Result<(), Error>) {
 
 #[rstest]
 fn a_session_on_an_async_library(#[values(Version::Draft18, Version::Draft22)] version: Version) {
-    let (client, server) = play([Script::new(version); 2]);
+    let (client, server) = play(std::array::from_fn(|_| Script::new(version)));
     client.unwrap();
     server.unwrap();
 }
@@ -566,7 +566,7 @@ fn a_connection_that_breaks(
 ) {
     let mut errors = 0;
     for results in 0.. {
-        let mut scripts = [Script::new(version); 2];
+        let mut scripts = std::array::from_fn(|_| Script::new(version));
         scripts[side].breaks_after = Some(results);
         let (client, server) = play(scripts);
         let own = if side == 0 { client } else { server };
@@ -586,7 +586,7 @@ fn a_connection_that_breaks(
 #[case(None, true)]
 #[case(Some(Version::Draft22), false)]
 fn no_version_or_no_datagrams(#[case] version: Option<Version>, #[case] datagrams: bool) {
-    let mut scripts = [Script::new(Version::Draft22); 2];
+    let mut scripts = std::array::from_fn(|_| Script::new(Version::Draft22));
     scripts[1].connected = Connected::new(version, TransportType::Quic, datagrams);
     let (client, server) = play(scripts);
     let violation = SessionCloseErrorCode::PROTOCOL_VIOLATION;
@@ -611,7 +611,10 @@ fn a_session_on_web_transport_has_no_path() {
 
 fn sessions(runtime: &TestRuntime) -> (Arc<TestTransport>, MoQSession, MoQSession) {
     let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
-    let transport = TestTransport::new(runtime, [Script::new(Version::Draft22); 2]);
+    let transport = TestTransport::new(
+        runtime,
+        std::array::from_fn(|_| Script::new(Version::Draft22)),
+    );
     let accepted = Arc::new(Slot::default());
     let (result, same) = (accepted.clone(), transport.clone() as Arc<dyn Transport>);
     let inner = shared.clone();

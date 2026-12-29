@@ -2,6 +2,7 @@
 //! TLS, and a link that is slow and loses packets.
 
 mod handle_tests;
+mod kind;
 mod live;
 mod network;
 mod priority_tests;
