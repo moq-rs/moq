@@ -9,6 +9,7 @@ use quinn::{ClientConfig, Endpoint, EndpointConfig, Incoming, Runtime, ServerCon
 
 use super::connection::QuinnConnection;
 use crate::transport::common::guests::{Acceptors, Guest, MAX_CONNECTIONS, lock};
+use crate::transport::quic::QuicTransport;
 use crate::transport::{Connection, Transport};
 use crate::{MoQUri, TransportError};
 
@@ -183,6 +184,26 @@ impl Transport for QuinnTransport {
             incoming.refuse();
         }
         self.acceptors.wake_by_ref();
+    }
+}
+
+impl QuicTransport for QuinnTransport {
+    type Connection = QuinnConnection;
+
+    fn open(
+        &self,
+        remote: SocketAddr,
+        server_name: &str,
+    ) -> Result<QuinnConnection, TransportError> {
+        self.open(remote, server_name)
+    }
+
+    fn poll_incoming(&self, cx: &mut Context<'_>) -> Poll<Option<QuinnConnection>> {
+        self.poll_incoming(cx)
+    }
+
+    fn set_max_connections(&self, max_connections: usize) {
+        self.set_max_connections(max_connections);
     }
 }
 

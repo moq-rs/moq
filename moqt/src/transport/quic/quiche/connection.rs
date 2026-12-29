@@ -8,6 +8,7 @@ use moqp::{SessionCloseErrorCode, Timed, TransportAction, TransportInput, Transp
 use super::carrier::Carrier;
 use super::endpoint::{EndpointRef, Guest};
 use super::streams::Streams;
+use crate::transport::quic::QuicConnection;
 use crate::transport::{Connected, Connection};
 use crate::{AsyncTimer, TransportError};
 
@@ -44,9 +45,10 @@ const NO_APPLICATION_PROTOCOL: u64 = 0x178;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConnectionError {
-    #[error("the peer closed it with the code {code:#x} of {} ({reason:?})", if *.is_app { "MOQT" } else { "QUIC" })]
+    #[error("the peer closed it with the code {code:#x} of {} ({reason:?})", if *.is_app { "the application" } else { "QUIC" })]
     ClosedByPeer {
-        /// By MOQT, not by QUIC. `code` belongs to that one.
+        /// By the application, not by QUIC. `code` belongs to that one: MOQT, or HTTP/3 below
+        /// WebTransport.
         is_app: bool,
         code: u64,
         reason: String,
@@ -245,6 +247,13 @@ impl Connection for QuicheConnection {
 
     fn error(&self) -> Option<TransportError> {
         self.error.clone()
+    }
+}
+
+impl QuicConnection for QuicheConnection {
+    fn protocol(&self) -> Option<Vec<u8>> {
+        let protocol = self.quiche()?.application_proto();
+        (!protocol.is_empty()).then(|| protocol.to_vec())
     }
 }
 

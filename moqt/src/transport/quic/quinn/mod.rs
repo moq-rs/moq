@@ -7,7 +7,7 @@
 pub(in crate::transport) mod config;
 mod connection;
 mod endpoint;
-pub(in crate::transport) mod library;
+mod library;
 
 /// For the types of the configuration.
 pub use quinn;
