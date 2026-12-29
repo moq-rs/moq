@@ -92,25 +92,25 @@
 
 #![warn(rust_2018_idioms)]
 
+mod driver;
 mod error;
-mod moq_driver;
-mod moq_session;
-mod moq_uri;
+#[cfg(test)]
+mod mock;
 #[cfg(feature = "transport-quinn")]
 mod send_queue;
-#[cfg(test)]
-mod testing;
+mod session;
 pub mod transport;
+mod uri;
 
 pub use moqp as proto;
 
 pub use error::{Error, TransportError};
-pub use moq_session::{
+pub use session::{
     Config, IncomingRequest, MoQSession, Request, StreamPublisher, SubscriptionHandle,
     TrackPublisher,
 };
-pub use moq_uri::MoQUri;
 pub use transport::{Connected, Connection, Transport};
+pub use uri::MoQUri;
 
 // The async runtime is the one of `quinn`. For another one, implement `Runtime`. `udp` has
 // the types of its sockets.
