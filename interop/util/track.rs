@@ -4,11 +4,15 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use moqt::proto::{
-    AbsoluteLocation, BeginSubgroupOptions, DataStreamId, Extensions, FullTrackName, ObjectHeader,
-    ObjectStatus, PublishDone, PublishDoneStatusCode, RequestUpdateOk, ResetStreamErrorCode,
-    SubgroupIdFormat, TrackItem, TrackNamespace,
+    AbsoluteLocation, BeginSubgroupOptions, DataStreamId, Extensions, Fetch, FetchOk,
+    FullTrackName, LocationFilter, ObjectHeader, ObjectStatus, PublishDone, PublishDoneStatusCode,
+    RequestError, RequestErrorCode, RequestUpdateOk, ResetStreamErrorCode, SubgroupIdFormat,
+    SubscribeRange, TrackItem, TrackNamespace, to_fetch_range,
 };
-use moqt::{Error, StreamPublisher, SubscriptionHandle, TrackPublisher};
+use moqt::{
+    Error, FetchHandle, FetchStreamPublisher, IncomingRequest, StreamPublisher, SubscriptionHandle,
+    TrackPublisher,
+};
 use tokio::time::sleep;
 
 /// Of each group. Then the group ends.
@@ -74,6 +78,15 @@ impl Object {
     pub fn location(&self) -> AbsoluteLocation {
         AbsoluteLocation::new(self.group, self.id)
     }
+
+    fn header(&self) -> ObjectHeader {
+        let mut header = ObjectHeader::new(self.group, self.id);
+        header.subgroup = self.subgroup;
+        header.status = self.status;
+        header.priority = self.priority;
+        header.extensions = self.extensions.clone();
+        header
+    }
 }
 
 /// The track of QUICHE's `raw_moqt` when nobody says another one, so everybody uses it.
@@ -126,15 +139,45 @@ pub async fn publish(
     publish_some(track, objects, |_| true, forward, interval).await
 }
 
+/// The same, with a pause between the last object and PUBLISH_DONE. Otherwise PUBLISH_DONE may
+/// overtake the object, and moxygen's relay then does not send that on to a subscriber which has
+/// no stream of the subgroup yet, nor to anybody after GOAWAY.
+pub async fn publish_and_pause(
+    track: TrackPublisher,
+    objects: Vec<Object>,
+    forward: bool,
+    interval: Duration,
+) -> Result<Published, Error> {
+    let objects = with_places(objects, |_| true);
+    publish_until_end(
+        track,
+        objects,
+        forward,
+        interval,
+        Duration::from_millis(100),
+    )
+    .await
+}
+
 /// The same, but only with the objects that the subscriber's filter lets through.
 pub async fn publish_some(
-    mut track: TrackPublisher,
+    track: TrackPublisher,
     objects: Vec<Object>,
     is_wanted: impl Fn(&Object) -> bool,
-    mut forward: bool,
+    forward: bool,
     interval: Duration,
 ) -> Result<Published, Error> {
     let objects = with_places(objects, is_wanted);
+    publish_until_end(track, objects, forward, interval, Duration::ZERO).await
+}
+
+async fn publish_until_end(
+    mut track: TrackPublisher,
+    objects: Vec<(Object, Place)>,
+    mut forward: bool,
+    interval: Duration,
+    before_end: Duration,
+) -> Result<Published, Error> {
     let mut published = Published {
         sent: Vec::new(),
         is_cancelled: false,
@@ -146,6 +189,9 @@ pub async fn publish_some(
         Err(Error::DeliveryCancelled(_)) => published.is_cancelled = true,
         Err(error) => return Err(error),
         Ok(()) => {
+            if !before_end.is_zero() {
+                sleep(before_end).await;
+            }
             track.publish_done(PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "end"))?
         }
     }
@@ -230,11 +276,7 @@ async fn publish_objects(
             }
             continue;
         }
-        let mut header = ObjectHeader::new(object.group, object.id);
-        header.subgroup = object.subgroup;
-        header.status = object.status;
-        header.priority = object.priority;
-        header.extensions = object.extensions.clone();
+        let header = object.header();
         let payload = object.payload.clone();
         let (group, subgroup, priority) = (object.group, object.subgroup, object.priority);
         published.sent.push(object);
@@ -264,19 +306,66 @@ async fn publish_objects(
 }
 
 /// Puts the pieces of the objects together.
+#[derive(Debug, Default)]
+struct Pieces {
+    open: HashMap<DataStreamId, (Object, u64, BytesMut)>,
+}
+
+impl Pieces {
+    /// An object that is complete now.
+    fn take(&mut self, item: TrackItem) -> Option<Object> {
+        match item {
+            TrackItem::BeginObject {
+                data_stream_id,
+                header,
+                length,
+                ..
+            } => {
+                let object = object(header, Bytes::new());
+                if length == 0 {
+                    return Some(object);
+                }
+                let open = (object, length, BytesMut::new());
+                self.open.insert(data_stream_id, open);
+                None
+            }
+            TrackItem::ObjectPayload {
+                data_stream_id,
+                payload,
+            } => {
+                let (_, length, bytes) = self.open.get_mut(&data_stream_id)?;
+                bytes.extend_from_slice(&payload);
+                if bytes.len() as u64 != *length {
+                    return None;
+                }
+                let (mut object, _, bytes) = self.open.remove(&data_stream_id)?;
+                object.payload = bytes.freeze();
+                Some(object)
+            }
+            TrackItem::Datagram {
+                header, payload, ..
+            } => Some(object(header, payload)),
+            _ => None,
+        }
+    }
+}
+
+/// The objects of a subscription.
 #[derive(Debug)]
 pub struct Receiver {
     subscription: SubscriptionHandle,
-    open: HashMap<DataStreamId, (Object, u64, BytesMut)>,
+    pieces: Pieces,
     done: Option<PublishDone>,
+    fills: usize,
 }
 
 impl Receiver {
     pub fn new(subscription: SubscriptionHandle) -> Self {
         Self {
             subscription,
-            open: HashMap::new(),
+            pieces: Pieces::default(),
             done: None,
+            fills: 0,
         }
     }
 
@@ -289,43 +378,21 @@ impl Receiver {
         self.done.as_ref()
     }
 
+    /// How many fills have come to their end.
+    pub fn fills(&self) -> usize {
+        self.fills
+    }
+
     /// `None`: there are no more. If the future is dropped, nothing is lost.
     pub async fn next(&mut self) -> Result<Option<Object>, Error> {
         while let Some(item) = self.subscription.next().await? {
-            match item {
-                TrackItem::BeginObject {
-                    data_stream_id,
-                    header,
-                    length,
-                    ..
-                } => {
-                    let object = object(header, Bytes::new());
-                    if length == 0 {
-                        return Ok(Some(object));
-                    }
-                    let open = (object, length, BytesMut::new());
-                    self.open.insert(data_stream_id, open);
-                }
-                TrackItem::ObjectPayload {
-                    data_stream_id,
-                    payload,
-                } => {
-                    let Some((_, length, bytes)) = self.open.get_mut(&data_stream_id) else {
-                        continue;
-                    };
-                    bytes.extend_from_slice(&payload);
-                    if bytes.len() as u64 == *length
-                        && let Some((mut object, _, bytes)) = self.open.remove(&data_stream_id)
-                    {
-                        object.payload = bytes.freeze();
-                        return Ok(Some(object));
-                    }
-                }
-                TrackItem::Datagram {
-                    header, payload, ..
-                } => return Ok(Some(object(header, payload))),
-                TrackItem::PublishDone(done) => self.done = Some(done),
+            match &item {
+                TrackItem::PublishDone(done) => self.done = Some(done.clone()),
+                TrackItem::EndOfFetch { .. } => self.fills += 1,
                 _ => {}
+            }
+            if let Some(object) = self.pieces.take(item) {
+                return Ok(Some(object));
             }
         }
         Ok(None)
@@ -354,6 +421,65 @@ impl Receiver {
         objects.sort_by_key(Object::location);
         Ok(objects)
     }
+}
+
+/// All objects of a FETCH, in the order in which they came.
+pub async fn fetch_all(fetch: &mut FetchHandle) -> Result<Vec<Object>> {
+    let mut pieces = Pieces::default();
+    let mut objects = Vec::new();
+    while let Some(item) = fetch.next().await? {
+        if let TrackItem::Reset { code, .. } = item {
+            anyhow::bail!("reset with {code:?} after {} objects", objects.len());
+        }
+        objects.extend(pieces.take(item));
+    }
+    Ok(objects)
+}
+
+/// Those that a FETCH can have: it says nothing of the ends of groups.
+pub fn fetchable(objects: &[Object]) -> Vec<Object> {
+    let is_normal = |object: &&Object| object.status == ObjectStatus::Normal;
+    objects.iter().filter(is_normal).cloned().collect()
+}
+
+/// Answers a FETCH from a track that has all of `objects`. `before_end`: see `write_range`.
+pub async fn serve_fetch(
+    request: IncomingRequest<Fetch>,
+    objects: &[Object],
+    extensions: Extensions,
+    before_end: Duration,
+) -> Result<(), Error> {
+    let filter = request.params.filter.unwrap_or(LocationFilter::None);
+    let largest = objects.last().map(Object::location);
+    let Some(range) = to_fetch_range(filter, largest) else {
+        let code = RequestErrorCode::INVALID_RANGE;
+        return request.reject(RequestError::new(code, "nothing is there"));
+    };
+    let mut ok = FetchOk::new(range.end, Some(range.end) == largest);
+    ok.extensions = extensions;
+    let mut fetch = request.accept(ok)?;
+    let stream = fetch.begin_fetch().await?;
+    write_range(stream, objects, range, before_end).await
+}
+
+/// The objects that are in the range, for a FETCH or a fill. The stream ends `before_end` after
+/// the last one.
+pub async fn write_range(
+    mut stream: FetchStreamPublisher,
+    objects: &[Object],
+    range: SubscribeRange,
+    before_end: Duration,
+) -> Result<(), Error> {
+    for object in fetchable(objects) {
+        let location = object.location();
+        if range.start <= location && location <= range.end {
+            stream.object(object.header(), object.payload).await?;
+        }
+    }
+    if !before_end.is_zero() {
+        sleep(before_end).await;
+    }
+    stream.end_of_fetch()
 }
 
 fn object(header: ObjectHeader, payload: Bytes) -> Object {

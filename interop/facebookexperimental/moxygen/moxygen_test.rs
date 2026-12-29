@@ -6,13 +6,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use moq_interop::{
     Certificate, IS_WEB_TRANSPORT, Mode, Object, Peer, Receiver, Server, connect, drafts,
-    free_port, in_time, programs, publish, test_track, track_name,
+    fetch_all, fetchable, free_port, in_time, programs, publish, publish_and_pause, serve_fetch,
+    test_track, track_name, write_range,
 };
 use moqt::proto::{
-    AbsoluteLocation, Event, Extensions, FullTrackName, GroupOrder, LocationFilter, ObjectStatus,
-    Properties, PropertyValue, PublishDone, PublishDoneStatusCode, PublishOk, PublishRequest,
-    RequestErrorCode, RequestUpdateOk, RequestUpdateParameters, SessionCloseErrorCode, SubscribeOk,
-    SubscribeRequest, TrackNamespace, Version, encode_properties, property,
+    AbsoluteLocation, Event, Extensions, Fetch, FillParameters, FullTrackName, Goaway, GroupOrder,
+    LocationFilter, ObjectStatus, Properties, PropertyValue, PublishDone, PublishDoneStatusCode,
+    PublishOk, PublishRequest, RequestErrorCode, RequestUpdateOk, RequestUpdateParameters,
+    SessionCloseErrorCode, SubscribeOk, SubscribeRequest, TrackNamespace, TrackStatus, Version,
+    encode_properties, property, to_fetch_range,
 };
 use moqt::{Error, MoQSession, Request, SubscriptionHandle};
 use rstest::rstest;
@@ -541,6 +543,27 @@ async fn test_server(
     .await
 }
 
+fn test_client_for(
+    track: &TestTrack,
+    version: Version,
+    port: u16,
+    more: Vec<String>,
+) -> Result<Peer> {
+    let mut args = track.arguments();
+    args.push(format!("--url=https://127.0.0.1:{port}{TEST_PATH}"));
+    args.push(format!("--transport={}", transport_name()));
+    args.extend(more);
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    start("moqtest_client", &[version], &args)
+}
+
+async fn assert_success(test_client: &mut Peer) -> Result<()> {
+    test_client.succeed().await?;
+    assert!(test_client.has_logged("verification result: SUCCESS"));
+    assert!(!test_client.has_logged("verification result: FAILURE"));
+    Ok(())
+}
+
 /// moxygen's test client looks at every object that we publish, and at the headers of
 /// the streams.
 #[rstest]
@@ -557,14 +580,7 @@ async fn test_client(
 ) -> Result<()> {
     in_time(async {
         let server = Server::new(&[version])?;
-        let mut args = track.arguments();
-        args.push(format!(
-            "--url=https://127.0.0.1:{}{TEST_PATH}",
-            server.port()?
-        ));
-        args.push(format!("--transport={}", transport_name()));
-        let args: Vec<_> = args.iter().map(String::as_str).collect();
-        let mut client = start("moqtest_client", &[version], &args)?;
+        let mut client = test_client_for(&track, version, server.port()?, Vec::new())?;
         let session = server.accept().await?;
         let Some(Request::Subscribe(request)) = session.next_request().await? else {
             anyhow::bail!("not a SUBSCRIBE");
@@ -573,10 +589,7 @@ async fn test_client(
         let mut ok = SubscribeOk::default();
         ok.extensions = TestTrack::track_properties();
         publish(request.accept(ok)?, track.objects(), true, TEST_INTERVAL).await?;
-        client.succeed().await?;
-        assert!(client.has_logged("verification result: SUCCESS"));
-        assert!(!client.has_logged("verification result: FAILURE"));
-        Ok(())
+        assert_success(&mut client).await
     })
     .await
 }
@@ -874,7 +887,7 @@ async fn relay_goes_away(
         let subscriber = relay.connect(RELAY_PATH).await?;
         let track = publisher.publish(PublishRequest::new(track_name())).await?;
         let objects = test_track(Mode::Spg, 6, 0);
-        let publish = publish(track, objects.clone(), FORWARD, INTERVAL);
+        let publish = publish_and_pause(track, objects.clone(), FORWARD, INTERVAL);
         let subscribe = async {
             let mut receiver = Receiver::new(subscribe_when_published(&subscriber).await?);
             let mut received = receiver.take(3).await?;
@@ -954,12 +967,423 @@ async fn parameters_of_moxygen(
     .await
 }
 
-/// We have no FETCH yet. moxygen's client asks for one if it wants objects of the past. That
-/// fails, and the rest of the session does not notice.
+// ---------------------------------------------------------------------------
+// The past: FETCH, fills and TRACK_STATUS
+
+fn fetch_request(name: FullTrackName, filter: LocationFilter) -> Fetch {
+    let mut request = Fetch::new(name);
+    request.params.filter = Some(filter);
+    request
+}
+
+/// Each object once: a fill for what was there before, and then the live track.
+fn from_the_beginning(name: FullTrackName) -> SubscribeRequest {
+    let mut fill = FillParameters::default();
+    fill.filter = Some(LocationFilter::None);
+    let mut request = next_object(name);
+    request.params.fill = Some(fill);
+    request
+}
+
+/// A FETCH says the priority of each object, but moxygen's cache does not keep it.
+fn assert_fetched(received: &[Object], wanted: &[Object]) {
+    let plain = |objects: &[Object]| -> Vec<Object> {
+        let plain = |object: &Object| {
+            let mut object = object.clone();
+            object.priority = None;
+            object
+        };
+        objects.iter().map(plain).collect()
+    };
+    let (mut received, mut wanted) = (plain(received), plain(wanted));
+    for objects in [&mut received, &mut wanted] {
+        for object in objects {
+            // moxygen's test server chooses the values.
+            object.extensions = Extensions::new();
+        }
+    }
+    let locations =
+        |objects: &[Object]| -> Vec<_> { objects.iter().map(Object::location).collect() };
+    assert_eq!(locations(&received), locations(&wanted));
+    for (received, wanted) in received.iter().zip(&wanted) {
+        assert_eq!(received, wanted);
+    }
+}
+
+const RANGE: (AbsoluteLocation, AbsoluteLocation) =
+    (AbsoluteLocation::new(1, 2), AbsoluteLocation::new(3, 4));
+
+/// Of the objects that a FETCH can have, those from `RANGE`.
+fn in_range(objects: &[Object]) -> Vec<Object> {
+    let mut objects = fetchable(objects);
+    objects.retain(|object| RANGE.0 <= object.location() && object.location() <= RANGE.1);
+    objects
+}
+
+/// moxygen's test server has the whole track at once for a FETCH.
+#[rstest]
+#[case::stream_per_group(STREAM_PER_GROUP)]
+#[case::stream_per_object(STREAM_PER_OBJECT)]
+#[case::two_streams_and_gaps(TWO_STREAMS_AND_GAPS)]
+#[case::datagrams(DATAGRAMS)]
+#[case::ends_of_groups(ENDS_OF_GROUPS)]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn we_fetch(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[case] track: TestTrack,
+) -> Result<()> {
+    in_time(async {
+        let server = TheirServer::start("moqtest_server", &[version], &[])?;
+        let session = server.connect(TEST_PATH).await?;
+        let objects = track.objects();
+        let last = objects.last().context("no objects")?.location();
+        let (start, end) = (AbsoluteLocation::new(0, 0), last.group);
+        let whole = LocationFilter::AbsoluteStartGroupEnd {
+            start,
+            end_group: end,
+        };
+        let mut fetch = session.fetch(fetch_request(track.name(), whole))?;
+        assert_fetched(&fetch_all(&mut fetch).await?, &fetchable(&objects));
+        let ok = fetch.fetch_ok().await?;
+        assert_eq!((ok.end_location, ok.end_of_track), (last, true));
+
+        let (start, end) = RANGE;
+        let range = LocationFilter::AbsoluteRange { start, end };
+        let mut fetch = session.fetch(fetch_request(track.name(), range))?;
+        assert_fetched(&fetch_all(&mut fetch).await?, &in_range(&objects));
+        let ok = fetch.fetch_ok().await?;
+        assert_eq!((ok.end_location, ok.end_of_track), (end, false));
+
+        // moxygen can only go forwards. That is a REQUEST_ERROR.
+        let mut backwards = fetch_request(track.name(), whole);
+        backwards.params.group_order = Some(GroupOrder::NewestFirst);
+        let result = session.fetch(backwards)?.next().await;
+        let Err(Error::Request(error)) = result else {
+            anyhow::bail!("{result:?}");
+        };
+        assert_eq!(error.error_code, RequestErrorCode::NOT_SUPPORTED);
+        // The session goes on after a FETCH that we give up.
+        drop(session.fetch(fetch_request(track.name(), whole))?);
+        let mut fetch = session.fetch(fetch_request(track.name(), whole))?;
+        assert_eq!(
+            fetch_all(&mut fetch).await?.len(),
+            fetchable(&objects).len()
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// moxygen's test client checks our FETCH_OK and each object. The last range goes beyond the
+/// track. If one ends with a whole group in the middle, moxygen wants to see the next group in
+/// FETCH_OK; by the drafts it is the End Location of the request.
+#[rstest]
+#[case::stream_per_group(STREAM_PER_GROUP)]
+#[case::stream_per_object(STREAM_PER_OBJECT)]
+#[case::two_streams_and_gaps(TWO_STREAMS_AND_GAPS)]
+#[case::datagrams(DATAGRAMS)]
+#[case::ends_of_groups(ENDS_OF_GROUPS)]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn moxygen_fetches(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[case] track: TestTrack,
+    #[values(None, Some("3,5"), Some("9,0"))] end: Option<&str>,
+) -> Result<()> {
+    in_time(async {
+        let server = Server::new(&[version])?;
+        let mut args = vec!["--request=fetch".to_owned()];
+        if let Some(end) = end {
+            args.push("--start_location=1,2".to_owned());
+            args.push(format!("--end_location={end}"));
+        }
+        let mut client = test_client_for(&track, version, server.port()?, args)?;
+        let session = server.accept().await?;
+        let Some(Request::Fetch(request)) = session.next_request().await? else {
+            anyhow::bail!("not a FETCH");
+        };
+        assert_eq!(request.full_track_name, track.name());
+        let extensions = TestTrack::track_properties();
+        serve_fetch(request, &track.objects(), extensions, Duration::ZERO).await?;
+        assert_success(&mut client).await
+    })
+    .await
+}
+
+/// moxygen's test client joins a track in the middle, with a fill. At draft 18 that is a
+/// joining FETCH.
+#[rstest]
+#[case::stream_per_group(STREAM_PER_GROUP)]
+#[case::stream_per_object(STREAM_PER_OBJECT)]
+#[case::two_streams_and_gaps(TWO_STREAMS_AND_GAPS)]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn moxygen_joins(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[case] track: TestTrack,
+    #[values("0", "2", "-1")] join_start: &str,
+) -> Result<()> {
+    in_time(async {
+        let server = Server::new(&[version])?;
+        let args = vec![format!("--join_start={join_start}")];
+        let mut client = test_client_for(&track, version, server.port()?, args)?;
+        let session = server.accept().await?;
+        let objects = track.objects();
+        let middle = objects.len() / 2 + 1;
+        let extensions = TestTrack::track_properties();
+        publish_from_the_middle(&session, &objects, middle, extensions, Duration::ZERO).await?;
+        assert_success(&mut client).await
+    })
+    .await
+}
+
+/// Answers a SUBSCRIBE when the first `middle` objects are there. The others follow. The fill
+/// is a part of the subscription, or a FETCH behind it.
+async fn publish_from_the_middle(
+    session: &MoQSession,
+    objects: &[Object],
+    middle: usize,
+    extensions: Extensions,
+    before_end: Duration,
+) -> Result<()> {
+    let (past, live) = objects.split_at(middle);
+    let Some(Request::Subscribe(request)) = session.next_request().await? else {
+        anyhow::bail!("not a SUBSCRIBE");
+    };
+    assert_eq!(request.params.filter, Some(LocationFilter::NextObject));
+    let mut ok = SubscribeOk::default();
+    ok.largest = past.last().map(Object::location);
+    ok.extensions = extensions.clone();
+    let largest = ok.largest;
+    let fill = request.params.fill.clone();
+    assert_eq!(fill.is_some(), session.version() == Version::Draft22);
+    let mut track = request.accept(ok)?;
+    let past = async {
+        if let Some(fill) = fill {
+            let filter = fill.filter.context("no filter")?;
+            let range = to_fetch_range(filter, largest).context("an empty fill")?;
+            let stream = track.begin_fill(None).await?;
+            return Ok((track, Some((stream, range))));
+        }
+        anyhow::Ok((track, None))
+    };
+    let (track, fill) = past.await?;
+    let past = async {
+        if let Some((stream, range)) = fill {
+            write_range(stream, objects, range, before_end).await?;
+            return Ok(());
+        }
+        let Some(Request::Fetch(request)) = session.next_request().await? else {
+            anyhow::bail!("no FETCH joins the subscription");
+        };
+        let filter = request.params.filter;
+        let Some(LocationFilter::AbsoluteRange { end, .. }) = filter else {
+            anyhow::bail!("the FETCH was not resolved: {filter:?}");
+        };
+        assert_eq!(Some(end), largest);
+        let until = objects.partition_point(|object| object.location() <= end);
+        Ok(serve_fetch(request, &objects[..until], extensions, before_end).await?)
+    };
+    let live = publish(track, live.to_vec(), true, TEST_INTERVAL);
+    let (past, live) = tokio::join!(past, live);
+    past?;
+    assert_eq!(live?.sent, objects[middle..]);
+    Ok(())
+}
+
+/// moxygen's test server runs a track for its first subscriber. The second one comes late, and
+/// a fill has the rest.
+#[rstest]
+#[case::stream_per_group(STREAM_PER_GROUP)]
+#[case::stream_per_object(STREAM_PER_OBJECT)]
+#[case::two_streams_and_gaps(TWO_STREAMS_AND_GAPS)]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn we_join(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[case] track: TestTrack,
+) -> Result<()> {
+    in_time(async {
+        let server = TheirServer::start("moqtest_server", &[version], &[])?;
+        let first = server.connect(TEST_PATH).await?;
+        let second = server.connect(TEST_PATH).await?;
+        let status = first.track_status(TrackStatus::new(track.name())).await?;
+        assert_eq!(status.largest, None, "nobody has subscribed yet");
+        let subscription = first.subscribe(next_object(track.name())).await?;
+        let mut receiver = Receiver::new(subscription);
+        receiver.take(8).await?;
+        let status = second.track_status(TrackStatus::new(track.name())).await?;
+        assert!(
+            status.largest >= Some(AbsoluteLocation::new(0, 1)),
+            "{status:?}"
+        );
+        assert_eq!(status.track_properties, TestTrack::track_properties());
+        let late = async {
+            let subscription = second.subscribe(from_the_beginning(track.name())).await?;
+            let largest = subscription.subscribe_ok().and_then(|ok| ok.largest);
+            let mut receiver = Receiver::new(subscription);
+            let received = receiver.rest().await?;
+            assert_eq!(receiver.fills(), 1);
+            anyhow::Ok((largest, received))
+        };
+        // Both read at the same time.
+        let (first, late) = tokio::join!(receiver.rest(), late);
+        first?;
+        let (largest, received) = late?;
+        assert!(largest >= status.largest);
+        assert_fetched(&received, &track.objects());
+        let unknown = FullTrackName::new(TrackNamespace::new(["unknown"]), "x");
+        let result = second.track_status(TrackStatus::new(unknown)).await;
+        assert!(matches!(result, Err(Error::Request(_))), "{result:?}");
+        Ok(())
+    })
+    .await
+}
+
+/// Until it is cancelled: the relay may ask the publisher for what it does not have.
+async fn answer_fetches(session: &MoQSession, objects: &[Object]) -> Result<usize> {
+    let mut count = 0;
+    while let Some(request) = session.next_request().await? {
+        let Request::Fetch(request) = request else {
+            anyhow::bail!("not a FETCH: {request:?}");
+        };
+        count += 1;
+        let extensions = TestTrack::track_properties();
+        serve_fetch(request, objects, extensions, Duration::ZERO).await?;
+    }
+    Ok(count)
+}
+
+/// The relay has one subscriber from the beginning, and another one comes late. That one gets
+/// the past from the cache.
+#[rstest]
+#[case::stream_per_group(STREAM_PER_GROUP)]
+#[case::stream_per_object(STREAM_PER_OBJECT)]
+#[case::two_streams_and_gaps(TWO_STREAMS_AND_GAPS)]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn relay_with_a_late_subscriber(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[values(Version::Draft18, Version::Draft22)] to: Version,
+    #[case] track: TestTrack,
+) -> Result<()> {
+    in_time(async {
+        let relay = TheirServer::relay(BOTH)?;
+        let publisher = relay.connect_with(RELAY_PATH, &[from]).await?;
+        let first = relay.connect_with(RELAY_PATH, &[from]).await?;
+        let late = relay.connect_with(RELAY_PATH, &[to]).await?;
+        let mut request = PublishRequest::new(track_name());
+        request.extensions = TestTrack::track_properties();
+        let published = publisher.publish(request).await?;
+        let objects = track.objects();
+        let publish = publish_and_pause(published, objects.clone(), FORWARD, TEST_INTERVAL * 4);
+        let first = async {
+            let mut receiver = Receiver::new(subscribe_when_published(&first).await?);
+            let mut received = receiver.take(10).await?;
+            let late = async {
+                let status = late.track_status(TrackStatus::new(track_name())).await?;
+                assert!(status.largest.is_some(), "{status:?}");
+                let subscription = late.subscribe(from_the_beginning(track_name())).await?;
+                let mut receiver = Receiver::new(subscription);
+                let received = receiver.rest().await?;
+                assert_eq!(receiver.fills(), 1);
+                anyhow::Ok(received)
+            };
+            let (rest, late) = tokio::join!(receiver.rest(), late);
+            received.extend(rest?);
+            received.sort_by_key(Object::location);
+            anyhow::Ok((received, late?))
+        };
+        let both = async { tokio::join!(publish, first) };
+        let (published, received) = tokio::select! {
+            both = both => both,
+            result = answer_fetches(&publisher, &objects) => anyhow::bail!("{result:?}"),
+        };
+        published?;
+        let (first, late) = received?;
+        assert_fetched(&first, &objects);
+        assert_fetched(&late, &objects);
+        Ok(())
+    })
+    .await
+}
+
+/// Nobody has subscribed, so the relay has nothing. It sends the FETCH on to us, and we get our
+/// own objects back.
+#[rstest]
+#[case::stream_per_group(STREAM_PER_GROUP)]
+#[case::stream_per_object(STREAM_PER_OBJECT)]
+#[case::two_streams_and_gaps(TWO_STREAMS_AND_GAPS)]
+#[case::datagrams(DATAGRAMS)]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn relay_sends_a_fetch_on(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[values(Version::Draft18, Version::Draft22)] to: Version,
+    #[case] track: TestTrack,
+) -> Result<()> {
+    in_time(async {
+        let relay = TheirServer::relay(BOTH)?;
+        let publisher = relay.connect_with(RELAY_PATH, &[from]).await?;
+        let subscriber = relay.connect_with(RELAY_PATH, &[to]).await?;
+        let mut request = PublishRequest::new(track_name());
+        request.extensions = TestTrack::track_properties();
+        let _published = publisher.publish(request).await?;
+        let objects = track.objects();
+        let (start, end) = RANGE;
+        let filter = LocationFilter::AbsoluteRange { start, end };
+        let fetch = async {
+            let request = fetch_request(track_name(), filter);
+            let mut fetch = loop {
+                let mut fetch = subscriber.fetch(request.clone())?;
+                match fetch.fetch_ok().await {
+                    // The relay does not know the track yet.
+                    Err(Error::Request(error))
+                        if error.error_code == RequestErrorCode::DOES_NOT_EXIST =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    result => {
+                        result?;
+                        break fetch;
+                    }
+                }
+            };
+            let first = fetch_all(&mut fetch).await?;
+            // From the cache now.
+            let again = fetch_all(&mut subscriber.fetch(request)?).await?;
+            anyhow::Ok((first, again))
+        };
+        let (mut first, mut again) = tokio::select! {
+            result = fetch => result?,
+            result = answer_fetches(&publisher, &objects) => anyhow::bail!("{result:?}"),
+        };
+        for object in first.iter_mut().chain(&mut again) {
+            // moxygen forgets that it was a datagram if it comes in two pieces.
+            if objects[0].subgroup.is_none() && object.subgroup == Some(0) {
+                object.subgroup = None;
+            }
+        }
+        assert_fetched(&first, &in_range(&objects));
+        assert_fetched(&again, &in_range(&objects));
+        for (received, wanted) in first.iter().zip(&in_range(&objects)) {
+            assert_eq!(received.extensions, wanted.extensions);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// moxygen's text client does not see the end of a FETCH that comes with the last object, and
+/// waits for ever.
+const BEFORE_END: Duration = Duration::from_millis(50);
+
+/// moxygen's text client asks for a FETCH if its filter begins before the Largest Object.
 #[rstest]
 #[tokio::test]
 #[ignore = "needs moxygen"]
-async fn fetch_is_refused(
+async fn moxygen_subscribes_and_fetches(
     #[values(Version::Draft18, Version::Draft22)] version: Version,
 ) -> Result<()> {
     in_time(async {
@@ -971,46 +1395,96 @@ async fn fetch_is_refused(
         let Some(Request::Subscribe(request)) = session.next_request().await? else {
             anyhow::bail!("not a SUBSCRIBE");
         };
+        let objects = test_track(Mode::Spg, GROUPS, 0);
+        let (past, live) = objects.split_at(2);
         let mut ok = SubscribeOk::default();
-        ok.largest = Some(AbsoluteLocation::new(0, 1));
+        ok.largest = past.last().map(Object::location);
         let track = request.accept(ok)?;
-        let objects = test_track(Mode::Spg, GROUPS, 0).split_off(2);
-        let publish = publish(track, objects.clone(), true, INTERVAL);
-        // It is refused while nobody waits for it, too.
-        let requests = session.next_request();
-        tokio::select! {
-            result = publish => assert_eq!(result?.sent, objects),
-            request = requests => anyhow::bail!("a request: {request:?}"),
-        }
+        let live = publish(track, live.to_vec(), true, INTERVAL);
+        let fetch = async {
+            let Some(Request::Fetch(request)) = session.next_request().await? else {
+                anyhow::bail!("not a FETCH");
+            };
+            Ok(serve_fetch(request, past, Extensions::new(), BEFORE_END).await?)
+        };
+        let (live, fetch) = tokio::join!(live, fetch);
+        live?;
+        fetch?;
         assert_printed(&client.succeed().await?, &objects);
-        assert!(client.has_logged("Fetch failed err=3"));
         Ok(())
     })
     .await
 }
 
-/// Nor fills, which are new in draft 22. The whole SUBSCRIBE is refused then.
+/// And for a fill if it should join the track.
+#[rstest]
+#[case(&["--fill", "--join_start=1"], 6)]
+#[case(&["--jrfetch"], 12)]
+#[case(&["--jafetch", "--join_start=1"], 6)]
 #[tokio::test]
 #[ignore = "needs moxygen"]
-async fn fill_is_refused() -> Result<()> {
+async fn moxygen_subscribes_with_a_fill(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[case] args: &[&str],
+    #[case] first: usize,
+) -> Result<()> {
     in_time(async {
-        let version = Version::Draft22;
         let server = Server::new(&[version])?;
         let port = server.port()?;
-        let mut client = text_client_with(&[version], port, IS_WEB_TRANSPORT, &["--fill"])?;
+        let mut client = text_client_with(&[version], port, IS_WEB_TRANSPORT, args)?;
         let session = server.accept().await?;
-        // The client ends the session, but not itself: it goes on waiting for the fill.
-        let refused = client.wait_for("SubscribeError id=0 code=3");
-        let (request, refused) = tokio::join!(session.next_request(), refused);
-        refused?;
-        // Over WebTransport, moxygen gives up the control streams a moment before it closes the
-        // session. That is a violation, and we may be the first to say so.
-        let violation = SessionCloseErrorCode::PROTOCOL_VIOLATION;
-        match request {
-            Ok(None) => {}
-            Err(Error::Closed { code, .. }) if IS_WEB_TRANSPORT && code == violation => {}
-            request => anyhow::bail!("{request:?}"),
-        }
+        // Six in each group. The third group has begun.
+        let objects = test_track(Mode::Spg, 4, 0);
+        publish_from_the_middle(&session, &objects, 14, Extensions::new(), BEFORE_END).await?;
+        // The fill does not say that a group has ended.
+        let mut wanted = fetchable(&objects[first..14]);
+        wanted.extend_from_slice(&objects[14..]);
+        assert_printed(&client.succeed().await?, &wanted);
+        Ok(())
+    })
+    .await
+}
+
+/// A GOAWAY for one request. moxygen takes it as the subscriber, and the track goes on. As the
+/// publisher it does not know the message yet, and closes the session.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn goaway_for_one_request(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let server = Server::new(&[version])?;
+        let mut client = text_client(version, server.port()?)?;
+        let session = server.accept().await?;
+        let Some(Request::Subscribe(request)) = session.next_request().await? else {
+            anyhow::bail!("not a SUBSCRIBE");
+        };
+        let mut track = request.accept(SubscribeOk::default())?;
+        let mut goaway = Goaway::default();
+        goaway.new_session_uri = "moqt://localhost:1/other".to_owned();
+        track.goaway(goaway)?;
+        let objects = test_track(Mode::Spg, GROUPS, 0);
+        publish(track, objects.clone(), true, INTERVAL).await?;
+        assert_printed(&client.succeed().await?, &objects);
+        assert!(client.has_logged("onRequestStreamGoaway id=0"));
+
+        let relay = TheirServer::relay(&[version])?;
+        let publisher = relay.connect(RELAY_PATH).await?;
+        let subscriber = relay.connect(RELAY_PATH).await?;
+        let track = publisher.publish(PublishRequest::new(track_name())).await?;
+        let publish = publish(track, objects, FORWARD, INTERVAL);
+        let subscribe = async {
+            let mut subscription = subscribe_when_published(&subscriber).await?;
+            subscription.goaway(Goaway::default())?;
+            anyhow::Ok(subscriber.next_event().await)
+        };
+        let (_, result) = tokio::join!(publish, subscribe);
+        let result = result?;
+        // Over WebTransport its control streams end just before, which is a violation too.
+        let code = SessionCloseErrorCode::PROTOCOL_VIOLATION;
+        let is_closed = matches!(result, Err(Error::Closed { code: with, .. }) if with == code);
+        assert!(is_closed, "{result:?}");
         Ok(())
     })
     .await
