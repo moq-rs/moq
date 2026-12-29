@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use moqp::{Command, Error, Event, MoQSession, MoQSettings, Role, Setup, Timed, TrackData};
 
-use crate::session_driver::{SessionConfig, SessionDriver};
+use crate::driver::{SessionConfig, SessionDriver};
 use crate::transport::{AdapterEvent, Packet, SessionId, TransportAdapter};
 
 /// Connections at the same time. More are refused.

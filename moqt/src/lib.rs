@@ -16,12 +16,12 @@
 
 #![warn(rust_2018_idioms)]
 
+mod driver;
 mod moq_client;
 mod moq_server;
 pub mod runtime;
 #[cfg(feature = "transport-quinn")]
 mod send_queue;
-mod session_driver;
 pub mod transport;
 mod udp;
 
