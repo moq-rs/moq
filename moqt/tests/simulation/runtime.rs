@@ -245,14 +245,7 @@ impl TestRuntime {
                 }
                 let is_real = self.world().is_real;
                 if is_real {
-                    let t0 = Instant::now();
-                    let busy = t0.saturating_duration_since(self.world().now);
-                    let want = next.saturating_duration_since(t0);
-                    std::thread::sleep(want);
-                    let took = t0.elapsed();
-                    if took > want + Duration::from_millis(40) || busy > Duration::from_millis(40) || want > Duration::from_millis(100) {
-                        eprintln!("STALL want {want:?} took {took:?} busy before {busy:?}");
-                    }
+                    std::thread::sleep(next.saturating_duration_since(Instant::now()));
                 }
                 let now = if is_real { Instant::now() } else { next };
                 self.world().advance_to(now);
@@ -260,9 +253,6 @@ impl TestRuntime {
             }
             steps_at_this_time += 1;
             assert!(steps_at_this_time < 100_000, "the time stands still");
-            if self.world().is_real && steps_at_this_time > 300 && steps_at_this_time < 306 {
-                eprintln!("SPIN {steps_at_this_time} ready {ready:?} behind {:?}", self.world().now.elapsed());
-            }
             for id in ready.into_iter().filter(|id| *id != MAIN) {
                 let task = self.0.tasks.lock().unwrap().tasks.remove(&id);
                 let Some(mut task) = task else {
