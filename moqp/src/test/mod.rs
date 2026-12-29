@@ -1,6 +1,8 @@
 mod fuzz_test;
 mod moq_codec_test;
 mod moq_framer_test;
+mod moq_session_test_common;
+mod moq_session_tests;
 mod moq_track_properties_test;
 mod moq_types_test;
 mod moq_varint_test;
