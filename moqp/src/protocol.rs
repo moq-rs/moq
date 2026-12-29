@@ -116,6 +116,7 @@ pub enum TransportAction {
         code: ResetStreamErrorCode,
     },
     /// Stop or resume reading. QUIC flow control then holds the peer.
+    /// May also come after a `poll_read`.
     SetReadable {
         stream_id: StreamId,
         enabled: bool,
@@ -262,8 +263,9 @@ pub enum Event {
         request_id: RequestId,
         message: ControlMessage,
     },
-    /// The peer ended a request that it made, or stopped serving ours. `None`:
-    /// a normal end by FIN. All namespaces reported on the request are gone.
+    /// The peer ended a request that it made, or stopped serving ours. Also if an
+    /// update of a track that we publish has failed: that ends it too. `None`: a
+    /// normal end by FIN. All namespaces reported on the request are gone.
     Cancel {
         request_id: RequestId,
         code: Option<ResetStreamErrorCode>,

@@ -73,8 +73,29 @@ pub enum TrackItem {
         last_in_group: bool,
         at: Instant,
     },
-    /// Terminal for the request: PUBLISH_DONE, or synthesized on session loss.
+    /// Terminal for the request: PUBLISH_DONE. The subscriber also gets one, made
+    /// up by the session, if an accepted subscription ends in any other way.
     PublishDone(PublishDone),
+}
+
+impl TrackItem {
+    /// `None`: it is about the request itself, or a datagram.
+    pub fn data_stream_id(&self) -> Option<DataStreamId> {
+        match self {
+            Self::BeginSubgroup { data_stream_id, .. }
+            | Self::BeginFill { data_stream_id, .. }
+            | Self::BeginFetch { data_stream_id }
+            | Self::BeginObject { data_stream_id, .. }
+            | Self::ObjectPayload { data_stream_id, .. }
+            | Self::EndOfNonExistentRange { data_stream_id, .. }
+            | Self::EndOfUnknownRange { data_stream_id, .. }
+            | Self::EndOfTimedOutRange { data_stream_id, .. }
+            | Self::EndOfSubgroup { data_stream_id }
+            | Self::EndOfFetch { data_stream_id }
+            | Self::Reset { data_stream_id, .. } => Some(*data_stream_id),
+            Self::Datagram { .. } | Self::PublishDone(_) => None,
+        }
+    }
 }
 
 /// 11.3.1.
