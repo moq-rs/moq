@@ -100,8 +100,6 @@
 
 mod driver;
 mod error;
-#[cfg(test)]
-mod mock;
 mod session;
 pub mod transport;
 mod uri;

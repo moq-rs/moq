@@ -6,9 +6,9 @@ use std::sync::Mutex;
 
 use moqp::{StreamId, TransportType, Version};
 
+use super::mock_test::{MockRuntime, Wakes};
 use super::*;
 use crate::TransportError;
-use crate::mock::{MockRuntime, Wakes};
 use crate::session::state::Handle;
 
 #[derive(Debug, Default)]
