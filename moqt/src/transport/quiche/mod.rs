@@ -7,6 +7,18 @@
 //!
 //! `quiche` reads the clock of the system itself, so the runtime has to use the same one:
 //! it does not work on one that makes its own time, for tests.
+//!
+//! What is different from `quinn`:
+//!
+//! - If both sides know several versions of MOQT, the first one of the client is chosen. The
+//!   server cannot prefer another.
+//! - It does not use ECN, and a server does not ask clients to prove their address with a
+//!   Retry.
+//! - `quiche` checks no certificate unless it is told to. [`client_config`] does that.
+//! - The default congestion control does not pace its packets, so more of them get lost when
+//!   a link is full. `Config::set_cc_algorithm` changes it.
+//! - After a loss, `quiche` looks at all data of the stream that is under way. With a large
+//!   congestion window, that takes some milliseconds.
 
 mod carrier;
 mod config;

@@ -8,7 +8,8 @@
 //!   implementations are those of [`quinn`], whose sockets send and receive many packets
 //!   with one system call where the system can do that;
 //! - a [`Transport`], which makes a [`Connection`] for each session. With the feature
-//!   `transport-quinn`, there is `QuinnTransport` in `transport::quinn`, for QUIC.
+//!   `transport-quinn`, there is `QuinnTransport` in `transport::quinn`, for QUIC. With
+//!   `transport-quiche`, there is `QuicheTransport` in `transport::quiche`, for QUIC as well.
 //!
 //! A [`MoQSession`] is one session with one peer, for clients and servers alike. A task in the
 //! background moves its messages and keeps its time. The session and the handles that it gives
