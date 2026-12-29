@@ -18,6 +18,8 @@ A plain `cargo test` leaves these tests out, because the programs must be built 
     interop/facebookexperimental/moxygen/build.sh
     cargo test -p moq-interop --test moxygen -- --ignored
 
+With `--features transport-quiche`, our side is on Cloudflare's `quiche` instead of `quinn`.
+
 The builds go to `target/interop`. To test programs from elsewhere, name their folder in
 `QUICHE_BIN` or `MOXYGEN_BIN`. If a test fails, it shows the log of the peer. `RUST_LOG=debug` adds
 ours.
