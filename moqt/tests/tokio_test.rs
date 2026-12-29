@@ -1,5 +1,7 @@
 //! Sessions on `tokio`, with real sockets and the real clock.
 
+#[path = "simulation/stock.rs"]
+mod stock;
 mod transports;
 
 use std::collections::{HashMap, VecDeque};
@@ -11,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use moqt::proto::{
-    BeginSubgroupOptions, FullTrackName, ObjectHeader, PublishDone, PublishDoneStatusCode,
-    SessionCloseErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackItem,
-    TrackNamespace, Version,
+    AbsoluteLocation, BeginSubgroupOptions, Fetch, FullTrackName, LocationFilter, ObjectHeader,
+    PublishDone, PublishDoneStatusCode, SessionCloseErrorCode, SubgroupIdFormat, SubscribeOk,
+    SubscribeRequest, TrackItem, TrackNamespace, TrackStatus, Version,
 };
 use moqt::udp::{EcnCodepoint, RecvMeta, Transmit};
 use moqt::{
@@ -23,6 +25,7 @@ use moqt::{
 use tokio::net::UdpSocket;
 use tokio::time::{sleep_until, timeout};
 
+use stock::{Collector, Stock, collect, from_the_past};
 use transports::{Certificate, Kind, LOCALHOST};
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -191,6 +194,8 @@ macro_rules! on_all_transports {
 on_all_transports! {
     several_clients_on_one_server,
     futures_dropped_on_many_threads,
+    late_subscribers_miss_nothing,
+    objects_that_were_published_before,
     important_data_overtakes_the_rest_on_a_slow_line,
     the_name_of_a_host,
     a_certificate_of_another_host,
@@ -226,6 +231,112 @@ async fn several_clients_on_one_server(client: Kind, server: Kind) {
         }
         while let Some(result) = clients.join_next().await {
             assert_eq!(result.unwrap().unwrap(), 10);
+        }
+        server.close();
+        serve.await.unwrap();
+    };
+    timeout(LIMIT, test).await.expect("too slow");
+}
+
+/// A server whose track goes on while the tests run, for 100 objects.
+async fn serve_stock(server: Arc<dyn Transport>, stock: Arc<Stock>) {
+    let publish = async {
+        for number in 0..100 {
+            stock.push(number / 10, number % 10, vec![number as u8; 5000]);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stock.finish();
+    };
+    let accept = async {
+        while let Some(connection) = poll_fn(|cx| server.poll_accept(cx)).await {
+            let stock = stock.clone();
+            tokio::spawn(async move {
+                let session = MoQSession::accept(runtime(), connection, Config::default()).await?;
+                stock.serve(runtime(), session).await
+            });
+        }
+    };
+    tokio::join!(publish, accept);
+}
+
+/// Several clients at both versions, which come at different times. Each of them gets each
+/// object once.
+async fn late_subscribers_miss_nothing(client: Kind, server: Kind) {
+    let certificate = Certificate::new();
+    let server = certificate.server(server, runtime());
+    let stock = Arc::new(Stock::default());
+    let serve = tokio::spawn(serve_stock(server.clone(), stock.clone()));
+    let test = async {
+        let mut clients = tokio::task::JoinSet::new();
+        for number in 0..8 {
+            let version = [Version::Draft18, Version::Draft22][number % 2];
+            let client = certificate.client(client, runtime(), version);
+            let remote = server.local_addr().unwrap();
+            clients.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50 * number as u64)).await;
+                let session = connect(&*client, remote).await?;
+                let request = from_the_past(full_track_name("a"), LocationFilter::None);
+                let mut subscription = session.subscribe(request).await?;
+                let received = collect(&mut subscription).await?;
+                session.close().await;
+                Ok::<_, Error>(received.objects)
+            });
+        }
+        while let Some(result) = clients.join_next().await {
+            let received = result.unwrap().unwrap();
+            assert!(received.keys().eq(stock.objects().keys()));
+            assert!(received == stock.objects());
+        }
+        server.close();
+        serve.await.unwrap();
+    };
+    timeout(LIMIT, test).await.expect("too slow");
+}
+
+/// FETCH and TRACK_STATUS, many at the same time in one session.
+async fn objects_that_were_published_before(client: Kind, server: Kind) {
+    let certificate = Certificate::new();
+    let server = certificate.server(server, runtime());
+    let stock = Arc::new(Stock::default());
+    let serve = tokio::spawn(serve_stock(server.clone(), stock.clone()));
+    let test = async {
+        for version in [Version::Draft18, Version::Draft22] {
+            let client = certificate.client(client, runtime(), version);
+            let remote = server.local_addr().unwrap();
+            let session = connect(&*client, remote).await.unwrap();
+            let mut fetches = tokio::task::JoinSet::new();
+            // The track has to have ten groups.
+            let largest = loop {
+                let status = TrackStatus::new(full_track_name("a"));
+                let status = session.track_status(status).await.unwrap();
+                match status.largest {
+                    Some(largest) if largest.group == 9 => break largest,
+                    _ => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            };
+            assert!(largest.object <= 9);
+            for group in 0..9 {
+                let mut fetch = Fetch::new(full_track_name("a"));
+                fetch.params.filter = Some(LocationFilter::AbsoluteStartGroupEnd {
+                    start: AbsoluteLocation::new(group, 0),
+                    end_group: group,
+                });
+                let mut fetch = session.fetch(fetch).unwrap();
+                fetches.spawn(async move {
+                    let mut collector = Collector::default();
+                    while let Some(item) = fetch.next().await? {
+                        collector.take(item);
+                    }
+                    fetch.fetch_ok().await?;
+                    Ok::<_, Error>((group, collector.order))
+                });
+            }
+            while let Some(result) = fetches.join_next().await {
+                let (group, order) = result.unwrap().unwrap();
+                let expected = (0..10).map(|object| AbsoluteLocation::new(group, object));
+                assert!(order.into_iter().eq(expected));
+            }
+            session.close().await;
         }
         server.close();
         serve.await.unwrap();

@@ -1,5 +1,7 @@
 //! The tests of `quiche`, over WebTransport. They run in real time as well.
 
+#[path = "../simulation/fetch_tests.rs"]
+mod fetch_tests;
 #[path = "../simulation/handle_tests.rs"]
 mod handle_tests;
 mod kind;
@@ -18,3 +20,5 @@ mod runtime_tests;
 mod session_tests;
 #[path = "../quiche/simulation.rs"]
 mod simulation;
+#[path = "../simulation/stock.rs"]
+mod stock;

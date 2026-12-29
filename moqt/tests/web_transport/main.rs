@@ -1,6 +1,8 @@
 //! The tests of `simulation`, over WebTransport on `quinn`: the same sessions, the same
 //! links, and the same simulated time.
 
+#[path = "../simulation/fetch_tests.rs"]
+mod fetch_tests;
 #[path = "../simulation/handle_tests.rs"]
 mod handle_tests;
 mod kind;
@@ -22,4 +24,6 @@ mod runtime_tests;
 mod session_tests;
 #[path = "../simulation/simulation.rs"]
 mod simulation;
+#[path = "../simulation/stock.rs"]
+mod stock;
 mod web_tests;
