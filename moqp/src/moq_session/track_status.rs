@@ -1,0 +1,116 @@
+//! TRACK_STATUS (9.13): one question, one answer, and nothing more.
+
+use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
+use super::{MoQSession, api_error};
+use crate::moq_codec::MoQControlCodec;
+use crate::moq_framer::{Frame, FrameType, StreamContext};
+use crate::{
+    ControlMessage, Error, Event, FetchParameters, MoQStatsEvent, RequestId, ResetStreamErrorCode,
+    StreamId, TrackProperties, TrackStatus, TrackStatusOk,
+};
+
+impl MoQSession {
+    fn new_track_status(&self, track_status: &TrackStatus, codec: MoQControlCodec) -> Request {
+        Request::new(
+            self.now,
+            FrameType::TrackStatus,
+            track_status.full_track_name.clone(),
+            codec,
+            TrackSettings::from_fetch(&FetchParameters::default()), // It has none.
+            Track::Status,
+        )
+    }
+
+    pub(super) fn track_status(
+        &mut self,
+        request_id: RequestId,
+        track_status: TrackStatus,
+    ) -> Result<(), Error> {
+        self.check_new_request(request_id)?;
+        check_our_tokens(&track_status.params.auth_tokens)?;
+        let request = self.new_track_status(&track_status, MoQControlCodec::new());
+        let frame = Frame::TrackStatus {
+            request_id: self.next_request_id,
+            track_status,
+        };
+        let message = self.encode(StreamContext::None, frame)?;
+        self.add_our_request(request_id, request, message);
+        Ok(())
+    }
+
+    pub(super) fn on_track_status(
+        &mut self,
+        stream_id: StreamId,
+        wire_id: u64,
+        codec: MoQControlCodec,
+        fin: bool,
+        track_status: TrackStatus,
+    ) {
+        if self.check_peer_tokens(&track_status.params.auth_tokens) {
+            let request = self
+                .new_track_status(&track_status, codec)
+                .on_stream(stream_id, wire_id, fin);
+            self.add_peer_request(
+                stream_id,
+                request,
+                ControlMessage::TrackStatus(track_status),
+            );
+        }
+    }
+
+    pub(super) fn track_status_ok(
+        &mut self,
+        request_id: RequestId,
+        ok: TrackStatusOk,
+    ) -> Result<(), Error> {
+        self.check_answer(request_id, FrameType::TrackStatus)?;
+        TrackProperties::try_from(&ok.track_properties)?;
+        let message = self.encode_on_request(request_id, Frame::TrackStatusOk(ok))?;
+        self.queue_on_request(request_id, message, true);
+        self.stats(request_id, MoQStatsEvent::TrackStatus);
+        self.end_track_status(request_id);
+        Ok(())
+    }
+
+    /// The application gets the properties as they are. If there is a mandatory one that we
+    /// do not know, it can still not subscribe.
+    pub(super) fn on_track_status_ok(&mut self, request_id: RequestId, ok: TrackStatusOk) {
+        if let Err(error) = TrackProperties::parse(&ok.track_properties) {
+            return self.close_on(error);
+        }
+        self.stats(request_id, MoQStatsEvent::TrackStatus);
+        self.emit(Event::Control {
+            request_id,
+            message: ControlMessage::TrackStatusOk(ok),
+        });
+        self.finish_request_stream(request_id);
+        self.end_track_status(request_id);
+    }
+
+    fn end_track_status(&mut self, request_id: RequestId) {
+        self.remove_request(request_id, ResetStreamErrorCode::CANCELLED);
+        self.check_for_close_on_drain();
+    }
+
+    // --- PUBLISH_STATE_NOTIFY (9.10)
+
+    /// Only informs the subscriber.
+    pub(super) fn publish_state_notify(
+        &mut self,
+        request_id: RequestId,
+        mut notify: crate::PublishStateNotify,
+    ) -> Result<(), Error> {
+        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let Track::Publisher(publisher) = &request.track else {
+            return Err(api_error("only the publisher sends PUBLISH_STATE_NOTIFY"));
+        };
+        if !request.is_subscription() || !request.accepted || request.is_ending() {
+            return Err(api_error("the subscription is not established"));
+        }
+        // It has to be there if we know it.
+        notify.largest = notify.largest.max(publisher.largest);
+        let message = self.encode_on_request(request_id, Frame::PublishStateNotify(notify))?;
+        self.queue_on_request(request_id, message, false);
+        Ok(())
+    }
+}

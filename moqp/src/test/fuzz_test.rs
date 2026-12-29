@@ -139,9 +139,9 @@ fn fuzz_control_messages() {
             if text.contains('\u{FFFD}') {
                 continue;
             }
-            let mut codec = MoQControlCodec::new(version);
+            let mut codec = MoQControlCodec::new();
             codec.push(buf.freeze());
-            assert_eq!(codec.poll_frame(context), Ok(Some(frame)));
+            assert_eq!(codec.poll_frame(version, context), Ok(Some(frame)));
         }
     }
     // Otherwise the test shows little.
@@ -161,7 +161,7 @@ fn fuzz_control_streams() {
         for _ in 0..rounds() {
             let input = random.input(&seeds);
             let read = |parts: Vec<Bytes>| {
-                let mut codec = MoQControlCodec::new(version);
+                let mut codec = MoQControlCodec::new();
                 let mut frames = Vec::new();
                 for part in parts {
                     codec.push(part);

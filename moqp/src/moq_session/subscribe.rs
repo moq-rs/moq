@@ -1,7 +1,7 @@
 //! SUBSCRIBE and SUBSCRIBE_OK (9.6, 9.7), from both sides.
 
 use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
-use super::request_update::check_params;
+use super::request_update::{check_fill, check_range_filters};
 use super::track_publisher::TrackPublisher;
 use super::track_receive_state::SubscribeTrackReceiveState;
 use super::{MoQSession, api_error};
@@ -20,13 +20,10 @@ impl MoQSession {
     pub(super) fn subscribe(
         &mut self,
         request_id: RequestId,
-        subscribe: SubscribeRequest,
+        mut subscribe: SubscribeRequest,
     ) -> Result<(), Error> {
         self.check_new_request(request_id)?;
         check_our_tokens(&subscribe.params.auth_tokens)?;
-        if subscribe.params.fill.is_some() {
-            return Err(Error::NotSupported("fills are not built yet"));
-        }
         if !subscribe.params.range_filters.is_empty() {
             return Err(Error::NotSupported("range filters are not built yet"));
         }
@@ -35,21 +32,30 @@ impl MoQSession {
         }
         let settings = TrackSettings::from_subscribe(&subscribe.params, None);
         let filter = subscribe.params.filter;
+        let fill = self.plan_fill(&mut subscribe)?;
         let request = Request::new(
             self.now,
             FrameType::Subscribe,
             subscribe.full_track_name.clone(),
-            MoQControlCodec::new(self.version),
+            MoQControlCodec::new(),
             settings,
             Track::Subscriber(SubscribeTrackReceiveState::default()),
         );
+        let wire_id = self.next_request_id;
         let frame = Frame::Subscribe {
-            request_id: self.next_request_id,
+            request_id: wire_id,
             subscribe,
         };
         let message = self.encode(StreamContext::None, frame)?;
+        let joining = match &fill {
+            Some(fill) => self.encode_joining_fetch(fill)?,
+            None => None,
+        };
         self.add_our_request(request_id, request, message);
         self.note_filter(request_id, filter);
+        if let Some(fill) = fill {
+            self.start_fill(request_id, wire_id, fill, joining);
+        }
         Ok(())
     }
 
@@ -58,7 +64,8 @@ impl MoQSession {
     pub(super) fn is_duplicate(&self, full_track_name: &FullTrackName, as_publisher: bool) -> bool {
         allows_one_subscription_per_track(self.version)
             && self.requests.values().any(|request| {
-                request.is_publisher() == as_publisher
+                request.is_subscription()
+                    && request.is_publisher() == as_publisher
                     && !request.is_ending()
                     && request.full_track_name == *full_track_name
             })
@@ -94,6 +101,7 @@ impl MoQSession {
         request.settings.range = to_subscribe_range(request.settings.filter, ok.largest);
         if let Track::Subscriber(subscriber) = &mut request.track {
             subscriber.set_properties(&properties);
+            subscriber.largest = ok.largest;
         }
         let latency = self.now.saturating_duration_since(request.since);
         self.stats(request_id, MoQStatsEvent::SubscribeSuccess);
@@ -103,6 +111,7 @@ impl MoQSession {
             message: ControlMessage::SubscribeOk(ok),
         });
         self.release_alias(alias);
+        self.release_fills(request_id);
     }
 
     // --- The peer subscribes
@@ -110,6 +119,7 @@ impl MoQSession {
     pub(super) fn on_subscribe(
         &mut self,
         stream_id: StreamId,
+        wire_id: u64,
         codec: MoQControlCodec,
         fin: bool,
         subscribe: SubscribeRequest,
@@ -118,7 +128,8 @@ impl MoQSession {
             return;
         }
         let params = &subscribe.params;
-        let refused = check_params(!params.range_filters.is_empty(), params.fill.is_some()).err();
+        let refused = check_range_filters(&params.range_filters).err();
+        let refused = refused.or_else(|| check_fill(params.fill.as_ref()).err());
         let refused = refused.or_else(|| {
             let is_duplicate = self.is_duplicate(&subscribe.full_track_name, true);
             is_duplicate.then(|| {
@@ -135,26 +146,20 @@ impl MoQSession {
             subscribe.full_track_name.clone(),
             codec,
             TrackSettings::from_subscribe(params, None),
-            Track::Publisher(TrackPublisher::default()),
-        );
-        self.add_peer_request(
-            stream_id,
-            fin,
-            request,
-            ControlMessage::Subscribe(subscribe),
-        );
+            Track::Publisher(TrackPublisher::unanswered(params.fill.clone())),
+        )
+        .on_stream(stream_id, wire_id, fin);
+        self.add_peer_request(stream_id, request, ControlMessage::Subscribe(subscribe));
     }
 
     pub(super) fn add_peer_request(
         &mut self,
         stream_id: StreamId,
-        fin: bool,
         request: Request,
         message: ControlMessage,
     ) -> RequestId {
         let request_id = self.next_peer_request();
-        self.requests
-            .insert(request_id, request.on_stream(stream_id, fin));
+        self.requests.insert(request_id, request);
         self.request_streams.insert(stream_id, request_id);
         self.emit(Event::Control {
             request_id,
@@ -182,8 +187,15 @@ impl MoQSession {
         if let Some(request) = self.requests.get_mut(&request_id) {
             let settings = &mut request.settings;
             settings.range = to_subscribe_range(settings.filter, largest);
-            request.track =
-                Track::Publisher(TrackPublisher::new(track_alias, largest, &properties));
+            let wire_id = request.wire_id;
+            let publisher = TrackPublisher::new(track_alias, largest, &properties);
+            let old = std::mem::replace(&mut request.track, Track::Publisher(publisher));
+            if let Track::Publisher(TrackPublisher {
+                fill: Some(fill), ..
+            }) = old
+            {
+                self.note_requested_fill(request_id, None, wire_id, &fill, largest);
+            }
         }
         self.stats(request_id, MoQStatsEvent::SubscribeSuccess);
         self.accept(request_id);
@@ -198,13 +210,13 @@ impl MoQSession {
                 self.read_request_stream(stream_id, false);
             }
         }
+        self.check_joining_fetches();
     }
 
     /// Whether the peer waits for this answer from us.
     pub(super) fn check_answer(&self, request_id: RequestId, kind: FrameType) -> Result<(), Error> {
         let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
-        let is_ours = matches!(request_id, RequestId::Local(_));
-        if is_ours || request.accepted || request.request != kind {
+        if request.is_ours || request.accepted || request.request != kind {
             return Err(api_error("the answer does not fit its request"));
         }
         Ok(())

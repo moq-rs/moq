@@ -40,13 +40,13 @@ pub(super) fn track(name: &str) -> FullTrackName {
 }
 
 /// A request that the session refuses, because it is not built yet.
-pub(super) fn track_status(version: Version, request_id: u64) -> Bytes {
-    let track_status = TrackStatus::new(track("b"));
+pub(super) fn unbuilt_request(version: Version, request_id: u64) -> Bytes {
+    let subscribe_namespace = SubscribeNamespace::new(TrackNamespace::new(["a"]));
     encoded(
         version,
-        Frame::TrackStatus {
+        Frame::SubscribeNamespace {
             request_id,
-            track_status,
+            subscribe_namespace,
         },
     )
 }
@@ -225,13 +225,37 @@ impl Received {
                 (TrackItem::BeginSubgroup { group, .. }, Some(text)) => {
                     *text += &format!("group {group}:");
                 }
+                (TrackItem::BeginFill { update, .. }, Some(text)) => {
+                    *text += "fill";
+                    if let Some(update) = update {
+                        *text += &format!(" of {update:?}");
+                    }
+                    *text += ":";
+                }
+                (TrackItem::BeginFetch { .. }, Some(text)) => *text += "fetch:",
+                (TrackItem::BeginObject { header, length, .. }, Some(text))
+                    if text.starts_with('f') =>
+                {
+                    *text += &format!(" {}.{}/{length}", header.group, header.id);
+                }
+                (TrackItem::EndOfNonExistentRange { end, .. }, Some(text)) => {
+                    *text += &format!(" none to {}.{}", end.group, end.object);
+                }
+                (TrackItem::EndOfUnknownRange { end, .. }, Some(text)) => {
+                    *text += &format!(" unknown to {}.{}", end.group, end.object);
+                }
+                (TrackItem::EndOfTimedOutRange { end, .. }, Some(text)) => {
+                    *text += &format!(" late to {}.{}", end.group, end.object);
+                }
                 (TrackItem::BeginObject { header, length, .. }, Some(text)) => {
                     *text += &format!(" {}/{length}", header.id);
                 }
                 (TrackItem::ObjectPayload { payload, .. }, Some(text)) => {
                     *text += &format!(" {}", String::from_utf8_lossy(payload));
                 }
-                (TrackItem::EndOfSubgroup { .. }, Some(text)) => *text += " end",
+                (TrackItem::EndOfSubgroup { .. } | TrackItem::EndOfFetch { .. }, Some(text)) => {
+                    *text += " end"
+                }
                 (TrackItem::Reset { code, .. }, Some(text)) => {
                     *text += &format!(" reset {}", code.0);
                 }
@@ -270,6 +294,9 @@ struct Invariants {
     unblocked: BTreeSet<(RequestId, DataStreamId)>,
     /// That we receive, and the payload bytes that are still to come.
     receiving: BTreeMap<(RequestId, DataStreamId), u64>,
+    /// FETCHes that have their answer, and those whose stream has ended.
+    answered: BTreeSet<RequestId>,
+    data_ended: BTreeSet<RequestId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +305,12 @@ pub(super) enum Kind {
     Publisher,
     Subscriber,
     Update,
+    /// We asked.
+    Fetch,
+    /// The peer asked.
+    ServedFetch,
+    /// From either side.
+    TrackStatus,
 }
 
 impl Invariants {
@@ -290,9 +323,31 @@ impl Invariants {
     fn end(&mut self, request_id: RequestId) {
         let kind = self.open.remove(&request_id);
         assert!(kind.is_some(), "{request_id:?} has ended before");
+        self.answered.remove(&request_id);
+        self.data_ended.remove(&request_id);
         let of_request = |(id, _): &(RequestId, _)| *id == request_id;
         assert!(!self.sending.iter().any(of_request), "a stream is open");
         assert!(!self.receiving.keys().any(of_request), "a stream is open");
+    }
+
+    /// A FETCH is over when it has both.
+    #[track_caller]
+    fn answer_fetch(&mut self, request_id: RequestId) {
+        assert!(self.answered.insert(request_id), "a second answer");
+        if self.data_ended.contains(&request_id) {
+            self.end(request_id);
+        }
+    }
+
+    /// Fills and subgroups do not end their request.
+    #[track_caller]
+    fn end_data(&mut self, request_id: RequestId) {
+        if let Some(Kind::Fetch | Kind::ServedFetch) = self.open.get(&request_id) {
+            assert!(self.data_ended.insert(request_id), "a second stream");
+            if self.answered.contains(&request_id) {
+                self.end(request_id);
+            }
+        }
     }
 
     /// The application ended it, so nothing more has to come.
@@ -311,7 +366,12 @@ impl Invariants {
                 ControlMessage::Subscribe(_) => self.start(*request_id, Kind::Subscriber),
                 ControlMessage::Publish(_) => self.start(*request_id, Kind::Publisher),
                 ControlMessage::RequestUpdate(_) => self.start(*request_id, Kind::Update),
-                ControlMessage::RequestUpdateOk(_) => self.end(*request_id),
+                ControlMessage::Fetch(_) => self.start(*request_id, Kind::Fetch),
+                ControlMessage::TrackStatus(_) => self.start(*request_id, Kind::TrackStatus),
+                ControlMessage::FetchOk(_) => self.answer_fetch(*request_id),
+                ControlMessage::RequestUpdateOk(_) | ControlMessage::TrackStatusOk(_) => {
+                    self.end(*request_id);
+                }
                 ControlMessage::RequestError(_) => self.end_by_us(*request_id),
                 _ => assert!(self.open.contains_key(request_id)),
             },
@@ -332,7 +392,17 @@ impl Invariants {
                     assert!(self.open.contains_key(&update.existing_request_id));
                     self.start(*request_id, Kind::Update);
                 }
-                ControlMessage::RequestUpdateOk(_) | ControlMessage::RequestError(_) => {
+                ControlMessage::Fetch(_) => self.start(*request_id, Kind::ServedFetch),
+                ControlMessage::TrackStatus(_) => self.start(*request_id, Kind::TrackStatus),
+                ControlMessage::FetchOk(_) => self.answer_fetch(*request_id),
+                ControlMessage::RequestUpdateOk(_) | ControlMessage::TrackStatusOk(_) => {
+                    self.end(*request_id);
+                }
+                ControlMessage::RequestError(_) => {
+                    // It ends the stream of a FETCH too.
+                    if self.open.get(request_id) == Some(&Kind::Fetch) {
+                        self.receiving.retain(|(id, _), _| id != request_id);
+                    }
                     self.end(*request_id);
                 }
                 _ => assert!(self.open.contains_key(request_id), "{event:?}"),
@@ -360,6 +430,7 @@ impl Invariants {
             } => {
                 let was_open = self.sending.remove(&(*request_id, *data_stream_id));
                 assert!(was_open, "{event:?} for a stream that has ended");
+                self.end_data(*request_id);
             }
             Event::Closed { .. } => {
                 // An update that we have not answered ends with its request.
@@ -377,13 +448,19 @@ impl Invariants {
     fn on_write(&mut self, data: &TrackData) {
         let request_id = data.request_id;
         match &data.item {
-            TrackItem::BeginSubgroup { data_stream_id, .. } => {
+            TrackItem::BeginSubgroup { data_stream_id, .. }
+            | TrackItem::BeginFill { data_stream_id, .. }
+            | TrackItem::BeginFetch { data_stream_id } => {
                 self.sending.insert((request_id, *data_stream_id));
                 self.unblocked.remove(&(request_id, *data_stream_id));
             }
             TrackItem::EndOfSubgroup { data_stream_id }
+            | TrackItem::EndOfFetch { data_stream_id }
             | TrackItem::Reset { data_stream_id, .. } => {
-                self.sending.remove(&(request_id, *data_stream_id));
+                // It may have been cancelled, and then the write did nothing.
+                if self.sending.remove(&(request_id, *data_stream_id)) {
+                    self.end_data(request_id);
+                }
             }
             TrackItem::PublishDone(_) => {
                 // Its streams go on until they end.
@@ -395,11 +472,19 @@ impl Invariants {
 
     fn on_read(&mut self, data: &TrackData) {
         let request_id = data.request_id;
-        let is_open = self.open.get(&request_id) == Some(&Kind::Subscriber);
+        let kind = self.open.get(&request_id);
+        let is_open = matches!(kind, Some(Kind::Subscriber | Kind::Fetch));
         assert!(is_open, "{data:?} after the end");
         let stream = data.item.data_stream_id().map(|id| (request_id, id));
         match (&data.item, stream) {
-            (TrackItem::BeginSubgroup { .. }, Some(stream)) => {
+            (
+                TrackItem::BeginSubgroup { .. }
+                | TrackItem::BeginFill { .. }
+                | TrackItem::BeginFetch { .. },
+                Some(stream),
+            ) => {
+                let is_fetch = matches!(data.item, TrackItem::BeginFetch { .. });
+                assert_eq!(kind == Some(&Kind::Fetch), is_fetch, "{data:?}");
                 let before = self.receiving.insert(stream, 0);
                 assert_eq!(before, None, "{data:?} is there twice");
             }
@@ -410,11 +495,19 @@ impl Invariants {
                 let missing = self.receiving.get_mut(&stream).expect("not begun");
                 *missing = missing.checked_sub(payload.len() as u64).unwrap();
             }
-            (TrackItem::EndOfSubgroup { .. }, Some(stream)) => {
+            (
+                TrackItem::EndOfNonExistentRange { .. }
+                | TrackItem::EndOfUnknownRange { .. }
+                | TrackItem::EndOfTimedOutRange { .. },
+                Some(stream),
+            ) => assert_eq!(self.receiving.get(&stream), Some(&0), "{data:?}"),
+            (TrackItem::EndOfSubgroup { .. } | TrackItem::EndOfFetch { .. }, Some(stream)) => {
                 assert_eq!(self.receiving.remove(&stream), Some(0), "{data:?}");
+                self.end_data(request_id);
             }
             (TrackItem::Reset { .. }, Some(stream)) => {
                 assert!(self.receiving.remove(&stream).is_some(), "{data:?}");
+                self.end_data(request_id);
             }
             (TrackItem::Datagram { .. }, _) => {}
             (TrackItem::PublishDone(_), _) => self.end(request_id),
@@ -1115,8 +1208,10 @@ impl Pair {
     /// Nobody closed the session, and nothing of any request is left.
     #[track_caller]
     pub(super) fn assert_clean(&self) {
+        let reasons = self.ends.each_ref().map(|end| &end.close);
+        assert_eq!(reasons, [&None, &None]);
         for end in &self.ends {
-            assert_eq!((&end.close, end.closed()), (&None, None));
+            assert_eq!(end.closed(), None);
             assert_eq!(end.session.leftovers(), []);
         }
     }

@@ -49,6 +49,22 @@ pub fn to_subscribe_range(
     }
 }
 
+/// The objects that a FETCH or a fill with this filter gets. `largest`: the Largest Object
+/// of the track. `None`: there are none, so a FETCH is refused with INVALID_RANGE, and a fill
+/// opens no stream (3.4).
+pub fn to_fetch_range(
+    filter: LocationFilter,
+    largest: Option<AbsoluteLocation>,
+) -> Option<SubscribeRange> {
+    let mut range = to_subscribe_range(filter, largest);
+    // The last location of all has nothing behind it.
+    if filter == LocationFilter::NextObject {
+        return None;
+    }
+    range.end = range.end.min(largest?);
+    (range.start <= range.end).then_some(range)
+}
+
 /// The location right behind this one. The last one of all stays where it is.
 fn next_object(location: AbsoluteLocation) -> AbsoluteLocation {
     match (

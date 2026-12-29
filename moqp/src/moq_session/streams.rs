@@ -3,15 +3,16 @@
 use bytes::Bytes;
 
 use super::MoQSession;
-use super::request_update::check_params;
-use super::track_receive_state::DataStream;
+use super::joining_fetch::JoiningFetch;
+use super::request_update::check_range_filters;
+use super::track_receive_state::{DataHeader, DataStream};
 use crate::moq_codec::{MoQControlCodec, MoQObjectStreamCodec, ObjectStreamItem};
 use crate::moq_framer::{
     Datagram, Frame, FrameType, StreamContext, StreamHeader, parse_datagram, parse_frame,
 };
 use crate::{
-    AuthToken, DataStreamId, Direction, Event, MoQStatsEvent, RequestError, RequestErrorCode,
-    RequestId, ResetStreamErrorCode, SessionCloseErrorCode, StreamId, Timed, TransportAction,
+    AuthToken, Direction, Event, MoQStatsEvent, RequestError, RequestErrorCode, RequestId,
+    ResetStreamErrorCode, SessionCloseErrorCode, StreamId, Timed, TransportAction,
 };
 
 /// Streams that wait for the end of the setup. moxygen has the same number.
@@ -23,10 +24,12 @@ pub(super) enum PeerStream {
     /// Unidirectional. What it is for has not arrived yet.
     Unknown(MoQObjectStreamCodec),
     Control(MoQControlCodec),
-    /// A subgroup.
+    /// A subgroup, a FETCH or a fill.
     Data(Box<DataStream>),
     /// Its request has not arrived yet, or waits for the end of the setup.
     Request(MoQControlCodec),
+    /// It waits for the subscription that it names.
+    JoiningFetch(Box<JoiningFetch>),
     /// Padding, or a request that has ended. What still arrives is thrown away,
     /// but read, so that it does not use up the flow control.
     Discard,
@@ -76,7 +79,7 @@ impl MoQSession {
         if self.peer_streams.contains_key(&stream_id) {
             return;
         }
-        let codec = MoQControlCodec::new(self.version);
+        let codec = MoQControlCodec::new();
         self.peer_streams
             .insert(stream_id, PeerStream::Request(codec));
         if !self.is_setup_complete() && !self.keep_early_stream(stream_id, 0, false) {
@@ -104,6 +107,9 @@ impl MoQSession {
                 Some(PeerStream::Control(codec) | PeerStream::Request(codec)) => codec.push(data),
                 Some(PeerStream::Unknown(codec)) => codec.push(data),
                 Some(PeerStream::Data(stream)) => stream.codec.push(data),
+                Some(PeerStream::JoiningFetch(_)) => {
+                    return self.on_joining_fetch_data(stream_id, data, fin);
+                }
                 Some(PeerStream::Discard) | None => {}
             }
         }
@@ -129,7 +135,7 @@ impl MoQSession {
             Some(PeerStream::Discard) if fin => {
                 self.peer_streams.remove(&stream_id);
             }
-            Some(PeerStream::Discard) | None => {}
+            Some(PeerStream::Discard | PeerStream::JoiningFetch(_)) | None => {}
         }
     }
 
@@ -141,7 +147,8 @@ impl MoQSession {
         match self.peer_streams.get(&stream_id) {
             Some(PeerStream::Control(_)) => self.violation("the control stream was reset"),
             Some(PeerStream::Data(_)) => self.on_data_stream_reset(stream_id, code),
-            Some(PeerStream::Request(_)) => {
+            Some(PeerStream::Request(_) | PeerStream::JoiningFetch(_)) => {
+                self.take_joining_fetch(stream_id);
                 self.peer_streams.remove(&stream_id);
                 self.act(TransportAction::ResetStream {
                     stream_id,
@@ -159,7 +166,9 @@ impl MoQSession {
         if self.control_stream == Some(stream_id) {
             return self.violation("the peer does not read our control stream");
         }
-        if let Some(PeerStream::Request(_)) = self.peer_streams.get(&stream_id) {
+        if let Some(PeerStream::Request(_) | PeerStream::JoiningFetch(_)) =
+            self.peer_streams.get(&stream_id)
+        {
             return self.cancel_request(stream_id, ResetStreamErrorCode::CANCELLED);
         }
         if let Some(&request_id) = self.request_streams.get(&stream_id) {
@@ -210,7 +219,7 @@ impl MoQSession {
                     return self.violation("a second control stream");
                 }
                 self.peer_control_stream = Some(stream_id);
-                let mut control = MoQControlCodec::new(self.version);
+                let mut control = MoQControlCodec::new();
                 control.push(codec.into_buffered());
                 self.peer_streams
                     .insert(stream_id, PeerStream::Control(control));
@@ -222,20 +231,34 @@ impl MoQSession {
                 }
             }
             StreamHeader::Subgroup(header) => {
-                let bytes = codec.buffered();
-                let data_stream_id = DataStreamId::new(self.next_data_stream_id);
-                self.next_data_stream_id += 1;
-                let stream = Box::new(DataStream::new(codec, header, data_stream_id));
-                self.peer_streams
-                    .insert(stream_id, PeerStream::Data(stream));
-                if self.is_setup_complete() {
-                    self.read_data_stream(stream_id, fin);
-                } else if !self.keep_early_stream(stream_id, bytes, fin) {
-                    self.refuse_data_stream(stream_id, fin);
-                }
+                self.add_data_stream(stream_id, codec, DataHeader::Subgroup(header), fin);
             }
-            // We have sent no FETCH.
-            StreamHeader::Fetch { .. } => self.refuse_data_stream(stream_id, fin),
+            StreamHeader::Fetch { request_id } => match self.expected_fetches.remove(&request_id) {
+                Some(fetch) => {
+                    self.add_data_stream(stream_id, codec, DataHeader::Fetch(fetch), fin);
+                }
+                // The request has ended, or has its stream.
+                None => self.refuse_data_stream(stream_id, fin),
+            },
+        }
+    }
+
+    fn add_data_stream(
+        &mut self,
+        stream_id: StreamId,
+        codec: MoQObjectStreamCodec,
+        header: DataHeader,
+        fin: bool,
+    ) {
+        let bytes = codec.buffered();
+        let data_stream_id = self.next_data_stream_id();
+        let stream = Box::new(DataStream::new(codec, header, data_stream_id));
+        self.peer_streams
+            .insert(stream_id, PeerStream::Data(stream));
+        if self.is_setup_complete() {
+            self.read_data_stream(stream_id, fin);
+        } else if !self.keep_early_stream(stream_id, bytes, fin) {
+            self.refuse_data_stream(stream_id, fin);
         }
     }
 
@@ -275,7 +298,9 @@ impl MoQSession {
     // --- Request streams
 
     pub(super) fn has_open_requests(&self) -> bool {
-        let is_open = |stream: &PeerStream| matches!(stream, PeerStream::Request(_));
+        let is_open = |stream: &PeerStream| {
+            matches!(stream, PeerStream::Request(_) | PeerStream::JoiningFetch(_))
+        };
         !self.requests.is_empty() || self.peer_streams.values().any(is_open)
     }
 
@@ -308,22 +333,45 @@ impl MoQSession {
             let error = RequestError::new(RequestErrorCode::GOING_AWAY, "the session is ending");
             return self.reject_request(stream_id, request, error, fin);
         }
-        let has_range_filters = match frame {
+        let error = match frame {
             Frame::Subscribe { subscribe, .. } => {
-                return self.on_subscribe(stream_id, codec, fin, subscribe);
+                return self.on_subscribe(stream_id, wire_id, codec, fin, subscribe);
+            }
+            Frame::Fetch { fetch, .. } => {
+                return self.on_fetch(stream_id, wire_id, codec, fin, fetch);
+            }
+            Frame::JoiningFetch {
+                joining_request_id,
+                start,
+                params,
+                ..
+            } => {
+                let joining = JoiningFetch {
+                    wire_id,
+                    joining_request_id,
+                    start,
+                    params,
+                    codec,
+                    fin,
+                    paused: false,
+                };
+                return self.on_joining_fetch(stream_id, joining);
+            }
+            Frame::TrackStatus { track_status, .. } => {
+                return self.on_track_status(stream_id, wire_id, codec, fin, track_status);
             }
             Frame::Publish {
                 track_alias,
                 publish,
                 ..
-            } => return self.on_publish(stream_id, codec, fin, track_alias, publish),
-            Frame::Fetch { fetch, .. } => !fetch.params.range_filters.is_empty(),
+            } => {
+                return self.on_publish(stream_id, wire_id, codec, fin, track_alias, publish);
+            }
             Frame::SubscribeTracks {
                 subscribe_tracks, ..
-            } => !subscribe_tracks.params.range_filters.is_empty(),
-            _ => false,
+            } => check_range_filters(&subscribe_tracks.params.range_filters).err(),
+            _ => None,
         };
-        let error = check_params(has_range_filters, false).err();
         let not_supported = RequestError::new(RequestErrorCode::NOT_SUPPORTED, "not supported");
         self.reject_request(stream_id, request, error.unwrap_or(not_supported), fin);
     }
@@ -395,7 +443,10 @@ impl MoQSession {
         if self.settings.events.stats
             && let Some(request) = self.requests.get(&request_id)
         {
-            self.emit_stats(request_id, request.is_publisher(), event);
+            let is_publisher = request.is_publisher();
+            // The application does not know a FETCH that stands in for a fill.
+            let request_id = self.fill_of(request_id).unwrap_or(request_id);
+            self.emit_stats(request_id, is_publisher, event);
         }
     }
 
@@ -440,6 +491,7 @@ impl MoQSession {
     /// Ends both halves without an answer.
     fn cancel_request(&mut self, stream_id: StreamId, code: ResetStreamErrorCode) {
         self.early_streams.remove(stream_id);
+        self.take_joining_fetch(stream_id);
         self.peer_streams.remove(&stream_id);
         self.act(TransportAction::ResetStream { stream_id, code });
         self.act(TransportAction::StopSending { stream_id, code });

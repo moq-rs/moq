@@ -6,10 +6,11 @@
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::error::ParseError;
+#[cfg(test)]
+use crate::moq_framer::{Frame, StreamContext, parse_frame};
 use crate::moq_framer::{
-    Frame, RawFrame, StreamContext, StreamHeader, SubgroupHeader, check_object, parse_frame,
-    parse_object_status, parse_raw_frame, parse_stream_header, write_fetch_header,
-    write_object_status, write_subgroup_header,
+    RawFrame, StreamHeader, SubgroupHeader, check_object, parse_object_status, parse_raw_frame,
+    parse_stream_header, write_fetch_header, write_object_status, write_subgroup_header,
 };
 use crate::moq_track_properties::{check_properties, write_object_properties};
 use crate::moq_varint::{Cursor, write_varint};
@@ -64,14 +65,12 @@ impl ReadBuffer {
 /// Decodes the control stream or a request stream.
 #[derive(Debug)]
 pub(crate) struct MoQControlCodec {
-    version: Version,
     buffer: ReadBuffer,
 }
 
 impl MoQControlCodec {
-    pub(crate) fn new(version: Version) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            version,
             buffer: ReadBuffer::default(),
         }
     }
@@ -96,12 +95,14 @@ impl MoQControlCodec {
     }
 
     /// The same as `poll_raw_frame`, decoded. `context` must be up to date for this very message.
+    #[cfg(test)]
     pub(crate) fn poll_frame(
         &mut self,
+        version: Version,
         context: StreamContext,
     ) -> Result<Option<Frame>, ParseError> {
         self.poll_raw_frame()?
-            .map(|frame| parse_frame(self.version, context, &frame))
+            .map(|frame| parse_frame(version, context, &frame))
             .transpose()
     }
 

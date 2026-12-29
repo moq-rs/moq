@@ -1,5 +1,9 @@
 pub(crate) mod bidi_stream_control;
+mod fetch;
+mod fetch_stream;
+mod fill;
 mod goaway;
+pub(crate) mod joining_fetch;
 mod publish;
 mod request_update;
 pub(crate) mod setup;
@@ -8,6 +12,7 @@ pub(crate) mod streams;
 mod subscribe;
 mod track_publisher;
 pub(crate) mod track_receive_state;
+mod track_status;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -16,6 +21,7 @@ use bytes::{Bytes, BytesMut};
 
 use self::bidi_stream_control::Request;
 pub(crate) use self::bidi_stream_control::TrackSettings;
+use self::fetch_stream::ExpectedFetch;
 use self::stream_publisher::SendRoom;
 use self::streams::{EarlyStreams, PeerStream};
 use self::track_receive_state::{HeldDatagrams, PausedData, QueuedData, TrackAliases};
@@ -82,6 +88,8 @@ pub struct MoQSettings {
     pub publish_done_stream_count_timeout: Duration,
     /// but not longer than this.
     pub max_publish_done_timeout: Duration,
+    /// Draft 18: how long a joining FETCH waits for its subscription.
+    pub joining_fetch_timeout: Duration,
 }
 
 impl Default for MoQSettings {
@@ -94,6 +102,7 @@ impl Default for MoQSettings {
             unknown_alias_timeout: Duration::from_secs(2),
             publish_done_stream_count_timeout: Duration::from_secs(2),
             max_publish_done_timeout: Duration::from_secs(30),
+            joining_fetch_timeout: Duration::from_secs(2),
         }
     }
 }
@@ -186,6 +195,8 @@ pub struct MoQSession {
     /// Updates that wait for an answer, and their requests.
     updates: HashMap<RequestId, RequestId>,
     request_streams: HashMap<StreamId, RequestId>,
+    /// Of the peer. They wait for a subscription.
+    joining_fetches: Vec<StreamId>,
     /// Requests of ours that wait for credit.
     waiting_requests: VecDeque<RequestId>,
     /// On each request.
@@ -207,6 +218,8 @@ pub struct MoQSession {
 
     // Data that we receive.
     next_data_stream_id: u64,
+    /// By the Request ID in their FETCH_HEADER.
+    expected_fetches: HashMap<u64, ExpectedFetch>,
     aliases: TrackAliases,
     /// Nobody can take their data yet. In the order in which they came.
     held_streams: Vec<StreamId>,
@@ -282,6 +295,7 @@ impl MoQSession {
             requests: BTreeMap::new(),
             updates: HashMap::new(),
             request_streams: HashMap::new(),
+            joining_fetches: Vec::new(),
             waiting_requests: VecDeque::new(),
             max_request_updates: usize::try_from(max_request_updates).unwrap_or(usize::MAX),
             peer_max_request_updates: 0,
@@ -292,6 +306,7 @@ impl MoQSession {
             send_room: SendRoom::default(),
             cancelled_streams: HashSet::new(),
             next_data_stream_id: 0,
+            expected_fetches: HashMap::new(),
             aliases: TrackAliases::default(),
             held_streams: Vec::new(),
             held_datagrams: HeldDatagrams::default(),
@@ -333,6 +348,8 @@ impl MoQSession {
             ("cancelled streams", self.cancelled_streams.len()),
             ("aliases", self.aliases.len()),
             ("held streams", self.held_streams.len()),
+            ("expected FETCHes", self.expected_fetches.len()),
+            ("joining FETCHes", self.joining_fetches.len()),
             ("received bytes", self.received_bytes),
             ("paused streams", self.paused_streams.len()),
             ("paused requests", self.paused_requests.len()),
@@ -443,6 +460,7 @@ impl MoQSession {
         self.resume_all_requests();
         self.timers = Timers::default();
         self.control_messages.clear();
+        self.joining_fetches.clear();
         self.drop_held_streams();
         self.peer_streams.clear();
         self.early_streams = EarlyStreams::default();
@@ -459,6 +477,8 @@ impl MoQSession {
         match message {
             ControlMessage::Subscribe(subscribe) => self.subscribe(request_id, subscribe),
             ControlMessage::Publish(publish) => self.publish(request_id, publish),
+            ControlMessage::Fetch(fetch) => self.fetch(request_id, fetch),
+            ControlMessage::TrackStatus(status) => self.track_status(request_id, status),
             message if message.is_request() => {
                 self.check_new_request(request_id)?;
                 Err(Error::NotSupported("this request is not built yet"))
@@ -466,12 +486,14 @@ impl MoQSession {
             ControlMessage::RequestUpdate(update) => self.request_update(request_id, update),
             ControlMessage::SubscribeOk(ok) => self.subscribe_ok(request_id, ok),
             ControlMessage::PublishOk(ok) => self.publish_ok(request_id, ok),
+            ControlMessage::FetchOk(ok) => self.fetch_ok(request_id, ok),
+            ControlMessage::TrackStatusOk(ok) => self.track_status_ok(request_id, ok),
             ControlMessage::RequestUpdateOk(ok) => self.answer_request_update(request_id, Ok(ok)),
             ControlMessage::RequestError(error) => self.request_error(request_id, error),
-            ControlMessage::PublishStateNotify(_) | ControlMessage::Goaway(_) => {
-                self.check_open(request_id)?;
-                Err(Error::NotSupported("this message is not built yet"))
+            ControlMessage::PublishStateNotify(notify) => {
+                self.publish_state_notify(request_id, notify)
             }
+            ControlMessage::Goaway(goaway) => self.request_goaway(request_id, goaway),
             _ => {
                 self.check_open(request_id)?;
                 Err(api_error("the message does not fit its request"))
@@ -623,9 +645,11 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
                     "the setup took too long",
                 ),
                 TimerId::Goaway(None) => self.on_goaway_timeout(),
-                TimerId::Goaway(Some(_)) => {} // Requests cannot send one yet.
+                TimerId::Goaway(Some(id)) => self.on_request_goaway_timeout(id),
                 TimerId::UnknownAlias(stream_id) => self.on_unknown_alias_timeout(stream_id),
                 TimerId::PublishDoneStreamCount(id) => self.on_publish_done_timeout(id),
+                TimerId::FetchData(id) => self.on_fetch_data_timeout(id),
+                TimerId::JoiningFetch(stream_id) => self.on_joining_fetch_timeout(stream_id),
                 TimerId::DataStream(request_id, data_stream_id) => {
                     self.on_data_stream_timeout(request_id, data_stream_id);
                 }

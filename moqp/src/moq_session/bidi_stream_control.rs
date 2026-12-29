@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
+use super::fetch::{FetchData, FetchReceiveState};
 use super::request_update::{ReceivedUpdate, SentUpdate};
 use super::track_publisher::TrackPublisher;
 use super::track_receive_state::{PausedData, SubscribeTrackReceiveState};
@@ -13,12 +14,13 @@ use crate::compat18::has_max_request_updates;
 use crate::moq_codec::MoQControlCodec;
 use crate::moq_delivery_timer::DeliveryTimeouts;
 use crate::moq_framer::{Frame, FrameType, StreamContext, parse_frame};
+use crate::timers::TimerId;
 use crate::{
-    AbsoluteLocation, AuthToken, ControlMessage, Direction, Error, Event, FullTrackName,
-    GroupOrder, LocationFilter, PublishDone, PublishDoneStatusCode, PublishOkParameters,
-    PublishParameters, RequestError, RequestErrorCode, RequestId, RequestUpdateParameters,
-    ResetStreamErrorCode, SendPriority, SessionCloseErrorCode, StreamId, SubscribeParameters,
-    SubscribeRange, TransportAction, to_subscribe_range,
+    AbsoluteLocation, AuthToken, ControlMessage, Direction, Error, Event, FetchParameters,
+    FullTrackName, GroupOrder, LocationFilter, PublishDone, PublishDoneStatusCode,
+    PublishOkParameters, PublishParameters, RequestError, RequestErrorCode, RequestId,
+    RequestUpdateParameters, ResetStreamErrorCode, SendPriority, SessionCloseErrorCode, StreamId,
+    SubscribeParameters, SubscribeRange, TransportAction, to_subscribe_range,
 };
 
 /// Bytes of messages that wait until we have answered what came before them.
@@ -28,10 +30,14 @@ pub(crate) const MAX_UNREAD_REQUEST_BYTES: usize = 128 << 10;
 /// 9.20.7.
 const DEFAULT_SUBSCRIBER_PRIORITY: u8 = 128;
 
-/// SUBSCRIBE or PUBLISH, until both sides are done with it.
+/// SUBSCRIBE, PUBLISH, FETCH or TRACK_STATUS, until both sides are done with it.
 #[derive(Debug)]
 pub(super) struct Request {
     pub(super) request: FrameType,
+    /// We made it.
+    pub(super) is_ours: bool,
+    /// Its Request ID on the wire.
+    pub(super) wire_id: u64,
     pub(super) full_track_name: FullTrackName,
     /// `None`: it waits for credit, with `unsent`.
     pub(super) stream_id: Option<StreamId>,
@@ -42,9 +48,11 @@ pub(super) struct Request {
     /// Our half has ended, by FIN or by a reset.
     pub(super) send_ended: bool,
     /// The peer's half has.
-    receive_ended: bool,
+    pub(super) receive_ended: bool,
     /// We stopped reading it.
     paused: bool,
+    pub(super) goaway_sent: bool,
+    pub(super) goaway_received: bool,
     pub(super) sent_updates: VecDeque<SentUpdate>,
     pub(super) received_updates: VecDeque<ReceivedUpdate>,
     pub(super) settings: TrackSettings,
@@ -52,11 +60,17 @@ pub(super) struct Request {
     pub(super) since: Instant,
 }
 
-/// Our side of a subscription.
+/// What we do for a request.
 #[derive(Debug)]
 pub(super) enum Track {
+    /// We send the data of a subscription, or of a FETCH.
     Publisher(TrackPublisher),
+    /// We get the data of a subscription.
     Subscriber(SubscribeTrackReceiveState),
+    /// We get the data of a FETCH.
+    Fetch(FetchReceiveState),
+    /// TRACK_STATUS: there is no data.
+    Status,
 }
 
 impl Request {
@@ -70,6 +84,8 @@ impl Request {
     ) -> Self {
         Self {
             request,
+            is_ours: false,
+            wire_id: 0,
             full_track_name,
             stream_id: None,
             unsent: Vec::new(),
@@ -78,6 +94,8 @@ impl Request {
             send_ended: false,
             receive_ended: false,
             paused: false,
+            goaway_sent: false,
+            goaway_received: false,
             sent_updates: VecDeque::new(),
             received_updates: VecDeque::new(),
             settings,
@@ -87,21 +105,43 @@ impl Request {
     }
 
     /// The peer opened this stream.
-    pub(super) fn on_stream(mut self, stream_id: StreamId, ended: bool) -> Self {
+    pub(super) fn on_stream(mut self, stream_id: StreamId, wire_id: u64, ended: bool) -> Self {
         self.stream_id = Some(stream_id);
+        self.wire_id = wire_id;
         self.receive_ended = ended;
         self
     }
 
     pub(super) fn is_publisher(&self) -> bool {
-        matches!(self.track, Track::Publisher(_))
+        match self.track {
+            Track::Publisher(_) => true,
+            Track::Subscriber(_) | Track::Fetch(_) => false,
+            Track::Status => !self.is_ours,
+        }
+    }
+
+    pub(super) fn is_subscription(&self) -> bool {
+        matches!(self.request, FrameType::Subscribe | FrameType::Publish)
+    }
+
+    /// The application has seen or said the last of it, but the session has not.
+    pub(super) fn has_ended_for_application(&self) -> bool {
+        match &self.track {
+            Track::Publisher(_) => self.is_ending(),
+            Track::Fetch(fetch) => self.accepted && fetch.data == FetchData::Ended,
+            Track::Subscriber(_) | Track::Status => false,
+        }
     }
 
     /// The publisher has said that it is done, or we have.
     pub(super) fn is_ending(&self) -> bool {
         match &self.track {
-            Track::Publisher(publisher) => publisher.publish_done.is_some(),
+            Track::Publisher(publisher) => match &publisher.fetch {
+                Some(fetch) => self.accepted && fetch.has_ended,
+                None => publisher.publish_done.is_some(),
+            },
             Track::Subscriber(subscriber) => subscriber.publish_done.is_some(),
+            Track::Fetch(_) | Track::Status => false,
         }
     }
 }
@@ -141,6 +181,19 @@ impl TrackSettings {
     from_params!(from_subscribe, SubscribeParameters);
     from_params!(from_publish, PublishParameters);
     from_params!(from_publish_ok, PublishOkParameters);
+
+    pub(super) fn from_fetch(params: &FetchParameters) -> Self {
+        let filter = params.filter.unwrap_or(LocationFilter::None);
+        Self {
+            filter,
+            range: to_subscribe_range(filter, None),
+            forward: true,
+            priority: params.priority.unwrap_or(DEFAULT_SUBSCRIBER_PRIORITY),
+            group_order: params.group_order,
+            object_delivery_timeout: None,
+            subgroup_delivery_timeout: None,
+        }
+    }
 
     /// As the subscriber sets them.
     pub(super) fn timeouts(&self) -> DeliveryTimeouts {
@@ -234,9 +287,11 @@ impl MoQSession {
     pub(super) fn add_our_request(
         &mut self,
         request_id: RequestId,
-        request: Request,
+        mut request: Request,
         frame: Bytes,
     ) {
+        request.is_ours = true;
+        request.wire_id = self.next_request_id;
         self.use_request_id();
         self.requests.insert(request_id, request);
         self.waiting_requests.push_back(request_id);
@@ -342,10 +397,10 @@ impl MoQSession {
 
     /// What follows a request waits until we have accepted it, and at draft 18
     /// also while too many updates have no answer yet.
-    fn may_read(&self, request_id: RequestId, request: &Request) -> bool {
-        let is_ours = matches!(request_id, RequestId::Local(_));
+    fn may_read(&self, request: &Request) -> bool {
         let has_room = || request.received_updates.len() < self.max_request_updates;
-        (is_ours || request.accepted) && (has_max_request_updates(self.version) || has_room())
+        (request.is_ours || request.accepted)
+            && (has_max_request_updates(self.version) || has_room())
     }
 
     pub(super) fn read_request_stream(&mut self, stream_id: StreamId, fin: bool) {
@@ -354,7 +409,7 @@ impl MoQSession {
         while let Some(&request_id) = self.request_streams.get(&stream_id)
             && let Some(request) = self.requests.get(&request_id)
         {
-            let may_read = self.may_read(request_id, request);
+            let may_read = self.may_read(request);
             let Some(request) = self.requests.get_mut(&request_id) else {
                 return;
             };
@@ -398,8 +453,9 @@ impl MoQSession {
         let Some(request) = self.requests.get(&request_id) else {
             return;
         };
-        let is_ours = matches!(request_id, RequestId::Local(_));
+        let is_ours = request.is_ours;
         let is_publisher = request.is_publisher();
+        let is_subscription = request.is_subscription();
         let accepted = request.accepted;
         if !is_publisher && request.is_ending() {
             return self.violation("a message after PUBLISH_DONE");
@@ -408,12 +464,17 @@ impl MoQSession {
             Frame::SubscribeOk {
                 track_alias,
                 subscribe_ok,
-            } if is_ours && !is_publisher && !accepted => {
+            } if is_ours && !is_publisher && is_subscription && !accepted => {
                 self.on_subscribe_ok(request_id, track_alias, subscribe_ok);
             }
             Frame::PublishOk(ok) if is_ours && is_publisher && !accepted => {
                 self.on_publish_ok(request_id, ok);
             }
+            Frame::FetchOk(ok) if is_ours && request.request == FrameType::Fetch && !accepted => {
+                self.on_fetch_ok(request_id, ok);
+            }
+            // The codec has checked that it fits the request.
+            Frame::TrackStatusOk(ok) if is_ours => self.on_track_status_ok(request_id, ok),
             Frame::RequestError(error) if is_ours && !accepted => {
                 self.on_request_rejected(request_id, error);
             }
@@ -423,19 +484,26 @@ impl MoQSession {
             Frame::RequestUpdate {
                 request_id: wire_id,
                 params,
-            } if accepted && (!is_ours || is_publisher) => {
+            } if accepted
+                && (!is_ours || is_publisher)
+                && request.request != FrameType::TrackStatus =>
+            {
                 self.on_request_update(request_id, wire_id, params);
             }
             Frame::PublishDone {
                 stream_count,
                 publish_done,
-            } if !is_publisher && accepted => {
+            } if !is_publisher && is_subscription && accepted => {
                 self.on_publish_done(request_id, stream_count, publish_done);
             }
-            // It only informs, as the draft says. Nobody needs it here yet.
-            Frame::PublishStateNotify(_) if !is_publisher => {}
-            // A hint. If the peer means it, it resets the stream later.
-            Frame::Goaway { .. } => {}
+            // It only informs, as the draft says.
+            Frame::PublishStateNotify(notify) if !is_publisher && is_subscription && accepted => {
+                self.emit(Event::Control {
+                    request_id,
+                    message: ControlMessage::PublishStateNotify(notify),
+                });
+            }
+            Frame::Goaway { goaway, .. } => self.on_request_goaway(request_id, goaway),
             _ => self.violation("this message does not fit its request"),
         }
     }
@@ -445,14 +513,18 @@ impl MoQSession {
         let Some(request) = self.requests.get(&request_id) else {
             return;
         };
-        let is_ours = matches!(request_id, RequestId::Local(_));
-        let is_complete = if request.is_publisher() {
+        let is_complete = match request.track {
             // The subscriber only owes an answer to a PUBLISH.
-            request.accepted || !is_ours
-        } else {
-            request.is_ending()
+            Track::Publisher(_) => request.accepted || !request.is_ours,
+            Track::Subscriber(_) => request.is_ending(),
+            Track::Fetch(_) => request.accepted,
+            Track::Status => !request.is_ours,
         };
-        if !is_complete {
+        if is_complete {
+            // Updates that have no answer will not get one.
+            self.check_fetch_received(request_id);
+            self.wait_for_fetch_data(request_id);
+        } else {
             let reason = "the stream ended too early";
             self.on_request_failed(request_id, ResetStreamErrorCode::INTERNAL_ERROR, reason);
         }
@@ -546,13 +618,18 @@ impl MoQSession {
         let Some(request) = self.requests.get(&request_id) else {
             return;
         };
-        let is_ours = matches!(request_id, RequestId::Local(_));
-        let is_unanswered = is_ours && !request.accepted;
-        let is_ending = request.is_ending();
-        if request.is_publisher() {
+        let is_unanswered = request.is_ours && !request.accepted;
+        if let Track::Fetch(_) = request.track {
+            self.end_fetch(request_id, code, reason);
+        } else if request.is_publisher() {
             self.cancel_data_streams(request_id, code);
-            if is_ending {
-                // The application has had the last word already.
+            // For a FETCH with an answer, the end of its stream is the end.
+            if self
+                .requests
+                .get(&request_id)
+                .is_some_and(Request::is_ending)
+            {
+                // The application has had the last word already, or knows.
             } else if is_unanswered {
                 self.emit_request_error(request_id, code, reason);
             } else {
@@ -575,6 +652,9 @@ impl MoQSession {
             return;
         };
         let (kind, is_ending) = (request.request, request.is_ending());
+        if let Track::Fetch(_) = request.track {
+            return self.on_fetch_error(request_id, error);
+        }
         self.stats_rejected(request_id, kind, error.error_code);
         self.cancel_data_streams(request_id, ResetStreamErrorCode::CANCELLED);
         // After PUBLISH_DONE, the application does not wait for an answer.
@@ -602,7 +682,7 @@ impl MoQSession {
         });
     }
 
-    fn emit_cancel(&mut self, request_id: RequestId, code: ResetStreamErrorCode) {
+    pub(super) fn emit_cancel(&mut self, request_id: RequestId, code: ResetStreamErrorCode) {
         let code = Some(code);
         self.emit(Event::Cancel { request_id, code });
     }
@@ -610,6 +690,7 @@ impl MoQSession {
     /// Forgets it and all that belongs to it. `code` is for data streams that
     /// are still open. The caller has told the application and the peer.
     pub(super) fn remove_request(&mut self, request_id: RequestId, code: ResetStreamErrorCode) {
+        self.timers.cancel(TimerId::Goaway(Some(request_id)));
         self.fail_sent_updates(request_id);
         self.stop_receiving(request_id, code);
         self.drop_data_streams(request_id, code);
@@ -641,5 +722,7 @@ impl MoQSession {
                 enabled: true,
             });
         }
+        // A FETCH may have waited for it.
+        self.check_joining_fetches();
     }
 }

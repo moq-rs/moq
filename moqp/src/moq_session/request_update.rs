@@ -1,14 +1,15 @@
-//! REQUEST_UPDATE and its answers (9.5), for subscriptions.
+//! REQUEST_UPDATE and its answers (9.5), for subscriptions and for a FETCH.
 
-use super::bidi_stream_control::check_our_tokens;
+use super::bidi_stream_control::{Request, Track, check_our_tokens};
+use super::fetch_stream::ExpectedFetch;
 use super::{MoQSession, api_error};
-use crate::compat18::has_max_request_updates;
+use crate::compat18::{fills_are_fetches, has_max_request_updates};
 use crate::moq_framer::Frame;
 use crate::{
-    AbsoluteLocation, ControlMessage, Error, Event, LocationFilter, MoQStatsEvent, PublishDone,
-    PublishDoneStatusCode, RequestError, RequestErrorCode, RequestId, RequestUpdate,
-    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode,
-    to_subscribe_range,
+    AbsoluteLocation, ControlMessage, Error, Event, FillParameters, LocationFilter, MoQStatsEvent,
+    PublishDone, PublishDoneStatusCode, RangeFilter, RequestError, RequestErrorCode, RequestId,
+    RequestUpdate, RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode,
+    SessionCloseErrorCode, to_subscribe_range,
 };
 
 /// We wait for the answer.
@@ -36,22 +37,24 @@ impl SentUpdate {
 #[derive(Debug)]
 pub(super) struct ReceivedUpdate {
     pub(super) request_id: RequestId,
+    /// Its Request ID on the wire.
+    wire_id: u64,
     params: RequestUpdateParameters,
     answer: Option<Result<RequestUpdateOk, RequestError>>,
 }
 
-/// What we refuse without asking the application.
-pub(super) fn check_params(has_range_filters: bool, has_fill: bool) -> Result<(), RequestError> {
-    // We sent no MAX_FILTER_RANGES, so the peer may send none.
-    if has_range_filters {
-        let code = RequestErrorCode::INVALID_FILTER;
-        return Err(RequestError::new(code, "too many ranges in a filter"));
+/// We sent no MAX_FILTER_RANGES, so the peer may send none. We refuse them without asking the
+/// application.
+pub(super) fn check_range_filters(filters: &[RangeFilter]) -> Result<(), RequestError> {
+    if filters.is_empty() {
+        return Ok(());
     }
-    if has_fill {
-        let code = RequestErrorCode::NOT_SUPPORTED;
-        return Err(RequestError::new(code, "fills are not supported"));
-    }
-    Ok(())
+    let code = RequestErrorCode::INVALID_FILTER;
+    Err(RequestError::new(code, "too many ranges in a filter"))
+}
+
+pub(super) fn check_fill(fill: Option<&FillParameters>) -> Result<(), RequestError> {
+    fill.map_or(Ok(()), |fill| check_range_filters(&fill.range_filters))
 }
 
 impl MoQSession {
@@ -74,12 +77,13 @@ impl MoQSession {
         params: RequestUpdateParameters,
     ) -> Result<(), Error> {
         let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
-        let is_ours = matches!(request_id, RequestId::Local(_));
-        if !is_ours && request.is_publisher() {
-            return Err(api_error("only the subscriber changes a SUBSCRIBE"));
+        if !request.is_ours && request.is_publisher() {
+            return Err(api_error(
+                "only the subscriber changes a SUBSCRIBE or a FETCH",
+            ));
         }
         if !request.accepted || request.is_ending() || request.send_ended {
-            return Err(api_error("the subscription is not established"));
+            return Err(api_error("the request is not established"));
         }
         // The peer's SETUP is there: it has sent the OK, or the request.
         let limit = self.peer_max_request_updates;
@@ -87,18 +91,23 @@ impl MoQSession {
             return Err(api_error("too many updates wait for an answer"));
         }
         check_our_tokens(&params.auth_tokens)?;
-        if params.fill.is_some() {
-            return Err(Error::NotSupported("fills are not built yet"));
+        if params.fill.is_some() && fills_are_fetches(self.version) {
+            return Err(Error::NotSupported("a fill of a running subscription"));
         }
-        if !params.range_filters.is_empty() {
+        let in_fill = params.fill.iter().flat_map(|fill| &fill.range_filters);
+        if params.range_filters.iter().chain(in_fill).next().is_some() {
             return Err(Error::NotSupported("range filters are not built yet"));
         }
+        let wire_id = self.next_request_id;
         let frame = Frame::RequestUpdate {
             request_id: self.next_request_id,
             params: params.clone(),
         };
         let message = self.encode_on_request(request_id, frame)?;
         self.use_request_id();
+        if let Some(fill) = &params.fill {
+            self.expect_fetch(wire_id, ExpectedFetch::fill(request_id, update_id, fill));
+        }
         self.queue_on_request(request_id, message, false);
         if let Some(update_id) = update_id {
             self.updates.insert(update_id, request_id);
@@ -130,12 +139,17 @@ impl MoQSession {
             return self.violation("a REQUEST_OK without a REQUEST_UPDATE");
         };
         self.update_settings(request_id, &update.params, ok.largest);
+        if update.params.fill.is_some() {
+            self.forget_empty_fill(request_id, update.request_id, ok.largest);
+        }
         if let Some(request_id) = update.request_id {
             self.emit(Event::Control {
                 request_id,
                 message: ControlMessage::RequestUpdateOk(ok),
             });
         }
+        // A FETCH may have ended before.
+        self.check_fetch_received(request_id);
     }
 
     /// The end of the subscription. The publisher says so with PUBLISH_DONE.
@@ -188,10 +202,12 @@ impl MoQSession {
         if request.is_ending() {
             return; // PUBLISH_DONE will answer it.
         }
-        let refused = check_params(!params.range_filters.is_empty(), params.fill.is_some()).err();
+        let refused = check_range_filters(&params.range_filters).err();
+        let refused = refused.or_else(|| check_fill(params.fill.as_ref()).err());
         let is_refused = refused.is_some();
         request.received_updates.push_back(ReceivedUpdate {
             request_id: update_id,
+            wire_id,
             params: params.clone(),
             answer: refused.map(Err),
         });
@@ -246,6 +262,7 @@ impl MoQSession {
                 return;
             };
             let is_ok = answer.is_ok();
+            let (update_id, wire_id) = (update.request_id, update.wire_id);
             let mut accepted = None;
             let frame = match answer {
                 Ok(ok) => {
@@ -254,10 +271,15 @@ impl MoQSession {
                 }
                 Err(error) => Frame::RequestError(error),
             };
-            self.updates.remove(&update.request_id);
+            self.updates.remove(&update_id);
             self.send_on_request(request_id, frame, false);
             if let Some((params, largest)) = accepted {
                 self.update_settings(request_id, &params, largest);
+                if let Some(fill) = &params.fill {
+                    let known = self.publisher(request_id).and_then(|p| p.largest);
+                    let largest = largest.or(known);
+                    self.note_requested_fill(request_id, Some(update_id), wire_id, fill, largest);
+                }
             }
             if !is_ok {
                 self.end_after_failed_update(request_id);
@@ -269,6 +291,8 @@ impl MoQSession {
         {
             self.read_request_stream(stream_id, false);
         }
+        self.check_joining_fetches();
+        self.check_fetch_sent(request_id);
     }
 
     fn update_settings(
@@ -279,12 +303,19 @@ impl MoQSession {
     ) {
         if let Some(request) = self.requests.get_mut(&request_id) {
             let old_priority = request.settings.priority;
+            let was_paused = !request.settings.forward;
             request.settings.update(params, largest);
+            if was_paused
+                && request.settings.forward
+                && let Track::Publisher(publisher) = &mut request.track
+            {
+                publisher.joining_location = largest.or(publisher.largest);
+            }
             self.on_settings_changed(request_id, old_priority);
         }
     }
 
-    /// The publisher must end the subscription, whoever has sent the update.
+    /// The publisher must end the request, whoever has sent the update.
     fn end_after_failed_update(&mut self, request_id: RequestId) {
         let Some(request) = self.requests.get(&request_id) else {
             return;
@@ -292,9 +323,21 @@ impl MoQSession {
         if !request.is_publisher() {
             return; // Its PUBLISH_DONE is on the way.
         }
-        let is_ending = request.is_ending();
+        let is_subscription = request.is_subscription();
         self.cancel_data_streams(request_id, ResetStreamErrorCode::CANCELLED);
-        if is_ending {
+        let is_ending = self
+            .requests
+            .get(&request_id)
+            .is_some_and(Request::is_ending);
+        if !is_subscription {
+            // A FETCH has no PUBLISH_DONE. The reset of its data says it.
+            if !is_ending {
+                self.emit_cancel(request_id, ResetStreamErrorCode::CANCELLED);
+            }
+            self.finish_request_stream(request_id);
+            self.remove_request(request_id, ResetStreamErrorCode::CANCELLED);
+            self.check_for_close_on_drain();
+        } else if is_ending {
             self.send_publish_done(request_id);
         } else {
             let done = PublishDone::new(PublishDoneStatusCode::UPDATE_FAILED, "an update failed");
