@@ -1,0 +1,6 @@
+# The coverage workflow uploads its result, for the badge and the reports. Codecov adds
+# no checks of its own to a pull request.
+coverage:
+  status:
+    project: off
+    patch: off
