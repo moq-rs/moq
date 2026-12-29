@@ -73,7 +73,7 @@ jobs:
       - name: Build with the oldest supported Rust
         env:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
-        run: cargo check --workspace --all-targets --verbose
+        run: cargo check --workspace --all-targets --features moqt/web-transport-quinn --verbose
 
   rustfmt_and_clippy:
     name: Check rustfmt style && run clippy

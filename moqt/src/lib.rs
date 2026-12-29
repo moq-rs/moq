@@ -12,7 +12,7 @@
 //!   `transport-quiche`, there is `QuicheTransport` in `transport::quic::quiche`, for QUIC as well.
 //!   For WebTransport, there are `QuinnWebTransport` in `transport::web_transport::quinn` with
 //!   the feature `web-transport-quinn`, and `QuicheWebTransport` in
-//!   `transport::web_transport::quiche` with `web-transport-quiche`. Those two need Rust 1.95.
+//!   `transport::web_transport::quiche` with `web-transport-quiche`.
 //!
 //! A [`MoQSession`] is one session with one peer, for clients and servers alike. A task in the
 //! background moves its messages and keeps its time. The session and the handles that it gives
