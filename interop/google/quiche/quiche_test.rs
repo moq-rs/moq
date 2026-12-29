@@ -529,7 +529,7 @@ async fn filters(
 
         let (mut peer, session) = serve(version, Mode::Spg, &["--groups=7"]).await?;
         let mut request = SubscribeRequest::new(track_name());
-        request.params.filter = filter.clone();
+        request.params.filter = filter;
         let subscription = session.subscribe(request).await?;
         peer.wait_for(&format!("a subscriber, filter {text}"))
             .await?;

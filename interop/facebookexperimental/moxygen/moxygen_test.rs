@@ -11,8 +11,8 @@ use moq_interop::{
 use moqt::proto::{
     AbsoluteLocation, Event, Extensions, FullTrackName, GroupOrder, LocationFilter, ObjectStatus,
     Properties, PropertyValue, PublishDone, PublishDoneStatusCode, PublishOk, PublishRequest,
-    RequestErrorCode, RequestUpdateOk, RequestUpdateParameters, SubscribeOk, SubscribeRequest,
-    TrackNamespace, Version, encode_properties, property,
+    RequestErrorCode, RequestUpdateOk, RequestUpdateParameters, SessionCloseErrorCode, SubscribeOk,
+    SubscribeRequest, TrackNamespace, Version, encode_properties, property,
 };
 use moqt::{Error, MoQSession, Request, SubscriptionHandle};
 use rstest::rstest;
@@ -1003,7 +1003,14 @@ async fn fill_is_refused() -> Result<()> {
         let refused = client.wait_for("SubscribeError id=0 code=3");
         let (request, refused) = tokio::join!(session.next_request(), refused);
         refused?;
-        assert!(matches!(request, Ok(None)), "{request:?}");
+        // Over WebTransport, moxygen gives up the control streams a moment before it closes the
+        // session. That is a violation, and we may be the first to say so.
+        let violation = SessionCloseErrorCode::PROTOCOL_VIOLATION;
+        match request {
+            Ok(None) => {}
+            Err(Error::Closed { code, .. }) if IS_WEB_TRANSPORT && code == violation => {}
+            request => anyhow::bail!("{request:?}"),
+        }
         Ok(())
     })
     .await
