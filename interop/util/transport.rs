@@ -19,7 +19,7 @@ pub(crate) use ours::{client, listen};
 #[cfg(feature = "web-transport-quiche")]
 mod ours {
     use moqt::transport::web_transport::quiche::{
-        QuicheWebTransport, client_builder, server_builder,
+        QuicheWebTransport, client_config, server_config,
     };
 
     use super::*;
@@ -28,11 +28,11 @@ mod ours {
         certificate: &Certificate,
         version: Version,
     ) -> Result<Box<dyn Transport>> {
-        let (chain, key) = sessions::certificate(&certificate.cert, &certificate.key)?;
-        let server = server_builder()
-            .with_bind(LOCALHOST)?
-            .with_single_cert(chain, key)?;
-        let server = QuicheWebTransport::server(sessions::runtime()?, server, &[version]);
+        let mut config = server_config(&[])?;
+        config.load_cert_chain_from_pem_file(&certificate.cert.to_string_lossy())?;
+        config.load_priv_key_from_pem_file(&certificate.key.to_string_lossy())?;
+        let (runtime, local) = (sessions::runtime()?, LOCALHOST.parse()?);
+        let server = QuicheWebTransport::server(runtime, local, config, &[version])?;
         Ok(Box::new(server))
     }
 
@@ -40,9 +40,10 @@ mod ours {
         certificate: &Certificate,
         version: Version,
     ) -> Result<Box<dyn Transport>> {
-        let (roots, _) = sessions::certificate(&certificate.cert, &certificate.key)?;
-        let builder = move || Ok(client_builder().with_root_certificates(roots.clone()));
-        let client = QuicheWebTransport::client(sessions::runtime()?, builder, &[version]);
+        let mut config = client_config()?;
+        config.load_verify_locations_from_file(&certificate.cert.to_string_lossy())?;
+        let (runtime, local) = (sessions::runtime()?, LOCALHOST.parse()?);
+        let client = QuicheWebTransport::client(runtime, local, config, &[version])?;
         Ok(Box::new(client))
     }
 }
