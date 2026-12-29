@@ -1174,16 +1174,17 @@ mod tests {
         }
     }
 
-    /// In both directions of one stream, with the code.
-    #[test]
-    fn stop_sending_and_reset_reach_the_peer() {
-        let now = Instant::now();
+    fn connected(now: Instant) -> [Side; 2] {
         let (client, server) = adapters(now);
         let mut client = Side::new(client, address(1));
         client.connection = client.adapter.connect(now, address(2), "relay.test").ok();
         let mut sides = [client, Side::new(server, address(2))];
         run(now, &mut sides);
+        sides
+    }
 
+    /// From the client. What each side calls it.
+    fn open_stream(now: Instant, sides: &mut [Side; 2]) -> (StreamId, StreamId) {
         let ours = StreamId::Local(0);
         let priority = SendPriority::Request;
         let create = TransportAction::CreateBidiStream {
@@ -1197,14 +1198,21 @@ mod tests {
             fin: false,
         };
         sides[0].action(now, write);
-        run(now, &mut sides);
+        run(now, sides);
         let inputs = std::mem::take(&mut sides[1].inputs);
         let new = inputs.iter().find_map(|input| match input {
             TransportInput::NewBidiStream { stream_id } => Some(*stream_id),
             _ => None,
         });
-        let theirs = new.unwrap();
+        (ours, new.unwrap())
+    }
 
+    /// In both directions of one stream, with the code.
+    #[test]
+    fn stop_sending_and_reset_reach_the_peer() {
+        let now = Instant::now();
+        let mut sides = connected(now);
+        let (ours, theirs) = open_stream(now, &mut sides);
         sides[0].inputs.clear();
         let stop = |stream_id, code| TransportAction::StopSending {
             stream_id,
@@ -1231,5 +1239,52 @@ mod tests {
             code: ResetStreamErrorCode::new(0x43),
         };
         assert_eq!(sides[0].inputs, [reset]);
+    }
+
+    /// The session acts before it hears that the peer has ended a stream.
+    #[test]
+    fn late_actions_do_no_harm() {
+        let now = Instant::now();
+        let mut sides = connected(now);
+        let (ours, theirs) = open_stream(now, &mut sides);
+        let code = ResetStreamErrorCode::new(1);
+        let stop = |stream_id| TransportAction::StopSending { stream_id, code };
+        let reset = |stream_id| TransportAction::ResetStream { stream_id, code };
+        let write = |stream_id| TransportAction::WriteStreamData {
+            stream_id,
+            data: Bytes::from_static(b"more"),
+            fin: true,
+        };
+        sides[1].action(now, stop(theirs));
+        sides[1].action(now, reset(theirs));
+        run(now, &mut sides);
+        sides[1].inputs.clear();
+        // Nobody wants this any more, and it does not arrive.
+        sides[0].action(now, write(ours));
+        run(now, &mut sides);
+        for _ in 0..2 {
+            sides[0].action(now, stop(ours));
+            sides[0].action(now, reset(ours));
+            sides[1].action(now, write(theirs));
+            sides[1].action(now, reset(theirs));
+        }
+        run(now, &mut sides);
+        let is_data = |input: &TransportInput| matches!(input, TransportInput::StreamData { .. });
+        assert!(!sides[1].inputs.iter().any(is_data));
+        for side in &sides {
+            assert!(side.connection.as_ref().unwrap().1.streams.is_empty());
+        }
+
+        // The connection still works, until it is closed.
+        let close = TransportAction::CloseSession {
+            code: SessionCloseErrorCode::new(0x44),
+            reason: "enough".to_owned(),
+        };
+        sides[0].action(now, close);
+        sides[0].action(now, write(ours));
+        sides[1].inputs.clear();
+        run(now, &mut sides);
+        let code = Some(SessionCloseErrorCode::new(0x44));
+        assert_eq!(sides[1].inputs, [TransportInput::SessionEnd { code }]);
     }
 }
