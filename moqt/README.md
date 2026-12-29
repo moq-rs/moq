@@ -30,22 +30,21 @@
   those of `quinn` (features `runtime-tokio` and `runtime-smol`).
 - **A transport**, like QUIC or WebTransport. Included: QUIC on `quinn` (feature
   `transport-quinn`) and on Cloudflare's `quiche` (feature `transport-quiche`), and WebTransport
-  on `web-transport-quinn` and `web-transport-quiche` (features of the same names).
+  on each of them (features `web-transport-quinn` and `web-transport-quiche`).
 
-`runtime-tokio` and `transport-quinn` are on by default. `transport-quiche` builds BoringSSL, so
-it needs `cmake` and a C++ compiler. It uses the same `Runtime` for its tasks, sockets and timers.
+`runtime-tokio` and `transport-quinn` are on by default. The two on `quiche` build BoringSSL, so
+they need `cmake` and a C++ compiler. All of them use the same `Runtime` for their tasks, sockets
+and timers.
 
-A session is the same over WebTransport, also its URI, `moqt://host:port/path`. What differs:
+A session is the same over WebTransport, also its URI, `moqt://host:port/path`. A server for
+WebTransport can take native QUIC on the same port: the client says in the handshake what it wants.
+HTTP/3 and WebTransport are a layer of `moqt` itself, without I/O, which needs only the streams and
+datagrams of a connection. So it also works on a QUIC transport of yours, one with the traits
+`QuicTransport` and `QuicConnection`. It opens one session per connection, and serves nothing else
+over HTTP/3.
 
-| | `web-transport-quinn` | `web-transport-quiche` |
-| --- | --- | --- |
-| Native QUIC on the same port | yes | no |
-| Runtimes | `tokio` and `smol` | `tokio` |
-| Host in the URI of a client | a name or an IP address | a name, unless the client knows the hash of the certificate |
-| Data of a stream can overtake a datagram that was sent before it | no | yes |
-| Builds BoringSSL | no | yes |
-
-Both need Rust 1.91, everything else Rust 1.89.
+The format of its messages is that of the crate `web-transport-proto`, which needs Rust 1.95.
+Everything else needs Rust 1.89.
 
 There is one type for a session, `MoQSession`, for clients and servers. `connect` and
 `accept` make one, and then both sides can publish and subscribe. A task in the background
