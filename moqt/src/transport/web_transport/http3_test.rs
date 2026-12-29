@@ -1,5 +1,4 @@
 use rstest::rstest;
-use web_transport_proto::Setting;
 
 use super::*;
 
@@ -36,7 +35,7 @@ impl End {
 
     fn client(versions: &[Version]) -> Self {
         let request = request(&URI.parse().unwrap(), versions).unwrap();
-        Self::new(Side::Client(Box::new(request), versions.to_vec()))
+        Self::new(Side::Client(request, versions.to_vec()))
     }
 
     fn server(versions: &[Version]) -> Self {
@@ -238,19 +237,19 @@ fn write(stream_id: StreamId, data: &'static [u8], fin: bool) -> TransportAction
 }
 
 fn settings() -> Vec<u8> {
-    let mut settings = Settings::default();
-    settings.enable_webtransport(1);
-    let mut data = Vec::new();
-    settings.encode(&mut data);
-    data
+    messages::control_stream()
 }
 
 fn request_of(protocols: &[&str]) -> Vec<u8> {
-    let request = ConnectRequest::new(url::Url::parse("https://relay.test/").unwrap());
-    let protocols = protocols.iter().map(ToString::to_string);
-    let mut data = Vec::new();
-    request.with_protocols(protocols).encode(&mut data).unwrap();
-    data
+    let request = Request {
+        authority: "relay.test".to_owned(),
+        path: "/".to_owned(),
+        protocols: protocols.iter().map(ToString::to_string).collect(),
+    };
+    request.encode(PeerSettings {
+        has_web_transport: true,
+        is_new: true,
+    })
 }
 
 // --- The handshake
@@ -336,6 +335,11 @@ fn a_request_for_something_else() {
         matches!(error, WebTransportError::WrongRequest { .. }),
         "{error}"
     );
+    // Headers that need a table which we do not have. That is a mistake of HTTP/3.
+    let mut server = End::server(Version::ALL).with_credit();
+    server.feed(2, &settings(), 100);
+    server.feed(0, b"\x01\x03\x02\x00\x80", 100);
+    assert_eq!(server.closed(), Some(code::QPACK_DECOMPRESSION_FAILED));
     // The second request on a connection. Only the first can be a session.
     let (mut client, mut server) = open(100);
     server.feed(4, &request_of(&["moqt-22"]), 100);
@@ -354,11 +358,8 @@ fn a_request_for_something_else() {
 #[test]
 fn a_peer_without_web_transport() {
     let mut client = End::client(Version::ALL).with_credit();
-    let mut data = Vec::new();
-    let mut settings = Settings::default();
-    settings.insert(Setting::MAX_FIELD_SECTION_SIZE, VarInt::from_u32(100));
-    settings.encode(&mut data);
-    client.feed(3, &data, 1);
+    // Only MAX_FIELD_SECTION_SIZE.
+    client.feed(3, b"\x00\x04\x02\x06\x20", 1);
     assert_eq!(client.event(), Some(Err(WebTransportError::NotSupported)));
     assert_eq!(client.closed(), Some(NO_ERROR));
 }
@@ -382,13 +383,12 @@ fn a_peer_that_never_answers() {
 fn a_server_that_chooses_something_else(#[case] protocol: Option<&str>) {
     let mut client = End::client(&[Draft22]).with_credit();
     client.feed(3, &settings(), 100);
-    let mut data = Vec::new();
     // There may be answers before the last one.
-    let mut early = ConnectResponse::new(StatusCode::from_u16(103).unwrap());
-    early.encode(&mut data).unwrap();
-    early = ConnectResponse::default();
-    early.protocol = protocol.map(ToOwned::to_owned);
-    early.encode(&mut data).unwrap();
+    let answer = |status, protocol: Option<&str>| {
+        let protocol = protocol.map(ToOwned::to_owned);
+        Response { status, protocol }.encode()
+    };
+    let data = [answer(103, None), answer(200, protocol)].concat();
     client.read(data_of(REQUEST, &data, false));
     assert_eq!(client.event().unwrap().unwrap().version, None);
 }
@@ -672,14 +672,11 @@ fn both_end_the_session() {
 #[test]
 fn a_long_reason_becomes_shorter() {
     let reason = format!("a{}", "é".repeat(1000));
-    let frame = close_capsule(SessionCloseErrorCode::new(u64::MAX), reason);
+    let frame = close_capsule(SessionCloseErrorCode::new(u64::MAX), &reason);
     // Of the frame 3 bytes, of the capsule 4, and the code.
     assert_eq!(frame.len(), 3 + 4 + 4 + 1023);
-    let capsule = Capsule::decode(&mut &frame[3..]).unwrap();
-    let Capsule::CloseWebTransportSession { code, .. } = capsule else {
-        panic!("{capsule:?}");
-    };
-    assert_eq!(code, u32::MAX);
+    let (code, reason) = messages::read_close_session(&frame[3 + 4..]).unwrap();
+    assert_eq!((code, reason.len()), (u32::MAX, 1023));
 }
 
 /// The peer has the end, but says nothing.
@@ -737,7 +734,10 @@ fn other_ends() {
     assert_eq!(end(reset), (None, Some(WebTransportError::Reset)));
     for (code, told) in [
         (Some(NO_ERROR), no_error),
-        (Some(error_to_http3(3)), Some(SessionCloseErrorCode::new(3))),
+        (
+            Some(messages::to_http3(3)),
+            Some(SessionCloseErrorCode::new(3)),
+        ),
         (Some(code::MESSAGE_ERROR), None),
         (None, None),
     ] {
@@ -929,10 +929,20 @@ fn the_uri_becomes_an_https_uri_and_comes_back() {
         ("moqt://[::1]:4433/", "https://[::1]:4433/", None),
     ] {
         let request = request(&uri.parse().unwrap(), Version::ALL).unwrap();
-        assert_eq!(request.url.as_str(), url);
+        let ours = format!("https://{}{}", request.authority, request.path);
+        assert_eq!(ours, url);
         assert_eq!(
             super::uri(&request).unwrap().to_string(),
             back.unwrap_or(uri)
         );
+    }
+    // A space, and a letter that has to be escaped.
+    for uri in [
+        "moqt://a.test/a b",
+        "moqt://a.test/\u{e9}",
+        "moqt://\u{e9}.test/",
+    ] {
+        let error = request(&uri.parse().unwrap(), Version::ALL).unwrap_err();
+        assert!(matches!(error, WebTransportError::WrongRequest { .. }));
     }
 }

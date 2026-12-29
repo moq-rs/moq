@@ -15,11 +15,15 @@ mod connection;
 mod endpoint;
 mod error;
 mod http3;
+mod huffman;
+mod messages;
 mod parts;
+mod qpack;
 #[cfg(feature = "web-transport-quiche")]
 pub mod quiche;
 #[cfg(feature = "web-transport-quinn")]
 pub mod quinn;
+mod varint;
 
 pub use connection::WebTransportConnection;
 pub use endpoint::WebTransport;
