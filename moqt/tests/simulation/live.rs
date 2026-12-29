@@ -1,18 +1,21 @@
 //! Live tracks from the server to the client, and what became of each object.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use moqt::SessionId;
 use moqt::proto::{
-    BeginSubgroupOptions, Command, ControlMessage, DataStreamId, Error, Event, FlowControlState,
-    FullTrackName, MoQPublishError, ObjectHeader, PublishDone, PublishDoneStatusCode, RequestId,
-    RequestUpdateOk, SubgroupIdFormat, SubscribeOk, SubscribeParameters, SubscribeRequest,
-    TrackData, TrackItem, TrackNamespace,
+    BeginSubgroupOptions, DataStreamId, Event, FullTrackName, ObjectHeader, PublishDone,
+    PublishDoneStatusCode, RequestId, RequestUpdateOk, RequestUpdateParameters, SubgroupIdFormat,
+    SubscribeOk, SubscribeParameters, SubscribeRequest, TrackItem, TrackNamespace,
+};
+use moqt::{
+    Error, IncomingRequest, MoQSession, Request, Runtime, StreamPublisher, SubscriptionHandle,
 };
 
-use crate::simulation::{Options, Output, Simulation};
+use crate::runtime::{Either, Slot, TestRuntime, select};
+use crate::simulation::{Options, Simulation};
 
 #[derive(Debug, Clone)]
 pub struct Track {
@@ -80,17 +83,268 @@ impl Report {
     }
 }
 
-struct Publisher {
-    track: Track,
-    next_object: u64,
-    /// The stream of the group.
-    stream: Option<DataStreamId>,
+/// Everything that the tasks of a show share.
+struct Stage {
+    runtime: TestRuntime,
+    start: Instant,
+    end: Instant,
+    report: Mutex<Report>,
 }
 
-#[derive(Default)]
-struct Outbox {
-    items: VecDeque<TrackItem>,
-    is_unblocked: bool,
+/// For the reader of a track.
+#[derive(Debug)]
+enum Order {
+    Pause,
+    Resume,
+    Update(Box<RequestUpdateParameters>),
+}
+
+pub struct Show {
+    pub simulation: Simulation,
+    pub client: MoQSession,
+    pub server: MoQSession,
+    stage: Arc<Stage>,
+    tracks: Vec<Track>,
+    orders: BTreeMap<&'static str, Arc<Slot<Order>>>,
+}
+
+impl Show {
+    /// Subscribes to all tracks and runs for `duration`, and then until everything
+    /// has arrived.
+    pub fn run(options: &Options, tracks: &[Track], duration: Duration) -> Report {
+        let show = Self::begin(options, tracks, duration);
+        show.play();
+        show.finish()
+    }
+
+    pub fn begin(options: &Options, tracks: &[Track], duration: Duration) -> Self {
+        let simulation = Simulation::new(options);
+        let (client, server) = simulation.sessions();
+        let runtime = simulation.runtime.clone();
+        let start = runtime.now() + Duration::from_millis(200);
+        let stage = Arc::new(Stage {
+            runtime: runtime.clone(),
+            start,
+            end: start + duration,
+            report: Mutex::default(),
+        });
+        let publish = publish(stage.clone(), server.clone(), tracks.to_vec());
+        runtime.spawn(Box::pin(publish));
+        runtime.spawn(Box::pin(listen(stage.clone(), server.clone())));
+        let mut orders = BTreeMap::new();
+        for track in tracks {
+            let order = Arc::new(Slot::default());
+            orders.insert(track.name, order.clone());
+            let client = client.clone();
+            let subscribe = subscribe(stage.clone(), client, track.clone(), order);
+            runtime.spawn(Box::pin(subscribe));
+        }
+        Self {
+            simulation,
+            client,
+            server,
+            stage,
+            tracks: tracks.to_vec(),
+            orders,
+        }
+    }
+
+    pub fn report<T>(&self, action: impl FnOnce(&Report) -> T) -> T {
+        action(&self.stage.report.lock().unwrap())
+    }
+
+    /// How many objects have arrived.
+    pub fn arrived(&self, name: &str) -> usize {
+        self.report(|report| report.arrivals.get(name).map_or(0, Vec::len))
+    }
+
+    /// The application reads nothing of this track any more.
+    pub fn pause(&self, name: &str) {
+        self.orders[name].set(Order::Pause);
+    }
+
+    pub fn resume(&self, name: &str) {
+        self.orders[name].set(Order::Resume);
+    }
+
+    pub fn update(&self, name: &str, params: RequestUpdateParameters) {
+        self.orders[name].set(Order::Update(Box::new(params)));
+    }
+
+    /// Until every track is done, or nothing has happened for long.
+    pub fn play(&self) {
+        let until = self.stage.end + Duration::from_secs(120);
+        while self.report(|report| report.done.len()) < self.tracks.len() {
+            let done = self.report(|report| report.done.clone());
+            let now = self.simulation.runtime.now();
+            assert!(now < until, "the tracks did not end: {done:?}");
+            self.simulation.runtime.run_for(Duration::from_millis(10));
+        }
+    }
+
+    /// Until this time of the show.
+    pub fn play_until(&self, time: Duration) {
+        let runtime = &self.simulation.runtime;
+        runtime.block_on(runtime.sleep_until(self.stage.start + time));
+    }
+
+    /// Everything has to end by itself when the application has dropped its handles.
+    pub fn finish(self) -> Report {
+        // What the server still learns about the last streams.
+        self.simulation.runtime.run_for(Duration::from_millis(500));
+        let mut report = std::mem::take(&mut *self.stage.report.lock().unwrap());
+        report.lost_packets = self.simulation.up(|up| up.lost);
+        report.lost_packets += self.simulation.down(|down| down.lost);
+        report.delivered_bytes = self.simulation.down(|down| down.delivered_bytes);
+        let simulation = self.simulation;
+        drop((self.client, self.server));
+        simulation.finish();
+        report
+    }
+}
+
+// --- The publisher
+
+async fn listen(stage: Arc<Stage>, server: MoQSession) {
+    while let Ok(Some(event)) = server.next_event().await {
+        let Event::Delivered {
+            request_id,
+            data_stream_id,
+            latency,
+        } = event
+        else {
+            panic!("not expected at the server: {event:?}");
+        };
+        let mut report = stage.report.lock().unwrap();
+        let delivered = &mut report.delivered;
+        delivered.push((request_id, data_stream_id, latency));
+    }
+}
+
+async fn publish(stage: Arc<Stage>, server: MoQSession, tracks: Vec<Track>) {
+    while let Ok(Some(request)) = server.next_request().await {
+        let Request::Subscribe(request) = request else {
+            panic!("not expected at the server: {request:?}");
+        };
+        let mut wanted = tracks.iter();
+        let track = wanted.find(|track| full_track_name(track.name) == request.full_track_name);
+        let publish = publish_track(stage.clone(), request, track.unwrap().clone());
+        stage.runtime.spawn(Box::pin(publish));
+    }
+}
+
+impl Track {
+    fn made_at(&self, object: u64) -> Duration {
+        self.begin + self.interval * u32::try_from(object).unwrap()
+    }
+}
+
+async fn publish_track(
+    stage: Arc<Stage>,
+    request: IncomingRequest<SubscribeRequest>,
+    track: Track,
+) {
+    let runtime = &stage.runtime;
+    let mut publisher = request.accept(SubscribeOk::default()).unwrap();
+    for group in 0.. {
+        let first = group * track.objects_per_group;
+        let at = stage.start + track.made_at(first);
+        if at >= stage.end {
+            break;
+        }
+        let begin = async {
+            runtime.sleep_until(at).await;
+        };
+        let mut begin = std::pin::pin!(begin);
+        while let Either::Second(update) = select(&mut begin, publisher.next_update()).await {
+            match update {
+                Ok(Some(update)) => update.accept(RequestUpdateOk::default()).unwrap(),
+                Ok(None) | Err(_) => return,
+            }
+        }
+        let options = BeginSubgroupOptions::default();
+        let begin = publisher.begin_subgroup(group, SubgroupIdFormat::Zero, None, options);
+        let Ok(stream) = begin.await else {
+            return;
+        };
+        let (stage, track) = (stage.clone(), track.clone());
+        runtime.clone().spawn(Box::pin(async move {
+            // It is late, or nobody wants it any more.
+            if let Err(error) = publish_group(&stage, stream, &track, group).await {
+                assert!(matches!(
+                    error,
+                    Error::DeliveryCancelled(_) | Error::Closed { .. } | Error::Transport(_)
+                ));
+            }
+        }));
+    }
+    let made = (0..).take_while(|object| stage.start + track.made_at(*object) < stage.end);
+    let made = made.count() as u64;
+    stage.report.lock().unwrap().made.insert(track.name, made);
+    // It goes out after the streams.
+    let done = PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "");
+    let _ = publisher.publish_done(done);
+}
+
+async fn publish_group(
+    stage: &Stage,
+    mut stream: StreamPublisher,
+    track: &Track,
+    group: u64,
+) -> Result<(), Error> {
+    for object in 0..track.objects_per_group {
+        let at = stage.start + track.made_at(group * track.objects_per_group + object);
+        if at >= stage.end {
+            break;
+        }
+        stage.runtime.sleep_until(at).await;
+        let mut header = ObjectHeader::new(group, object);
+        header.subgroup = Some(0);
+        // It may have been made long before there is room for it.
+        stream
+            .begin_object(header, track.object_size as u64, at)
+            .await?;
+        let mut left = track.object_size;
+        while left > 0 {
+            let len = left.min(8 << 10);
+            left -= len;
+            stream.object_payload(Bytes::from(vec![0; len])).await?;
+        }
+    }
+    stream.end_of_subgroup()
+}
+
+// --- The subscriber
+
+async fn subscribe(stage: Arc<Stage>, client: MoQSession, track: Track, orders: Arc<Slot<Order>>) {
+    let mut request = SubscribeRequest::new(full_track_name(track.name));
+    request.params = track.params.clone();
+    let mut subscription = client.subscribe(request).await.unwrap();
+    drop(client);
+    let mut receiver = Receiver::new(&stage, &track);
+    let mut is_paused = false;
+    loop {
+        let next = next(&mut subscription, is_paused);
+        match select(orders.get(), next).await {
+            Either::First(Order::Pause) => is_paused = true,
+            Either::First(Order::Resume) => is_paused = false,
+            Either::First(Order::Update(params)) => {
+                subscription.request_update(*params).await.unwrap();
+            }
+            Either::Second(Ok(Some(item))) => receiver.on_item(item),
+            Either::Second(Ok(None) | Err(_)) => return,
+        }
+    }
+}
+
+async fn next(
+    subscription: &mut SubscriptionHandle,
+    is_paused: bool,
+) -> Result<Option<TrackItem>, Error> {
+    if is_paused {
+        std::future::pending::<()>().await;
+    }
+    subscription.next().await
 }
 
 struct Receiving {
@@ -98,345 +352,58 @@ struct Receiving {
     object: Option<(u64, u64)>, // Its ID, and the bytes that are missing.
 }
 
-pub struct Show {
-    pub simulation: Simulation,
-    session_id: SessionId,
-    tracks: Vec<Track>,
-    publishers: BTreeMap<RequestId, Publisher>,
-    outboxes: HashMap<(RequestId, DataStreamId), Outbox>,
-    next_stream: u64,
-    receiving: HashMap<(RequestId, DataStreamId), Receiving>,
-    show_start: Instant,
-    end: Instant,
-    pub report: Report,
+struct Receiver<'a> {
+    stage: &'a Stage,
+    track: &'a Track,
+    streams: BTreeMap<DataStreamId, Receiving>,
 }
 
-impl Show {
-    /// Subscribes to all tracks and runs for `duration`, and then until everything
-    /// has arrived.
-    pub fn run(options: &Options, tracks: &[Track], duration: Duration) -> Report {
-        let mut show = Self::begin(options, tracks, duration);
-        show.play();
-        show.finish()
-    }
-
-    pub fn begin(options: &Options, tracks: &[Track], duration: Duration) -> Self {
-        let mut simulation = Simulation::new(options);
-        let session_id = simulation.connect();
-        for (id, track) in (0..).zip(tracks) {
-            let mut subscribe = SubscribeRequest::new(full_track_name(track.name));
-            subscribe.params = track.params.clone();
-            let command = Command::Control {
-                request_id: RequestId::Local(id),
-                message: ControlMessage::Subscribe(subscribe),
-            };
-            simulation.client_command(command).unwrap();
-        }
-        let show_start = simulation.now + Duration::from_millis(200);
+impl<'a> Receiver<'a> {
+    fn new(stage: &'a Stage, track: &'a Track) -> Self {
         Self {
-            session_id,
-            tracks: tracks.to_vec(),
-            publishers: BTreeMap::new(),
-            outboxes: HashMap::new(),
-            next_stream: 0,
-            receiving: HashMap::new(),
-            show_start,
-            end: show_start + duration,
-            report: Report::default(),
-            simulation,
+            stage,
+            track,
+            streams: BTreeMap::new(),
         }
     }
 
-    /// Until every track is done, or nothing has happened for long.
-    pub fn play(&mut self) {
-        while self.report.done.len() < self.tracks.len() {
-            let until = self.end + Duration::from_secs(120);
-            let Some(output) = self.simulation.next(until) else {
-                panic!("the tracks did not end: {:?}", self.report.done);
-            };
-            self.on_output(output);
-        }
-    }
-
-    /// Until this time of the show.
-    pub fn play_until(&mut self, time: Duration) {
-        while let Some(output) = self.simulation.next(self.show_start + time) {
-            self.on_output(output);
-        }
-    }
-
-    pub fn finish(mut self) -> Report {
-        // What the server still learns about the last streams.
-        let until = self.simulation.now + Duration::from_millis(500);
-        while let Some(output) = self.simulation.next(until) {
-            self.on_output(output);
-        }
-        self.report.lost_packets = self.simulation.up.lost + self.simulation.down.lost;
-        self.report.delivered_bytes = self.simulation.down.delivered_bytes;
-        self.report
-    }
-
-    pub fn on_output(&mut self, output: Output) {
-        match output {
-            Output::Server(_, event) => self.on_publisher_event(event),
-            Output::ClientData(data) => self.on_data(data),
-            Output::Client(Event::Control { message, .. }) => {
-                assert!(matches!(
-                    message,
-                    ControlMessage::SubscribeOk(_) | ControlMessage::RequestUpdateOk(_)
-                ));
-            }
-            Output::Client(event) => panic!("not expected at the client: {event:?}"),
-            Output::ServerData(_, data) => panic!("not expected at the server: {data:?}"),
-            Output::Wake => self.make_objects(),
-        }
-    }
-
-    // --- The publisher
-
-    fn on_publisher_event(&mut self, event: Event) {
-        match event {
-            Event::Control {
-                request_id,
-                message: ControlMessage::Subscribe(subscribe),
-            } => {
-                let name = subscribe.full_track_name;
-                let track = self.tracks.iter();
-                let track = track
-                    .clone()
-                    .find(|track| full_track_name(track.name) == name)
-                    .unwrap();
-                let publisher = Publisher {
-                    track: track.clone(),
-                    next_object: 0,
-                    stream: None,
-                };
-                self.simulation.wake_at(self.show_start + track.begin);
-                self.publishers.insert(request_id, publisher);
-                let ok = ControlMessage::SubscribeOk(SubscribeOk::default());
-                self.command(Command::Control {
-                    request_id,
-                    message: ok,
-                });
-            }
-            Event::Control {
-                request_id,
-                message: ControlMessage::RequestUpdate(_),
-            } => {
-                let ok = ControlMessage::RequestUpdateOk(RequestUpdateOk::default());
-                self.command(Command::Control {
-                    request_id,
-                    message: ok,
-                });
-            }
-            Event::FlowControl {
-                request_id,
-                data_stream_id,
-                state,
-            } => {
-                let outbox = self.outboxes.get_mut(&(request_id, data_stream_id));
-                if let Some(outbox) = outbox {
-                    outbox.is_unblocked = state == FlowControlState::Unblocked;
-                    self.write(request_id, data_stream_id);
-                }
-            }
-            Event::DeliveryCancelled {
-                request_id,
-                data_stream_id,
-                ..
-            } => {
-                self.outboxes.remove(&(request_id, data_stream_id));
-                self.finish_track(request_id);
-            }
-            Event::Delivered {
-                request_id,
-                data_stream_id,
-                latency,
-            } => self
-                .report
-                .delivered
-                .push((request_id, data_stream_id, latency)),
-            other => panic!("not expected at the server: {other:?}"),
-        }
-    }
-
-    fn command(&mut self, command: Command) {
-        self.simulation
-            .server_command(self.session_id, command)
-            .unwrap();
-    }
-
-    fn make_objects(&mut self) {
-        let (now, end) = (self.simulation.now, self.end);
-        let mut to_write = Vec::new();
-        for (&request_id, publisher) in &mut self.publishers {
-            let track = &publisher.track;
-            loop {
-                let index = publisher.next_object;
-                let at =
-                    self.show_start + track.begin + track.interval * u32::try_from(index).unwrap();
-                if at > now || at >= end {
-                    if at < end {
-                        self.simulation.wake_at(at);
-                    } else if let Some(stream) = publisher.stream.take() {
-                        if let Some(outbox) = self.outboxes.get_mut(&(request_id, stream)) {
-                            outbox.items.push_back(TrackItem::EndOfSubgroup {
-                                data_stream_id: stream,
-                            });
-                        }
-                        to_write.push((request_id, stream));
-                    }
-                    break;
-                }
-                publisher.next_object += 1;
-                *self.report.made.entry(track.name).or_default() += 1;
-                let (group, object) = (
-                    index / track.objects_per_group,
-                    index % track.objects_per_group,
-                );
-                if object == 0 {
-                    let data_stream_id = DataStreamId::new(self.next_stream);
-                    self.next_stream += 1;
-                    let begin = TrackItem::BeginSubgroup {
-                        data_stream_id,
-                        group,
-                        subgroup: SubgroupIdFormat::Zero,
-                        priority: None,
-                        options: BeginSubgroupOptions::default(),
-                    };
-                    publisher.stream = Some(data_stream_id);
-                    let mut outbox = Outbox::default();
-                    outbox.items.push_back(begin);
-                    self.outboxes.insert((request_id, data_stream_id), outbox);
-                }
-                let data_stream_id = publisher.stream.unwrap();
-                // Not there: it was cancelled.
-                if let Some(outbox) = self.outboxes.get_mut(&(request_id, data_stream_id)) {
-                    let mut header = ObjectHeader::new(group, object);
-                    header.subgroup = Some(0);
-                    outbox.items.push_back(TrackItem::BeginObject {
-                        data_stream_id,
-                        header,
-                        length: track.object_size as u64,
-                        at,
-                    });
-                    let mut left = track.object_size;
-                    while left > 0 {
-                        let len = left.min(8 << 10);
-                        left -= len;
-                        outbox.items.push_back(TrackItem::ObjectPayload {
-                            data_stream_id,
-                            payload: Bytes::from(vec![0; len]),
-                        });
-                    }
-                    if object + 1 == track.objects_per_group {
-                        outbox
-                            .items
-                            .push_back(TrackItem::EndOfSubgroup { data_stream_id });
-                        publisher.stream = None;
-                    }
-                    to_write.push((request_id, data_stream_id));
-                }
-            }
-        }
-        for (request_id, data_stream_id) in to_write {
-            self.write(request_id, data_stream_id);
-        }
-        let request_ids: Vec<_> = self.publishers.keys().copied().collect();
-        for request_id in request_ids {
-            self.finish_track(request_id);
-        }
-    }
-
-    /// As much of a stream as the session takes.
-    fn write(&mut self, request_id: RequestId, data_stream_id: DataStreamId) {
-        let key = (request_id, data_stream_id);
-        while let Some(outbox) = self.outboxes.get_mut(&key) {
-            let Some(item) = outbox.items.front() else {
-                return;
-            };
-            // The first item opens the stream, and the last one needs no room.
-            let is_free = matches!(
-                item,
-                TrackItem::BeginSubgroup { .. } | TrackItem::EndOfSubgroup { .. }
-            );
-            if !outbox.is_unblocked && !is_free {
-                return;
-            }
-            let data = TrackData::new(request_id, item.clone());
-            match self.simulation.server_write(self.session_id, data) {
-                Ok(()) => {}
-                Err(Error::MoQPublishError(MoQPublishError::TooFarBehind)) => return,
-                Err(error) => panic!("{error}"),
-            }
-            let written = outbox.items.pop_front();
-            if let Some(TrackItem::EndOfSubgroup { .. }) = written {
-                self.outboxes.remove(&key);
-                self.finish_track(request_id);
-            }
-        }
-    }
-
-    /// Sends PUBLISH_DONE if the track is through.
-    fn finish_track(&mut self, request_id: RequestId) {
-        let Some(publisher) = self.publishers.get(&request_id) else {
-            return;
-        };
-        let next = publisher.track.interval * u32::try_from(publisher.next_object).unwrap();
-        let is_through = self.show_start + publisher.track.begin + next >= self.end;
-        if is_through
-            && publisher.stream.is_none()
-            && !self.outboxes.keys().any(|(id, _)| *id == request_id)
-        {
-            self.publishers.remove(&request_id);
-            let done = PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "");
-            let data = TrackData::new(request_id, TrackItem::PublishDone(done));
-            self.simulation.server_write(self.session_id, data).unwrap();
-        }
-    }
-
-    // --- The subscriber
-
-    fn on_data(&mut self, data: TrackData) {
-        let RequestId::Local(index) = data.request_id else {
-            panic!("not a request of the client");
-        };
-        let track = &self.tracks[usize::try_from(index).unwrap()];
-        let key = data.item.data_stream_id().map(|id| (data.request_id, id));
-        match data.item {
+    fn on_item(&mut self, item: TrackItem) {
+        let stream = item.data_stream_id();
+        let mut report = self.stage.report.lock().unwrap();
+        match item {
             TrackItem::BeginSubgroup { group, .. } => {
                 let receiving = Receiving {
                     group,
                     object: None,
                 };
-                self.receiving.insert(key.unwrap(), receiving);
+                self.streams.insert(stream.unwrap(), receiving);
             }
             TrackItem::BeginObject { header, length, .. } => {
-                let receiving = self.receiving.get_mut(&key.unwrap()).unwrap();
+                let receiving = self.streams.get_mut(&stream.unwrap()).unwrap();
                 receiving.object = Some((header.id, length));
             }
             TrackItem::ObjectPayload { payload, .. } => {
-                let receiving = self.receiving.get_mut(&key.unwrap()).unwrap();
+                let receiving = self.streams.get_mut(&stream.unwrap()).unwrap();
                 let (object, missing) = receiving.object.as_mut().unwrap();
                 *missing -= payload.len() as u64;
                 if *missing == 0 {
-                    let index = receiving.group * track.objects_per_group + *object;
-                    let made_at = track.begin + track.interval * u32::try_from(index).unwrap();
+                    let index = receiving.group * self.track.objects_per_group + *object;
+                    let made_at = self.track.made_at(index);
                     let arrival = Arrival {
                         group: receiving.group,
                         object: *object,
                         made_at,
-                        latency: self.simulation.now - (self.show_start + made_at),
+                        latency: self.stage.runtime.now() - (self.stage.start + made_at),
                     };
-                    let arrivals = self.report.arrivals.entry(track.name).or_default();
+                    let arrivals = report.arrivals.entry(self.track.name).or_default();
                     arrivals.push(arrival);
                 }
             }
             TrackItem::EndOfSubgroup { .. } | TrackItem::Reset { .. } => {
-                self.receiving.remove(&key.unwrap());
+                self.streams.remove(&stream.unwrap());
             }
             TrackItem::PublishDone(done) => {
-                self.report.done.insert(track.name, done.status_code);
+                report.done.insert(self.track.name, done.status_code);
             }
             other => panic!("not expected at the client: {other:?}"),
         }

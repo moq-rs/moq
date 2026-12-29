@@ -30,3 +30,30 @@
 - **A transport**, like QUIC or WebTransport. Included: QUIC on `quinn-proto` (feature
   `transport-quinn`). WebTransport is planned.
 
+There is one type for a session, `MoQSession`, for clients and servers. `connect` and
+`accept` make one, and then both sides can publish and subscribe. A task in the background
+does the work, so an application only awaits what it wants, in as many tasks as it likes:
+
+```rust,no_run
+use std::sync::Arc;
+
+use moqt::proto::{FullTrackName, SubscribeRequest, TrackItem, TrackNamespace};
+use moqt::{Config, Error, MoQSession, Runtime, Transport};
+
+async fn watch(runtime: Arc<dyn Runtime>, transport: &dyn Transport) -> Result<(), Error> {
+    let uri = "moqt://relay.example.com:4433/live";
+    let session = MoQSession::connect(runtime, transport, uri, Config::default()).await?;
+    let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
+    let mut subscription = session.subscribe(SubscribeRequest::new(track)).await?;
+    while let Some(item) = subscription.next().await? {
+        if let TrackItem::ObjectPayload { payload, .. } = item {
+            println!("{} bytes", payload.len());
+        }
+    }
+    session.close().await;
+    Ok(())
+}
+```
+
+[`moq_date_server`](../examples/examples/date/moq_date_server.rs) and
+[`moq_text_client`](../examples/examples/text_client/moq_text_client.rs) are complete programs.

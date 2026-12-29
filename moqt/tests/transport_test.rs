@@ -1,323 +1,647 @@
-//! `MoQClient` and `MoQServer` on a transport of our own, which does what the text of
-//! a packet says. They know a transport only by its traits, so this needs no QUIC.
+//! Sessions on a transport that is not QUIC, and has nothing to do with packets: an async
+//! library with a future for each read and write, as those for WebTransport are. A
+//! session knows a transport only by its traits, so this needs no feature.
+
+#[allow(dead_code)]
+#[path = "simulation/network.rs"]
+mod network;
+#[allow(dead_code)]
+#[path = "simulation/runtime.rs"]
+mod runtime;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::convert::Infallible;
+use std::error::Error as _;
+use std::future::poll_fn;
+use std::io;
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
+use bytes::Bytes;
 use moqt::proto::{
-    Command, Error, Event, MoQSettings, SessionCloseErrorCode, Setup, Timed, TransportAction,
-    TransportInput, TransportType, Version,
+    BeginSubgroupOptions, Command, ControlMessage, FullTrackName, ObjectHeader, PublishDone,
+    PublishDoneStatusCode, RequestId, ResetStreamErrorCode, SessionCloseErrorCode, StreamId,
+    SubgroupIdFormat, SubscribeOk, SubscribeRequest, Timed, TrackItem, TrackNamespace,
+    TransportAction, TransportInput, TransportType, Version,
 };
 use moqt::{
-    AdapterEvent, Connection, ConnectionEvent, MoQClient, MoQServer, Packet, SessionId, Transport,
+    Config, Connected, Connection, Error, MoQSession, MoQUri, Request, Runtime, Transport,
+    TransportError,
 };
 use rstest::rstest;
 use sansio::Protocol;
+
+use runtime::{Slot, TestRuntime, timeout};
+
+const URI: &str = "moqt://relay.test/live";
+
+/// Every read and write takes this long.
+const DELAY: Duration = Duration::from_millis(1);
+
+const fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("the cable is cut")]
 struct CableIsCut;
 
-/// The packet with this text cuts the cable.
-const CUT: &str = "cut";
-/// After this one, the next action finds it cut.
-const CUT_LATER: &str = "cut later";
-const CREDIT: &str = "credit";
-const DRAINED: &str = "drained";
+// ---------------------------------------------------------------------------
+// The library
 
+/// From one side to the other.
 #[derive(Debug)]
-struct TestConnection {
-    remote: SocketAddr,
-    events: VecDeque<ConnectionEvent<String>>,
-    inputs: VecDeque<Timed<TransportInput>>,
-    packets: VecDeque<Timed<Packet>>,
-    is_cut: bool,
-    is_drained: bool,
+struct Queue<T>(Mutex<(VecDeque<T>, Option<Waker>)>);
+
+impl<T> Default for Queue<T> {
+    fn default() -> Self {
+        Self(Mutex::new((VecDeque::new(), None)))
+    }
 }
 
-impl Protocol<Timed<String>, Timed<TransportAction>, ()> for TestConnection {
-    type Rout = Timed<TransportInput>;
-    type Wout = Timed<Packet>;
-    type Eout = ConnectionEvent<String>;
-    type Error = CableIsCut;
-    type Time = Instant;
-
-    fn handle_read(&mut self, input: Timed<String>) -> Result<(), CableIsCut> {
-        match &input.message[..] {
-            CUT => return Err(CableIsCut),
-            CUT_LATER => self.is_cut = true,
-            DRAINED => self.is_drained = true,
-            _ => {}
+impl<T> Queue<T> {
+    fn push(&self, item: T) {
+        let mut inner = self.0.lock().unwrap();
+        inner.0.push_back(item);
+        if let Some(waker) = inner.1.take() {
+            waker.wake();
         }
-        let credit = TransportInput::UniStreamCredit { additional: 3 };
-        self.inputs.push_back(Timed::new(input.now, credit));
-        Ok(())
     }
 
-    fn poll_read(&mut self) -> Option<Timed<TransportInput>> {
-        self.inputs.pop_front()
-    }
-
-    fn handle_write(&mut self, action: Timed<TransportAction>) -> Result<(), CableIsCut> {
-        if self.is_cut {
-            return Err(CableIsCut);
+    fn poll_pop(&self, cx: &mut Context<'_>) -> Poll<T> {
+        let mut inner = self.0.lock().unwrap();
+        if let Some(item) = inner.0.pop_front() {
+            return Poll::Ready(item);
         }
-        let contents = format!("{:?}", action.message).into_bytes();
-        let packet = Packet::new(self.remote, contents);
-        self.packets.push_back(Timed::new(action.now, packet));
-        Ok(())
+        inner.1 = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+#[derive(Debug)]
+enum Chunk {
+    Data(Bytes, bool),
+    Reset(ResetStreamErrorCode),
+}
+
+/// One direction of a stream.
+#[derive(Debug, Default)]
+struct Half {
+    chunks: Queue<Chunk>,
+    /// Against the direction of the data.
+    stops: Queue<ResetStreamErrorCode>,
+}
+
+#[derive(Debug)]
+enum Incoming {
+    /// What the other side has opened: to read from, and to write to.
+    Stream(u64, Arc<Half>, Option<Arc<Half>>),
+    Datagram(Bytes),
+    /// `None`: the other side is gone.
+    End(Option<SessionCloseErrorCode>),
+}
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+fn read(half: Arc<Half>) -> BoxFuture<Chunk> {
+    Box::pin(async move { poll_fn(|cx| half.chunks.poll_pop(cx)).await })
+}
+
+fn write(runtime: &TestRuntime, half: Arc<Half>, data: Bytes, fin: bool) -> BoxFuture<(u64, bool)> {
+    let sleep = runtime.sleep(DELAY);
+    Box::pin(async move {
+        sleep.await;
+        let len = data.len() as u64;
+        half.chunks.push(Chunk::Data(data, fin));
+        (len, fin)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The connection
+
+/// What the handshake says, and when the connection breaks.
+#[derive(Debug, Clone, Copy)]
+struct Script {
+    connected: Connected,
+    /// After so many results.
+    breaks_after: Option<usize>,
+}
+
+impl Script {
+    fn new(version: Version) -> Self {
+        let connected = Connected::new(Some(version), TransportType::WebTransport, true);
+        Self {
+            connected,
+            breaks_after: None,
+        }
+    }
+}
+
+struct Sender {
+    half: Arc<Half>,
+    waiting: VecDeque<(Bytes, bool)>,
+    /// Returns the length, and whether it was the last one.
+    write: Option<BoxFuture<(u64, bool)>>,
+    total: u64,
+}
+
+struct Receiver {
+    half: Arc<Half>,
+    read: BoxFuture<Chunk>,
+    is_readable: bool,
+}
+
+struct TestConnection {
+    runtime: TestRuntime,
+    script: Script,
+    incoming: Arc<Queue<Incoming>>,
+    outgoing: Arc<Queue<Incoming>>,
+    inputs: VecDeque<TransportInput>,
+    senders: BTreeMap<StreamId, Sender>,
+    receivers: BTreeMap<StreamId, Receiver>,
+    results: usize,
+    is_broken: bool,
+    is_over: bool,
+    meanwhile: Hook,
+}
+
+type Action = Box<dyn FnOnce() + Send>;
+
+/// Happens in the middle of a round of the driver, as if another thread did it.
+#[derive(Clone, Default)]
+struct Hook(Arc<Mutex<Option<Action>>>);
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
+}
+
+impl std::fmt::Debug for TestConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestConnection")
+    }
+}
+
+impl TestConnection {
+    fn pair(runtime: &TestRuntime, scripts: [Script; 2]) -> [Self; 2] {
+        let (a, b): (Arc<Queue<_>>, Arc<Queue<_>>) = Default::default();
+        let [first, second] = scripts;
+        let new = |script, incoming: &Arc<Queue<_>>, outgoing: &Arc<Queue<_>>| Self {
+            runtime: runtime.clone(),
+            script,
+            incoming: incoming.clone(),
+            outgoing: outgoing.clone(),
+            inputs: [
+                TransportInput::UniStreamCredit { additional: 100 },
+                TransportInput::BidiStreamCredit { additional: 100 },
+                TransportInput::MaxDatagramSize(Some(1200)),
+            ]
+            .into(),
+            senders: BTreeMap::new(),
+            receivers: BTreeMap::new(),
+            results: 0,
+            is_broken: false,
+            is_over: false,
+            meanwhile: Hook::default(),
+        };
+        [new(first, &a, &b), new(second, &b, &a)]
     }
 
-    fn poll_write(&mut self) -> Option<Timed<Packet>> {
-        self.packets.pop_front()
+    fn breaks(&mut self) -> bool {
+        self.is_broken |= self.script.breaks_after == Some(self.results);
+        self.results += 1;
+        self.is_broken
     }
 
-    fn poll_event(&mut self) -> Option<ConnectionEvent<String>> {
-        self.events.pop_front()
+    fn add_sender(&mut self, stream_id: StreamId, half: Arc<Half>) {
+        let sender = Sender {
+            half,
+            waiting: VecDeque::new(),
+            write: None,
+            total: 0,
+        };
+        self.senders.insert(stream_id, sender);
     }
 
-    fn close(&mut self, now: Instant) -> Result<(), CableIsCut> {
-        let packet = Packet::new(self.remote, b"closed".to_vec());
-        self.packets.push_back(Timed::new(now, packet));
-        Ok(())
+    fn add_receiver(&mut self, stream_id: StreamId, half: Arc<Half>) {
+        let receiver = Receiver {
+            read: read(half.clone()),
+            half,
+            is_readable: true,
+        };
+        self.receivers.insert(stream_id, receiver);
+    }
+
+    fn create(&mut self, stream_id: StreamId, is_bidi: bool) {
+        let StreamId::Local(id) = stream_id else {
+            panic!("{stream_id:?} is not ours");
+        };
+        let there = Arc::new(Half::default());
+        let back = is_bidi.then(|| Arc::new(Half::default()));
+        self.add_sender(stream_id, there.clone());
+        if let Some(back) = &back {
+            self.add_receiver(stream_id, back.clone());
+        }
+        self.outgoing.push(Incoming::Stream(id, there, back));
+    }
+
+    fn on_incoming(&mut self, incoming: Incoming) {
+        let input = match incoming {
+            Incoming::Stream(id, there, back) => {
+                let stream_id = StreamId::Peer(id);
+                self.add_receiver(stream_id, there);
+                match back {
+                    Some(back) => {
+                        self.add_sender(stream_id, back);
+                        TransportInput::NewBidiStream { stream_id }
+                    }
+                    None => TransportInput::NewUniStream { stream_id },
+                }
+            }
+            Incoming::Datagram(data) => TransportInput::Datagram(data),
+            Incoming::End(code) => TransportInput::SessionEnd { code },
+        };
+        self.inputs.push_back(input);
+    }
+
+    /// Goes on with every read and write.
+    fn work(&mut self, cx: &mut Context<'_>) {
+        let inputs = &mut self.inputs;
+        let runtime = &self.runtime;
+        self.senders.retain(|&stream_id, sender| {
+            if let Poll::Ready(code) = sender.half.stops.poll_pop(cx) {
+                inputs.push_back(TransportInput::StopSending { stream_id, code });
+                return false;
+            }
+            loop {
+                if sender.write.is_none()
+                    && let Some((data, fin)) = sender.waiting.pop_front()
+                {
+                    sender.write = Some(write(runtime, sender.half.clone(), data, fin));
+                }
+                let Some(write) = &mut sender.write else {
+                    return true;
+                };
+                let Poll::Ready((len, fin)) = write.as_mut().poll(cx) else {
+                    return true;
+                };
+                sender.write = None;
+                sender.total += len;
+                let total = sender.total;
+                inputs.push_back(TransportInput::Written { stream_id, total });
+                if fin {
+                    inputs.push_back(TransportInput::Finished { stream_id });
+                    return false;
+                }
+            }
+        });
+        self.receivers.retain(|&stream_id, receiver| {
+            while receiver.is_readable {
+                let Poll::Ready(chunk) = receiver.read.as_mut().poll(cx) else {
+                    return true;
+                };
+                match chunk {
+                    Chunk::Data(data, fin) => {
+                        inputs.push_back(TransportInput::StreamData {
+                            stream_id,
+                            data,
+                            fin,
+                        });
+                        if fin {
+                            return false;
+                        }
+                        receiver.read = read(receiver.half.clone());
+                    }
+                    Chunk::Reset(code) => {
+                        inputs.push_back(TransportInput::ResetStream { stream_id, code });
+                        return false;
+                    }
+                }
+            }
+            true
+        });
     }
 }
 
 impl Connection for TestConnection {
-    type Input = String;
-    type ToAdapter = String;
-
-    fn transport_type(&self) -> TransportType {
-        TransportType::Quic
+    fn poll_connected(&mut self, _: &mut Context<'_>) -> Poll<Result<Connected, TransportError>> {
+        if self.breaks() {
+            return Poll::Ready(Err(TransportError::new(CableIsCut)));
+        }
+        Poll::Ready(Ok(self.script.connected))
     }
 
-    fn version(&self) -> Option<Version> {
-        Some(Version::Draft22)
-    }
-
-    fn supports_datagrams(&self) -> bool {
-        true
-    }
-
-    fn error(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        None
-    }
-
-    fn is_drained(&self) -> bool {
-        self.is_drained
-    }
-}
-
-/// Every new address is a new connection.
-#[derive(Debug, Default)]
-struct TestAdapter {
-    session_ids: BTreeMap<SocketAddr, SessionId>,
-    packets: VecDeque<Timed<Packet>>,
-    is_closed: bool,
-}
-
-impl TestAdapter {
-    fn add(&mut self, remote: SocketAddr) -> (SessionId, TestConnection) {
-        let session_id = SessionId::new(self.session_ids.len() as u64);
-        self.session_ids.insert(remote, session_id);
-        let connection = TestConnection {
-            remote,
-            events: [ConnectionEvent::Connected].into(),
-            inputs: VecDeque::new(),
-            packets: VecDeque::new(),
-            is_cut: false,
-            is_drained: false,
-        };
-        (session_id, connection)
-    }
-}
-
-impl Transport for TestAdapter {
-    type Connection = TestConnection;
-    type Incoming = SocketAddr;
-    type ConnectError = Infallible;
-
-    fn connect(
-        &mut self,
-        _now: Instant,
-        remote: SocketAddr,
-        _server_name: &str,
-    ) -> Result<(SessionId, TestConnection), Infallible> {
-        Ok(self.add(remote))
-    }
-
-    fn handle_read(&mut self, packet: Timed<Packet>) -> Option<AdapterEvent<Self>> {
-        let packet = packet.message;
-        match self.session_ids.get(&packet.remote) {
-            Some(&session_id) => {
-                let text = String::from_utf8(packet.contents).unwrap();
-                Some(AdapterEvent::Input(session_id, text))
+    fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Timed<TransportInput>> {
+        if self.is_over {
+            return Poll::Pending;
+        }
+        while let Poll::Ready(incoming) = self.incoming.poll_pop(cx) {
+            self.on_incoming(incoming);
+        }
+        self.work(cx);
+        if self.inputs.is_empty() {
+            if let Some(meanwhile) = self.meanwhile.0.lock().unwrap().take() {
+                meanwhile();
             }
-            None if self.is_closed => None,
-            None => Some(AdapterEvent::Incoming(packet.remote)),
+            return Poll::Pending;
+        }
+        if self.breaks() {
+            self.inputs = [TransportInput::SessionEnd { code: None }].into();
+        }
+        let input = self.inputs.pop_front().unwrap();
+        self.is_over = matches!(input, TransportInput::SessionEnd { .. });
+        Poll::Ready(Timed::new(self.runtime.now(), input))
+    }
+
+    fn handle_write(&mut self, action: Timed<TransportAction>) {
+        if self.is_over {
+            return;
+        }
+        match action.message {
+            TransportAction::CreateUniStream { stream_id, .. } => self.create(stream_id, false),
+            TransportAction::CreateBidiStream { stream_id, .. } => self.create(stream_id, true),
+            TransportAction::WriteStreamData {
+                stream_id,
+                data,
+                fin,
+            } => {
+                if let Some(sender) = self.senders.get_mut(&stream_id) {
+                    sender.waiting.push_back((data, fin));
+                }
+            }
+            TransportAction::ResetStream { stream_id, code } => {
+                if let Some(sender) = self.senders.remove(&stream_id) {
+                    sender.half.chunks.push(Chunk::Reset(code));
+                }
+            }
+            TransportAction::StopSending { stream_id, code } => {
+                if let Some(receiver) = self.receivers.get(&stream_id) {
+                    receiver.half.stops.push(code);
+                }
+            }
+            TransportAction::SetReadable { stream_id, enabled } => {
+                if let Some(receiver) = self.receivers.get_mut(&stream_id) {
+                    receiver.is_readable = enabled;
+                }
+            }
+            TransportAction::SendDatagram(data) => self.outgoing.push(Incoming::Datagram(data)),
+            TransportAction::CloseSession { code, .. } => {
+                self.outgoing.push(Incoming::End(Some(code)));
+                self.is_over = true;
+            }
+            _ => {} // This library knows no priorities.
         }
     }
 
-    fn accept(&mut self, _now: Instant, remote: SocketAddr) -> Option<(SessionId, TestConnection)> {
-        Some(self.add(remote))
+    fn poll_closed(&mut self, _: &mut Context<'_>) -> Poll<()> {
+        assert!(self.is_over || self.is_broken);
+        Poll::Ready(())
     }
 
-    fn refuse(&mut self, now: Instant, remote: SocketAddr) {
-        let packet = Packet::new(remote, b"refused".to_vec());
-        self.packets.push_back(Timed::new(now, packet));
-    }
-
-    fn handle_event(&mut self, _session_id: SessionId, _event: String) -> Option<String> {
-        None
-    }
-
-    fn poll_write(&mut self) -> Option<Timed<Packet>> {
-        self.packets.pop_front()
-    }
-
-    fn close(&mut self) {
-        self.is_closed = true;
+    fn error(&self) -> Option<TransportError> {
+        self.is_broken.then(|| TransportError::new(CableIsCut))
     }
 }
 
-fn address(last: u8) -> SocketAddr {
-    SocketAddr::from(([192, 0, 2, last], 4433))
+impl Drop for TestConnection {
+    fn drop(&mut self) {
+        self.outgoing.push(Incoming::End(None));
+    }
 }
 
-fn packet(from: u8, text: &str) -> Timed<Packet> {
-    let packet = Packet::new(address(from), text.as_bytes().to_vec());
-    Timed::new(Instant::now(), packet)
+/// Both ends of it are in this program.
+#[derive(Debug)]
+struct TestTransport {
+    runtime: TestRuntime,
+    /// Of the client and of the server.
+    scripts: [Script; 2],
+    connections: Queue<TestConnection>,
+    /// For the clients.
+    meanwhile: Hook,
 }
 
-fn client() -> MoQClient<TestAdapter> {
-    let now = Instant::now();
-    let (setup, settings) = (Setup::default(), MoQSettings::default());
-    MoQClient::new(now, TestAdapter::default(), address(1), "", setup, settings).unwrap()
+impl TestTransport {
+    fn new(runtime: &TestRuntime, scripts: [Script; 2]) -> Arc<Self> {
+        let ip = [192, 0, 2, 1].into();
+        let mut world = runtime.world();
+        world.hosts.insert("relay.test".to_owned(), vec![ip]);
+        Arc::new(Self {
+            runtime: runtime.clone(),
+            scripts,
+            connections: Queue::default(),
+            meanwhile: Hook::default(),
+        })
+    }
 }
 
-fn server() -> MoQServer<TestAdapter> {
-    let now = Instant::now();
-    let (setup, settings) = (Setup::default(), MoQSettings::default());
-    MoQServer::new(now, TestAdapter::default(), setup, settings).unwrap()
+impl Transport for TestTransport {
+    fn connect(
+        &self,
+        _remote: SocketAddr,
+        uri: &MoQUri,
+    ) -> Result<Box<dyn Connection>, TransportError> {
+        // A library for WebTransport needs all of it.
+        assert_eq!(uri.to_string(), URI);
+        let [mut client, server] = TestConnection::pair(&self.runtime, self.scripts);
+        client.meanwhile = self.meanwhile.clone();
+        self.connections.push(server);
+        Ok(Box::new(client))
+    }
+
+    fn poll_accept(&self, cx: &mut Context<'_>) -> Poll<Option<Box<dyn Connection>>> {
+        let connection = self.connections.poll_pop(cx);
+        connection.map(|connection| Some(Box::new(connection) as _))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn close(&self) {}
 }
 
-#[test]
-fn a_client_speaks_over_any_transport() {
-    let mut client = client();
-    client.handle_read(packet(1, CREDIT)).unwrap();
-    let sent = std::iter::from_fn(|| client.poll_write());
-    let sent: Vec<_> = sent
-        .map(|packet| String::from_utf8(packet.message.contents).unwrap())
-        .collect();
-    assert!(sent[0].starts_with("CreateUniStream"), "{sent:?}");
-    assert!(sent[1].starts_with("WriteStreamData"), "{sent:?}");
+// ---------------------------------------------------------------------------
+// The tests
+
+const OBJECTS: u64 = 5;
+const SIZE: usize = 100_000;
+
+fn track() -> FullTrackName {
+    FullTrackName::new(TrackNamespace::new(["live"]), "video")
 }
 
-/// Before the session begins, in the middle of it, and when it wants to send.
+/// Until the client closes the session.
+async fn serve(runtime: Arc<dyn Runtime>, transport: Arc<dyn Transport>) -> Result<(), Error> {
+    let connection = transport.accept().await.unwrap();
+    let session = MoQSession::accept(runtime, connection, Config::default()).await?;
+    while let Some(request) = session.next_request().await? {
+        let Request::Subscribe(request) = request else {
+            panic!("{request:?}");
+        };
+        let mut track = request.accept(SubscribeOk::default())?;
+        let options = BeginSubgroupOptions::default();
+        let begin = track.begin_subgroup(0, SubgroupIdFormat::Zero, None, options);
+        let mut stream = begin.await?;
+        for id in 0..OBJECTS {
+            let mut header = ObjectHeader::new(0, id);
+            header.subgroup = Some(0);
+            let payload = Bytes::from(vec![7; SIZE]);
+            stream.object(header, payload).await?;
+        }
+        stream.end_of_subgroup()?;
+        let done = PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "");
+        track.publish_done(done)?;
+    }
+    Ok(())
+}
+
+async fn receive(session: &MoQSession) -> Result<(), Error> {
+    let mut subscription = session.subscribe(SubscribeRequest::new(track())).await?;
+    let (mut received, mut is_reset, mut done) = (0, false, None);
+    while let Some(item) = subscription.next().await? {
+        match item {
+            TrackItem::ObjectPayload { payload, .. } => received += payload.len() as u64,
+            TrackItem::Reset { .. } => is_reset = true,
+            TrackItem::PublishDone(end) => {
+                assert_eq!(done, None);
+                done = Some(end.status_code);
+            }
+            _ => {}
+        }
+    }
+    if done == Some(PublishDoneStatusCode::TRACK_ENDED) {
+        assert!(is_reset || received == OBJECTS * SIZE as u64);
+        return Ok(());
+    }
+    // The session says why.
+    Err(session.next_event().await.unwrap_err())
+}
+
+/// Runs a whole session. Returns what the client and the server say.
+fn play(scripts: [Script; 2]) -> (Result<(), Error>, Result<(), Error>) {
+    let runtime = TestRuntime::new();
+    let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+    let transport = TestTransport::new(&runtime, scripts);
+    let served = Arc::new(Slot::default());
+    let (result, serve) = (served.clone(), serve(shared.clone(), transport.clone()));
+    runtime.spawn(Box::pin(async move { result.set(serve.await) }));
+    let results = runtime.block_on(async {
+        let client = async {
+            let session = MoQSession::connect(shared, &*transport, URI, Config::default());
+            let session = session.await?;
+            receive(&session).await?;
+            session.close().await;
+            Ok(())
+        };
+        let client = timeout(&runtime, ms(60_000), client).await;
+        let server = timeout(&runtime, ms(60_000), served.get()).await;
+        (client.expect("client"), server.expect("server"))
+    });
+    runtime.finish();
+    results
+}
+
 #[rstest]
-#[case(&[CUT])]
-#[case(&[CREDIT, CUT])]
-#[case(&[CREDIT, CUT, CUT])]
-#[case(&[CUT_LATER])]
-#[case(&[CUT_LATER, CUT])]
-fn a_lost_connection_ends_the_session_once(#[case] packets: &[&str]) {
-    let mut client = client();
-    for text in packets {
-        client.handle_read(packet(1, text)).unwrap();
+fn a_session_on_an_async_library(#[values(Version::Draft18, Version::Draft22)] version: Version) {
+    let (client, server) = play([Script::new(version); 2]);
+    client.unwrap();
+    server.unwrap();
+}
+
+/// Whenever it happens: everybody who waits hears of it, with the reason, and all tasks
+/// end.
+#[rstest]
+fn a_connection_that_breaks(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[values(0, 1)] side: usize,
+) {
+    let mut errors = 0;
+    for results in 0.. {
+        let mut scripts = [Script::new(version); 2];
+        scripts[side].breaks_after = Some(results);
+        let (client, server) = play(scripts);
+        let own = if side == 0 { client } else { server };
+        let Err(error) = own else {
+            break; // It lives longer than the session.
+        };
+        let Error::Transport(error) = error else {
+            panic!("after {results}: {error:?}");
+        };
+        assert!(error.source().unwrap().is::<CableIsCut>());
+        errors += 1;
     }
-    let events: Vec<_> = std::iter::from_fn(|| client.poll_event()).collect();
-    let [event] = &events[..] else {
-        panic!("one end expected: {events:?}");
-    };
-    assert!(matches!(event.message, Event::Closed { .. }));
-    client.handle_read(packet(1, CUT)).unwrap();
-    client.handle_timeout(Instant::now()).unwrap();
-    client.close(Instant::now()).unwrap();
-    assert!(client.poll_event().is_none());
+    assert!(errors > 20, "{errors}");
 }
 
-#[test]
-fn a_client_may_give_up_before_the_session_begins() {
-    let mut client = client();
-    client.close(Instant::now()).unwrap();
-    let event = client.poll_event().unwrap().message;
-    let code = SessionCloseErrorCode::NO_ERROR;
-    let by_peer = false;
-    assert_eq!(event, Event::Closed { code, by_peer });
-    assert!(client.poll_event().is_none());
-    assert!(client.session().is_none());
-    let packet = client.poll_write().unwrap().message;
-    assert_eq!(packet.contents, b"closed");
-}
-
-#[test]
-fn a_server_keeps_its_connections_apart() {
-    let mut server = server();
-    for from in [1, 2] {
-        server.handle_read(packet(from, "hello")).unwrap();
-        server.handle_read(packet(from, CREDIT)).unwrap();
+#[rstest]
+#[case(None, true)]
+#[case(Some(Version::Draft22), false)]
+fn no_version_or_no_datagrams(#[case] version: Option<Version>, #[case] datagrams: bool) {
+    let mut scripts = [Script::new(Version::Draft22); 2];
+    scripts[1].connected = Connected::new(version, TransportType::Quic, datagrams);
+    let (client, server) = play(scripts);
+    let violation = SessionCloseErrorCode::PROTOCOL_VIOLATION;
+    for (result, peer) in [(client, true), (server, false)] {
+        let Err(Error::Closed { code, by_peer, .. }) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!((code, by_peer), (violation, peer));
     }
-    server.handle_read(packet(1, CUT)).unwrap();
-    let (session_id, event) = server.poll_event().unwrap().message;
-    assert_eq!(session_id, SessionId::new(0));
-    assert!(matches!(event, Event::Closed { .. }));
-    assert!(server.poll_event().is_none());
-    assert!(server.connection(SessionId::new(1)).is_some());
-    assert_eq!(
-        server.session_ids().collect::<Vec<_>>(),
-        [SessionId::new(1)]
-    );
-    assert!(server.session(SessionId::new(1)).is_some());
-
-    // It is forgotten when the transport needs it no more either.
-    server.handle_read(packet(1, DRAINED)).unwrap();
-    assert!(server.connection(SessionId::new(0)).is_none());
-    // A late packet for it does no harm.
-    server.handle_read(packet(1, CREDIT)).unwrap();
 }
 
+/// The path of the URI is for the library, as it goes into the request of WebTransport.
 #[test]
-fn a_closed_server_takes_nobody_new() {
-    let mut server = server();
-    server.handle_read(packet(1, "hello")).unwrap();
-    server.close(Instant::now()).unwrap();
-    server.handle_read(packet(2, "hello")).unwrap();
-    assert!(server.connection(SessionId::new(0)).is_some());
-    assert!(server.connection(SessionId::new(1)).is_none());
+fn a_session_on_web_transport_has_no_path() {
+    let runtime = TestRuntime::new();
+    let (transport, client, server) = sessions(&runtime);
+    let setup = server.peer_setup();
+    assert_eq!((&setup.path, &setup.authority), (&None, &None));
+    drop((transport, client, server));
+    runtime.finish();
 }
 
-#[test]
-fn a_full_server_refuses_the_next_one() {
-    let mut server = server();
-    server.set_max_connections(1);
-    server.handle_read(packet(1, "hello")).unwrap();
-    server.handle_read(packet(2, "hello")).unwrap();
-    assert!(server.connection(SessionId::new(1)).is_none());
-    let packet = server.poll_write().unwrap().message;
-    assert_eq!(
-        (packet.remote, &packet.contents[..]),
-        (address(2), &b"refused"[..])
-    );
+fn sessions(runtime: &TestRuntime) -> (Arc<TestTransport>, MoQSession, MoQSession) {
+    let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+    let transport = TestTransport::new(runtime, [Script::new(Version::Draft22); 2]);
+    let accepted = Arc::new(Slot::default());
+    let (result, same) = (accepted.clone(), transport.clone() as Arc<dyn Transport>);
+    let inner = shared.clone();
+    runtime.spawn(Box::pin(async move {
+        let connection = same.accept().await.unwrap();
+        result.set(MoQSession::accept(inner, connection, Config::default()).await);
+    }));
+    let client = MoQSession::connect(shared, &*transport, URI, Config::default());
+    let client = runtime.block_on(client).unwrap();
+    let server = runtime.block_on(accepted.get()).unwrap();
+    (transport, client, server)
 }
 
-/// A client is no server.
+/// The application has threads of its own. What one does while the driver is busy must
+/// not wait for the next thing that happens.
 #[test]
-fn a_client_refuses_connections() {
-    let mut client = client();
-    client.handle_read(packet(2, "hello")).unwrap();
-    let packet = client.poll_write().unwrap().message;
-    assert_eq!(
-        (packet.remote, &packet.contents[..]),
-        (address(2), &b"refused"[..])
-    );
-}
-
-#[test]
-fn a_command_for_a_session_that_is_not_there() {
-    let mut server = server();
-    let command = (SessionId::new(7), Command::Drain);
-    let result = server.handle_event(Timed::new(Instant::now(), command));
-    assert!(matches!(result, Err(Error::Closed)));
+fn a_command_in_the_middle_of_a_round_is_not_forgotten() {
+    let runtime = TestRuntime::new();
+    let (transport, client, server) = sessions(&runtime);
+    runtime.run_for(ms(1000));
+    let session = client.clone();
+    *transport.meanwhile.0.lock().unwrap() = Some(Box::new(move || {
+        let command = Command::Control {
+            request_id: RequestId::Local(0),
+            message: ControlMessage::Subscribe(SubscribeRequest::new(track())),
+        };
+        let result = session.with(|core, now| core.handle_event(Timed::new(now, command)));
+        result.unwrap().unwrap();
+    }));
+    runtime.block_on(async {
+        // This wakes the driver.
+        let _ = client.with(|_, _| ());
+        let request = timeout(&runtime, ms(100), server.next_request()).await;
+        assert!(request.expect("it is forgotten").unwrap().is_some());
+    });
+    drop((transport, client, server));
+    runtime.finish();
 }

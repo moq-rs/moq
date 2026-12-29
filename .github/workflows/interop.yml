@@ -1,0 +1,82 @@
+# Runs moqt against other implementations of MoQT. The first run after a change of what
+# we build from them takes long, because it builds them. The result goes into the cache.
+name: interop
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quiche:
+    name: google/quiche
+    # The programs in the cache need the libraries of this version.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install what QUICHE needs
+        run: sudo apt-get update && sudo apt-get install -y libicu-dev
+      - name: Look for raw_moqt in the cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target/interop/quiche
+          key: interop-quiche-ubuntu-24.04-${{ hashFiles('interop/google/quiche/REVISION', 'interop/google/quiche/build.sh', 'interop/google/quiche/BUILD.patch', 'interop/google/quiche/raw_moqt_bin.cc') }}
+      - name: Build raw_moqt
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          BAZEL: bazelisk
+          CC: clang
+        run: interop/google/quiche/build.sh
+      # Before the tests, so that it is there even if they fail.
+      - name: Save raw_moqt
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: target/interop/quiche
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Test
+        run: cargo test -p moq-interop --test quiche -- --ignored
+
+  moxygen:
+    name: facebookexperimental/moxygen
+    # moxygen's own CI does the standalone build on this version.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      # The programs need the libraries, not only the build.
+      - name: Install what moxygen needs
+        run: |
+          interop/facebookexperimental/moxygen/build.sh fetch
+          target/interop/src/moxygen/standalone/install-system-deps.sh
+      - name: Look for moxygen in the cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target/interop/moxygen
+          key: interop-moxygen-ubuntu-22.04-${{ hashFiles('interop/facebookexperimental/moxygen/REVISION', 'interop/facebookexperimental/moxygen/build.sh') }}
+      - name: Build moxygen
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: interop/facebookexperimental/moxygen/build.sh
+      - name: Save moxygen
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: target/interop/moxygen
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Test
+        run: cargo test -p moq-interop --test moxygen -- --ignored

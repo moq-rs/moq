@@ -1,0 +1,465 @@
+//! A runtime of our own, with its own clock, network and executor. The same program
+//! always does the same on it. It polls a task only when something has woken it, so a
+//! forgotten waker shows.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
+
+use moqt::runtime::ResolveHost;
+use moqt::{AsyncTimer, AsyncUdpSocket, Packet, Runtime};
+
+use crate::network::{Link, Pipe, Rng};
+
+type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Nothing here takes longer.
+const LIMIT: Duration = Duration::from_secs(1000);
+
+/// Of the future that `block_on` gets.
+const MAIN: u64 = 0;
+
+pub struct World {
+    pub now: Instant,
+    /// What the next call of `poll_recv` finds.
+    pub error: Option<io::ErrorKind>,
+    /// Every so many times, the socket takes no packet for a millisecond.
+    pub block_every: Option<u64>,
+    pub times_blocked: u64,
+    /// From one address to another. Without an entry, it is a `Link::default()`.
+    pub pipes: BTreeMap<(SocketAddr, SocketAddr), Pipe>,
+    pub hosts: BTreeMap<String, Vec<IpAddr>>,
+
+    /// Who waits for a packet at each socket.
+    sockets: BTreeMap<SocketAddr, Option<Waker>>,
+    attempts: u64,
+    alarms: BTreeSet<(Instant, u64)>,
+    timers: BTreeMap<u64, Waker>,
+    next_timer: u64,
+    spawned: Vec<Task>,
+}
+
+struct Inner {
+    world: Mutex<World>,
+    tasks: Mutex<Tasks>,
+    ready: Arc<Mutex<BTreeSet<u64>>>,
+}
+
+#[derive(Default)]
+struct Tasks {
+    tasks: BTreeMap<u64, Task>,
+    last: u64,
+}
+
+struct Ready {
+    id: u64,
+    ready: Arc<Mutex<BTreeSet<u64>>>,
+}
+
+impl Wake for Ready {
+    fn wake(self: Arc<Self>) {
+        self.ready.lock().unwrap().insert(self.id);
+    }
+}
+
+impl World {
+    fn pipes_to(&mut self, local: SocketAddr) -> impl Iterator<Item = &mut Pipe> {
+        let pipes = self.pipes.iter_mut();
+        pipes
+            .filter(move |((_, to), _)| *to == local)
+            .map(|(_, pipe)| pipe)
+    }
+
+    /// The next thing that wakes somebody.
+    fn next(&self) -> Option<Instant> {
+        let timer = self.alarms.first().map(|(at, _)| *at);
+        let pipes = self.pipes.iter();
+        let arrivals = pipes.filter_map(|((_, to), pipe)| {
+            let is_open = self.sockets.contains_key(to);
+            pipe.next_arrival().filter(|_| is_open)
+        });
+        arrivals.chain(timer).min()
+    }
+
+    fn advance_to(&mut self, now: Instant) {
+        self.now = self.now.max(now);
+        let now = self.now;
+        while let Some(&(at, id)) = self.alarms.first()
+            && at <= now
+        {
+            self.alarms.pop_first();
+            self.timers.remove(&id).unwrap().wake();
+        }
+        for ((_, to), pipe) in &self.pipes {
+            if pipe.next_arrival().is_some_and(|at| at <= now)
+                && let Some(waiting) = self.sockets.get_mut(to)
+            {
+                let waker = waiting.take();
+                waker.expect("a packet waits, and nobody looks").wake();
+            }
+        }
+        // What goes to a socket that is gone.
+        let sockets = &self.sockets;
+        for ((_, to), pipe) in &mut self.pipes {
+            if !sockets.contains_key(to) {
+                while pipe.receive(now).is_some() {}
+            }
+        }
+    }
+
+    fn set_alarm(&mut self, at: Instant, waker: Waker) -> u64 {
+        self.next_timer += 1;
+        self.alarms.insert((at, self.next_timer));
+        self.timers.insert(self.next_timer, waker);
+        self.next_timer
+    }
+}
+
+#[derive(Clone)]
+pub struct TestRuntime(Arc<Inner>);
+
+impl fmt::Debug for TestRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TestRuntime")
+    }
+}
+
+impl TestRuntime {
+    pub fn new() -> Self {
+        let world = World {
+            now: Instant::now(), // Only the time since then is used.
+            error: None,
+            block_every: None,
+            times_blocked: 0,
+            pipes: BTreeMap::new(),
+            hosts: BTreeMap::new(),
+            sockets: BTreeMap::new(),
+            attempts: 0,
+            alarms: BTreeSet::new(),
+            timers: BTreeMap::new(),
+            next_timer: 0,
+            spawned: Vec::new(),
+        };
+        Self(Arc::new(Inner {
+            world: Mutex::new(world),
+            tasks: Mutex::default(),
+            ready: Arc::default(),
+        }))
+    }
+
+    pub fn world(&self) -> MutexGuard<'_, World> {
+        self.0.world.lock().unwrap()
+    }
+
+    /// Those that have not ended.
+    pub fn tasks(&self) -> usize {
+        self.0.tasks.lock().unwrap().tasks.len() + self.world().spawned.len()
+    }
+
+    /// As when a runtime shuts down.
+    pub fn drop_tasks(&self) {
+        let spawned = std::mem::take(&mut self.world().spawned);
+        drop(spawned);
+        let tasks = std::mem::take(&mut self.0.tasks.lock().unwrap().tasks);
+        drop(tasks);
+    }
+
+    /// Runs this future and all tasks until it is ready.
+    pub fn block_on<T>(&self, future: impl Future<Output = T>) -> T {
+        let mut future = pin!(future);
+        self.wake(MAIN);
+        let result = self.run(|cx, _| match future.as_mut().poll(cx) {
+            Poll::Ready(result) => Some(result),
+            Poll::Pending => None,
+        });
+        result.expect("all sleep, and nothing will wake them")
+    }
+
+    /// Until all tasks have ended, also those that nobody waits for.
+    pub fn finish(&self) {
+        self.wake(MAIN);
+        let result = self.run(|_, tasks| (tasks == 0).then_some(()));
+        assert!(result.is_some(), "a task sleeps, and nothing will wake it");
+        assert!(self.world().sockets.is_empty());
+    }
+
+    pub fn run_for(&self, duration: Duration) {
+        self.block_on(self.sleep(duration));
+    }
+
+    fn wake(&self, id: u64) {
+        self.0.ready.lock().unwrap().insert(id);
+    }
+
+    fn poll_task<T>(&self, id: u64, poll: impl FnOnce(&mut Context<'_>) -> T) -> T {
+        let ready = self.0.ready.clone();
+        let waker = Waker::from(Arc::new(Ready { id, ready }));
+        poll(&mut Context::from_waker(&waker))
+    }
+
+    /// `main` gets the number of tasks, and is polled after each round of them.
+    /// `None`: nothing happens any more.
+    fn run<T>(&self, mut main: impl FnMut(&mut Context<'_>, usize) -> Option<T>) -> Option<T> {
+        let mut steps_at_this_time = 0;
+        let limit = self.now() + LIMIT;
+        loop {
+            let spawned = std::mem::take(&mut self.world().spawned);
+            {
+                let mut tasks = self.0.tasks.lock().unwrap();
+                for task in spawned {
+                    tasks.last += 1;
+                    let id = tasks.last;
+                    tasks.tasks.insert(id, task);
+                    self.wake(id);
+                }
+            }
+            let ready = std::mem::take(&mut *self.0.ready.lock().unwrap());
+            if ready.is_empty() {
+                let next = self.world().next()?;
+                assert!(next < limit, "it does not come to an end");
+                if next > self.world().now {
+                    steps_at_this_time = 0;
+                }
+                self.world().advance_to(next);
+                continue;
+            }
+            steps_at_this_time += 1;
+            assert!(steps_at_this_time < 100_000, "the time stands still");
+            for id in ready.into_iter().filter(|id| *id != MAIN) {
+                let task = self.0.tasks.lock().unwrap().tasks.remove(&id);
+                let Some(mut task) = task else {
+                    continue;
+                };
+                // It may drop much when it ends, so nothing is locked.
+                if self.poll_task(id, |cx| task.as_mut().poll(cx)).is_pending() {
+                    self.0.tasks.lock().unwrap().tasks.insert(id, task);
+                }
+            }
+            let tasks = self.tasks();
+            if let Some(result) = self.poll_task(MAIN, |cx| main(cx, tasks)) {
+                return Some(result);
+            }
+        }
+    }
+
+    pub fn socket(&self, local: SocketAddr) -> Box<TestSocket> {
+        self.world().sockets.insert(local, None);
+        let runtime = self.clone();
+        Box::new(TestSocket { runtime, local })
+    }
+
+    pub fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static {
+        self.sleep_until(self.now() + duration)
+    }
+
+    pub fn sleep_until(&self, at: Instant) -> impl Future<Output = ()> + Send + 'static {
+        let mut timer = self.new_timer(at);
+        std::future::poll_fn(move |cx| timer.poll(cx))
+    }
+}
+
+impl Runtime for TestRuntime {
+    fn spawn(&self, task: Task) {
+        self.world().spawned.push(task);
+        self.wake(MAIN);
+    }
+
+    fn wrap_udp_socket(&self, _: std::net::UdpSocket) -> io::Result<Box<dyn AsyncUdpSocket>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn new_timer(&self, deadline: Instant) -> Box<dyn AsyncTimer> {
+        Box::new(TestTimer {
+            runtime: self.clone(),
+            deadline,
+            alarm: None,
+        })
+    }
+
+    fn resolve_host(&self, host: &str, port: u16) -> ResolveHost {
+        let addresses = self.world().hosts.get(host).cloned();
+        Box::pin(async move {
+            let addresses = addresses.ok_or(io::ErrorKind::NotFound)?;
+            let addresses = addresses.into_iter();
+            Ok(addresses.map(|ip| SocketAddr::new(ip, port)).collect())
+        })
+    }
+
+    fn now(&self) -> Instant {
+        self.world().now
+    }
+}
+
+#[derive(Debug)]
+pub struct TestSocket {
+    runtime: TestRuntime,
+    local: SocketAddr,
+}
+
+impl Drop for TestSocket {
+    fn drop(&mut self) {
+        self.runtime.world().sockets.remove(&self.local);
+    }
+}
+
+impl AsyncUdpSocket for TestSocket {
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        packets: &mut Vec<Packet>,
+    ) -> Poll<io::Result<()>> {
+        let mut world = self.runtime.world();
+        if let Some(error) = world.error.take() {
+            return Poll::Ready(Err(error.into()));
+        }
+        let now = world.now;
+        let mut pipes = world.pipes_to(self.local);
+        if let Some(packet) = pipes.find_map(|pipe| pipe.receive(now)) {
+            packets.push(packet);
+            return Poll::Ready(Ok(()));
+        }
+        drop(pipes);
+        world.sockets.insert(self.local, Some(cx.waker().clone()));
+        Poll::Pending
+    }
+
+    fn poll_send(&mut self, cx: &mut Context<'_>, packet: &Packet) -> Poll<io::Result<()>> {
+        let mut world = self.runtime.world();
+        let now = world.now;
+        world.attempts += 1;
+        if let Some(every) = world.block_every
+            && world.attempts.is_multiple_of(every)
+        {
+            world.times_blocked += 1;
+            world.set_alarm(now + Duration::from_millis(1), cx.waker().clone());
+            return Poll::Pending;
+        }
+        if !world.sockets.contains_key(&packet.remote) {
+            return Poll::Ready(Err(io::ErrorKind::HostUnreachable.into()));
+        }
+        let path = (self.local, packet.remote);
+        let pipe = world.pipes.entry(path);
+        let pipe = pipe.or_insert_with(|| Pipe::new(now, Link::default(), Rng(1)));
+        let mut packet = packet.clone();
+        packet.remote = self.local;
+        pipe.send(now, packet);
+        Poll::Ready(Ok(()))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.local)
+    }
+}
+
+#[derive(Debug)]
+struct TestTimer {
+    runtime: TestRuntime,
+    deadline: Instant,
+    /// Set in the world.
+    alarm: Option<(Instant, u64)>,
+}
+
+impl TestTimer {
+    fn unset(&mut self, world: &mut World) {
+        if let Some(alarm) = self.alarm.take()
+            && world.alarms.remove(&alarm)
+        {
+            world.timers.remove(&alarm.1);
+        }
+    }
+}
+
+impl AsyncTimer for TestTimer {
+    fn reset(&mut self, deadline: Instant) {
+        let runtime = self.runtime.clone();
+        self.unset(&mut runtime.world());
+        self.deadline = deadline;
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let runtime = self.runtime.clone();
+        let mut world = runtime.world();
+        self.unset(&mut world);
+        if self.deadline <= world.now {
+            return Poll::Ready(());
+        }
+        let id = world.set_alarm(self.deadline, cx.waker().clone());
+        self.alarm = Some((self.deadline, id));
+        Poll::Pending
+    }
+}
+
+impl Drop for TestTimer {
+    fn drop(&mut self) {
+        let runtime = self.runtime.clone();
+        self.unset(&mut runtime.world());
+    }
+}
+
+pub enum Either<A, B> {
+    First(A),
+    Second(B),
+}
+
+/// The one that is ready first. The other one is dropped.
+pub async fn select<A, B>(
+    first: impl Future<Output = A>,
+    second: impl Future<Output = B>,
+) -> Either<A, B> {
+    let (mut first, mut second) = (pin!(first), pin!(second));
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(result) = first.as_mut().poll(cx) {
+            return Poll::Ready(Either::First(result));
+        }
+        second.as_mut().poll(cx).map(Either::Second)
+    })
+    .await
+}
+
+/// `None`: it takes longer.
+pub async fn timeout<T>(
+    runtime: &TestRuntime,
+    duration: Duration,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    match select(future, runtime.sleep(duration)).await {
+        Either::First(result) => Some(result),
+        Either::Second(()) => None,
+    }
+}
+
+/// From one task to another.
+pub struct Slot<T>(Mutex<(Option<T>, Option<Waker>)>);
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self(Mutex::new((None, None)))
+    }
+}
+
+impl<T> Slot<T> {
+    pub fn set(&self, value: T) {
+        let mut inner = self.0.lock().unwrap();
+        inner.0 = Some(value);
+        if let Some(waker) = inner.1.take() {
+            waker.wake();
+        }
+    }
+
+    pub async fn get(&self) -> T {
+        std::future::poll_fn(|cx| {
+            let mut inner = self.0.lock().unwrap();
+            if let Some(value) = inner.0.take() {
+                return Poll::Ready(value);
+            }
+            inner.1 = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+}

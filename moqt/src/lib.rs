@@ -1,41 +1,110 @@
 //! The async layer of MoQ Transport, drafts 18 and 22.
 //!
-//! The protocol itself is in `moqp`, without I/O, and available here as [`proto`]. This
-//! crate connects it with an async runtime and a transport, each behind traits:
+//! The protocol itself is in [`moqp`](proto), without I/O. This crate connects it with two
+//! things, each behind a trait:
 //!
-//! - [`runtime`]: an async runtime, like `tokio` or `smol`. Included: `tokio`.
-//! - [`transport`]: a transport, like QUIC or WebTransport. Included: QUIC.
+//! - a [`Runtime`] for tasks, timers and sockets. With the feature `runtime-tokio`, there is
+//!   `TokioRuntime`;
+//! - a [`Transport`], which makes a [`Connection`] for each session. With the feature
+//!   `transport-quinn`, there is `QuinnTransport` in `transport::quinn`, for QUIC.
 //!
-//! [`MoQClient`] and [`MoQServer`] put a session on a transport. [`UdpHandle`] runs one
-//! of them on a socket, with a task of the runtime.
+//! A [`MoQSession`] is one session with one peer, for clients and servers alike. A task in the
+//! background moves its messages and keeps its time. The session and the handles that it gives
+//! out can go to other tasks, and any future can be dropped without losing anything.
 //!
-//! # Features
+//! # A subscriber
 //!
-//! They only add something, and both are on by default.
+//! ```rust,no_run
+//! use std::sync::Arc;
 //!
-//! - `transport-quinn`: `transport::quinn`, native QUIC on `quinn-proto`.
-//! - `runtime-tokio`: `runtime::TokioRuntime`.
+//! use moqt::proto::{FullTrackName, SubscribeRequest, TrackItem, TrackNamespace};
+//! use moqt::{Config, Error, MoQSession, Runtime, Transport};
+//!
+//! async fn watch(runtime: Arc<dyn Runtime>, transport: &dyn Transport) -> Result<(), Error> {
+//!     let uri = "moqt://relay.example.com:4433/live";
+//!     let session = MoQSession::connect(runtime, transport, uri, Config::default()).await?;
+//!     let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
+//!     let mut subscription = session.subscribe(SubscribeRequest::new(track)).await?;
+//!     while let Some(item) = subscription.next().await? {
+//!         if let TrackItem::ObjectPayload { payload, .. } = item {
+//!             println!("{} bytes", payload.len());
+//!         }
+//!     }
+//!     session.close().await;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # A server
+//!
+//! Each connection has a session of its own, and any number of them run at once. How many
+//! clients may be connected is up to the transport.
+//!
+//! ```rust,no_run
+//! use std::sync::Arc;
+//!
+//! use moqt::proto::{RequestError, RequestErrorCode, SubscribeOk};
+//! use moqt::{Config, Error, MoQSession, Request, Runtime, TrackPublisher, Transport};
+//!
+//! async fn serve(runtime: Arc<dyn Runtime>, transport: &dyn Transport) {
+//!     while let Some(connection) = transport.accept().await {
+//!         let session = MoQSession::accept(runtime.clone(), connection, Config::default());
+//!         // The next client does not wait for this one, not even for its handshake.
+//!         runtime.spawn(Box::pin(async {
+//!             if let Err(error) = serve_session(session.await).await {
+//!                 eprintln!("a session has ended: {error}");
+//!             }
+//!         }));
+//!     }
+//! }
+//!
+//! async fn serve_session(session: Result<MoQSession, Error>) -> Result<(), Error> {
+//!     let session = session?;
+//!     while let Some(request) = session.next_request().await? {
+//!         match request {
+//!             // A real server gives each track a task of its own.
+//!             Request::Subscribe(request) => publish(request.accept(SubscribeOk::default())?).await?,
+//!             other => other.reject(RequestError::new(RequestErrorCode::NOT_SUPPORTED, ""))?,
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//! # async fn publish(_: TrackPublisher) -> Result<(), Error> { Ok(()) }
+//! ```
+//!
+//! # What a handle does when it is dropped
+//!
+//! | Handle | Dropped |
+//! | --- | --- |
+//! | [`MoQSession`] | The session goes on as long as another handle is there |
+//! | [`Request`], [`IncomingRequest`] | The request is refused |
+//! | [`SubscriptionHandle`] | The subscription is cancelled |
+//! | [`TrackPublisher`] | The track ends with an error. `publish_done` ends it in good order |
+//! | [`StreamPublisher`] | The stream is reset. `end_of_subgroup` ends it in good order |
 
 #![warn(rust_2018_idioms)]
 
-mod moq_client;
-mod moq_server;
+mod error;
+mod moq_driver;
+mod moq_session;
+mod moq_uri;
 pub mod runtime;
 #[cfg(feature = "transport-quinn")]
 mod send_queue;
-mod session_driver;
+mod sync;
+#[cfg(test)]
+mod testing;
 pub mod transport;
-mod udp;
 
 pub use moqp as proto;
 
-pub use moq_client::{MoQClient, MoQClientError};
-pub use moq_server::MoQServer;
+pub use error::{Error, TransportError};
+pub use moq_session::{
+    Config, IncomingRequest, MoQSession, Request, StreamPublisher, SubscriptionHandle,
+    TrackPublisher,
+};
+pub use moq_uri::MoQUri;
 #[cfg(feature = "runtime-tokio")]
 pub use runtime::TokioRuntime;
-pub use runtime::{AsyncTimer, AsyncUdpSocket, Runtime, default_runtime};
-pub use transport::{
-    AdapterEvent, Connection, ConnectionEvent, EcnCodepoint, ExchangeError, Packet, SessionId,
-    Transport, exchange,
-};
-pub use udp::{UdpHandle, UdpOutput};
+pub use runtime::{AsyncTimer, AsyncUdpSocket, EcnCodepoint, Packet, Runtime, default_runtime};
+pub use transport::{Connected, Connection, Transport};

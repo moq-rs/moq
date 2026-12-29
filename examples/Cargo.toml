@@ -22,7 +22,6 @@ moqp.workspace = true
 moqt.workspace = true
 moqr.workspace = true
 
-sansio.workspace = true
 tokio = { workspace = true, features = ["full"] }
 env_logger.workspace = true
 clap.workspace = true

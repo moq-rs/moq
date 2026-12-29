@@ -1,0 +1,26 @@
+diff --git a/quiche/BUILD.bazel b/quiche/BUILD.bazel
+index 7e8bd5e8b..7a25d24b6 100644
+--- a/quiche/BUILD.bazel
++++ b/quiche/BUILD.bazel
+@@ -817,3 +817,21 @@ alias(
+     actual = ":quiche_test_support",
+     visibility = ["//visibility:public"],
+ )
++
++# Interop tests of moq-rs only: MoQT over plain QUIC.
++cc_binary(
++    name = "raw_moqt",
++    srcs = ["quic/moqt/tools/raw_moqt_bin.cc"],
++    features = ["-layering_check"],
++    deps = [
++        ":io_tool_support",
++        ":moqt_core",
++        ":quiche_core",
++        ":quiche_tool_support",
++        "@com_google_absl//absl/algorithm:container",
++        "@com_google_absl//absl/container:flat_hash_set",
++        "@com_google_absl//absl/status",
++        "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings",
++    ],
++)
