@@ -12,8 +12,8 @@ use moqt::proto::{
     AbsoluteLocation, FullTrackName, PublishOk, RequestUpdateParameters, TrackItem, TrackNamespace,
     Version,
 };
-use moqt::transport::quinn::rustls::{self, pki_types};
-use moqt::transport::quinn::{QuinnTransport, server_config, transport_config};
+use moqt::transport::quic::quinn::rustls::{self, pki_types};
+use moqt::transport::quic::quinn::{QuinnTransport, server_config, transport_config};
 use moqt::{Config, MoQSession, Request, SubscriptionHandle, Transport, default_runtime};
 use pki_types::pem::PemObject;
 use pki_types::{CertificateDer, PrivateKeyDer};

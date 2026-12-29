@@ -9,12 +9,12 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use moqt::proto::{Timed, TransportAction, TransportInput, Version};
-use moqt::transport::quinn::quinn::{
+use moqt::transport::quic::quinn::quinn::{
     ConnectionError, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, PathStats,
     TransportConfig, VarInt,
 };
-use moqt::transport::quinn::rustls::{self, pki_types};
-use moqt::transport::quinn::{
+use moqt::transport::quic::quinn::rustls::{self, pki_types};
+use moqt::transport::quic::quinn::{
     QuinnConnection, QuinnTransport, client_config, server_config, transport_config,
 };
 use moqt::{Config, Connected, Connection, Error, MoQSession, Runtime, Transport, TransportError};

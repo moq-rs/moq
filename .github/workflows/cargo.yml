@@ -98,9 +98,9 @@ jobs:
         run: |
           leaks=$(
             grep -rnE '(quinn|quinn_proto|rustls)::' moqt/src --include='*.rs' \
-              | grep -vE '^moqt/src/transport/quinn/|^moqt/src/lib\.rs:[0-9]+:pub use quinn::'
+              | grep -vE '^moqt/src/transport/quic/quinn/|^moqt/src/lib\.rs:[0-9]+:pub use quinn::'
             grep -rnE '(\bquiche|boring)::' moqt/src --include='*.rs' \
-              | grep -v '^moqt/src/transport/quiche/'
+              | grep -v '^moqt/src/transport/quic/quiche/'
             grep -rnE '(tokio|smol|async_io)::' moqt/src --include='*.rs' \
               | grep -v 'tokio::sync::'
           ) || true

@@ -7,8 +7,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use moqt::proto::Version;
-use moqt::transport::quiche::quiche::{self, Config as TransportConfig};
-use moqt::transport::quiche::{ConnectionError, QuicheTransport, client_config, server_config};
+use moqt::transport::quic::quiche::quiche::{self, Config as TransportConfig};
+use moqt::transport::quic::quiche::{
+    ConnectionError, QuicheTransport, client_config, server_config,
+};
 use moqt::{Config, Error, MoQSession, Runtime, Transport};
 
 use crate::network::{Link, Pipe, Rng};

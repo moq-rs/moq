@@ -18,9 +18,9 @@ use anyhow::{Context, Result};
 use moqt::MoQUri;
 use moqt::proto::Version;
 #[cfg(feature = "transport-quiche")]
-use moqt::transport::quiche::{QuicheTransport, client_config, server_config};
+use moqt::transport::quic::quiche::{QuicheTransport, client_config, server_config};
 #[cfg(not(feature = "transport-quiche"))]
-use moqt::transport::quinn::{QuinnTransport, server_config, transport_config};
+use moqt::transport::quic::quinn::{QuinnTransport, server_config, transport_config};
 use moqt::{Config, MoQSession, Transport};
 
 pub use peer::Peer;

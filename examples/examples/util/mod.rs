@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use moqt::proto::Version;
-use moqt::transport::quinn::quinn::ClientConfig;
-use moqt::transport::quinn::rustls::pki_types::pem::PemObject;
-use moqt::transport::quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use moqt::transport::quinn::rustls::{self, RootCertStore};
-use moqt::transport::quinn::{QuinnTransport, client_config, transport_config};
+use moqt::transport::quic::quinn::quinn::ClientConfig;
+use moqt::transport::quic::quinn::rustls::pki_types::pem::PemObject;
+use moqt::transport::quic::quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use moqt::transport::quic::quinn::rustls::{self, RootCertStore};
+use moqt::transport::quic::quinn::{QuinnTransport, client_config, transport_config};
 use moqt::{Config, MoQSession, MoQUri, Runtime, default_runtime};
 use tokio::time::timeout;
 
