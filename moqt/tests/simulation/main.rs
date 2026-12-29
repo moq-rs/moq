@@ -11,3 +11,5 @@ mod runtime;
 mod runtime_tests;
 mod session_tests;
 mod simulation;
+
+pub fn trace_on() {}

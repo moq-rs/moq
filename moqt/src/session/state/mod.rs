@@ -20,7 +20,7 @@ use crate::Runtime;
 use crate::{Error, TransportError};
 
 #[cfg(test)]
-mod tests;
+mod state_test;
 
 /// The session of the core, and who waits for what.
 pub(crate) struct MoQSessionRef {

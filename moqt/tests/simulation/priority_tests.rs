@@ -47,6 +47,7 @@ fn important_data_overtakes_the_rest(
     #[case] delay: Duration,
     #[case] queue_ms: u64,
 ) {
+    crate::trace_on();
     let options = options(version, kbps, delay, queue_ms);
     // Together they need more than the link has.
     let audio = Track::new("audio", 0, 64, 50);
@@ -61,7 +62,13 @@ fn important_data_overtakes_the_rest(
     // the link is full all the time, and the adapter can only add little to that.
     report.drop_made_before(3 * SECOND);
     let link = delay + ms(queue_ms);
-    assert!(report.latency("audio", 95) < link + ms(20) + SLACK);
+    for a in &report.arrivals["audio"] {
+        log::info!(target: "AU", "{a:?}");
+    }
+    log::logger().flush();
+    let audio = report.latency("audio", 95);
+    eprintln!("AUDIO {:?} {audio:?} {:?} of {link:?}", report.latency("audio", 50), report.latency("audio", 100));
+    assert!(audio < link + ms(20) + SLACK, "{audio:?}");
     // Of those that were not lost.
     assert!(report.latency("base", FIRST_TRY) < link + ms(80) + SLACK);
     assert!(report.latency("high", 50) > SECOND);
