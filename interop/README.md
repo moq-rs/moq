@@ -25,8 +25,8 @@ A feature of this crate chooses the transport:
 | --- | --- | --- |
 | none | QUIC | `quinn` |
 | `transport-quiche` | QUIC | Cloudflare's `quiche` |
-| `web-transport-quinn` | WebTransport | `web-transport-quinn` |
-| `web-transport-quiche` | WebTransport | `web-transport-quiche` |
+| `web-transport-quinn` | WebTransport | `quinn` |
+| `web-transport-quiche` | WebTransport | Cloudflare's `quiche` |
 
 WebTransport is tested with moxygen only: our program for QUICHE speaks plain QUIC.
 
