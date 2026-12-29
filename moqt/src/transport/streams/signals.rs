@@ -1,9 +1,10 @@
 use std::fmt;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 
 use moqp::StreamId;
+
+use super::library::Later;
 
 /// What can go on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +39,7 @@ struct SignalWaker {
 }
 
 impl Wake for SignalWaker {
-    /// `quinn` calls it under a lock of its own, so nothing here may call `quinn`.
+    /// A library may call it under a lock of its own, so nothing here may call the library.
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
@@ -68,9 +69,9 @@ impl Signals {
     }
 }
 
-/// Something of `quinn` that is polled only after its signal.
+/// Something of the library that is polled only after its signal.
 pub(super) struct Wait<T> {
-    future: Option<Pin<Box<dyn Future<Output = T> + Send>>>,
+    future: Option<Later<T>>,
     waker: Waker,
 }
 
@@ -88,8 +89,8 @@ impl<T> Wait<T> {
         }
     }
 
-    pub(super) fn set(&mut self, future: impl Future<Output = T> + Send + 'static) {
-        self.future = Some(Box::pin(future));
+    pub(super) fn set(&mut self, future: Later<T>) {
+        self.future = Some(future);
     }
 
     /// `None`: not yet, or it was ready before.
@@ -103,9 +104,4 @@ impl<T> Wait<T> {
             Poll::Pending => None,
         }
     }
-}
-
-/// For futures that hold nothing: what they wait for is known to `quinn`, also after this.
-pub(super) fn poll_once<T>(waker: &Waker, future: impl Future<Output = T>) -> Poll<T> {
-    std::pin::pin!(future).poll(&mut Context::from_waker(waker))
 }
