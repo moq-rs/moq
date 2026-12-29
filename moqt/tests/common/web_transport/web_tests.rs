@@ -350,3 +350,18 @@ fn a_connection_that_is_dropped() {
     });
     simulation.finish();
 }
+
+/// It says goodbye, and nothing is left of it a few round trips later, not only when a silent
+/// connection would be lost.
+#[test]
+fn a_dropped_connection_is_soon_forgotten() {
+    let simulation = Simulation::new(&Options::new(Draft22));
+    simulation.accept_all(drop);
+    let runtime = simulation.runtime.clone();
+    let client = runtime.block_on(Stranger::connect(&simulation));
+    let start = runtime.now();
+    drop(client);
+    simulation.finish();
+    let took = runtime.now() - start;
+    assert!(took < 5 * SECOND, "{took:?}");
+}
