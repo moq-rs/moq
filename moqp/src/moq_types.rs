@@ -318,6 +318,22 @@ pub enum ControlMessage {
     Goaway(Goaway),
 }
 
+impl ControlMessage {
+    /// Whether it opens a request, with a stream of its own.
+    pub(crate) fn is_request(&self) -> bool {
+        matches!(
+            self,
+            Self::Subscribe(_)
+                | Self::Publish(_)
+                | Self::Fetch(_)
+                | Self::TrackStatus(_)
+                | Self::PublishNamespace(_)
+                | Self::SubscribeNamespace(_)
+                | Self::SubscribeTracks(_)
+        )
+    }
+}
+
 /// The peer's SETUP, or ours (9.1).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]

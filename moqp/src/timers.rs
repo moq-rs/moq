@@ -1,0 +1,56 @@
+use std::collections::{BTreeSet, HashMap};
+use std::time::Instant;
+
+use crate::RequestId;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum TimerId {
+    /// Both SETUPs have to be through.
+    Setup,
+    /// `None`: the GOAWAY was for the whole session.
+    Goaway(Option<RequestId>),
+    /// Everything has ended, but the peer may not have received it yet.
+    DrainFlush,
+}
+
+/// All timers of a session, in one ordered set.
+#[derive(Debug, Default)]
+pub(crate) struct Timers {
+    order: BTreeSet<(Instant, TimerId)>,
+    armed: HashMap<TimerId, Instant>,
+}
+
+impl Timers {
+    /// Replaces a timer with the same ID. `None`, for a time that is too far
+    /// away for the clock: no timer.
+    pub(crate) fn arm(&mut self, id: TimerId, at: Option<Instant>) {
+        self.cancel(id);
+        if let Some(at) = at {
+            self.armed.insert(id, at);
+            self.order.insert((at, id));
+        }
+    }
+
+    pub(crate) fn cancel(&mut self, id: TimerId) {
+        if let Some(at) = self.armed.remove(&id) {
+            self.order.remove(&(at, id));
+        }
+    }
+
+    pub(crate) fn is_armed(&self, id: TimerId) -> bool {
+        self.armed.contains_key(&id)
+    }
+
+    pub(crate) fn next(&self) -> Option<Instant> {
+        self.order.first().map(|(at, _)| *at)
+    }
+
+    pub(crate) fn pop_expired(&mut self, now: Instant) -> Option<TimerId> {
+        let (at, id) = *self.order.first()?;
+        if at > now {
+            return None;
+        }
+        self.cancel(id);
+        Some(id)
+    }
+}
