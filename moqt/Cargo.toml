@@ -1,6 +1,6 @@
 [package]
 name = "moqt"
-description = "Media over QUIC - Transport"
+description = "Async layer of MoQ Transport: async runtimes and transports like QUIC and WebTransport"
 documentation = "https://docs.rs/moqt"
 version.workspace = true
 authors.workspace = true

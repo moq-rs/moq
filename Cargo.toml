@@ -1,7 +1,7 @@
 [workspace]
 members = [
-    "moqp", # Protocol
-    "moqt", # Transport
+    "moqp", # Sans-IO MoQ Transport protocol
+    "moqt", # Async layer: runtimes and transports
     "moqr", # Relay
     "examples", # Examples
     "reserved/moqa", # Agent

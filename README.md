@@ -26,3 +26,11 @@
     <br>
     <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/uncheck.png">MoQ-Protocol &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqp"><img src="https://img.shields.io/crates/v/moqp.svg"></a>
 </p>
+
+| Crate | What it is |
+| --- | --- |
+| [`moqp`](moqp) | The Sans-IO implementation of the MoQ Transport protocol |
+| [`moqt`](moqt) | The async layer of MoQ Transport: an async runtime, like `tokio` or `smol`, and a transport, like QUIC or WebTransport |
+| [`moqr`](moqr) | The relay |
+
+So far, `moqt` comes with `tokio` and with QUIC.
