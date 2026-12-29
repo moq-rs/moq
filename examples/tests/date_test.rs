@@ -127,7 +127,7 @@ impl DateServer {
     fn client(&self, arguments: &[&str]) -> Program {
         let mut command = example("moq_text_client");
         command
-            .args(["--connect-url", &format!("moqt://{}/", self.address)])
+            .args(["--connect-url", &format!("moqt://{}", self.address)])
             .arg("--ca")
             .arg(&self.certificate.cert)
             .args(arguments);
@@ -201,6 +201,16 @@ fn a_track_that_is_not_there() {
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(log.contains("no such track"), "{log}");
     server.stop();
+}
+
+#[test]
+fn a_version_that_nobody_knows() {
+    let mut command = example("moq_date_server");
+    command.args(["--versions", "22,17"]);
+    let output = Program::start(command).output();
+    assert!(!output.status.success());
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(log.contains("the versions are 18 and 22"), "{log}");
 }
 
 /// The date server connects to a relay, which is played by this test.

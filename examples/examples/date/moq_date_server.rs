@@ -236,9 +236,8 @@ impl DatePublisher {
         Ok(())
     }
 
-    /// Publishes the seconds that have passed.
-    fn on_second(&mut self, sessions: &mut impl Sessions) {
-        let now = now_location();
+    /// Publishes the seconds that have passed until now.
+    fn on_second(&mut self, sessions: &mut impl Sessions, now: AbsoluteLocation) {
         while self.largest < now {
             // The last object of a group only says that it has ended.
             self.largest = if self.largest.object > SECONDS {
@@ -372,7 +371,7 @@ async fn publish_to_relay(args: &Args, url: &util::Url) -> Result<()> {
                 }
             }
             () = sleep_until(next_second().into()) => {
-                handle.with(|sessions, _| publisher.on_second(sessions));
+                handle.with(|sessions, _| publisher.on_second(sessions, now_location()));
             }
             _ = tokio::signal::ctrl_c() => {
                 return Ok(handle.close().await?);
@@ -409,7 +408,7 @@ async fn serve(args: &Args) -> Result<()> {
                 handle.with(|server, _| publisher.on_event(server, session_id, event))?;
             }
             () = sleep_until(next_second().into()) => {
-                handle.with(|sessions, _| publisher.on_second(sessions));
+                handle.with(|sessions, _| publisher.on_second(sessions, now_location()));
             }
             _ = tokio::signal::ctrl_c() => {
                 return Ok(handle.close().await?);
@@ -425,5 +424,102 @@ async fn main() -> Result<()> {
     match &args.relay_url {
         Some(url) => publish_to_relay(&args, url).await,
         None => serve(&args).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Recorder(Vec<TrackItem>);
+
+    impl Sessions for Recorder {
+        fn write(&mut self, _: SessionId, data: TrackData) -> Result<(), Error> {
+            self.0.push(data.item);
+            Ok(())
+        }
+
+        fn command(&mut self, _: SessionId, _: Command) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    /// What one subscriber gets from the last second of a minute to the first one of
+    /// the next: objects with their text, and `|` at the end of a stream.
+    fn around_a_minute(mode: Mode, filter: LocationFilter) -> Vec<String> {
+        let mut publisher = DatePublisher::new("test", mode);
+        publisher.largest = AbsoluteLocation::new(10, 59);
+        let key = (SessionId::new(0), RequestId::Peer(0));
+        publisher.add(key, Some(filter), true);
+        let mut sessions = Recorder::default();
+        publisher.on_second(&mut sessions, AbsoluteLocation::new(11, 1));
+        assert_eq!(publisher.largest, AbsoluteLocation::new(11, 1));
+
+        let mut seen = Vec::new();
+        for item in sessions.0 {
+            match item {
+                TrackItem::BeginObject { header, .. } if header.status != ObjectStatus::Normal => {
+                    seen.push(format!("{}/{} end", header.group, header.id));
+                }
+                TrackItem::BeginObject { header, .. } => {
+                    seen.push(format!("{}/{} ", header.group, header.id));
+                }
+                TrackItem::ObjectPayload { payload, .. } => {
+                    let text = String::from_utf8(payload.to_vec()).unwrap();
+                    seen.last_mut().unwrap().push_str(&text);
+                }
+                TrackItem::EndOfSubgroup { .. } => seen.push("|".to_owned()),
+                TrackItem::Datagram {
+                    header,
+                    payload,
+                    last_in_group,
+                    ..
+                } => {
+                    let text = String::from_utf8(payload.to_vec()).unwrap();
+                    let end = if last_in_group { "end" } else { "" };
+                    seen.push(format!("{}/{} {text}{end}", header.group, header.id));
+                }
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    fn minute() -> String {
+        let text = payload(AbsoluteLocation::new(11, 0));
+        let text = String::from_utf8(text.to_vec()).unwrap();
+        // The time of day depends on where this runs.
+        assert!(text.starts_with("19") && text.ends_with(':'), "{text}");
+        format!("11/0 {text}")
+    }
+
+    #[test]
+    fn a_minute_is_a_group() {
+        let next = LocationFilter::NextObject;
+        let minute = minute();
+        let minute = minute.as_str();
+        let spg = ["10/60 59", "10/61 end", "|", minute, "11/1 0"];
+        assert_eq!(around_a_minute(Mode::Spg, next), spg);
+        let spo = [
+            "10/60 59",
+            "|",
+            "10/61 end",
+            "|",
+            minute,
+            "|",
+            "11/1 0",
+            "|",
+        ];
+        assert_eq!(around_a_minute(Mode::Spo, next), spo);
+        let datagrams = ["10/60 59", "10/61 end", minute, "11/1 0"];
+        assert_eq!(around_a_minute(Mode::Datagram, next), datagrams);
+    }
+
+    #[test]
+    fn a_subscriber_gets_only_what_it_wants() {
+        let start = LocationFilter::AbsoluteStart(AbsoluteLocation::new(11, 0));
+        let wanted = [minute(), "11/1 0".to_owned()];
+        assert_eq!(around_a_minute(Mode::Spg, start), wanted);
     }
 }
