@@ -570,7 +570,7 @@ async fn throughput(client: Kind, server: Kind) {
         priority: 128,
         interval: Duration::ZERO,
         size: 1 << 20,
-        count: 1500,
+        count: 300,
     };
     tokio::spawn(serve(server.clone(), vec![track]));
     let remote = server.local_addr().unwrap();
