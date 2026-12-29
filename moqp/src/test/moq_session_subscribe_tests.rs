@@ -364,10 +364,12 @@ fn mistakes_of_the_application(#[values(Draft18, Draft22)] version: Version) {
         let result = pair.control(Server, Peer(0), message);
         assert!(matches!(result, Err(Error::NotSupported(_))), "{result:?}");
     }
+    // Only the subscriber has data that it could pause.
     let state = FlowControlState::Blocked;
+    let request_id = Peer(0);
+    let result = pair.command(Server, Command::FlowControl { request_id, state });
+    assert!(is_api_error(&result.unwrap_err()));
     let request_id = Local(0);
-    let result = pair.command(Client, Command::FlowControl { request_id, state });
-    assert!(matches!(result, Err(Error::NotSupported(_))));
     let result = pair.command(
         Client,
         Command::Cancel {

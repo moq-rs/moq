@@ -266,6 +266,8 @@ struct Invariants {
     open: BTreeMap<RequestId, Kind>,
     /// That we send.
     sending: BTreeSet<(RequestId, DataStreamId)>,
+    /// Those of them that we may write to.
+    unblocked: BTreeSet<(RequestId, DataStreamId)>,
     /// That we receive, and the payload bytes that are still to come.
     receiving: BTreeMap<(RequestId, DataStreamId), u64>,
 }
@@ -339,10 +341,17 @@ impl Invariants {
             Event::FlowControl {
                 request_id,
                 data_stream_id,
-                ..
+                state,
             } => {
                 // The application may have ended the stream since then.
-                let _ = (request_id, data_stream_id);
+                let stream = (*request_id, *data_stream_id);
+                if self.sending.contains(&stream) {
+                    let has_changed = match state {
+                        FlowControlState::Unblocked => self.unblocked.insert(stream),
+                        FlowControlState::Blocked => self.unblocked.remove(&stream),
+                    };
+                    assert!(has_changed, "{event:?} says nothing new");
+                }
             }
             Event::DeliveryCancelled {
                 request_id,
@@ -370,6 +379,7 @@ impl Invariants {
         match &data.item {
             TrackItem::BeginSubgroup { data_stream_id, .. } => {
                 self.sending.insert((request_id, *data_stream_id));
+                self.unblocked.remove(&(request_id, *data_stream_id));
             }
             TrackItem::EndOfSubgroup { data_stream_id }
             | TrackItem::Reset { data_stream_id, .. } => {
@@ -499,6 +509,7 @@ pub(super) struct Endpoint {
     pub(super) reads: bool,
     invariants: Invariants,
     last_output: Instant,
+    last_data: Instant,
 }
 
 impl Endpoint {
@@ -514,6 +525,7 @@ impl Endpoint {
             reads: true,
             invariants: Invariants::default(),
             last_output: now,
+            last_data: now,
         }
     }
 
@@ -533,6 +545,10 @@ impl Endpoint {
     pub(super) fn open(&self) -> Vec<(RequestId, Kind)> {
         let open = self.invariants.open.iter();
         open.map(|(id, kind)| (*id, *kind)).collect()
+    }
+
+    pub(super) fn is_unblocked(&self, request_id: RequestId, stream: DataStreamId) -> bool {
+        self.invariants.unblocked.contains(&(request_id, stream))
     }
 
     /// Streams that the application has not ended.
@@ -572,6 +588,7 @@ impl Endpoint {
                     Event::PublisherStats { .. }
                     | Event::SubscriberStats { .. }
                     | Event::Frame { .. }
+                    | Event::Buffered { .. }
                     | Event::Lost { .. } => self.optional.push(event.message),
                     message => {
                         self.check_time(event.now, present);
@@ -583,7 +600,8 @@ impl Endpoint {
                 && let Some(data) = self.session.poll_read()
             {
                 is_idle = false;
-                assert!(data.now <= present);
+                assert!(self.last_data <= data.now && data.now <= present);
+                self.last_data = data.now;
                 assert_eq!(self.closed(), None, "{data:?} after `Closed`");
                 self.invariants.on_read(&data.message);
                 self.data.push(data.message);
@@ -832,6 +850,11 @@ struct Half {
     /// FIN or reset has arrived, or the receiver does not want more.
     done: bool,
     acknowledge: bool,
+    /// Bytes that the session handed over, that the receiver took, and that
+    /// `Written` has reported.
+    handed: u64,
+    taken: u64,
+    written: u64,
 }
 
 #[derive(Debug)]
@@ -841,6 +864,8 @@ struct Stream {
     /// The name of the stream on the side that opened it.
     local: StreamId,
     announced: bool,
+    /// Of the side that opened it.
+    priority: SendPriority,
     /// By the side that sends.
     halves: [Half; 2],
 }
@@ -853,6 +878,7 @@ enum Step {
     /// STOP_SENDING for the half that this side sends.
     Stop(u64, Role),
     Acknowledge(u64, Role),
+    Written(u64, Role),
     /// The oldest datagram that this side sent.
     Datagram(Role),
     /// This side learns that the connection is closed.
@@ -869,6 +895,10 @@ pub(super) struct Pair {
     /// Bytes that arrive at once. 0: all that there are.
     pub(super) split: usize,
     pub(super) hold_acknowledgements: bool,
+    /// Bytes of each stream that the transport takes before the peer reads them.
+    pub(super) window: u64,
+    /// `Written` comes when it likes, not at once.
+    pub(super) late_written: bool,
     /// How often a session stopped reading a stream.
     pub(super) pauses: usize,
 }
@@ -916,6 +946,8 @@ impl Pair {
             end: None,
             split: 0,
             hold_acknowledgements: false,
+            window: u64::MAX,
+            late_written: false,
             pauses: 0,
         };
         for role in ROLES {
@@ -1103,7 +1135,7 @@ impl Pair {
     pub(super) fn open_raw(&mut self, role: Role, bidi: bool, data: &[u8], fin: bool) -> u64 {
         let id = self.streams.len() as u64;
         let local = StreamId::Local(1000 + id);
-        self.open(role, bidi, local);
+        self.open(role, bidi, local, SendPriority::Request);
         self.write_raw(id, role, data, fin);
         id
     }
@@ -1125,12 +1157,13 @@ impl Pair {
         (half.data.iter().copied().collect(), half.fin)
     }
 
-    fn open(&mut self, opener: Role, bidi: bool, local: StreamId) {
+    fn open(&mut self, opener: Role, bidi: bool, local: StreamId, priority: SendPriority) {
         let stream = Stream {
             opener,
             bidi,
             local,
             announced: false,
+            priority,
             halves: Default::default(),
         };
         self.streams.insert(self.streams.len() as u64, stream);
@@ -1162,12 +1195,14 @@ impl Pair {
                 continue; // The connection is gone.
             }
             match action {
-                TransportAction::CreateUniStream { stream_id, .. } => {
-                    self.open(role, false, stream_id);
-                }
-                TransportAction::CreateBidiStream { stream_id, .. } => {
-                    self.open(role, true, stream_id);
-                }
+                TransportAction::CreateUniStream {
+                    stream_id,
+                    priority,
+                } => self.open(role, false, stream_id, priority),
+                TransportAction::CreateBidiStream {
+                    stream_id,
+                    priority,
+                } => self.open(role, true, stream_id, priority),
                 TransportAction::WriteStreamData {
                     stream_id,
                     data,
@@ -1177,6 +1212,7 @@ impl Pair {
                     let stream = &self.streams[&id];
                     assert!(stream.bidi || stream.opener == role);
                     self.write_raw(id, role, &data, fin);
+                    self.half(id, role).handed += data.len() as u64;
                 }
                 TransportAction::ResetStream { stream_id, code } => {
                     let id = self.find(role, stream_id);
@@ -1208,9 +1244,56 @@ impl Pair {
                 TransportAction::SendDatagram(data) => {
                     self.datagrams[index(role)].push_back(data);
                 }
-                TransportAction::SetPriority { .. } => {}
+                TransportAction::SetPriority {
+                    stream_id,
+                    priority,
+                } => {
+                    let id = self.find(role, stream_id);
+                    self.streams.get_mut(&id).unwrap().priority = priority;
+                }
             }
         }
+        self.report_written();
+    }
+
+    /// Streams on which `Written` has something new to say.
+    fn unreported(&self) -> Vec<(u64, Role)> {
+        let mut unreported = Vec::new();
+        for (id, stream) in &self.streams {
+            for sender in ROLES {
+                let half = &stream.halves[index(sender)];
+                let is_open = half.reset.is_none() && half.stop.is_none();
+                if is_open && self.accepted(half) > half.written {
+                    unreported.push((*id, sender));
+                }
+            }
+        }
+        unreported
+    }
+
+    fn accepted(&self, half: &Half) -> u64 {
+        half.handed.min(half.taken.saturating_add(self.window))
+    }
+
+    fn report_written(&mut self) {
+        while !self.late_written
+            && let Some((id, sender)) = self.unreported().first().copied()
+        {
+            self.written(id, sender);
+        }
+    }
+
+    fn written(&mut self, id: u64, sender: Role) {
+        let total = self.accepted(self.streams[&id].halves.get(index(sender)).unwrap());
+        self.half(id, sender).written = total;
+        let stream_id = self.name(id, sender);
+        self.input(sender, TransportInput::Written { stream_id, total });
+    }
+
+    /// The latest priorities of the streams that this side has opened.
+    pub(super) fn priorities(&self, role: Role) -> Vec<SendPriority> {
+        let ours = self.streams.values().filter(|s| s.opener == role);
+        ours.map(|stream| stream.priority).collect()
     }
 
     fn steps(&self) -> Vec<Step> {
@@ -1239,6 +1322,10 @@ impl Pair {
                 }
             }
         }
+        if self.late_written {
+            let unreported = self.unreported().into_iter();
+            steps.extend(unreported.map(|(id, sender)| Step::Written(id, sender)));
+        }
         for sender in ROLES {
             if !self.datagrams[index(sender)].is_empty() {
                 steps.push(Step::Datagram(sender));
@@ -1264,6 +1351,7 @@ impl Pair {
                     split => split.min(half.data.len()),
                 };
                 let data = half.data.drain(..len).collect();
+                half.taken += len as u64;
                 let fin = half.fin && half.data.is_empty();
                 half.done = fin;
                 half.acknowledge = fin;
@@ -1294,6 +1382,7 @@ impl Pair {
                 let stream_id = self.name(id, sender);
                 self.input(sender, TransportInput::Finished { stream_id });
             }
+            Step::Written(id, sender) => self.written(id, sender),
             Step::Datagram(sender) => {
                 if let Some(data) = self.datagrams[index(sender)].pop_front() {
                     self.input(other(sender), TransportInput::Datagram(data));
@@ -1319,6 +1408,21 @@ impl Pair {
             TransportInput::NewUniStream { stream_id }
         };
         self.input(receiver, input);
+    }
+
+    /// Only what is on request streams arrives.
+    pub(super) fn pump_requests(&mut self) {
+        let is_request = |pair: &Self, step: &Step| match step {
+            Step::Data(id, _) => pair.streams[id].bidi,
+            _ => false,
+        };
+        while let Some(step) = self.steps().iter().position(|step| is_request(self, step)) {
+            let mut choices = Choices {
+                script: vec![step],
+                ..Choices::default()
+            };
+            self.step(&mut choices);
+        }
     }
 
     /// Until nothing is under way.

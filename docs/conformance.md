@@ -1,7 +1,7 @@
 # Conformance table
 
 Which rules of [draft 18](rfc/draft-ietf-moq-transport-18.txt) and [draft 22](rfc/draft-ietf-moq-transport-22.txt) the library follows,
-and which test shows it. Each phase of the work adds the rules of its own area. So far: setup, GOAWAY and closing, framing, the encoding of messages, streams and datagrams, and subscriptions with their data.
+and which test shows it. Each phase of the work adds the rules of its own area. So far: setup, GOAWAY and closing, framing, the encoding of messages, streams and datagrams, subscriptions with their data, priorities, and delivery timeouts.
 
 - **Rule** is a summary in our own words. The text of the draft decides.
 - **Level**: `MUST` and `SHOULD` stand also for their negative forms. Where a draft states a format or an action without such a word, it is `MUST`. A `MAY` is listed only if we have to cope with a peer that uses it.
@@ -183,6 +183,31 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | DEL-5 | A stream that is reset in the middle of an object is no error, but a FIN there is: close PROTOCOL_VIOLATION | SHOULD | 11.4 | 11.3 | 3 | a_reset_in_an_object |
 | DEL-6 | A relay changes no field of an object | MUST | 9.7 | 7.8 | 3 | every_field_gets_through (the core; the relay in phase 13) |
 
+## Priorities
+
+| ID | Rule | Level | 18 | 22 | Phase | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| PRI-1 | Among several objects, the order is: subscriber priority, publisher priority, then within one request the group order and the lowest Subgroup ID. A lower number goes first | SHOULD | 7.2 | 5.1.2 | 4 | credit_goes_to_the_most_important, priorities_come_first, the_queue_matches_a_simple_one, the_first_object_names_the_subgroup, the_priority_of_a_stream (what the transport is told; how it follows that in phase 5) |
+| PRI-2 | Requests with equal priorities all get to send something. The drafts only expect it | SHOULD | 7.2 | 5.1.2 | 4 | equal_requests_take_turns, equal_tracks_share_the_credit, equal_tracks_share_the_room (see note 10) |
+| PRI-3 | Control streams go first, then request streams, then objects | SHOULD | 7.2 | 5.1.2 | 2, 5 | the_control_stream_comes_first_with_our_setup (the order in which we ask; the transport in phase 5) |
+| PRI-4 | A new subscriber priority also counts for what is not sent yet | SHOULD | 7.1 | 5.1.1 | 4 | a_new_priority_for_open_streams, a_new_priority_for_blocked_streams, a_priority_in_the_answer_to_a_publish |
+| PRI-5 | A priority that nobody sets is 128 | SHOULD | 7.3 | 5.1.3 | 3 | a_priority_in_the_answer_to_a_publish, the_priority_of_a_stream |
+| PRI-6 | Objects of a fill and of its subscription have an order among them | SHOULD | - | 5.1.2 | 6 | |
+
+## Delivery timeouts
+
+| ID | Rule | Level | 18 | 22 | Phase | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| TMO-1 | Of the timeouts of publisher and subscriber, the smaller one that is not 0 counts | MUST | 8 | 5.2 | 4 | both_sides_set_timeouts, the_smaller_timeout_counts, an_update_changes_the_timeout |
+| TMO-2 | The first object of a subgroup may replace the publisher's timeouts for its subgroup. On any other object they are ignored | MUST | - | 5.2 | 4 | the_first_object_changes_the_timeout, a_first_object_that_names_the_subgroup, timeouts_of_the_first_object |
+| TMO-3 | Before an object goes to the transport, its age is checked. If it is too old, the stream is reset with DELIVERY_TIMEOUT | MUST | 8 | 5.2 | 4 | an_object_that_comes_too_late, an_object_that_waits_too_long, the_first_deadline_counts |
+| TMO-4 | After that, no new stream is opened for the subgroup | SHOULD | 8 | 5.2 | 4, 8 | credit_that_comes_too_late (a stream that still waits; a new one is up to the application) |
+| TMO-5 | Little data waits in the transport, because it cannot time out there | SHOULD | 8 | 5.2 | 4 | the_transport_gets_little_at_a_time |
+| TMO-6 | A datagram that is too old is dropped. Both timeouts count for it, the smaller one first | MUST | 8 | 5.2 | 4 | datagrams_that_come_too_late |
+| TMO-7 | When all objects of a subgroup are known, its timer starts. If it runs out before the peer has all of it, the stream is reset, also after its FIN | MUST | 8 | 5.2 | 4 | a_subgroup_that_takes_too_long, the_rest_of_a_complete_subgroup, timeouts_after_the_end |
+| TMO-8 | The age is checked again before a retransmission, if the transport allows it | SHOULD | 8 | 5.2 | - | none: the QUIC libraries do not allow it |
+| TMO-9 | Too much data for a slow subscriber: the publisher may end the subscription with TOO_FAR_BEHIND | MAY | 8 | 5.2 | 4 | memory_stays_under_the_limits, a_full_session_serves_the_most_important (the application is told, and decides) |
+
 ## GOAWAY and closing
 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
@@ -226,3 +251,5 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 9. **After PUBLISH_DONE.** We wait for missing streams for 2 seconds, or for the larger delivery timeout of the track if that is longer, but
    for at most 30 seconds; all three can be changed. After that, no new stream is taken, but those that are open go on until they end. With
    a shared alias, nobody can tell which streams PUBLISH_DONE counts, so there the time alone decides.
+10. **Equal priorities.** The drafts leave the order open. We let such requests take turns, for credit of the peer and for the room in our
+    buffers. How the transport shares its bandwidth among them is up to the transport.

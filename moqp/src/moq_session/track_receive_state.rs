@@ -2,23 +2,25 @@
 //!
 //! The header of a stream only has a Track Alias (3.1.3). Several subscriptions
 //! to one track may share it. Each object then goes to those whose filters
-//! select it, and PUBLISH_DONE cannot count the streams of one of them.
+//! select it, and PUBLISH_DONE cannot count the streams of one of them. If the
+//! application pauses one of them, a stream goes on for the others until it
+//! reaches its limit.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-use super::MoQSession;
 use super::bidi_stream_control::{Request, Track};
 use super::streams::PeerStream;
+use super::{MoQSession, api_error};
 use crate::compat18::{must_trim, object_starts_with_payload};
 use crate::moq_codec::{MoQObjectStreamCodec, ObjectStreamItem};
 use crate::moq_framer::SubgroupHeader;
 use crate::timers::TimerId;
 use crate::{
-    AbsoluteLocation, BeginSubgroupOptions, DataStreamId, FullTrackName, LocationFilter,
-    MoQStatsEvent, ObjectHeader, PublishDone, PublishDoneStatusCode, RequestId,
+    AbsoluteLocation, BeginSubgroupOptions, DataStreamId, Error, FlowControlState, FullTrackName,
+    LocationFilter, MoQStatsEvent, ObjectHeader, PublishDone, PublishDoneStatusCode, RequestId,
     ResetStreamErrorCode, SessionCloseErrorCode, StreamId, SubgroupIdFormat, Timed, TrackData,
     TrackItem, TrackProperties, TransportAction,
 };
@@ -228,6 +230,19 @@ pub(super) struct QueuedData {
     bytes: usize,
 }
 
+/// What waits for an application that has paused a request.
+#[derive(Debug, Default)]
+pub(super) struct PausedData {
+    queue: Vec<QueuedData>,
+    bytes: usize,
+}
+
+impl PausedData {
+    pub(super) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
 impl QueuedData {
     fn bytes_of(item: &TrackItem) -> usize {
         ITEM_BYTES
@@ -393,6 +408,8 @@ impl MoQSession {
                 self.count_stream(stream_id, request_id);
             }
         }
+        // It may want what the others have paused.
+        self.resume_data_streams();
     }
 
     fn is_stream_of(&self, stream_id: StreamId, alias: u64) -> bool {
@@ -834,7 +851,8 @@ impl MoQSession {
 
     fn deliver_datagram(&mut self, alias: u64, datagram: HeldDatagram) {
         // Nobody can hold the sender back, so the rest gets lost.
-        if self.received_bytes >= self.settings.buffering_thresholds.per_session_receive {
+        let limits = self.settings.buffering_thresholds;
+        if self.received_bytes >= limits.per_session_receive {
             return self.drop_datagram(alias);
         }
         let HeldDatagram {
@@ -847,6 +865,12 @@ impl MoQSession {
         for request_id in self.requests_of(alias) {
             let request = self.requests.get(&request_id);
             if request.is_some_and(|request| request.takes(location)) {
+                let paused = self.paused_requests.get(&request_id);
+                if paused.is_some_and(|paused| paused.bytes >= limits.per_stream_receive) {
+                    // It must not take the room of the others.
+                    self.stats(request_id, MoQStatsEvent::DatagramDropped);
+                    continue;
+                }
                 let item = TrackItem::Datagram {
                     header: header.clone(),
                     payload: payload.clone(),
@@ -873,11 +897,31 @@ impl MoQSession {
             stream_id
         });
         self.received_bytes += bytes;
-        self.data.push_back(QueuedData {
+        let queued = QueuedData {
             data: Timed::new(self.now, TrackData::new(request_id, item)),
             stream_id,
             bytes,
-        });
+        };
+        if let Some(paused) = self.paused_requests.get_mut(&request_id) {
+            paused.bytes += bytes;
+            paused.queue.push(queued);
+        } else {
+            self.data.push_back(queued);
+        }
+        self.note_received();
+    }
+
+    /// Reports when the session is full, and when it is half empty again.
+    fn note_received(&mut self) {
+        let limit = self.settings.buffering_thresholds.per_session_receive;
+        let is_full = if self.receive_is_full {
+            self.received_bytes > limit / 2
+        } else {
+            self.received_bytes >= limit
+        };
+        if std::mem::replace(&mut self.receive_is_full, is_full) != is_full {
+            self.emit_buffered();
+        }
     }
 
     pub(super) fn deliver_publish_done(&mut self, request_id: RequestId, done: PublishDone) {
@@ -900,10 +944,92 @@ impl MoQSession {
         {
             stream.bytes -= bytes;
         }
+        self.note_received();
+    }
+
+    // --- Flow control by the application
+
+    /// Whether the application takes the data of this subscription. It may pause
+    /// one that has ended, as long as it has not read the end.
+    pub(super) fn flow_control(
+        &mut self,
+        request_id: RequestId,
+        state: FlowControlState,
+    ) -> Result<(), Error> {
+        let is_paused = self.paused_requests.contains_key(&request_id);
+        match self.requests.get(&request_id) {
+            Some(request) if request.is_publisher() => {
+                return Err(api_error("we publish this track, so no data comes in"));
+            }
+            None if !is_paused => {
+                self.check_open(request_id)?;
+                return Err(api_error("an update has no data"));
+            }
+            _ => {}
+        }
+        match state {
+            FlowControlState::Blocked if !is_paused => self.pause_request(request_id),
+            FlowControlState::Unblocked if is_paused => {
+                self.resume_request(request_id);
+                self.resume_data_streams();
+            }
+            FlowControlState::Blocked | FlowControlState::Unblocked => {}
+        }
+        Ok(())
+    }
+
+    /// What is here already waits too.
+    fn pause_request(&mut self, request_id: RequestId) {
+        let mut paused = PausedData::default();
+        for queued in std::mem::take(&mut self.data) {
+            if queued.data.message.request_id == request_id {
+                paused.bytes += queued.bytes;
+                paused.queue.push(queued);
+            } else {
+                self.data.push_back(queued);
+            }
+        }
+        self.paused_requests.insert(request_id, paused);
+        let subscriber = self.subscriber(request_id);
+        let open_streams = subscriber.map(|subscriber| subscriber.open_streams.clone());
+        for stream_id in open_streams.unwrap_or_default() {
+            if let Some(mut stream) = self.take_data_stream(stream_id) {
+                self.limit_data_stream(stream_id, &mut stream);
+                self.peer_streams
+                    .insert(stream_id, PeerStream::Data(stream));
+            }
+        }
+    }
+
+    fn resume_request(&mut self, request_id: RequestId) {
+        let paused = self.paused_requests.remove(&request_id);
+        for mut queued in paused.unwrap_or_default().queue {
+            // Times never go back. When an object arrived is in the object.
+            queued.data.now = self.now;
+            self.data.push_back(queued);
+        }
+    }
+
+    /// At the end of the session: the application has to see how all of them end.
+    pub(super) fn resume_all_requests(&mut self) {
+        while let Some((&request_id, _)) = self.paused_requests.first_key_value() {
+            self.resume_request(request_id);
+        }
+    }
+
+    /// Nobody takes what this stream brings.
+    fn is_paused_by_application(&self, stream: &DataStream) -> bool {
+        let live = self.aliases.live.get(&stream.header.track_alias);
+        !self.paused_requests.is_empty()
+            && live.is_some_and(|live| {
+                let is_paused = |id| self.paused_requests.contains_key(id);
+                live.requests.iter().all(is_paused)
+            })
     }
 
     /// The application has cancelled the request.
     pub(super) fn discard_data(&mut self, request_id: RequestId) {
+        self.resume_request(request_id);
         let queue = std::mem::take(&mut self.data);
         for queued in queue {
             if queued.data.message.request_id == request_id {
@@ -920,11 +1046,12 @@ impl MoQSession {
     /// no deadlock.
     fn limit_data_stream(&mut self, stream_id: StreamId, stream: &mut DataStream) {
         let limits = self.settings.buffering_thresholds;
+        let is_full = stream.bytes > 0
+            && (stream.bytes >= limits.per_stream_receive
+                || self.received_bytes >= limits.per_session_receive);
         if !stream.paused
             && stream.end.is_none()
-            && stream.bytes > 0
-            && (stream.bytes >= limits.per_stream_receive
-                || self.received_bytes >= limits.per_session_receive)
+            && (is_full || self.is_paused_by_application(stream))
         {
             stream.paused = true;
             self.paused_streams.insert(stream_id);
@@ -940,13 +1067,15 @@ impl MoQSession {
         let limits = self.settings.buffering_thresholds;
         let session_has_room = self.received_bytes <= limits.per_session_receive / 2;
         for stream_id in self.paused_streams.clone() {
-            let Some(PeerStream::Data(stream)) = self.peer_streams.get_mut(&stream_id) else {
+            let Some(PeerStream::Data(stream)) = self.peer_streams.get(&stream_id) else {
                 self.paused_streams.remove(&stream_id);
                 continue;
             };
             let has_room = session_has_room && stream.bytes <= limits.per_stream_receive / 2;
-            if stream.bytes == 0 || has_room {
-                stream.paused = false;
+            if (stream.bytes == 0 || has_room) && !self.is_paused_by_application(stream) {
+                if let Some(PeerStream::Data(stream)) = self.peer_streams.get_mut(&stream_id) {
+                    stream.paused = false;
+                }
                 self.paused_streams.remove(&stream_id);
                 self.act(TransportAction::SetReadable {
                     stream_id,

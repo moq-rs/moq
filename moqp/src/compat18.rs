@@ -162,6 +162,12 @@ pub(crate) fn object_starts_with_payload(version: Version) -> bool {
     version == Version::Draft18
 }
 
+/// Only draft 22 lets the first object of a subgroup set the timeouts for its
+/// subgroup (10.1, 10.2).
+pub(crate) fn has_timeouts_per_subgroup(version: Version) -> bool {
+    version != Version::Draft18
+}
+
 /// Draft 22 has no code for a filter that has reached its end, because that does
 /// not end a subscription (3.3.1): the subscriber may still move the end.
 pub(crate) fn check_publish_done(
