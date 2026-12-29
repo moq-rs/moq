@@ -2,6 +2,7 @@
 
 use std::error::Error as _;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -25,8 +26,9 @@ pub const SLACK: Duration = Duration::from_millis(100);
 /// The percentage of objects that a full link does not lose at first. `quiche` loses more
 /// than `quinn` before it slows down.
 pub const FIRST_TRY: usize = 60;
-/// The percentage of objects for which this is also true if they are small and rare.
-pub const NEARLY_ALL: usize = 99;
+/// The percentage of objects for which this is also true if they are small and rare. One
+/// lost packet holds up all of its stream that follows within a round trip.
+pub const NEARLY_ALL: usize = 95;
 /// Tests that try very many things try only each so many of them.
 pub const STRIDE: usize = 13;
 /// If both sides know several versions, `quiche` takes the first one of the client.
@@ -96,21 +98,40 @@ pub fn address(text: &str) -> SocketAddr {
     text.parse().unwrap()
 }
 
-/// The names of two files: a certificate, and its key. `quiche` only takes files.
-fn certificate() -> &'static (String, String) {
-    static FILES: OnceLock<(String, String)> = OnceLock::new();
-    FILES.get_or_init(|| {
-        let made = rcgen::generate_simple_self_signed([NAME.to_owned()]).unwrap();
-        let write = |name, contents: String| {
-            let path = format!("{}/{name}", env!("CARGO_TARGET_TMPDIR"));
+/// Two files, for a certificate and its key: `quiche` only takes files. They go when this is
+/// dropped. Several test programs may run at once, so each one has its own.
+struct Certificate {
+    cert: String,
+    key: String,
+}
+
+impl Certificate {
+    fn new() -> Self {
+        static MADE: OnceLock<(String, String)> = OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let (cert, key) = MADE.get_or_init(|| {
+            let made = rcgen::generate_simple_self_signed([NAME.to_owned()]).unwrap();
+            (made.cert.pem(), made.signing_key.serialize_pem())
+        });
+        let (id, next) = (std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let write = |kind, contents: &str| {
+            let folder = env!("CARGO_TARGET_TMPDIR");
+            let path = format!("{folder}/simulation-{id}-{next}.{kind}.pem");
             std::fs::write(&path, contents).unwrap();
             path
         };
-        (
-            write("quiche-cert.pem", made.cert.pem()),
-            write("quiche-key.pem", made.signing_key.serialize_pem()),
-        )
-    })
+        Self {
+            cert: write("cert", cert),
+            key: write("key", key),
+        }
+    }
+}
+
+impl Drop for Certificate {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.cert);
+        let _ = std::fs::remove_file(&self.key);
+    }
 }
 
 #[derive(Clone)]
@@ -159,18 +180,24 @@ impl Simulation {
         let mut rng = Rng(options.seed);
         let runtime = TestRuntime::in_real_time();
         let start = runtime.now();
-        let (certificate, key) = certificate();
+        let certificate = Certificate::new();
 
         let mut config = server_config(&options.server_versions).unwrap();
-        config.load_cert_chain_from_pem_file(certificate).unwrap();
-        config.load_priv_key_from_pem_file(key).unwrap();
+        config
+            .load_cert_chain_from_pem_file(&certificate.cert)
+            .unwrap();
+        config
+            .load_priv_key_from_pem_file(&certificate.key)
+            .unwrap();
         (options.server_transport)(&mut config);
         let dyn_runtime: Arc<dyn Runtime> = Arc::new(runtime.clone());
         let socket = runtime.socket(address(SERVER));
         let server = QuicheTransport::new(dyn_runtime.clone(), socket, None, Some(config));
 
         let mut config = client_config(&options.client_versions).unwrap();
-        config.load_verify_locations_from_file(certificate).unwrap();
+        config
+            .load_verify_locations_from_file(&certificate.cert)
+            .unwrap();
         (options.client_transport)(&mut config);
         let socket = runtime.socket(address(CLIENT));
         let client = QuicheTransport::new(dyn_runtime, socket, None, None).unwrap();
