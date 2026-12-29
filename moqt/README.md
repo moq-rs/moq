@@ -23,3 +23,10 @@
  Media over QUIC - Transport
 </p>
 
+`moqt` is the async layer of MoQ Transport. It connects the Sans-IO protocol in
+[`moqp`](https://crates.io/crates/moqp) with two things, each behind a trait:
+
+- **An async runtime**, like `tokio` or `smol`. Included: `tokio` (feature `runtime-tokio`).
+- **A transport**, like QUIC or WebTransport. Included: QUIC on `quinn-proto` (feature
+  `transport-quinn`). WebTransport is planned.
+
