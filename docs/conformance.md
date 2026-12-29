@@ -13,8 +13,8 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| EST-1 | Over QUIC, the DATAGRAM extension is negotiated | MUST | 3.1 | 6.2 | 5 | |
-| EST-2 | The version is chosen by ALPN: `moqt-18`, `moqt-22` | MUST | 3.1 | 6.2 | 1, 5 | versions_have_their_alpn (the names; the rest in phase 5) |
+| EST-1 | Over QUIC, the DATAGRAM extension is negotiated | MUST | 3.1 | 6.2 | 5 | no_datagram_extension_is_no_session |
+| EST-2 | The version is chosen by ALPN: `moqt-18`, `moqt-22` | MUST | 3.1 | 6.2 | 1, 5 | versions_have_their_alpn, alpn_chooses_the_version, no_common_version_is_no_session |
 | EST-3 | Over WebTransport, the version is offered in `WT-Available-Protocols` | MUST | 3.1.3 | 6.2.1 | 9 | |
 | EST-4 | Over WebTransport, the `moqt` URI becomes an `https` URI for the CONNECT request | MUST | 3.1.3 | 6.2.1 | 9 | |
 
@@ -187,9 +187,9 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| PRI-1 | Among several objects, the order is: subscriber priority, publisher priority, then within one request the group order and the lowest Subgroup ID. A lower number goes first | SHOULD | 7.2 | 5.1.2 | 4 | credit_goes_to_the_most_important, priorities_come_first, the_queue_matches_a_simple_one, the_first_object_names_the_subgroup, the_priority_of_a_stream (what the transport is told; how it follows that in phase 5) |
+| PRI-1 | Among several objects, the order is: subscriber priority, publisher priority, then within one request the group order and the lowest Subgroup ID. A lower number goes first | SHOULD | 7.2 | 5.1.2 | 4 | credit_goes_to_the_most_important, priorities_come_first, the_queue_matches_a_simple_one, the_first_object_names_the_subgroup, the_priority_of_a_stream (what the transport is told), important_data_overtakes_the_rest, a_loss_does_not_hold_up_what_is_urgent, the_newest_group_overtakes_older_ones (how it follows that) |
 | PRI-2 | Requests with equal priorities all get to send something. The drafts only expect it | SHOULD | 7.2 | 5.1.2 | 4 | equal_requests_take_turns, equal_tracks_share_the_credit, equal_tracks_share_the_room (see note 10) |
-| PRI-3 | Control streams go first, then request streams, then objects | SHOULD | 7.2 | 5.1.2 | 2, 5 | the_control_stream_comes_first_with_our_setup (the order in which we ask; the transport in phase 5) |
+| PRI-3 | Control streams go first, then request streams, then objects | SHOULD | 7.2 | 5.1.2 | 2, 5 | the_control_stream_comes_first_with_our_setup (the order in which we ask), important_ones_go_first, numbers_for_the_library_follow_the_order (the transport) |
 | PRI-4 | A new subscriber priority also counts for what is not sent yet | SHOULD | 7.1 | 5.1.1 | 4 | a_new_priority_for_open_streams, a_new_priority_for_blocked_streams, a_priority_in_the_answer_to_a_publish |
 | PRI-5 | A priority that nobody sets is 128 | SHOULD | 7.3 | 5.1.3 | 3 | a_priority_in_the_answer_to_a_publish, the_priority_of_a_stream |
 | PRI-6 | Objects of a fill and of its subscription have an order among them | SHOULD | - | 5.1.2 | 6 | |
