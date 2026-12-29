@@ -29,7 +29,10 @@ version = "0.0.1"
 authors = ["Rain Liu <y@liu.mx>"]
 edition = "2024"
 # The oldest Rust that must work. CI builds with it.
-rust-version = "1.89"
+# `sfv` needs 1.95. It comes with `web-transport-proto`, which only the WebTransport features of
+# `moqt` use. All crates and features have the same version, to keep it simple.
+# CI reads this line, so it has no comment behind it.
+rust-version = "1.95"
 license = "MIT/Apache-2.0"
 homepage = "https://moq.rs"
 repository = "https://github.com/moq-rs/moq"
