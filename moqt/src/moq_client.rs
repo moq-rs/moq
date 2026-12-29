@@ -21,7 +21,7 @@ pub enum MoQClientError<A> {
 }
 
 /// A session of a client, with its connection. `A` is the transport, for example
-/// `QuinnAdapter` for native QUIC.
+/// `QuinnTransport` for native QUIC.
 ///
 /// It is a `sansio::Protocol` with the same data and control planes as
 /// `MoQSession`. Only its lower side is another one: UDP datagrams. Whoever runs it

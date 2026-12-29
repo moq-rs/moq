@@ -24,7 +24,7 @@ use moqt::proto::{
     SubscribeOk, SubscribeRange, Timed, TrackData, TrackItem, TrackNamespace, Version,
     to_subscribe_range,
 };
-use moqt::transport::quinn::{QuinnAdapter, server_config, transport_config};
+use moqt::transport::quinn::{QuinnTransport, server_config, transport_config};
 use moqt::{Connection, MoQClient, MoQServer, SessionId, Transport, UdpHandle, UdpOutput};
 use sansio::Protocol;
 use tokio::time::sleep_until;
@@ -392,7 +392,7 @@ async fn serve(args: &Args) -> Result<()> {
     let now = Instant::now();
     let server = MoQServer::new(
         now,
-        QuinnAdapter::server(now, quic),
+        QuinnTransport::server(now, quic),
         Setup::default(),
         settings,
     )?;

@@ -16,7 +16,7 @@ use moqt::transport::quinn::rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer,
 };
 use moqt::transport::quinn::{
-    QuinnAdapter, client_config, rustls, server_config, transport_config,
+    QuinnTransport, client_config, rustls, server_config, transport_config,
 };
 use moqt::{
     EcnCodepoint, MoQClient, MoQServer, Packet, Runtime, SessionId, TokioRuntime, UdpHandle,
@@ -56,7 +56,7 @@ impl Certificate {
         }
     }
 
-    fn server(&self) -> MoQServer<QuinnAdapter> {
+    fn server(&self) -> MoQServer<QuinnTransport> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -69,14 +69,14 @@ impl Certificate {
         let now = Instant::now();
         MoQServer::new(
             now,
-            QuinnAdapter::server(now, quic),
+            QuinnTransport::server(now, quic),
             Setup::default(),
             settings,
         )
         .unwrap()
     }
 
-    fn client(&self, version: Version, remote: SocketAddr) -> MoQClient<QuinnAdapter> {
+    fn client(&self, version: Version, remote: SocketAddr) -> MoQClient<QuinnTransport> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.certificate.clone()).unwrap();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -88,7 +88,7 @@ impl Certificate {
         let quic = client_config(tls, &[version], transport_config()).unwrap();
         let (now, settings) = (Instant::now(), MoQSettings::default());
         let setup = Setup::default();
-        let adapter = QuinnAdapter::client(now, quic);
+        let adapter = QuinnTransport::client(now, quic);
         MoQClient::new(now, adapter, remote, "localhost", setup, settings).unwrap()
     }
 }
@@ -103,7 +103,7 @@ struct Publisher {
 
 /// Serves every subscription from its beginning, until `clients` sessions have
 /// ended. Each object is a group.
-async fn serve(mut handle: UdpHandle<MoQServer<QuinnAdapter>>, tracks: &[Track], clients: usize) {
+async fn serve(mut handle: UdpHandle<MoQServer<QuinnTransport>>, tracks: &[Track], clients: usize) {
     let mut publishers: BTreeMap<(SessionId, RequestId), Publisher> = BTreeMap::new();
     let mut ended = 0;
     let mut tick = tokio::time::interval(Duration::from_millis(5));
@@ -185,7 +185,7 @@ async fn serve(mut handle: UdpHandle<MoQServer<QuinnAdapter>>, tracks: &[Track],
 
 /// How long after the first object of its track each object has arrived, by track.
 async fn subscribe(
-    mut handle: UdpHandle<MoQClient<QuinnAdapter>>,
+    mut handle: UdpHandle<MoQClient<QuinnTransport>>,
     tracks: &[Track],
 ) -> HashMap<&'static str, Vec<Duration>> {
     let mut arrivals: HashMap<_, Vec<_>> = HashMap::new();

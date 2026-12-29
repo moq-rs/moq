@@ -11,7 +11,7 @@ use crate::transport::{AdapterEvent, Packet, SessionId, Transport};
 /// Connections at the same time. More are refused.
 const MAX_CONNECTIONS: usize = 1024;
 
-/// Many sessions on one UDP socket. `A` is the transport, for example `QuinnAdapter`
+/// Many sessions on one UDP socket. `A` is the transport, for example `QuinnTransport`
 /// for native QUIC.
 ///
 /// It is a `sansio::Protocol` with the data and control planes of `MoQSession`, and
