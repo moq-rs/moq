@@ -3,7 +3,10 @@
 
 mod fuzz_test;
 mod moq_codec_test;
+mod moq_delivery_timer_test;
 mod moq_framer_test;
+mod moq_session_delivery_timeout_tests;
+mod moq_session_flow_control_tests;
 mod moq_session_object_delivery_tests;
 mod moq_session_publish_tests;
 mod moq_session_random_tests;
@@ -15,6 +18,7 @@ mod moq_track_properties_test;
 mod moq_types_test;
 mod moq_varint_test;
 mod peer_request_ids_test;
+mod uni_stream_queue_test;
 
 use bytes::{BufMut, Bytes, BytesMut};
 

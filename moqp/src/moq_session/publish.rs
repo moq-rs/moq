@@ -65,6 +65,7 @@ impl MoQSession {
         if publisher.publish_done.is_some() {
             return; // For the application, the request has ended.
         }
+        let old_priority = request.settings.priority;
         apply_publish_ok(
             self.version,
             &mut request.settings,
@@ -77,6 +78,7 @@ impl MoQSession {
             request_id,
             message: ControlMessage::PublishOk(ok),
         });
+        self.on_settings_changed(request_id, old_priority);
     }
 
     /// From the application. Goes out behind the last data stream.
