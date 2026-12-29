@@ -42,6 +42,7 @@ A session is the same over WebTransport, also its URI, `moqt://host:port/path`. 
 | Native QUIC on the same port | yes | no |
 | Runtimes | `tokio` and `smol` | `tokio` |
 | Host in the URI of a client | a name or an IP address | a name, unless the client knows the hash of the certificate |
+| Data of a stream can overtake a datagram that was sent before it | no | yes |
 | Builds BoringSSL | no | yes |
 
 Both need Rust 1.91, everything else Rust 1.89.
