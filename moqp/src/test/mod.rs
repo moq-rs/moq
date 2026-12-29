@@ -17,6 +17,7 @@ mod moq_session_request_update_tests;
 mod moq_session_subscribe_tests;
 mod moq_session_test_common;
 mod moq_session_tests;
+mod moq_session_track_status_tests;
 mod moq_track_properties_test;
 mod moq_types_test;
 mod moq_varint_test;
