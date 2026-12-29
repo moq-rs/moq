@@ -40,7 +40,8 @@ runtime-smol = ["quinn/runtime-smol"]
 transport-quinn = ["dep:rustls", "quinn/rustls-aws-lc-rs"]
 ## Native QUIC on Cloudflare's `quiche`. It builds BoringSSL, which needs a C++ compiler and `cmake`.
 transport-quiche = ["dep:boring", "dep:quiche", "dep:rand"]
-## WebTransport on `transport-quinn`, next to native QUIC on the same socket. It needs Rust 1.95.
+## WebTransport on `transport-quinn`, next to native QUIC on the same socket. It is our own, but
+## the format of its messages is that of `web-transport-proto`, whose dependency `sfv` needs Rust 1.95.
 web-transport-quinn = ["transport-quinn", "dep:url", "dep:web-transport-proto"]
 ## The same on `transport-quiche`.
 web-transport-quiche = ["transport-quiche", "dep:url", "dep:web-transport-proto"]

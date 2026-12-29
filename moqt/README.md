@@ -43,7 +43,7 @@ datagrams of a connection. So it also works on a QUIC transport of yours, one wi
 `QuicTransport` and `QuicConnection`. It opens one session per connection, and serves nothing else
 over HTTP/3.
 
-The format of its messages is that of the crate `web-transport-proto`, which needs Rust 1.95.
+The format of its messages is that of the crate `web-transport-proto`, whose dependency `sfv` needs Rust 1.95.
 Everything else needs Rust 1.89.
 
 There is one type for a session, `MoQSession`, for clients and servers. `connect` and
