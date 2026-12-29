@@ -19,11 +19,16 @@ path = "util/lib.rs"
 doctest = false
 
 [features]
-## Our side of the tests is on Cloudflare's `quiche`, not on `quinn`.
+# Each one names the transport of the tests. If there are several, the last one here counts, so
+# any of them goes together with the default.
+default = ["transport-quinn"]
+## Plain QUIC, and our side is on `quinn`.
+transport-quinn = ["moqt/transport-quinn"]
+## Plain QUIC, and our side is on Cloudflare's `quiche`.
 transport-quiche = ["moqt/transport-quiche"]
-## Both sides speak WebTransport, and ours is on `quinn`.
+## WebTransport, and our side is on `quinn`.
 web-transport-quinn = ["moqt/web-transport-quinn"]
-## Both sides speak WebTransport, and ours is on Cloudflare's `quiche`.
+## WebTransport, and our side is on Cloudflare's `quiche`.
 web-transport-quiche = ["moqt/web-transport-quiche"]
 
 [dependencies]

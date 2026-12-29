@@ -63,13 +63,27 @@ impl Peer {
     pub async fn wait_for(&mut self, text: &str) -> Result<()> {
         loop {
             self.changed.mark_unchanged();
-            let has = |line: &String| line.contains(text);
-            if self.output.lock().unwrap().log.iter().any(has) {
+            if self.has_logged(text) {
                 return Ok(());
             }
             let more = self.changed.changed().await;
             more.with_context(|| format!("{} has ended without {text:?}", self.name))?;
         }
+    }
+
+    /// Whether it has printed or logged a line with this text.
+    pub fn has_logged(&self, text: &str) -> bool {
+        let output = self.output.lock().unwrap();
+        output.log.iter().any(|line| line.contains(text))
+    }
+
+    /// `name` is that of the signal, like "USR1".
+    pub async fn signal(&self, name: &str) -> Result<()> {
+        let id = self.child.id().context("it has ended")?;
+        let mut kill = Command::new("kill");
+        kill.args([format!("-{name}"), id.to_string()]);
+        ensure!(kill.status().await?.success(), "kill -{name} {id}");
+        Ok(())
     }
 
     /// Until it ends by itself. Returns what it has printed.

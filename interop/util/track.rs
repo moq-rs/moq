@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use moqt::proto::{
-    AbsoluteLocation, BeginSubgroupOptions, DataStreamId, FullTrackName, ObjectHeader,
+    AbsoluteLocation, BeginSubgroupOptions, DataStreamId, Extensions, FullTrackName, ObjectHeader,
     ObjectStatus, PublishDone, PublishDoneStatusCode, RequestUpdateOk, ResetStreamErrorCode,
     SubgroupIdFormat, TrackItem, TrackNamespace,
 };
@@ -45,9 +45,14 @@ pub struct Object {
     pub subgroup: Option<u64>,
     pub status: ObjectStatus,
     pub payload: Bytes,
+    /// `None`: that of the track.
+    pub priority: Option<u8>,
+    /// Its properties, encoded.
+    pub extensions: Extensions,
 }
 
 impl Object {
+    /// Without properties, and with the priority of the track.
     pub fn new(
         group: u64,
         id: u64,
@@ -61,6 +66,8 @@ impl Object {
             subgroup,
             status,
             payload,
+            priority: None,
+            extensions: Extensions::new(),
         }
     }
 
@@ -111,11 +118,23 @@ pub struct Published {
 /// Publishes the objects like a live track, one every `interval`: time goes on while the
 /// subscriber has paused. But it begins when `forward` is on for the first time.
 pub async fn publish(
+    track: TrackPublisher,
+    objects: Vec<Object>,
+    forward: bool,
+    interval: Duration,
+) -> Result<Published, Error> {
+    publish_some(track, objects, |_| true, forward, interval).await
+}
+
+/// The same, but only with the objects that the subscriber's filter lets through.
+pub async fn publish_some(
     mut track: TrackPublisher,
     objects: Vec<Object>,
+    is_wanted: impl Fn(&Object) -> bool,
     mut forward: bool,
     interval: Duration,
 ) -> Result<Published, Error> {
+    let objects = with_places(objects, is_wanted);
     let mut published = Published {
         sent: Vec::new(),
         is_cancelled: false,
@@ -133,16 +152,58 @@ pub async fn publish(
     Ok(published)
 }
 
+/// Where an object is in its group and in its subgroup.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    is_first_in_subgroup: bool,
+    /// Of those that are sent.
+    is_last_in_subgroup: bool,
+    /// The last one of the group has the same subgroup, and is sent.
+    is_with_last_in_group: bool,
+    is_last_in_group: bool,
+}
+
+/// Leaves out what is not wanted.
+fn with_places(objects: Vec<Object>, is_wanted: impl Fn(&Object) -> bool) -> Vec<(Object, Place)> {
+    let subgroup = |object: &Object| (object.group, object.subgroup);
+    let mut first_in_subgroup = HashMap::new();
+    let mut last_in_subgroup = HashMap::new();
+    let mut last_in_group = HashMap::new();
+    for object in &objects {
+        let id = object.id;
+        first_in_subgroup.entry(subgroup(object)).or_insert(id);
+        if is_wanted(object) {
+            last_in_subgroup.insert(subgroup(object), id);
+        }
+        last_in_group.insert(object.group, (id, object.subgroup, is_wanted(object)));
+    }
+    let with_place = |object: Object| {
+        let (last, last_subgroup, is_sent) = last_in_group[&object.group];
+        let place = Place {
+            is_first_in_subgroup: first_in_subgroup[&subgroup(&object)] == object.id,
+            is_last_in_subgroup: last_in_subgroup[&subgroup(&object)] == object.id,
+            is_with_last_in_group: is_sent && last_subgroup == object.subgroup,
+            is_last_in_group: last == object.id,
+        };
+        (object, place)
+    };
+    objects
+        .into_iter()
+        .filter(&is_wanted)
+        .map(with_place)
+        .collect()
+}
+
 async fn publish_objects(
     track: &mut TrackPublisher,
-    objects: Vec<Object>,
+    objects: Vec<(Object, Place)>,
     forward: &mut bool,
     interval: Duration,
     published: &mut Published,
 ) -> Result<(), Error> {
     let mut has_begun = *forward;
-    let mut open: Option<((u64, u64), StreamPublisher)> = None;
-    for object in objects {
+    let mut open: HashMap<(u64, u64), StreamPublisher> = HashMap::new();
+    for (object, place) in objects {
         let mut next = std::pin::pin!(sleep(interval));
         loop {
             tokio::select! {
@@ -164,39 +225,39 @@ async fn publish_objects(
             }
         }
         if !*forward {
-            if let Some((_, stream)) = open.take() {
+            for (_, stream) in open.drain() {
                 stream.reset(ResetStreamErrorCode::CANCELLED)?;
             }
             continue;
         }
-        let is_last = object.status == ObjectStatus::EndOfGroup;
         let mut header = ObjectHeader::new(object.group, object.id);
         header.subgroup = object.subgroup;
         header.status = object.status;
+        header.priority = object.priority;
+        header.extensions = object.extensions.clone();
         let payload = object.payload.clone();
-        let (group, subgroup) = (object.group, object.subgroup);
+        let (group, subgroup, priority) = (object.group, object.subgroup, object.priority);
         published.sent.push(object);
         let Some(subgroup) = subgroup else {
-            track.datagram(header, payload, is_last)?;
+            track.datagram(header, payload, place.is_last_in_group)?;
             continue;
         };
-        let mut stream = match open.take() {
-            Some((of, stream)) if of == (group, subgroup) => stream,
-            other => {
-                if let Some((_, stream)) = other {
-                    stream.end_of_subgroup()?;
-                }
+        let mut stream = match open.remove(&(group, subgroup)) {
+            Some(stream) => stream,
+            None => {
                 let mut options = BeginSubgroupOptions::default();
-                options.begins_with_first_object = header.id == subgroup;
+                options.begins_with_first_object = place.is_first_in_subgroup;
+                options.contains_last_in_group = place.is_with_last_in_group;
                 let subgroup = SubgroupIdFormat::Present(subgroup);
-                track.begin_subgroup(group, subgroup, None, options).await?
+                let stream = track.begin_subgroup(group, subgroup, priority, options);
+                stream.await?
             }
         };
         stream.object(header, payload).await?;
-        if is_last {
+        if place.is_last_in_subgroup {
             stream.end_of_subgroup()?;
         } else {
-            open = Some(((group, subgroup), stream));
+            open.insert((group, subgroup), stream);
         }
     }
     Ok(())
@@ -296,11 +357,13 @@ impl Receiver {
 }
 
 fn object(header: ObjectHeader, payload: Bytes) -> Object {
-    Object::new(
-        header.group,
-        header.id,
-        header.subgroup,
-        header.status,
+    Object {
+        group: header.group,
+        id: header.id,
+        subgroup: header.subgroup,
+        status: header.status,
         payload,
-    )
+        priority: header.priority,
+        extensions: header.extensions,
+    }
 }
