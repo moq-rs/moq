@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
+use boring::ssl::{SslRef, SslVerifyMode};
 use bytes::BytesMut;
 use quiche::{Config, ConnectionId, Header, RecvInfo, Type};
 
@@ -429,8 +430,7 @@ impl EndpointRef {
         let mut quiche = quiche::connect(name, &id, self.local_addr, remote, config)
             .map_err(TransportError::new)?;
         if let Some(address) = address {
-            let result = quiche.as_mut().param_mut().set_ip(address);
-            result.map_err(TransportError::new)?;
+            check_address(quiche.as_mut(), address)?;
         }
         let ids = vec![id];
         let inbox = Arc::new(Inbox::new(MAX_RECEIVED));
@@ -712,4 +712,19 @@ impl EndpointDriver {
         }
         Ok(true)
     }
+}
+
+/// The certificate of the server has to be for this address.
+fn check_address(tls: &mut SslRef, address: IpAddr) -> Result<(), TransportError> {
+    if tls.ssl_context().has_x509_support() {
+        let result = tls.verify_param_mut().set_ip(address);
+        return result.map_err(TransportError::new);
+    }
+    // Whoever trusts everybody does not care.
+    if tls.verify_mode() == SslVerifyMode::NONE {
+        return Ok(());
+    }
+    Err(TransportError::new(
+        "the certificate of an IP address can only be checked with a TLS context of `boring`",
+    ))
 }

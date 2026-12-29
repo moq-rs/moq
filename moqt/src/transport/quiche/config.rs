@@ -1,5 +1,7 @@
 //! The settings of `quiche` that suit MOQT.
 
+#[cfg(not(windows))]
+use boring::ssl::{SslContextBuilder, SslMethod};
 use moqp::Version;
 use quiche::Config;
 
@@ -31,11 +33,31 @@ pub(super) const MIN_PACKET: usize = 1200;
 
 /// For clients. It offers these versions, by ALPN, the best one first. The server has to have
 /// a certificate that the system trusts, or one from `load_verify_locations_from_file`.
+///
+/// On Windows it cannot connect to a host that is an IP address. That needs a TLS context
+/// of `boring`, which does not know whom Windows trusts: see `configure`.
 pub fn client_config(versions: &[Version]) -> quiche::Result<Config> {
-    let mut config = Config::new(quiche::PROTOCOL_VERSION)?;
+    let mut config = new_client_config()?;
     configure(&mut config, versions)?;
     config.verify_peer(true); // `quiche` trusts everybody without this.
     Ok(config)
+}
+
+/// Only a TLS context of `boring` lets us say which IP address the certificate has to be for.
+#[cfg(not(windows))]
+fn new_client_config() -> quiche::Result<Config> {
+    let tls = SslContextBuilder::new(SslMethod::tls()).and_then(|mut tls| {
+        // As `Config::new` does it.
+        tls.set_default_verify_paths()?;
+        Ok(tls)
+    });
+    let tls = tls.map_err(|_| quiche::Error::TlsFail)?;
+    Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, tls)
+}
+
+#[cfg(windows)]
+fn new_client_config() -> quiche::Result<Config> {
+    Config::new(quiche::PROTOCOL_VERSION)
 }
 
 /// For a server. It accepts these versions, by ALPN: the first one of the client that is
@@ -57,7 +79,7 @@ pub fn server_config(versions: &[Version]) -> quiche::Result<Config> {
 }
 
 /// The same settings for a `Config` that is there already, for example one with its own TLS
-/// context. This does not touch `verify_peer`, and a client needs that: without it, `quiche`
+/// context, from `Config::with_boring_ssl_ctx_builder`. This does not touch `verify_peer`, and a client needs that: without it, `quiche`
 /// does not check who the server is.
 pub fn configure(config: &mut Config, versions: &[Version]) -> quiche::Result<()> {
     let names: Vec<_> = versions.iter().map(|v| v.alpn().as_bytes()).collect();
