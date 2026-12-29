@@ -13,18 +13,18 @@ use crate::{AsyncTimer, AsyncUdpSocket, Runtime};
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// The time stands still, and the test polls the tasks itself.
-pub(crate) struct StillRuntime {
+pub(crate) struct MockRuntime {
     now: Instant,
     tasks: Mutex<Vec<Task>>,
 }
 
-impl fmt::Debug for StillRuntime {
+impl fmt::Debug for MockRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StillRuntime").finish_non_exhaustive()
+        f.debug_struct("MockRuntime").finish_non_exhaustive()
     }
 }
 
-impl StillRuntime {
+impl MockRuntime {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             now: Instant::now(),
@@ -44,7 +44,7 @@ impl AsyncTimer for Never {
     }
 }
 
-impl Runtime for StillRuntime {
+impl Runtime for MockRuntime {
     fn spawn(&self, task: Task) {
         self.tasks.lock().unwrap().push(task);
     }

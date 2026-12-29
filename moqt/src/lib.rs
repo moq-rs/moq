@@ -8,7 +8,8 @@
 //!   implementations are those of [`quinn`], whose sockets send and receive many packets
 //!   with one system call where the system can do that;
 //! - a [`Transport`], which makes a [`Connection`] for each session. With the feature
-//!   `transport-quinn`, there is `QuinnTransport` in `transport::quinn`, for QUIC.
+//!   `transport-quinn`, there is `QuinnTransport` in `transport::quinn`, for QUIC. With
+//!   `transport-quiche`, there is `QuicheTransport` in `transport::quiche`, for QUIC as well.
 //!
 //! A [`MoQSession`] is one session with one peer, for clients and servers alike. A task in the
 //! background moves its messages and keeps its time. The session and the handles that it gives
@@ -92,25 +93,23 @@
 
 #![warn(rust_2018_idioms)]
 
+mod driver;
 mod error;
-mod moq_driver;
-mod moq_session;
-mod moq_uri;
-#[cfg(feature = "transport-quinn")]
-mod send_queue;
 #[cfg(test)]
-mod testing;
+mod mock;
+mod session;
 pub mod transport;
+mod uri;
 
 pub use moqp as proto;
 
 pub use error::{Error, TransportError};
-pub use moq_session::{
+pub use session::{
     Config, IncomingRequest, MoQSession, Request, StreamPublisher, SubscriptionHandle,
     TrackPublisher,
 };
-pub use moq_uri::MoQUri;
 pub use transport::{Connected, Connection, Transport};
+pub use uri::MoQUri;
 
 // The async runtime is the one of `quinn`. For another one, implement `Runtime`. `udp` has
 // the types of its sockets.

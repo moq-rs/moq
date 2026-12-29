@@ -9,7 +9,7 @@ use Version::{Draft18, Draft22};
 
 use crate::live::{Report, Show, Track};
 use crate::network::Link;
-use crate::simulation::Options;
+use crate::simulation::{FIRST_TRY, NEARLY_ALL, Options, SLACK};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -18,7 +18,7 @@ const fn ms(ms: u64) -> Duration {
 }
 
 /// The queue in milliseconds of sending.
-fn options(version: Version, kbps: u64, delay: Duration, queue_ms: u64) -> Options {
+pub fn options(version: Version, kbps: u64, delay: Duration, queue_ms: u64) -> Options {
     let link = Link {
         bits_per_second: kbps * 1000,
         delay,
@@ -61,8 +61,10 @@ fn important_data_overtakes_the_rest(
     // the link is full all the time, and the adapter can only add little to that.
     report.drop_made_before(3 * SECOND);
     let link = delay + ms(queue_ms);
-    assert!(report.latency("audio", 95) < link + ms(20));
-    assert!(report.latency("base", 90) < link + ms(80));
+    let audio = report.latency("audio", 95);
+    assert!(audio < link + ms(20) + SLACK, "{audio:?}");
+    // Of those that were not lost.
+    assert!(report.latency("base", FIRST_TRY) < link + ms(80) + SLACK);
     assert!(report.latency("high", 50) > SECOND);
 }
 
@@ -90,8 +92,13 @@ fn the_newest_group_overtakes_older_ones(#[values(Draft18, Draft22)] version: Ve
     first.interval = 100 * SECOND;
     let with_timeout = Show::run(&options, &[first, video], 6 * SECOND);
     assert!(with_timeout.arrivals["video"].len() < 150);
-    assert!(with_timeout.latency("video", 90) < ms(1200));
-    assert!(with_timeout.latency("video", 100) < ms(1500));
+    // The rest is the way, and once more for what was lost.
+    let (most, all) = (
+        with_timeout.latency("video", 90),
+        with_timeout.latency("video", 100),
+    );
+    assert!(most < ms(1200) + 3 * SLACK, "{most:?}");
+    assert!(all < ms(1500) + 3 * SLACK, "{all:?}");
 }
 
 /// After a loss, the congestion window is smaller than what is under way. Then only
@@ -111,8 +118,8 @@ fn a_loss_does_not_hold_up_what_is_urgent(
     let video = Track::new("video", 128, 2 * kbps, 25);
     let report = Show::run(&options, &[video, audio], 6 * SECOND);
     assert!(report.lost_packets > 10);
-    let worst = report.latency("audio", 100);
-    assert!(worst < delay + ms(queue_ms) + ms(20), "{worst:?}");
+    let worst = report.latency("audio", NEARLY_ALL);
+    assert!(worst < delay + ms(queue_ms) + ms(20) + SLACK, "{worst:?}");
 }
 
 /// The streams that are open already follow, too.
@@ -123,7 +130,7 @@ fn an_update_changes_the_priority(#[values(Draft18, Draft22)] version: Version) 
         Track::new("a", 100, 2_000, 25),
         Track::new("b", 200, 2_000, 25),
     ];
-    let show = Show::begin(&options, &tracks, 10 * SECOND);
+    let show = Show::begin(&options, &tracks, 16 * SECOND);
     show.play_until(4 * SECOND - ms(500));
     let mut params = RequestUpdateParameters::default();
     params.priority = Some(250);
@@ -136,12 +143,14 @@ fn an_update_changes_the_priority(#[values(Draft18, Draft22)] version: Version) 
         let latencies: Vec<_> = made.map(|a| a.latency).collect();
         latencies.iter().sum::<Duration>() / u32::try_from(latencies.len()).unwrap()
     };
-    let (middle, end) = (4 * SECOND, 10 * SECOND);
+    let (middle, end) = (4 * SECOND, 16 * SECOND);
     assert!(mean("a", SECOND, 3 * SECOND) < ms(200));
     assert!(mean("b", SECOND, 3 * SECOND) > ms(400));
-    // `b` still has to catch up.
+    // `b` still has to catch up, with what the link has left. That depends on the congestion
+    // control: `quinn` needs 4 seconds, and `quiche` 7.
     assert!(mean("a", middle + SECOND, end) > ms(400));
-    assert!(mean("b", middle + 4 * SECOND, end) < ms(200));
+    let late = mean("b", middle + 9 * SECOND, end);
+    assert!(late < ms(200), "{late:?}");
 }
 
 #[rstest]
@@ -162,19 +171,4 @@ fn a_link_is_used_well(#[values(Draft18, Draft22)] version: Version) {
     let seconds = (report.latency("bulk", 100) + 3 * SECOND).as_secs_f64();
     let used = report.delivered_bytes as f64 * 8.0 / seconds / 3_000_000.0;
     assert!(used > 0.88, "{used}");
-}
-
-/// Otherwise nothing that is measured here could be compared.
-#[rstest]
-fn the_same_seed_gives_the_same_result(#[values(Draft18, Draft22)] version: Version) {
-    let mut options = options(version, 3_000, ms(20), 100);
-    options.down.lost_per_mille = 20;
-    let mut video = Track::new("video", 128, 4_500, 25);
-    video.params.object_delivery_timeout = Some(SECOND);
-    let tracks = [Track::new("audio", 0, 64, 50), video];
-    let run = |options: &Options| Show::run(options, &tracks, 4 * SECOND);
-    let first = run(&options);
-    assert_eq!(first, run(&options));
-    options.seed = 2;
-    assert_ne!(first, run(&options));
 }

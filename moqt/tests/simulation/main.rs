@@ -5,6 +5,8 @@ mod handle_tests;
 mod live;
 mod network;
 mod priority_tests;
+mod quinn_tests;
+#[allow(dead_code)]
 mod runtime;
 mod runtime_tests;
 mod session_tests;

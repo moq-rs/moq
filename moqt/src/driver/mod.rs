@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 
 use moqp::{Role, SessionCloseErrorCode, Timed, TransportAction, TransportInput};
 
-use crate::moq_session::Config;
-use crate::moq_session::state::{MoQSessionRef, State};
+use crate::session::Config;
+use crate::session::state::{MoQSessionRef, State};
 use crate::transport::{Connected, Connection};
 use crate::{AsyncTimer, Error};
 
 #[cfg(test)]
-mod tests;
+mod driver_test;
 
 /// So many inputs of the connection come before the timer has its turn.
 const INPUTS: usize = 64;
