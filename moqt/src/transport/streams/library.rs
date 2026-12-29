@@ -67,6 +67,7 @@ pub(in crate::transport) struct Network {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::transport) enum SendEnd {
     /// The peer has everything.
+    #[cfg_attr(not(feature = "transport-quinn"), allow(dead_code))] // Only `quinn` says so.
     Acknowledged,
     /// It has ended, and the library does not say when the peer has everything.
     Sent,
