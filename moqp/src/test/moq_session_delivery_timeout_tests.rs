@@ -534,3 +534,47 @@ fn a_first_object_that_names_the_subgroup() {
     let timeout = pair.end(Server).session.poll_timeout();
     assert_eq!(timeout, Some(at + millis(500)));
 }
+
+/// The publisher can ask to hear when a stream has arrived.
+#[rstest]
+fn delivered_is_reported_once(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(true, false)] wanted: bool,
+) {
+    let mut options = with_credit(10);
+    options.settings.events.delivery = wanted;
+    let mut pair = Pair::subscribed_with(version, options, timeouts(None, None));
+    pair.hold_acknowledgements = true;
+    let at = pair.now;
+    for (id, group) in [(A, 0), (B, 1)] {
+        write(&mut pair, [begin(id, group), object(id, group, 0, 0, at)]);
+    }
+    pair.wait(millis(30));
+    write(&mut pair, [end_of_subgroup(A)]);
+    write(
+        &mut pair,
+        [TrackItem::Reset {
+            data_stream_id: B,
+            code: ResetStreamErrorCode::CANCELLED,
+        }],
+    );
+    pair.wait(millis(70));
+    pair.hold_acknowledgements = false;
+    pair.run(&mut Choices::default());
+    finish(&mut pair);
+    let delivered = pair.end(Server).optional.iter().filter_map(|event| {
+        let Event::Delivered {
+            request_id,
+            data_stream_id,
+            latency,
+        } = event
+        else {
+            return None;
+        };
+        Some((*request_id, *data_stream_id, *latency))
+    });
+    // The one that was reset has not arrived, and the time counts from the end.
+    let expected = [(Peer(0), A, millis(70))];
+    let expected = if wanted { &expected[..] } else { &[] };
+    assert_eq!(delivered.collect::<Vec<_>>(), expected);
+}

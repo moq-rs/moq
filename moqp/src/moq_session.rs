@@ -527,7 +527,7 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
             }
             TransportInput::MaxDatagramSize(size) => self.max_datagram_size = size,
             TransportInput::Finished { stream_id } => {
-                self.on_write_complete(stream_id);
+                self.on_finished(stream_id);
                 self.check_for_close_on_drain();
             }
             TransportInput::Written { stream_id, total } => self.on_written(stream_id, total),
