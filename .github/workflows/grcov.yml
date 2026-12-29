@@ -58,6 +58,7 @@ jobs:
               --ignore='/**' \
               --ignore='C:/**' \
               --ignore='../**' \
+              --ignore='interop/**' \
               --ignore-not-existing \
               --excl-line "#\\[derive\\(" \
               --excl-br-line "#\\[derive\\(" \
