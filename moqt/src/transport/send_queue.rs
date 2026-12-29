@@ -18,7 +18,7 @@ type Place = (Option<RankInRequest>, StreamId);
 /// A more important level always goes first. Within a level, the requests share by
 /// the number of bytes, and each sends its streams in order.
 #[derive(Debug, Default)]
-pub(crate) struct SendQueue {
+pub(super) struct SendQueue {
     groups: BTreeMap<GroupId, Group>,
     /// Those that have something to write, by what they have sent.
     order: BTreeSet<(Level, u64, Option<RequestId>)>,
@@ -51,14 +51,14 @@ fn split(priority: &SendPriority) -> (GroupId, Option<RankInRequest>) {
 
 impl SendQueue {
     /// Of streams that `open` has not named, nothing is known.
-    pub(crate) fn open(&mut self, stream_id: StreamId, priority: &SendPriority) {
+    pub(super) fn open(&mut self, stream_id: StreamId, priority: &SendPriority) {
         let (id, rank) = split(priority);
         let group = self.groups.entry(id).or_default();
         group.open.insert((rank, stream_id));
     }
 
     /// Not in the queue any more either.
-    pub(crate) fn close(&mut self, stream_id: StreamId, priority: &SendPriority) {
+    pub(super) fn close(&mut self, stream_id: StreamId, priority: &SendPriority) {
         self.remove(stream_id, priority);
         let (id, rank) = split(priority);
         if let Some(group) = self.groups.get_mut(&id) {
@@ -74,7 +74,7 @@ impl SendQueue {
     }
 
     /// The stream has something to write.
-    pub(crate) fn push(&mut self, stream_id: StreamId, priority: &SendPriority) {
+    pub(super) fn push(&mut self, stream_id: StreamId, priority: &SendPriority) {
         let (id, rank) = split(priority);
         let (level, request) = id;
         let mark = self.marks.get(&level).copied().unwrap_or(0);
@@ -89,7 +89,7 @@ impl SendQueue {
     }
 
     /// It has nothing to write any more, or cannot now.
-    pub(crate) fn remove(&mut self, stream_id: StreamId, priority: &SendPriority) {
+    pub(super) fn remove(&mut self, stream_id: StreamId, priority: &SendPriority) {
         let (id, rank) = split(priority);
         if let Some(group) = self.groups.get_mut(&id)
             && group.ready.remove(&(rank, stream_id))
@@ -100,14 +100,14 @@ impl SendQueue {
     }
 
     /// The most important one. It stays in the queue.
-    pub(crate) fn first(&self) -> Option<StreamId> {
+    pub(super) fn first(&self) -> Option<StreamId> {
         let (level, _, request) = self.order.first()?;
         let group = self.groups.get(&(*level, *request))?;
         group.ready.first().map(|(_, stream_id)| *stream_id)
     }
 
     /// A stream has written so much. Then it is the turn of the others.
-    pub(crate) fn on_written(&mut self, priority: &SendPriority, bytes: usize) {
+    pub(super) fn on_written(&mut self, priority: &SendPriority, bytes: usize) {
         let ((level, request), _) = split(priority);
         if let Some(group) = self.groups.get_mut(&(level, request)) {
             let is_ready = self.order.remove(&(level, group.sent, request));
@@ -122,7 +122,8 @@ impl SendQueue {
     /// The priorities of the QUIC library, for the streams of one group. A higher
     /// number is sent first, and equal ones take turns. So the first streams of all
     /// requests at a level are equal, the second ones too, and so on.
-    pub(crate) fn numbers(&self, priority: &SendPriority) -> impl Iterator<Item = (StreamId, i32)> {
+    #[cfg(any(feature = "transport-quinn", test))]
+    pub(super) fn numbers(&self, priority: &SendPriority) -> impl Iterator<Item = (StreamId, i32)> {
         let (id, _) = split(priority);
         let streams = self.groups.get(&id).into_iter().flat_map(|g| &g.open);
         streams.enumerate().map(move |(index, (_, stream_id))| {

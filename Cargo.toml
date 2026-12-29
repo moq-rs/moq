@@ -57,6 +57,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 # runtimes and transport of moqt
 quinn = { version = "0.11.12", default-features = false, features = ["log"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std"] }
+quiche = "0.30.2"
 rcgen = "0.14.12"
 
 # dev dependencies
@@ -66,4 +67,5 @@ clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = "3.5.4"
 rstest = "0.29.1"
 smol = "2.0.2"
-tokio = { version = "1.55.1", default-features = false }
+# Not 1.55: that needs libc 0.2.190, which quiche 0.30.2 excludes because of a bug on iOS.
+tokio = { version = "1.54.2", default-features = false }

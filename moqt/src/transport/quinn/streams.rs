@@ -15,7 +15,7 @@ use quinn::{
 };
 
 use super::signals::{Signal, Signals, Wait, poll_once};
-use crate::send_queue::SendQueue;
+use crate::transport::send_queue::SendQueue;
 use crate::{AsyncTimer, TransportError};
 
 /// At most this much is read or written at a time. Then it is the turn of

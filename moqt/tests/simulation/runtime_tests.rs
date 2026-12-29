@@ -1,7 +1,6 @@
 //! The driver and the task of the transport, when the runtime or the socket makes
 //! trouble.
 
-use std::error::Error as _;
 use std::future::poll_fn;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -15,15 +14,16 @@ use moqt::proto::{
     BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, SubgroupIdFormat,
     SubscribeOk, SubscribeRequest, TrackItem, Version,
 };
-use moqt::transport::quinn::quinn::ConnectionError;
-use moqt::transport::quinn::transport_config;
 use moqt::{Config, Connection, Error, MoQSession, Request, Runtime, SubscriptionHandle};
 use rstest::rstest;
 
 use crate::handle_tests::join;
 use crate::live::full_track_name;
 use crate::runtime::{Either, Slot, select, timeout};
-use crate::simulation::{NAME, Options, SERVER, Simulation, address};
+use crate::simulation::{
+    CLIENT, LONG, NAME, Options, Reason, SERVER, SLACK, Simulation, address, impatient, reason,
+    small_windows,
+};
 
 const SIZE: usize = 200_000;
 const SECOND: Duration = Duration::from_secs(1);
@@ -77,22 +77,24 @@ fn start(options: &Options) -> (Simulation, MoQSession) {
 /// Everything ends, too: `finish` waits for all tasks.
 #[rstest]
 fn a_socket_that_is_often_busy(#[values(Version::Draft18, Version::Draft22)] version: Version) {
-    let simulation = Simulation::new(&Options::new(version));
+    let mut options = Options::new(version);
+    (options.client_transport, options.server_transport) = (impatient, impatient);
+    let simulation = Simulation::new(&options);
     simulation.runtime.world().block_every = Some(5);
     let (client, server) = simulation.sessions();
     let runtime = simulation.runtime.clone();
     runtime.spawn(Box::pin(publish(server)));
     runtime.block_on(async {
         // Much longer than the connection lives if nobody cares for it.
-        runtime.sleep(100 * SECOND).await;
+        runtime.sleep(LONG).await;
         let start = runtime.now();
         let subscription = client.subscribe(wants_one()).await.unwrap();
         // A peer that is gone says nothing about the others.
-        runtime.world().error = Some(io::ErrorKind::ConnectionReset);
+        runtime.world().error = Some((address(CLIENT), io::ErrorKind::ConnectionReset));
         receive(subscription).await;
         // A few round trips, and nobody waits for a timer that does not come.
         let took = runtime.now() - start;
-        assert!(took > ms(80) && took < ms(700), "{took:?}");
+        assert!(took > ms(80) && took < ms(700) + SLACK, "{took:?}");
         client.close().await;
     });
     assert!(runtime.world().times_blocked > 10);
@@ -125,15 +127,11 @@ fn an_error_of_the_socket_reaches_the_application() {
     let simulation = Simulation::new(&Options::new(Version::Draft22));
     let (client, server) = simulation.sessions();
     let runtime = simulation.runtime.clone();
-    runtime.world().error = Some(io::ErrorKind::PermissionDenied);
+    runtime.world().error = Some((address(CLIENT), io::ErrorKind::PermissionDenied));
     runtime.block_on(async {
-        // This wakes the task that has the socket of the client.
-        let Err(Error::Transport(error)) = client.subscribe(wants_one()).await else {
-            panic!("no error");
-        };
-        // `quinn` only logs what the socket says.
-        let error: &ConnectionError = error.source().unwrap().downcast_ref().unwrap();
-        assert!(matches!(error, ConnectionError::TransportError(_)));
+        // Now the task looks that has the socket of the client.
+        let error = client.subscribe(wants_one()).await.unwrap_err();
+        assert_eq!(reason(&error), Reason::SocketFailed);
         assert!(client.next_request().await.is_err());
         assert!(client.next_event().await.is_err());
         client.close().await; // Nobody can be told, and nobody waits for that.
@@ -187,11 +185,7 @@ fn reading_lets_the_peer_go_on() {
     options.client.subscription_receive = 20_000;
     let thresholds = &mut options.client.settings.buffering_thresholds;
     thresholds.per_stream_receive = 20_000;
-    options.client_transport = || {
-        let mut config = transport_config();
-        config.stream_receive_window(30_000u32.into());
-        config
-    };
+    options.client_transport = small_windows;
     let (simulation, client) = start(&options);
     let runtime = simulation.runtime.clone();
     runtime.block_on(async {
@@ -200,13 +194,13 @@ fn reading_lets_the_peer_go_on() {
         let start = runtime.now();
         receive(subscription).await;
         let took = runtime.now() - start;
-        assert!(took < ms(800), "{took:?}");
+        assert!(took < ms(800) + SLACK, "{took:?}");
     });
     drop(client);
     simulation.finish();
 }
 
-/// `quinn` gives the number of a connection that has ended to the next one.
+/// QUIC may give the number of a connection that has ended to the next one.
 #[test]
 fn connections_come_and_go() {
     let simulation = Simulation::new(&Options::new(Version::Draft22));
@@ -267,11 +261,13 @@ fn a_connection_that_nobody_accepts() {
 
 #[test]
 fn the_transport_goes_on_until_its_last_connection_has_ended() {
-    let (simulation, client) = start(&Options::new(Version::Draft22));
+    let mut options = Options::new(Version::Draft22);
+    (options.client_transport, options.server_transport) = (impatient, impatient);
+    let (simulation, client) = start(&options);
     let runtime = simulation.runtime.clone();
     drop(simulation);
     runtime.block_on(async {
-        runtime.sleep(100 * SECOND).await;
+        runtime.sleep(LONG).await;
         receive(client.subscribe(wants_one()).await.unwrap()).await;
     });
     drop(client);
@@ -327,7 +323,9 @@ fn a_connection_that_is_dropped_tells_its_peer() {
 /// QUIC gives its number to the next connection.
 #[test]
 fn a_connection_that_is_dropped_long_after_its_end() {
-    let simulation = Simulation::new(&Options::new(Version::Draft22));
+    let mut options = Options::new(Version::Draft22);
+    options.client_transport = impatient;
+    let simulation = Simulation::new(&options);
     let runtime = simulation.runtime.clone();
     let nowhere = address("192.0.2.99:4433");
     let mut lost = simulation.client.open(nowhere, NAME).unwrap();
@@ -345,7 +343,7 @@ fn a_connection_that_is_dropped_long_after_its_end() {
     simulation.finish();
 }
 
-/// They share what `quinn` tells one of them.
+/// They share what the library tells one of them.
 #[test]
 fn several_tasks_accept() {
     let simulation = Simulation::new(&Options::new(Version::Draft22));

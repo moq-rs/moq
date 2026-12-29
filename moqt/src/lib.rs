@@ -96,8 +96,6 @@ mod driver;
 mod error;
 #[cfg(test)]
 mod mock;
-#[cfg(feature = "transport-quinn")]
-mod send_queue;
 mod session;
 pub mod transport;
 mod uri;
