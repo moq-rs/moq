@@ -58,9 +58,22 @@ pub fn draft(version: Version) -> &'static str {
     }
 }
 
-/// A port for a peer that cannot say which one it has got.
+/// A port for a peer that cannot say which one it has got. The system gives none of these to
+/// whoever asks for any port, so nobody takes it before the peer does.
 pub fn free_port() -> Result<u16> {
-    Ok(UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port())
+    const FIRST: u32 = 20_000;
+    const COUNT: u32 = 10_000;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Test programs that run at once begin at different places.
+    let begin = std::process::id().wrapping_mul(101) % COUNT;
+    for _ in 0..COUNT {
+        let next = u32::try_from(NEXT.fetch_add(1, Ordering::Relaxed))?;
+        let port = u16::try_from(FIRST + (begin + next) % COUNT)?;
+        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    anyhow::bail!("no port is free")
 }
 
 /// A certificate and its key, as PEM files. They go when this is dropped.
