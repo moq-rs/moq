@@ -127,8 +127,7 @@ async fn subscribe(session: MoQSession, track: Track) -> Result<Vec<Duration>, E
 
 /// `client` has to live as long as the session needs new connections: not at all.
 async fn connect(client: &dyn Transport, remote: SocketAddr) -> Result<MoQSession, Error> {
-    // Not every library can check a certificate for an address.
-    let uri = format!("moqt://localhost:{}", remote.port());
+    let uri = format!("moqt://{remote}");
     MoQSession::connect(runtime(), client, remote, &uri, Config::default()).await
 }
 

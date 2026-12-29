@@ -1,6 +1,6 @@
-//! Sessions on a transport that is not QUIC, and has nothing to do with packets: an async
-//! library with a future for each read and write, as those for WebTransport are. A
-//! session knows a transport only by its traits, so this needs no feature.
+//! Sessions on a transport that is not QUIC, and has nothing to do with packets: like an
+//! async library with a future for each read and write. A session knows a transport only
+//! by its traits, so this needs no feature.
 
 #[allow(dead_code)]
 #[path = "simulation/network.rs"]
@@ -441,7 +441,7 @@ impl Transport for TestTransport {
         _remote: SocketAddr,
         uri: &MoQUri,
     ) -> Result<Box<dyn Connection>, TransportError> {
-        // A library for WebTransport needs all of it.
+        // WebTransport needs all of it.
         assert_eq!(uri.to_string(), URI);
         let [mut client, server] = TestConnection::pair(&self.runtime, self.scripts.clone());
         client.meanwhile = self.meanwhile.clone();
@@ -598,7 +598,7 @@ fn no_version_or_no_datagrams(#[case] version: Option<Version>, #[case] datagram
     }
 }
 
-/// The path of the URI is for the library, as it goes into the request of WebTransport.
+/// The path of the URI is for the transport: it goes into the request of WebTransport.
 #[test]
 fn a_session_on_web_transport_has_no_path() {
     let runtime = TestRuntime::new();
