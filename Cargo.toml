@@ -54,6 +54,11 @@ log = "0.4.35"
 rand = "0.10.5"
 serde = { version = "1.0.230", features = ["derive"] }
 
+# transport of moqt
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std"] }
+rcgen = "0.14.12"
+
 # dev dependencies
 env_logger = "0.11.13"
 chrono = "0.4.46"
@@ -61,4 +66,4 @@ clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = "3.5.4"
 criterion = "0.8.2"
 rstest = "0.29.1"
-tokio = { version = "1.55.1", features = ["full"] }
+tokio = { version = "1.55.1", default-features = false }

@@ -16,3 +16,25 @@ workspace = true
 [dependencies]
 moqp.workspace = true
 sansio.workspace = true
+bytes.workspace = true
+log.workspace = true
+thiserror.workspace = true
+quinn-proto = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["net", "time"], optional = true }
+
+[features]
+default = ["quinn", "tokio"]
+## The transport on `quinn-proto`. Without it, bring a `TransportEndpoint`.
+quinn = ["dep:quinn-proto", "dep:rustls"]
+## `UdpDriver`. Without it, the crate does no I/O.
+tokio = ["dep:tokio"]
+
+[dev-dependencies]
+rcgen.workspace = true
+rstest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[[test]]
+name = "simulation"
+required-features = ["quinn"]
