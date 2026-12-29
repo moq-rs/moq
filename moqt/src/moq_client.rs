@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use moqp::{Command, Error, Event, MoQSession, MoQSettings, Role, Setup, Timed, TrackData};
 
-use crate::driver::{SessionConfig, SessionDriver};
+use crate::session_driver::{SessionConfig, SessionDriver};
 use crate::transport::{AdapterEvent, Packet, Transport};
 
 /// Why a client cannot even begin.
