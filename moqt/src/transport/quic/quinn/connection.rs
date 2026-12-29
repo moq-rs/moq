@@ -47,15 +47,20 @@ impl QuinnConnection {
     }
 }
 
-/// By ALPN. `None`: none that we know.
-fn version(connection: &quinn::Connection) -> Option<Version> {
+/// By ALPN.
+type Protocol = Option<Vec<u8>>;
+
+fn protocol(connection: &quinn::Connection) -> Protocol {
     let data = connection.handshake_data()?;
-    let protocol = data.downcast::<HandshakeData>().ok()?.protocol?;
-    Version::from_alpn(std::str::from_utf8(&protocol).ok()?)
+    data.downcast::<HandshakeData>().ok()?.protocol
 }
 
-impl Connection for QuinnConnection {
-    fn poll_connected(&mut self, cx: &mut Context<'_>) -> Poll<Result<Connected, TransportError>> {
+impl QuinnConnection {
+    /// Only the handshake of QUIC, and its protocol. `begin` goes on, or a layer on top.
+    pub(in crate::transport) fn poll_quic(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(quinn::Connection, Protocol), TransportError>> {
         let Some(connecting) = &mut self.connecting else {
             let error = self.error.clone();
             let error = error.unwrap_or_else(|| TransportError::new("the handshake is over"));
@@ -65,15 +70,8 @@ impl Connection for QuinnConnection {
         self.connecting = None;
         Poll::Ready(match result {
             Ok(connection) => {
-                let version = version(&connection);
-                let library = Native::new(connection);
-                let supports_datagrams = library.max_datagram_size().is_some();
-                self.streams = Some(Streams::new(self.runtime.clone(), library));
-                Ok(Connected::new(
-                    version,
-                    TransportType::Quic,
-                    supports_datagrams,
-                ))
+                let protocol = protocol(&connection);
+                Ok((connection, protocol))
             }
             Err(error) => {
                 let error = TransportError::new(error);
@@ -81,6 +79,28 @@ impl Connection for QuinnConnection {
                 Err(error)
             }
         })
+    }
+
+    /// MOQT directly on QUIC.
+    pub(in crate::transport) fn begin(
+        &mut self,
+        connection: quinn::Connection,
+        protocol: Protocol,
+    ) -> Connected {
+        // `None`: none that we know.
+        let version =
+            protocol.and_then(|protocol| Version::from_alpn(std::str::from_utf8(&protocol).ok()?));
+        let library = Native::new(connection);
+        let supports_datagrams = library.max_datagram_size().is_some();
+        self.streams = Some(Streams::new(self.runtime.clone(), library));
+        Connected::new(version, TransportType::Quic, supports_datagrams)
+    }
+}
+
+impl Connection for QuinnConnection {
+    fn poll_connected(&mut self, cx: &mut Context<'_>) -> Poll<Result<Connected, TransportError>> {
+        let (connection, protocol) = ready!(self.poll_quic(cx))?;
+        Poll::Ready(Ok(self.begin(connection, protocol)))
     }
 
     fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Timed<TransportInput>> {

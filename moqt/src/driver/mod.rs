@@ -138,6 +138,7 @@ impl MoQDriver {
             version,
             transport_type,
             supports_datagrams,
+            uri,
         } = connected;
         let core = match version {
             _ if !supports_datagrams => Err("the peer does not support datagrams".to_owned()),
@@ -147,7 +148,7 @@ impl MoQDriver {
                 .map_err(|error| error.to_string()),
         };
         match core {
-            Ok(core) => self.inner.with(|state| state.begin(core)),
+            Ok(core) => self.inner.with(|state| state.begin(core, uri)),
             Err(reason) => {
                 log::warn!("no session on this connection: {reason}");
                 self.give_up(SessionCloseErrorCode::PROTOCOL_VIOLATION, reason);

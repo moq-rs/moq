@@ -42,18 +42,26 @@ pub fn transport_config() -> TransportConfig {
     config
 }
 
-fn alpn(versions: &[Version]) -> Vec<Vec<u8>> {
+pub(in crate::transport) fn alpn(versions: &[Version]) -> Vec<Vec<u8>> {
     let names = versions.iter().map(|version| version.alpn());
     names.map(|name| name.as_bytes().to_vec()).collect()
 }
 
 /// Offers these versions, by ALPN. The server chooses.
 pub fn client_config(
-    mut tls: rustls::ClientConfig,
+    tls: rustls::ClientConfig,
     versions: &[Version],
     transport: TransportConfig,
 ) -> Result<ClientConfig, NoInitialCipherSuite> {
-    tls.alpn_protocols = alpn(versions);
+    client_config_for(tls, alpn(versions), transport)
+}
+
+pub(in crate::transport) fn client_config_for(
+    mut tls: rustls::ClientConfig,
+    protocols: Vec<Vec<u8>>,
+    transport: TransportConfig,
+) -> Result<ClientConfig, NoInitialCipherSuite> {
+    tls.alpn_protocols = protocols;
     let tls = QuicClientConfig::try_from(tls)?;
     let mut config = ClientConfig::new(Arc::new(tls));
     config.transport_config(Arc::new(transport));
@@ -63,11 +71,19 @@ pub fn client_config(
 /// Accepts these versions, by ALPN. If the client offers several, the first one
 /// here wins.
 pub fn server_config(
-    mut tls: rustls::ServerConfig,
+    tls: rustls::ServerConfig,
     versions: &[Version],
     transport: TransportConfig,
 ) -> Result<ServerConfig, NoInitialCipherSuite> {
-    tls.alpn_protocols = alpn(versions);
+    server_config_for(tls, alpn(versions), transport)
+}
+
+pub(in crate::transport) fn server_config_for(
+    mut tls: rustls::ServerConfig,
+    protocols: Vec<Vec<u8>>,
+    transport: TransportConfig,
+) -> Result<ServerConfig, NoInitialCipherSuite> {
+    tls.alpn_protocols = protocols;
     let tls = QuicServerConfig::try_from(tls)?;
     let mut config = ServerConfig::with_crypto(Arc::new(tls));
     config
