@@ -9,22 +9,12 @@
 //!
 //! # Features
 //!
-//! They only add something, so any of them can be on together. All but the last are on
-//! by default.
+//! They only add something, and both are on by default.
 //!
-//! - `transport-quinn`: `transport::quinn`, native QUIC on `quinn-proto`. It needs one
-//!   of the crypto features.
+//! - `transport-quinn`: `transport::quinn`, native QUIC on `quinn-proto`.
 //! - `runtime-tokio`: `runtime::TokioRuntime`.
-//! - `crypto-aws-lc-rs`: TLS with `aws-lc-rs`. If both are on, this is the default.
-//! - `crypto-ring`: TLS with `ring`. It has no post-quantum key exchange.
 
 #![warn(rust_2018_idioms)]
-
-#[cfg(all(
-    feature = "transport-quinn",
-    not(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))
-))]
-compile_error!("the feature `transport-quinn` needs `crypto-ring` or `crypto-aws-lc-rs`");
 
 mod moq_client;
 mod moq_server;

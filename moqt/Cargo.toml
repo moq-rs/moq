@@ -26,26 +26,16 @@ tokio = { workspace = true, features = ["net", "rt", "time"], optional = true }
 
 [features]
 # All features only add something, so Cargo may switch on any of them together.
-default = ["crypto-aws-lc-rs", "runtime-tokio", "transport-quinn"]
+default = ["runtime-tokio", "transport-quinn"]
 ## A `Runtime` on `tokio`. Without it, bring your own, or do the I/O yourself.
 runtime-tokio = ["dep:quinn-udp", "dep:tokio"]
-## Native QUIC on `quinn-proto`. Without it, bring your own `TransportAdapter`. It
-## needs one of the crypto features.
+## Native QUIC on `quinn-proto`. Without it, bring your own `TransportAdapter`.
 transport-quinn = ["dep:quinn-proto", "dep:rustls"]
-## TLS with `aws-lc-rs`. If both are on, `default_provider` takes this one.
-crypto-aws-lc-rs = ["quinn-proto?/rustls-aws-lc-rs", "rustls?/aws-lc-rs"]
-## TLS with `ring`, which is easier to build. It has no key exchange that withstands
-## quantum computers, so `rustls` advises against it.
-crypto-ring = ["quinn-proto?/rustls-ring", "rustls?/ring"]
 
 [dev-dependencies]
 rcgen.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
-
-[[test]]
-name = "crypto_test"
-required-features = ["transport-quinn"]
 
 [[test]]
 name = "simulation"

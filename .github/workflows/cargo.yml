@@ -88,6 +88,4 @@ jobs:
         run: |
           cargo check -p moqt --no-default-features
           cargo check -p moqt --no-default-features --features runtime-tokio
-          cargo check -p moqt --no-default-features --features transport-quinn,crypto-aws-lc-rs
-          cargo test -p moqt --no-default-features --features transport-quinn,runtime-tokio,crypto-ring
-          cargo test -p moqt --all-features --test crypto_test
+          cargo check -p moqt --no-default-features --features transport-quinn
