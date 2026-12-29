@@ -1003,6 +1003,26 @@ pub(crate) enum Frame {
     PublishBlocked(PublishBlocked),
 }
 
+impl Frame {
+    /// What a message that starts a request asks for, and its Request ID.
+    pub(crate) fn request(&self) -> Option<(FrameType, u64)> {
+        Some(match *self {
+            Frame::Subscribe { request_id, .. } => (FrameType::Subscribe, request_id),
+            Frame::Publish { request_id, .. } => (FrameType::Publish, request_id),
+            Frame::Fetch { request_id, .. } | Frame::JoiningFetch { request_id, .. } => {
+                (FrameType::Fetch, request_id)
+            }
+            Frame::TrackStatus { request_id, .. } => (FrameType::TrackStatus, request_id),
+            Frame::PublishNamespace { request_id, .. } => (FrameType::PublishNamespace, request_id),
+            Frame::SubscribeNamespace { request_id, .. } => {
+                (FrameType::SubscribeNamespace, request_id)
+            }
+            Frame::SubscribeTracks { request_id, .. } => (FrameType::SubscribeTracks, request_id),
+            _ => return None,
+        })
+    }
+}
+
 /// What the stream of a message is for. Some messages cannot be read without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamContext {

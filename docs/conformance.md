@@ -1,7 +1,7 @@
 # Conformance table
 
 Which rules of [draft 18](rfc/draft-ietf-moq-transport-18.txt) and [draft 22](rfc/draft-ietf-moq-transport-22.txt) the library follows,
-and which test shows it. Each phase of the work adds the rules of its own area. So far: setup, framing, and the encoding of messages, streams and datagrams.
+and which test shows it. Each phase of the work adds the rules of its own area. So far: setup, GOAWAY and closing, framing, and the encoding of messages, streams and datagrams.
 
 - **Rule** is a summary in our own words. The text of the draft decides.
 - **Level**: `MUST` and `SHOULD` stand also for their negative forms. Where a draft states a format or an action without such a word, it is `MUST`. A `MAY` is listed only if we have to cope with a peer that uses it.
@@ -22,24 +22,24 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| CTL-1 | Each side opens one unidirectional control stream, and SETUP is the first message on it | MUST | 3.3 | 6.3 | 2 | |
-| CTL-2 | A control stream stays open as long as the session. If the peer ends it: close PROTOCOL_VIOLATION | MUST | 3.3 | 6.3 | 2 | |
-| CTL-3 | Request and data streams that arrive before setup is complete are buffered | SHOULD | 3.3 | 6.3 | 2 | |
-| CTL-4 | A peer that does not buffer may reset such streams: at 18 only bidirectional ones, at 22 both kinds | MAY | 3.3 | 6.3 | 2 | |
-| CTL-5 | A peer may send other control messages right after its SETUP, without waiting for ours | MAY | 10.3 | 9.1 | 2 | |
-| CTL-6 | Parameters that need negotiation are not sent before the peer's SETUP arrived | SHOULD | 3.3 | 6.3 | 2 | |
+| CTL-1 | Each side opens one unidirectional control stream, and SETUP is the first message on it | MUST | 3.3 | 6.3 | 2 | two_sessions_connect_in_every_order, the_control_stream_comes_first_with_our_setup, setup_comes_once |
+| CTL-2 | A control stream stays open as long as the session. If the peer ends it: close PROTOCOL_VIOLATION | MUST | 3.3 | 6.3 | 2 | control_streams_stay_open |
+| CTL-3 | Request and data streams that arrive before setup is complete are buffered | SHOULD | 3.3 | 6.3 | 2 | early_streams_wait_for_the_setup, two_sessions_connect_in_every_order; with limits (see note 8): early_streams_have_a_limit, early_streams_do_not_fill_the_memory |
+| CTL-4 | A peer that does not buffer may reset such streams: at 18 only bidirectional ones, at 22 both kinds | MAY | 3.3 | 6.3 | 3 | |
+| CTL-5 | A peer may send other control messages right after its SETUP, without waiting for ours | MAY | 10.3 | 9.1 | 2 | goaway_may_follow_setup_at_once |
+| CTL-6 | Parameters that need negotiation are not sent before the peer's SETUP arrived | SHOULD | 3.3 | 6.3 | 3 | |
 
 ## Stream and datagram types
 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
 | --- | --- | --- | --- | --- | --- | --- |
 | TYP-1 | A unidirectional stream starts with its type: SETUP `0x2F00`, FETCH_HEADER `0x05`, SUBGROUP_HEADER `0b0XX1XXXX`, PADDING `0x132B3E28` | MUST | 3.4 | 6.4.1 | 1 | stream_types |
-| TYP-2 | An unknown stream type closes the session. No code is named; we use PROTOCOL_VIOLATION | MUST | 3.4 | 6.4.1 | 2 | |
-| TYP-3 | A bidirectional stream starts with one of the seven request messages. Anything else: close PROTOCOL_VIOLATION | MUST | 3.3 | 6.3 | 2 | |
-| TYP-4 | A datagram starts with its type. An unknown one closes the session. No code is named; we use PROTOCOL_VIOLATION | MUST | 11 | 11 | 3 | |
-| TYP-5 | Everything received on a padding stream or in a padding datagram (`0x132B3E29`) is discarded | MUST | 11.5 | 11.5 | 2 | |
+| TYP-2 | An unknown stream type closes the session. No code is named; we use PROTOCOL_VIOLATION | MUST | 3.4 | 6.4.1 | 2 | unknown_stream_types_close_the_session |
+| TYP-3 | A bidirectional stream starts with one of the seven request messages. Anything else: close PROTOCOL_VIOLATION | MUST | 3.3 | 6.3 | 2 | request_streams_start_with_a_request |
+| TYP-4 | A datagram starts with its type. An unknown one closes the session. No code is named; we use PROTOCOL_VIOLATION | MUST | 11 | 11 | 2 | bad_datagrams_close_the_session |
+| TYP-5 | Everything received on a padding stream or in a padding datagram (`0x132B3E29`) is discarded | MUST | 11.5 | 11.5 | 2 | padding_is_discarded |
 | TYP-6 | Padding that we send is all zeros | MUST | 11.5 | 11.5 | 1 | padding |
-| TYP-7 | Either side may cancel a padding stream at any time, with no effect on the session | MAY | 11.5.1 | 11.5.1 | 2 | |
+| TYP-7 | Either side may cancel a padding stream at any time, with no effect on the session | MAY | 11.5.1 | 11.5.1 | 2 | padding_is_discarded |
 
 ## Integers and common structures
 
@@ -65,7 +65,7 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | MSG-1 | A message is a type (integer), a length (16 bits) and a body | MUST | 10 | 9 | 1 | message_framing |
 | MSG-2 | The length does not match the body: close PROTOCOL_VIOLATION | MUST | 10 | 9 | 1 | length_that_does_not_match |
 | MSG-3 | An unknown message type closes the session. No code is named; we use PROTOCOL_VIOLATION | MUST | 10 | 9 | 1 | every_message_has_a_vector |
-| MSG-4 | Requests are the first message on a request stream; the table in the draft says which stream each message belongs to | MUST | 10 | 9 | 2 | |
+| MSG-4 | Requests are the first message on a request stream; the table in the draft says which stream each message belongs to | MUST | 10 | 9 | 2 | request_streams_start_with_a_request, only_goaway_follows_setup_on_the_control_stream |
 | MSG-5 | PUBLISH_STATE_NOTIFY `0x22` exists only at 22; at 18 it is an unknown type | MUST | - | 9 | 1 | every_message_has_a_vector |
 | MSG-6 | PUBLISH_OK is a REQUEST_OK (`0x7`), never `0x1E` (see note 1) | MUST | 10.5 | 9.3 | 1 | messages_match_the_drafts, every_message_has_a_vector |
 | PAR-1 | Parameters are sent in ascending order of type, each type as the difference to the previous one | MUST | 10.2 | 9.20 | 1 | messages_match_the_drafts |
@@ -83,20 +83,20 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | SET-1 | Setup options are Key-Value-Pairs that fill the whole message | MUST | 10.3 | 9.1 | 1 | messages_match_the_drafts |
 | SET-2 | An unknown option is ignored, also when it is repeated | MUST | 10.3 | 9.1 | 1 | setup_options |
 | SET-3 | We never repeat an option, unless its definition allows it | MUST | 10.3 | 9.1 | 1 | None: our type holds each option only once |
-| SET-4 | SETUP contains every option that the version requires | MUST | 3.2 | 6.3.2 | 2 | |
-| SET-5 | AUTHORITY is sent only by a client and only over QUIC, with the authority of the URI | MUST | 10.3.1.1 | 9.1.1 | 2, 5 | |
-| SET-6 | AUTHORITY from a server, over WebTransport, or not supported by us: close INVALID_AUTHORITY | MUST | 10.3.1.1 | 9.1.1 | 2 | |
-| SET-7 | AUTHORITY that is no valid authority: close MALFORMED_AUTHORITY | MUST | 10.3.1.1 | 9.1.1 | 2 | |
-| SET-8 | PATH is sent only by a client and only over QUIC, with the path of the URI and `?` and the query, if any | MUST | 10.3.1.2 | 9.1.2 | 2, 5 | |
-| SET-9 | PATH from a server, over WebTransport, or not supported by us: close INVALID_PATH | MUST | 10.3.1.2 | 9.1.2 | 2 | |
-| SET-10 | PATH that is no valid path: close MALFORMED_PATH | MUST | 10.3.1.2 | 9.1.2 | 2 | |
-| SET-11 | No MAX_AUTH_TOKEN_CACHE_SIZE means 0: the peer may not use token aliases. We do not send it | MUST | 10.3.1.3 | 9.1.3 | 2 | |
-| SET-12 | A token in SETUP that wants to register but does not fit the cache is used by value; the session goes on | MUST | 10.3.1.4 | 9.1.4 | 2 | |
-| SET-13 | A server that gets a token with DELETE or USE_ALIAS in SETUP: close PROTOCOL_VIOLATION | MUST | 10.2.2 | 9.1.4 | 2 | |
+| SET-4 | SETUP contains every option that the version requires | MUST | 3.2 | 6.3.2 | 2 | the_control_stream_comes_first_with_our_setup (neither version requires an option of every endpoint) |
+| SET-5 | AUTHORITY is sent only by a client and only over QUIC, with the authority of the URI | MUST | 10.3.1.1 | 9.1.1 | 2, 5 | options_that_we_cannot_send_are_refused (who may send it; the value from the URI in phase 5) |
+| SET-6 | AUTHORITY from a server, over WebTransport, or not supported by us: close INVALID_AUTHORITY | MUST | 10.3.1.1 | 9.1.1 | 2 | path_and_authority_come_only_from_a_quic_client, the_application_can_close_with_a_reason |
+| SET-7 | AUTHORITY that is no valid authority: close MALFORMED_AUTHORITY | MUST | 10.3.1.1 | 9.1.1 | 2 | authorities, path_and_authority_come_only_from_a_quic_client |
+| SET-8 | PATH is sent only by a client and only over QUIC, with the path of the URI and `?` and the query, if any | MUST | 10.3.1.2 | 9.1.2 | 2, 5 | options_that_we_cannot_send_are_refused (who may send it; the value from the URI in phase 5) |
+| SET-9 | PATH from a server, over WebTransport, or not supported by us: close INVALID_PATH | MUST | 10.3.1.2 | 9.1.2 | 2 | path_and_authority_come_only_from_a_quic_client, the_application_can_close_with_a_reason |
+| SET-10 | PATH that is no valid path: close MALFORMED_PATH | MUST | 10.3.1.2 | 9.1.2 | 2 | paths, path_and_authority_come_only_from_a_quic_client |
+| SET-11 | No MAX_AUTH_TOKEN_CACHE_SIZE means 0: the peer may not use token aliases. We do not send it | MUST | 10.3.1.3 | 9.1.3 | 2 | the_control_stream_comes_first_with_our_setup, options_that_we_cannot_send_are_refused |
+| SET-12 | A token in SETUP that wants to register but does not fit the cache is used by value; the session goes on | MUST | 10.3.1.4 | 9.1.4 | 2 | tokens_in_setup |
+| SET-13 | A server that gets a token with DELETE or USE_ALIAS in SETUP: close PROTOCOL_VIOLATION | MUST | 10.2.2 | 9.1.4 | 2 | tokens_in_setup |
 | SET-14 | A token that cannot be decoded: close KEY_VALUE_FORMATTING_ERROR | MUST | 10.2.2 | 8.9 | 1 | auth_tokens, bad_parameters |
-| SET-15 | MOQT_IMPLEMENTATION is sent with name and version, unless it is turned off | SHOULD | 10.3.1.5 | 9.1.5 | 2 | |
+| SET-15 | MOQT_IMPLEMENTATION is sent with name and version, unless it is turned off | SHOULD | 10.3.1.5 | 9.1.5 | 2 | the_control_stream_comes_first_with_our_setup, options_that_we_cannot_send_are_refused |
 | SET-16 | No MAX_FILTER_RANGES means 0: the peer may not send range filters, and a request with one gets REQUEST_ERROR with INVALID_FILTER. We do not send it until phase 11 | MUST | - | 9.1.6 | 3 | |
-| SET-17 | MAX_REQUEST_UPDATES: missing and 0 both mean no limit. We send a value above 0 (see note 2) | MUST | - | 9.1.7 | 2 | |
+| SET-17 | MAX_REQUEST_UPDATES: missing and 0 both mean no limit. We send a value above 0 (see note 2) | MUST | - | 9.1.7 | 2 | the_control_stream_comes_first_with_our_setup, options_that_we_cannot_send_are_refused |
 | SET-18 | We keep to the peer's MAX_REQUEST_UPDATES on each request stream | MUST | - | 9.1.7 | 3 | |
 | SET-19 | More updates than we allow on one stream: close TOO_MANY_REQUEST_UPDATES | MUST | - | 9.1.7 | 3 | |
 
@@ -137,16 +137,16 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| GOA-1 | A client sends GOAWAY only with an empty URI. A server that gets one with a URI: close PROTOCOL_VIOLATION | MUST | 10.4 | 9.2 | 2 | |
+| GOA-1 | A client sends GOAWAY only with an empty URI. A server that gets one with a URI: close PROTOCOL_VIOLATION | MUST | 10.4 | 9.2 | 2 | goaway_with_mistakes, goaway_that_we_cannot_send |
 | GOA-2 | A URI longer than 8,192 bytes: close PROTOCOL_VIOLATION | MUST | 10.4 | 9.2 | 1 | reasons_and_uris_have_limits |
-| GOA-3 | A second GOAWAY on the same stream: close PROTOCOL_VIOLATION | MUST | 10.4 | 9.2 | 2, 6 | |
-| GOA-4 | After a GOAWAY on the control stream, the receiver starts no new requests | SHOULD | 10.4 | 9.2 | 2 | |
-| GOA-5 | The sender closes with GOAWAY_TIMEOUT if requests are still open after its timeout | MUST | 10.4 | 9.2 | 2 | |
+| GOA-3 | A second GOAWAY on the same stream: close PROTOCOL_VIOLATION | MUST | 10.4 | 9.2 | 2, 6 | goaway_with_mistakes (control stream; request streams in phase 6) |
+| GOA-4 | After a GOAWAY on the control stream, the receiver starts no new requests | SHOULD | 10.4 | 9.2 | 2 | after_a_goaway_we_make_no_requests |
+| GOA-5 | The sender closes with GOAWAY_TIMEOUT if requests are still open after its timeout | MUST | 10.4 | 9.2 | 2 | goaway_timeout |
 | GOA-6 | On a request stream, the sender resets the stream with GOING_AWAY after its timeout | SHOULD | 10.4 | 9.2 | 6 | |
 | GOA-7 | On the control stream, GOAWAY holds a Request ID at 18, and none at 22 | MUST | 10.4 | 9.2 | 1 | messages_match_the_drafts |
-| GOA-8 | That Request ID has the wrong parity: close INVALID_REQUEST_ID | MUST | 10.4 | - | 2 | |
+| GOA-8 | That Request ID has the wrong parity: close INVALID_REQUEST_ID | MUST | 10.4 | - | 2 | goaway_with_mistakes |
 | GOA-9 | Requests at or above that Request ID, and later ones, get REQUEST_ERROR with GOING_AWAY | MUST | 10.4 | - | 3 | |
-| END-1 | The session is closed with a code that fits the reason | SHOULD | 3.5 | 12.2 | 2 | |
+| END-1 | The session is closed with a code that fits the reason | SHOULD | 3.5 | 12.2 | 2 | closing, the_application_can_close_with_a_reason, setup_timeout, goaway_timeout, and all tests that close |
 
 ## Unknown values
 
@@ -170,3 +170,6 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
    18, so the two do not understand each other here.
 7. **Properties of an object.** The drafts set no limit for their length, but they must be in memory before the object can be used. We
    take 64 KiB; above that we close with INTERNAL_ERROR. Test: `properties_of_an_object_have_a_limit`.
+8. **Streams before the end of the setup.** We keep 100 of them, as moxygen does for data streams, and stop reading when they hold too many
+   bytes. A stream above that number is reset with EXCESSIVE_LOAD, at 18 a data stream too, although 18 mentions only bidirectional ones.
+   moxygen closes the session.

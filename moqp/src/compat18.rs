@@ -1,6 +1,6 @@
 //! What only draft 18 has. Section numbers are those of draft 18.
 
-use crate::{AbsoluteLocation, LocationFilter};
+use crate::{AbsoluteLocation, LocationFilter, Version};
 
 /// SUBSCRIPTION_FILTER (5.1.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,4 +122,10 @@ pub(crate) fn fill_to_18(filter: LocationFilter) -> Option<FetchType> {
         }
         range => return to_standalone_fetch(range),
     })
+}
+
+/// GOAWAY on the control stream says which requests are too late (10.4). Draft
+/// 22 has no such field: there, every request may still be answered.
+pub(crate) fn goaway_request_id(version: Version, next_peer_request_id: u64) -> Option<u64> {
+    (version == Version::Draft18).then_some(next_peer_request_id)
 }
