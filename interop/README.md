@@ -6,7 +6,7 @@ WebTransport.
 | Peer | Test | What runs |
 | --- | --- | --- |
 | [google/quiche](google/quiche) | `quiche` | its `MoqtSession`, in a small program of ours |
-| [facebookexperimental/moxygen](facebookexperimental/moxygen) | `moxygen` | its relay, client, date server and test server |
+| [facebookexperimental/moxygen](facebookexperimental/moxygen) | `moxygen` | its relay, text client, date server, and its test server, client and publisher |
 
 Our side is a session of `moqt` in the test itself. The peer is a program that the test starts on
 a free port of 127.0.0.1. So a test sees each object, and compares it with what was sent.
@@ -14,21 +14,22 @@ a free port of 127.0.0.1. So a test sees each object, and compares it with what 
 A plain `cargo test` leaves these tests out, because the programs must be built first:
 
     interop/google/quiche/build.sh
-    cargo test -p moq-interop --test quiche -- --ignored
+    cargo test -p moq-interop --features transport-quinn --test quiche -- --ignored
 
     interop/facebookexperimental/moxygen/build.sh
-    cargo test -p moq-interop --test moxygen -- --ignored
+    cargo test -p moq-interop --features transport-quinn --test moxygen -- --ignored
 
 A feature of this crate chooses the transport:
 
 | Feature | Between the peers | Our side is on |
 | --- | --- | --- |
-| none | QUIC | `quinn` |
+| `transport-quinn` (default) | QUIC | `quinn` |
 | `transport-quiche` | QUIC | Cloudflare's `quiche` |
 | `web-transport-quinn` | WebTransport | `quinn` |
 | `web-transport-quiche` | WebTransport | Cloudflare's `quiche` |
 
-WebTransport is tested with moxygen only: our program for QUICHE speaks plain QUIC.
+Every test runs on all four of them, with both peers. A server of ours for WebTransport also takes
+clients with plain QUIC on the same port, which has its own tests.
 
 The builds go to `target/interop`. To test programs from elsewhere, name their folder in
 `QUICHE_BIN` or `MOXYGEN_BIN`. If a test fails, it shows the log of the peer. `RUST_LOG=debug` adds
@@ -38,4 +39,5 @@ CI does the same for every pull request (`.github/workflows/interop.yml`). Each 
 `REVISION` with the commit that we test. A change there makes CI build it again, else the programs
 come from the cache.
 
-Not covered yet, because `moqt` does not have it: FETCH and namespaces.
+Not covered yet, because `moqt` does not have it: FETCH, fills, TRACK_STATUS and namespaces. The
+tests only see that they are refused, and that the session goes on.

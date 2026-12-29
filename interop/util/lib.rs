@@ -19,7 +19,7 @@ use moqt::proto::Version;
 use moqt::{Config, MoQSession, Transport};
 
 pub use peer::Peer;
-pub use track::{Mode, Object, Published, Receiver, publish, test_track, track_name};
+pub use track::{Mode, Object, Published, Receiver, publish, publish_some, test_track, track_name};
 pub use transport::IS_WEB_TRANSPORT;
 
 /// Nothing here takes longer, unless it hangs.
@@ -52,6 +52,14 @@ pub fn draft(version: Version) -> &'static str {
         Version::Draft18 => "18",
         _ => "22",
     }
+}
+
+/// The same for several, the best one first: "22,18". Each one gets `prefix`.
+pub fn drafts(prefix: &str, versions: &[Version]) -> String {
+    let names = versions
+        .iter()
+        .map(|version| format!("{prefix}{}", draft(*version)));
+    names.collect::<Vec<_>>().join(",")
 }
 
 /// A port for a peer that cannot say which one it has got. The system gives none of these to
@@ -110,8 +118,8 @@ pub struct Server {
 
 impl Server {
     /// It listens when this returns.
-    pub fn new(version: Version) -> Result<Self> {
-        let transport = transport::listen(&Certificate::new()?, version)?;
+    pub fn new(versions: &[Version]) -> Result<Self> {
+        let transport = transport::listen(&Certificate::new()?, versions)?;
         Ok(Self { transport })
     }
 
@@ -132,11 +140,10 @@ pub async fn connect(
     port: u16,
     path: &str,
     certificate: &Certificate,
-    version: Version,
+    versions: &[Version],
 ) -> Result<MoQSession> {
-    let transport = transport::client(certificate, version)?;
+    let transport = transport::client(certificate, versions)?;
     let (runtime, addr) = (sessions::runtime()?, ([127, 0, 0, 1], port).into());
-    // Not every library can check a certificate for an address.
     let uri = format!("moqt://localhost:{port}{path}");
     let session = MoQSession::connect(runtime, &*transport, addr, &uri, Config::default());
     Ok(session.await?)

@@ -6,7 +6,14 @@
 | `build.sh` | builds the programs into `target/interop/moxygen` |
 | `moxygen_test.rs` | the tests |
 
-The programs are `moqrelayserver`, `moqdateserver`, `moqtextclient` and `moqtest_server`.
+| Program | What the tests use it for |
+| --- | --- |
+| `moqrelayserver` | between two sessions of ours, also at different drafts, on different transports and with many subscribers |
+| `moqdateserver` | publishes to the relay |
+| `moqtextclient` | subscribes to us, with filters, timeouts and a token |
+| `moqtest_server` | publishes to us tracks with streams, datagrams, gaps, priorities and properties |
+| `moqtest_client` | subscribes to the same tracks of ours, and checks each object and each header |
+| `moqtest_publisher` | connects to us and offers these tracks with PUBLISH |
 
 `build.sh` needs git, CMake, Ninja, a C++20 compiler and some libraries. moxygen has a script that
 installs them, for Linux and macOS:
