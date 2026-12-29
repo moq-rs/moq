@@ -1,12 +1,23 @@
 [package]
 name = "moqp"
-description = "Media over QUIC - Publisher"
+description = "Media over QUIC - Protocol"
 documentation = "https://docs.rs/moqp"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
+sansio.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true

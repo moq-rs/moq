@@ -3,10 +3,14 @@ name = "moqb"
 version = "0.0.0"
 authors = ["Rain Liu <y@liu.mx>"]
 edition = "2024"
+rust-version.workspace = true
 description = "Media over QUIC - Broker"
 license = "MIT OR Apache-2.0"
 documentation = "https://docs.rs/moqb"
 homepage = "https://moq.rs"
 repository = "https://github.com/moq-rs/moq"
+
+[lints]
+workspace = true
 
 [dependencies]

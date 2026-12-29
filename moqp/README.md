@@ -20,6 +20,6 @@
  </a>
 </p>
 <p align="center">
- Media over QUIC - Publisher
+ Media over QUIC - Protocol
 </p>
 
