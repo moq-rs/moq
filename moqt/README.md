@@ -32,8 +32,8 @@
   `transport-quinn`) and on Cloudflare's `quiche` (feature `transport-quiche`), and WebTransport
   on each of them (features `web-transport-quinn` and `web-transport-quiche`).
 
-`runtime-tokio` and `transport-quinn` are on by default. The two on `quiche` build BoringSSL, so
-they need `cmake` and a C++ compiler. All of them use the same `Runtime` for their tasks, sockets
+`runtime-tokio` and `web-transport-quinn` are on by default, and the latter has `transport-quinn` in
+it. The two on `quiche` build BoringSSL, so they need `cmake` and a C++ compiler. All of them use the same `Runtime` for their tasks, sockets
 and timers.
 
 A session is the same over WebTransport, also its URI, `moqt://host:port/path`. A server for
