@@ -1,18 +1,17 @@
 //! As the file of the same name for `quinn`: a client and a server on two ends of a link.
 
-use std::error::Error as _;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use moqt::proto::Version;
-use moqt::transport::quic::quiche::quiche::{self, Config as TransportConfig};
-use moqt::transport::quic::quiche::{
-    ConnectionError, QuicheTransport, client_config, server_config,
-};
+use moqt::transport::quic::quiche::QuicheTransport;
+use moqt::transport::quic::quiche::quiche::Config as TransportConfig;
 use moqt::{Config, Error, MoQSession, Runtime, Transport};
 
+use crate::kind::{Kind, client_config, server_config};
+pub use crate::kind::{NO_PATH, Reason, SERVER_CHOOSES_VERSION, few_streams, reason};
 use crate::network::{Link, Pipe, Rng};
 use crate::runtime::{Slot, TestRuntime};
 
@@ -33,16 +32,6 @@ pub const FIRST_TRY: usize = 60;
 pub const NEARLY_ALL: usize = 95;
 /// Tests that try very many things try only each so many of them.
 pub const STRIDE: usize = 13;
-/// What the server gets if the URI has no path.
-pub const NO_PATH: &str = "";
-/// If both sides know several versions, `quiche` takes the first one of the client.
-pub const SERVER_CHOOSES_VERSION: bool = false;
-
-pub fn few_streams(config: &mut TransportConfig) {
-    // One is the control stream.
-    config.set_initial_max_streams_uni(3);
-}
-
 pub fn no_datagrams(config: &mut TransportConfig) {
     config.enable_dgram(false, 0, 0);
 }
@@ -58,44 +47,6 @@ pub fn small_windows(config: &mut TransportConfig) {
     config.set_initial_max_stream_data_bidi_local(30_000);
     config.set_initial_max_stream_data_bidi_remote(30_000);
     config.set_max_stream_window(30_000);
-}
-
-/// Why QUIC has given up.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Reason {
-    NoCommonVersion,
-    Refused,
-    WrongCertificate,
-    TimedOut,
-    SocketFailed,
-    Other,
-}
-
-pub fn reason(error: &Error) -> Reason {
-    let Error::Transport(error) = error else {
-        panic!("{error:?}");
-    };
-    let source = error.source().unwrap();
-    if source.is::<std::io::Error>() {
-        return Reason::SocketFailed;
-    }
-    if let Some(error) = source.downcast_ref::<quiche::Error>() {
-        return match error {
-            quiche::Error::TlsFail => Reason::WrongCertificate,
-            _ => Reason::Other,
-        };
-    }
-    match source.downcast_ref().unwrap() {
-        ConnectionError::ClosedByPeer {
-            is_app: false,
-            code: 2,
-            ..
-        } => Reason::Refused,
-        // The server has not found one, and that ends the handshake.
-        ConnectionError::NoCommonVersion => Reason::NoCommonVersion,
-        ConnectionError::TimedOut => Reason::TimedOut,
-        _ => Reason::Other,
-    }
 }
 
 pub fn address(text: &str) -> SocketAddr {
@@ -173,8 +124,8 @@ impl Options {
 pub struct Simulation {
     pub options: Options,
     pub runtime: TestRuntime,
-    pub client: QuicheTransport,
-    pub server: Arc<QuicheTransport>,
+    pub client: Kind,
+    pub server: Arc<Kind>,
     /// Where the client looks for the server.
     pub server_address: SocketAddr,
 }
@@ -204,8 +155,11 @@ impl Simulation {
             .unwrap();
         (options.client_transport)(&mut config);
         let socket = runtime.socket(address(CLIENT));
-        let client = QuicheTransport::new(dyn_runtime, socket, None, None).unwrap();
+        let client = QuicheTransport::new(dyn_runtime.clone(), socket, None, None).unwrap();
         client.set_client_config(config);
+        let kind = |quic, versions: &[_]| crate::kind::kind(dyn_runtime.clone(), quic, versions);
+        let client = kind(client, &options.client_versions);
+        let server = kind(server.unwrap(), &options.server_versions);
 
         {
             let mut world = runtime.world();
@@ -219,7 +173,7 @@ impl Simulation {
             options: options.clone(),
             runtime,
             client,
-            server: Arc::new(server.unwrap()),
+            server: Arc::new(server),
             server_address: address(SERVER),
         }
     }

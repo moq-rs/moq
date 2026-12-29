@@ -11,11 +11,9 @@ use crate::TransportError;
 /// It holds what it needs, so it can wait next to the connection.
 pub(in crate::transport) type Later<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// One connection of a library with async streams, after its handshake: of QUIC, or a
-/// session of WebTransport.
+/// One connection of a library with async streams, after its handshake.
 ///
-/// Codes are those of MOQT, wherever the library puts them. If the connection has ended,
-/// the futures are ready with `None`, and `closed` says why.
+/// If the connection has ended, the futures are ready with `None`, and `closed` says why.
 pub(in crate::transport) trait Library: Debug + Send + 'static {
     type Send: SendStream;
     type Receive: ReceiveStream;
@@ -33,10 +31,8 @@ pub(in crate::transport) trait Library: Debug + Send + 'static {
     fn send_datagram(&self, data: Bytes) -> Result<(), TransportError>;
     fn max_datagram_size(&self) -> Option<usize>;
 
-    /// `None`: the library takes only as much as the network can take now.
-    fn network(&self) -> Option<Network>;
-    /// How much data the library may hold that is not acknowledged. Only if there is a
-    /// `network`.
+    fn network(&self) -> Network;
+    /// How much data the library may hold that is not acknowledged.
     fn set_send_window(&self, bytes: u64);
 
     fn close(&mut self, code: SessionCloseErrorCode, reason: &str);
@@ -67,7 +63,6 @@ pub(in crate::transport) struct Network {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::transport) enum SendEnd {
     /// The peer has everything.
-    #[cfg_attr(not(feature = "transport-quinn"), allow(dead_code))] // Only `quinn` says so.
     Acknowledged,
     /// It has ended, and the library does not say when the peer has everything.
     Sent,

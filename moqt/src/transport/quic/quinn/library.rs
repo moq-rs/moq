@@ -21,11 +21,17 @@ pub(super) struct Native {
     quinn: quinn::Connection,
     /// Packets that were sent before we have closed it.
     sent: u64,
+    /// It had ended before that, so nothing will be sent.
+    had_ended: bool,
 }
 
 impl Native {
     pub(super) fn new(quinn: quinn::Connection) -> Self {
-        Self { quinn, sent: 0 }
+        Self {
+            quinn,
+            sent: 0,
+            had_ended: false,
+        }
     }
 
     pub(super) fn quinn(&self) -> &quinn::Connection {
@@ -92,8 +98,8 @@ impl Library for Native {
         self.quinn.max_datagram_size()
     }
 
-    fn network(&self) -> Option<Network> {
-        Some(network(&self.quinn))
+    fn network(&self) -> Network {
+        network(&self.quinn)
     }
 
     fn set_send_window(&self, bytes: u64) {
@@ -101,12 +107,13 @@ impl Library for Native {
     }
 
     fn close(&mut self, code: SessionCloseErrorCode, reason: &str) {
+        self.had_ended = self.quinn.close_reason().is_some();
         self.sent = self.quinn.stats().udp_tx.datagrams;
         self.quinn.close(to_var_int(code.0), reason.as_bytes());
     }
 
     fn has_told(&self) -> bool {
-        self.quinn.stats().udp_tx.datagrams > self.sent
+        self.had_ended || self.quinn.stats().udp_tx.datagrams > self.sent
     }
 
     fn patience(&self) -> Duration {
@@ -114,7 +121,7 @@ impl Library for Native {
     }
 }
 
-pub(in crate::transport) fn network(quinn: &quinn::Connection) -> Network {
+fn network(quinn: &quinn::Connection) -> Network {
     let congestion = quinn.congestion_state();
     let window = congestion.window();
     let threshold = congestion.metrics().ssthresh;
@@ -130,7 +137,7 @@ fn to_var_int(code: u64) -> VarInt {
 }
 
 /// `quinn` forgets who waits for the end of a stream if the future goes.
-pub(in crate::transport) struct Sending {
+pub(super) struct Sending {
     stream: quinn::SendStream,
     end: Option<Later<Result<Option<VarInt>, StoppedError>>>,
 }
@@ -142,7 +149,7 @@ impl fmt::Debug for Sending {
 }
 
 impl Sending {
-    pub(in crate::transport) fn new(stream: quinn::SendStream) -> Self {
+    fn new(stream: quinn::SendStream) -> Self {
         let end = Some(Box::pin(stream.stopped()) as _);
         Self { stream, end }
     }

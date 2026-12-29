@@ -83,7 +83,8 @@ pub(in crate::transport) struct Streams<L: Library> {
     written_at: BTreeMap<(u8, u8), Instant>,
     /// At the begin of `write`.
     now: Instant,
-    network: Option<Network>,
+    /// The same.
+    network: Network,
     /// What the library has.
     send_window: Option<u64>,
     max_datagram_size: Option<usize>,
@@ -157,7 +158,7 @@ impl<L: Library> Streams<L> {
             timer: None,
             writable: SendQueue::default(),
             written_at: BTreeMap::new(),
-            network: None,
+            network: library.network(),
             send_window: None,
             max_datagram_size: None,
             library,
@@ -549,19 +550,16 @@ impl<L: Library> Streams<L> {
     }
 
     /// Whether less important data may still be under way.
-    fn is_urgent(&self, network: &Network, level: (u8, u8)) -> bool {
+    fn is_urgent(&self, level: (u8, u8)) -> bool {
         let after = (Bound::Excluded(level), Bound::Unbounded);
         let mut less_important = self.written_at.range(after);
-        less_important.any(|(_, at)| *at + 3 * network.rtt > self.now)
+        less_important.any(|(_, at)| *at + 3 * self.network.rtt > self.now)
     }
 
     fn note_written(&mut self, level: (u8, u8)) {
-        let Some(network) = &self.network else {
-            return;
-        };
         self.written_at.insert(level, self.now);
         if self.written_at.len() > 16 {
-            let (now, recently) = (self.now, 3 * network.rtt);
+            let (now, recently) = (self.now, 3 * self.network.rtt);
             self.written_at.retain(|_, at| *at + recently > now);
         }
     }
@@ -589,9 +587,7 @@ impl<L: Library> Streams<L> {
         }
         // It tells which streams can go on. With more room than that, they would be woken
         // all the time, and could not write.
-        if let Some(network) = &self.network {
-            self.set_send_window(Self::window(network, false));
-        }
+        self.set_send_window(Self::window(&self.network, false));
     }
 
     fn write_chunk(&mut self, stream_id: StreamId, priority: SendPriority) {
@@ -603,16 +599,14 @@ impl<L: Library> Streams<L> {
             } => Some((subscriber, publisher)),
             _ => None,
         };
-        if let Some(network) = &self.network {
-            self.set_send_window(match level {
-                Some(level) => {
-                    let is_urgent = self.is_urgent(network, level);
-                    Self::window(network, is_urgent).saturating_add(AHEAD)
-                }
-                // Control messages and requests are small and have no limit.
-                None => u64::MAX,
-            });
-        }
+        self.set_send_window(match level {
+            Some(level) => {
+                let is_urgent = self.is_urgent(level);
+                Self::window(&self.network, is_urgent).saturating_add(AHEAD)
+            }
+            // Control messages and requests are small and have no limit.
+            None => u64::MAX,
+        });
         let Some(send) = self.send_half(stream_id) else {
             return;
         };

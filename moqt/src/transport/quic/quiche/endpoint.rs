@@ -14,6 +14,7 @@ use quiche::{Config, ConnectionId, Header, RecvInfo, Type};
 use super::carrier::{Carrier, Farewell};
 use super::config::{MAX_PACKET, MIN_PACKET};
 use super::connection::QuicheConnection;
+use crate::transport::quic::QuicTransport;
 use crate::transport::{Connection, Transport};
 use crate::udp::{BATCH_SIZE, RecvMeta, Transmit};
 use crate::{AsyncUdpSocket, MoQUri, Runtime, TransportError};
@@ -176,6 +177,26 @@ impl Transport for QuicheTransport {
 
     fn close(&self) {
         self.endpoint.close();
+    }
+}
+
+impl QuicTransport for QuicheTransport {
+    type Connection = QuicheConnection;
+
+    fn open(
+        &self,
+        remote: SocketAddr,
+        server_name: &str,
+    ) -> Result<QuicheConnection, TransportError> {
+        self.open(remote, server_name)
+    }
+
+    fn poll_incoming(&self, cx: &mut Context<'_>) -> Poll<Option<QuicheConnection>> {
+        self.poll_incoming(cx)
+    }
+
+    fn set_max_connections(&self, max_connections: usize) {
+        self.set_max_connections(max_connections);
     }
 }
 

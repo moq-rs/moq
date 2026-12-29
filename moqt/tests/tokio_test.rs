@@ -127,8 +127,7 @@ async fn subscribe(session: MoQSession, track: Track) -> Result<Vec<Duration>, E
 
 /// `client` has to live as long as the session needs new connections: not at all.
 async fn connect(client: &dyn Transport, remote: SocketAddr) -> Result<MoQSession, Error> {
-    // Not every library can check a certificate for an address.
-    let uri = format!("moqt://localhost:{}", remote.port());
+    let uri = format!("moqt://{remote}");
     MoQSession::connect(runtime(), client, remote, &uri, Config::default()).await
 }
 
@@ -157,6 +156,10 @@ macro_rules! on_all_transports {
         #[cfg(feature = "web-transport-quinn")]
         on_all_transports! {
             @ web_quinn_with_a_native_client (Quinn, QuinnWeb) $($(#[$meta])* $test,)*
+        }
+        #[cfg(feature = "web-transport-quiche")]
+        on_all_transports! {
+            @ web_quiche_with_a_native_client (Quiche, QuicheWeb) $($(#[$meta])* $test,)*
         }
         #[cfg(feature = "web-transport-quiche")]
         on_all_transports! {
@@ -463,7 +466,6 @@ async fn the_name_of_a_host(client: Kind, server: Kind) {
 }
 
 async fn a_certificate_of_another_host(client: Kind, server: Kind) {
-    let kind = client;
     for (is_for, host) in [("localhost", "127.0.0.1"), ("127.0.0.1", "localhost")] {
         let certificate = Certificate::of(&[is_for]);
         let server = certificate.server(server, runtime());
@@ -483,7 +485,6 @@ async fn a_certificate_of_another_host(client: Kind, server: Kind) {
             let session = MoQSession::connect(runtime(), &*client, addr, &uri, Config::default());
             let session = timeout(LIMIT, session).await.expect("too slow");
             println!("{host} with one for {is_for}: {session:?}");
-            let is_right = is_right && kind.can_check(host);
             assert_eq!(session.is_ok(), is_right);
             // It is us who refuses, not the server.
             assert!(is_right || matches!(session, Err(Error::Transport(_))));
