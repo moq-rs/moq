@@ -54,6 +54,8 @@ pub struct World {
 
 struct Inner {
     world: Mutex<World>,
+    /// For a library that spawns its own tasks. Its clock only moves with ours.
+    tokio: Option<tokio::runtime::Runtime>,
     tasks: Mutex<Tasks>,
     ready: Arc<Mutex<BTreeSet<u64>>>,
 }
@@ -137,8 +139,30 @@ impl fmt::Debug for TestRuntime {
     }
 }
 
+/// `tokio` does not say when its next timer is due, so it gets to look this often.
+const TICK: Duration = Duration::from_millis(2);
+
+/// Everything that can go on there, also what one task wakes in another.
+fn run_ready(tokio: &tokio::runtime::Runtime) {
+    tokio.block_on(async {
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    });
+}
+
 impl TestRuntime {
     pub fn new() -> Self {
+        Self::build(None)
+    }
+
+    pub fn with_tokio() -> Self {
+        let mut tokio = tokio::runtime::Builder::new_current_thread();
+        let tokio = tokio.enable_time().start_paused(true).build();
+        Self::build(Some(tokio.unwrap()))
+    }
+
+    fn build(tokio: Option<tokio::runtime::Runtime>) -> Self {
         let world = World {
             now: Instant::now(), // Only the time since then is used.
             is_real: false,
@@ -157,6 +181,7 @@ impl TestRuntime {
         };
         Self(Arc::new(Inner {
             world: Mutex::new(world),
+            tokio,
             tasks: Mutex::default(),
             ready: Arc::default(),
         }))
@@ -203,6 +228,18 @@ impl TestRuntime {
         self.wake(MAIN);
         let result = self.run(|_, tasks| (tasks == 0).then_some(()));
         assert!(result.is_some(), "a task sleeps, and nothing will wake it");
+        if let Some(tokio) = &self.0.tokio {
+            run_ready(tokio); // Those that were cancelled last are still there.
+            // If a session was dropped outside of `tokio`, its library may have found
+            // `smol`, which has threads of its own and the real clock.
+            for _ in 0..1000 {
+                if self.world().sockets.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                run_ready(tokio);
+            }
+        }
         assert!(self.world().sockets.is_empty());
     }
 
@@ -223,6 +260,8 @@ impl TestRuntime {
     /// `main` gets the number of tasks, and is polled after each round of them.
     /// `None`: nothing happens any more.
     fn run<T>(&self, mut main: impl FnMut(&mut Context<'_>, usize) -> Option<T>) -> Option<T> {
+        let tokio = self.0.tokio.as_ref();
+        let _guard = tokio.map(tokio::runtime::Runtime::enter);
         let mut steps_at_this_time = 0;
         let limit = self.now() + LIMIT;
         loop {
@@ -236,9 +275,21 @@ impl TestRuntime {
                     self.wake(id);
                 }
             }
-            let ready = std::mem::take(&mut *self.0.ready.lock().unwrap());
+            let mut ready = std::mem::take(&mut *self.0.ready.lock().unwrap());
+            if let Some(tokio) = tokio
+                && ready.is_empty()
+            {
+                run_ready(tokio);
+                ready = std::mem::take(&mut *self.0.ready.lock().unwrap());
+            }
             if ready.is_empty() {
-                let next = self.world().next()?;
+                let mut next = self.world().next()?;
+                if let Some(tokio) = tokio {
+                    let now = self.now();
+                    next = next.min(now + TICK);
+                    let duration = next.saturating_duration_since(now);
+                    tokio.block_on(tokio::time::advance(duration));
+                }
                 assert!(next < limit, "it does not come to an end");
                 if next > self.world().now {
                     steps_at_this_time = 0;

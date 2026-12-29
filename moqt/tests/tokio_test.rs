@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use moqt::proto::{
     BeginSubgroupOptions, FullTrackName, ObjectHeader, PublishDone, PublishDoneStatusCode,
-    SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackItem, TrackNamespace, Version,
+    SessionCloseErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackItem,
+    TrackNamespace, Version,
 };
 use moqt::udp::{EcnCodepoint, RecvMeta, Transmit};
 use moqt::{
@@ -126,7 +127,8 @@ async fn subscribe(session: MoQSession, track: Track) -> Result<Vec<Duration>, E
 
 /// `client` has to live as long as the session needs new connections: not at all.
 async fn connect(client: &dyn Transport, remote: SocketAddr) -> Result<MoQSession, Error> {
-    let uri = format!("moqt://{remote}");
+    // Not every library can check a certificate for an address.
+    let uri = format!("moqt://localhost:{}", remote.port());
     MoQSession::connect(runtime(), client, remote, &uri, Config::default()).await
 }
 
@@ -147,6 +149,26 @@ macro_rules! on_all_transports {
         #[cfg(feature = "transport-quiche")]
         on_all_transports! {
             @ quiche_server (Quinn, Quiche) $($(#[$meta])* $test,)*
+        }
+        #[cfg(feature = "web-transport-quinn")]
+        on_all_transports! {
+            @ web_quinn (QuinnWeb, QuinnWeb) $($(#[$meta])* $test,)*
+        }
+        #[cfg(feature = "web-transport-quinn")]
+        on_all_transports! {
+            @ web_quinn_with_a_native_client (Quinn, QuinnWeb) $($(#[$meta])* $test,)*
+        }
+        #[cfg(feature = "web-transport-quiche")]
+        on_all_transports! {
+            @ web_quiche (QuicheWeb, QuicheWeb) $($(#[$meta])* $test,)*
+        }
+        #[cfg(all(feature = "web-transport-quinn", feature = "web-transport-quiche"))]
+        on_all_transports! {
+            @ web_quiche_client (QuicheWeb, QuinnWeb) $($(#[$meta])* $test,)*
+        }
+        #[cfg(all(feature = "web-transport-quinn", feature = "web-transport-quiche"))]
+        on_all_transports! {
+            @ web_quiche_server (QuinnWeb, QuicheWeb) $($(#[$meta])* $test,)*
         }
     };
     (@ $module:ident ($client:ident, $server:ident) $($(#[$meta:meta])* $test:ident,)*) => {
@@ -169,6 +191,8 @@ on_all_transports! {
     important_data_overtakes_the_rest_on_a_slow_line,
     the_name_of_a_host,
     a_certificate_of_another_host,
+    both_sides_hear_how_it_begins_and_ends,
+    a_server_without_the_version,
     #[ignore = "it only measures"]
     throughput,
 }
@@ -344,6 +368,87 @@ async fn important_data_overtakes_the_rest_on_a_slow_line(client: Kind, server: 
     assert!(video > 2 * audio);
 }
 
+/// What the client wants, a datagram, and the code of the side that closes.
+async fn both_sides_hear_how_it_begins_and_ends(client: Kind, server: Kind) {
+    let certificate = Certificate::new();
+    let server = certificate.server(server, runtime());
+    let addr = server.local_addr().unwrap();
+    let uri = format!("moqt://localhost:{}/a?b=c", addr.port());
+    let code = SessionCloseErrorCode::new(0x12);
+    for version in [Version::Draft18, Version::Draft22] {
+        for client_closes in [true, false] {
+            let client = certificate.client(client, runtime(), version);
+            let connect = MoQSession::connect(runtime(), &*client, addr, &uri, Config::default());
+            let accept = async {
+                let connection = poll_fn(|cx| server.poll_accept(cx)).await.unwrap();
+                MoQSession::accept(runtime(), connection, Config::default()).await
+            };
+            let test = async {
+                let (client, server) = tokio::try_join!(connect, accept).unwrap();
+                assert_eq!((client.version(), server.version()), (version, version));
+                let setup = server.peer_setup();
+                assert_eq!(setup.path.as_deref(), Some("/a?b=c"));
+                let authority = uri["moqt://".len()..].split('/').next();
+                assert_eq!(setup.authority.as_deref(), authority);
+
+                let subscribe = client.subscribe(SubscribeRequest::new(full_track_name("one")));
+                let publish = async {
+                    let Some(Request::Subscribe(request)) = server.next_request().await? else {
+                        panic!("no subscription");
+                    };
+                    let mut track = request.accept(SubscribeOk::default())?;
+                    let payload = Bytes::from_static(b"in one packet");
+                    track.datagram(ObjectHeader::new(0, 0), payload, false)?;
+                    Ok(track)
+                };
+                let (mut subscription, _track) = tokio::try_join!(subscribe, publish).unwrap();
+                loop {
+                    let item = subscription.next().await.unwrap().expect("no datagram");
+                    if let TrackItem::Datagram { payload, .. } = item {
+                        assert_eq!(payload, "in one packet");
+                        break;
+                    }
+                }
+
+                let (closes, hears) = if client_closes {
+                    (&client, &server)
+                } else {
+                    (&server, &client)
+                };
+                closes.close_with(code, "enough").await;
+                let error = loop {
+                    match hears.next_event().await {
+                        Ok(event) => assert!(event.is_some()),
+                        Err(error) => break error,
+                    }
+                };
+                assert!(
+                    matches!(error, Error::Closed { code: heard, by_peer: true } if heard == code),
+                    "{error:?}"
+                );
+            };
+            timeout(LIMIT, test).await.expect("too slow");
+        }
+    }
+}
+
+/// Neither side has a session then.
+async fn a_server_without_the_version(client: Kind, server: Kind) {
+    let certificate = Certificate::new();
+    let server = certificate.server_with(server, runtime(), &[Version::Draft18]);
+    let client = certificate.client(client, runtime(), Version::Draft22);
+    let addr = server.local_addr().unwrap();
+    let accept = async {
+        let connection = poll_fn(|cx| server.poll_accept(cx)).await.unwrap();
+        MoQSession::accept(runtime(), connection, Config::default()).await
+    };
+    let both = async { tokio::join!(connect(&*client, addr), accept) };
+    let (client, server) = timeout(LIMIT, both).await.expect("too slow");
+    println!("client: {client:?}\nserver: {server:?}");
+    assert!(matches!(client, Err(Error::Transport(_))));
+    assert!(matches!(server, Err(Error::Transport(_))));
+}
+
 /// The certificate is for the name in the URI, not for the address.
 async fn the_name_of_a_host(client: Kind, server: Kind) {
     let certificate = Certificate::new();
@@ -358,6 +463,7 @@ async fn the_name_of_a_host(client: Kind, server: Kind) {
 }
 
 async fn a_certificate_of_another_host(client: Kind, server: Kind) {
+    let kind = client;
     for (is_for, host) in [("localhost", "127.0.0.1"), ("127.0.0.1", "localhost")] {
         let certificate = Certificate::of(&[is_for]);
         let server = certificate.server(server, runtime());
@@ -377,6 +483,7 @@ async fn a_certificate_of_another_host(client: Kind, server: Kind) {
             let session = MoQSession::connect(runtime(), &*client, addr, &uri, Config::default());
             let session = timeout(LIMIT, session).await.expect("too slow");
             println!("{host} with one for {is_for}: {session:?}");
+            let is_right = is_right && kind.can_check(host);
             assert_eq!(session.is_ok(), is_right);
             // It is us who refuses, not the server.
             assert!(is_right || matches!(session, Err(Error::Transport(_))));
@@ -463,7 +570,7 @@ async fn throughput(client: Kind, server: Kind) {
         priority: 128,
         interval: Duration::ZERO,
         size: 1 << 20,
-        count: 1500,
+        count: 300,
     };
     tokio::spawn(serve(server.clone(), vec![track]));
     let remote = server.local_addr().unwrap();

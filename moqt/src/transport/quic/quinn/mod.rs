@@ -4,11 +4,10 @@
 //! [`QuinnTransport`] is one of its endpoints. A [`QuinnConnection`] translates between the
 //! messages of the core and the streams of `quinn`, and decides whose data goes first.
 
-mod config;
+pub(in crate::transport) mod config;
 mod connection;
 mod endpoint;
-mod signals;
-mod streams;
+pub(in crate::transport) mod library;
 
 /// For the types of the configuration.
 pub use quinn;

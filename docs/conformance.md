@@ -15,8 +15,8 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | --- | --- | --- | --- | --- | --- | --- |
 | EST-1 | Over QUIC, the DATAGRAM extension is negotiated | MUST | 3.1 | 6.2 | 5 | no_datagram_extension_is_no_session |
 | EST-2 | The version is chosen by ALPN: `moqt-18`, `moqt-22` | MUST | 3.1 | 6.2 | 1, 5 | versions_have_their_alpn, alpn_chooses_the_version, no_common_version_is_no_session |
-| EST-3 | Over WebTransport, the version is offered in `WT-Available-Protocols` | MUST | 3.1.3 | 6.2.1 | 10 | |
-| EST-4 | Over WebTransport, the `moqt` URI becomes an `https` URI for the CONNECT request | MUST | 3.1.3 | 6.2.1 | 10 | |
+| EST-3 | Over WebTransport, the version is offered in `WT-Available-Protocols` | MUST | 3.1.3 | 6.2.1 | 10 | the_version_is_a_protocol_of_web_transport, a_client_without_our_version |
+| EST-4 | Over WebTransport, the `moqt` URI becomes an `https` URI for the CONNECT request | MUST | 3.1.3 | 6.2.1 | 10 | the_uri_becomes_an_https_uri_and_comes_back, the_uri_reaches_the_server |
 
 ## Control streams
 

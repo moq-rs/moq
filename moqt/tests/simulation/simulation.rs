@@ -1,7 +1,6 @@
 //! A client and a server on two ends of a simulated link. Everything between the
 //! handles of the applications and the wire is the code that production uses.
 
-use std::error::Error as _;
 use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -9,17 +8,17 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use moqt::proto::{Timed, TransportAction, TransportInput, Version};
-use moqt::transport::quinn::quinn::{
-    ConnectionError, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, PathStats,
-    TransportConfig, VarInt,
+use moqt::transport::quic::quinn::quinn::{
+    ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, PathStats, TransportConfig,
+    VarInt,
 };
-use moqt::transport::quinn::rustls::{self, pki_types};
-use moqt::transport::quinn::{
-    QuinnConnection, QuinnTransport, client_config, server_config, transport_config,
-};
+use moqt::transport::quic::quinn::rustls::{self, pki_types};
+use moqt::transport::quic::quinn::{QuinnTransport, transport_config};
 use moqt::{Config, Connected, Connection, Error, MoQSession, Runtime, Transport, TransportError};
 use pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
+use crate::kind::{Accepted, Kind, client_config, server_config};
+pub use crate::kind::{NO_PATH, Reason, few_streams, reason};
 use crate::network::{Link, Pipe, Rng};
 use crate::runtime::{Slot, TestRuntime};
 
@@ -40,13 +39,6 @@ pub const NEARLY_ALL: usize = 100;
 pub const STRIDE: usize = 1;
 /// If both sides know several versions, the server takes the first one of its own.
 pub const SERVER_CHOOSES_VERSION: bool = true;
-
-pub fn few_streams() -> TransportConfig {
-    let mut config = transport_config();
-    // One is the control stream.
-    config.max_concurrent_uni_streams(3_u8.into());
-    config
-}
 
 pub fn no_datagrams() -> TransportConfig {
     let mut config = transport_config();
@@ -70,38 +62,6 @@ pub fn small_windows() -> TransportConfig {
     config
 }
 
-/// Why QUIC has given up.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Reason {
-    NoCommonVersion,
-    Refused,
-    WrongCertificate,
-    TimedOut,
-    SocketFailed,
-    Other,
-}
-
-pub fn reason(error: &Error) -> Reason {
-    let Error::Transport(error) = error else {
-        panic!("{error:?}");
-    };
-    let error: &ConnectionError = error.source().unwrap().downcast_ref().unwrap();
-    match error {
-        ConnectionError::ConnectionClosed(close) => match u64::from(close.error_code) {
-            2 => Reason::Refused,
-            0x178 => Reason::NoCommonVersion,
-            _ => Reason::Other,
-        },
-        ConnectionError::TransportError(error) if u64::from(error.code) >= 0x100 => {
-            Reason::WrongCertificate
-        }
-        // `quinn` only logs what the socket says.
-        ConnectionError::TransportError(_) => Reason::SocketFailed,
-        ConnectionError::TimedOut => Reason::TimedOut,
-        _ => Reason::Other,
-    }
-}
-
 pub fn address(text: &str) -> SocketAddr {
     text.parse().unwrap()
 }
@@ -121,6 +81,28 @@ pub fn certificate() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
         params.self_signed(&key).unwrap().into()
     });
     (certificate.clone(), key.into())
+}
+
+pub fn server_tls() -> rustls::ServerConfig {
+    let (certificate, key) = certificate();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap()
+}
+
+pub fn client_tls() -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate().0).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth()
 }
 
 #[derive(Clone)]
@@ -158,8 +140,8 @@ impl Options {
 pub struct Simulation {
     pub options: Options,
     pub runtime: TestRuntime,
-    pub client: QuinnTransport,
-    pub server: Arc<QuinnTransport>,
+    pub client: Kind,
+    pub server: Arc<Kind>,
     /// Where the client looks for the server.
     pub server_address: SocketAddr,
     /// Of the connection that was accepted last, for the statistics of QUIC.
@@ -169,7 +151,7 @@ pub struct Simulation {
 /// A layer on top of QUIC.
 #[derive(Debug)]
 struct Watched {
-    connection: QuinnConnection,
+    connection: Accepted,
     path: Arc<Mutex<PathStats>>,
 }
 
@@ -218,7 +200,7 @@ impl ConnectionIdGenerator for ConnectionIds {
 impl Simulation {
     pub fn new(options: &Options) -> Self {
         let mut rng = Rng(options.seed);
-        let runtime = TestRuntime::new();
+        let runtime = crate::kind::runtime();
         let start = runtime.now();
         let mut endpoint_config = || {
             let mut config = EndpointConfig::default();
@@ -238,29 +220,18 @@ impl Simulation {
             QuinnTransport::new(runtime, endpoint.unwrap())
         };
 
-        let (certificate, key) = certificate();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let tls = rustls::ServerConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate.clone()], key)
-            .unwrap();
+        let tls = server_tls();
         let quic =
             server_config(tls, &options.server_versions, (options.server_transport)()).unwrap();
         let server = transport(server_endpoint, Some(quic), SERVER);
+        let server = crate::kind::kind(dyn_runtime.clone(), server, &options.server_versions);
 
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(certificate).unwrap();
-        let tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let tls = client_tls();
         let quic =
             client_config(tls, &options.client_versions, (options.client_transport)()).unwrap();
         let client = transport(client_endpoint, None, CLIENT);
         client.set_client_config(quic);
+        let client = crate::kind::kind(dyn_runtime.clone(), client, &options.client_versions);
 
         {
             let mut world = runtime.world();
@@ -297,7 +268,7 @@ impl Simulation {
         let (server, runtime) = (self.server.clone(), self.dyn_runtime());
         let (config, path) = (self.options.server.clone(), self.server_path.clone());
         async move {
-            let connection = poll_fn(|cx| server.poll_incoming(cx)).await?;
+            let connection = poll_fn(|cx| crate::kind::poll_incoming(&server, cx)).await?;
             let connection = Box::new(Watched { connection, path });
             Some(MoQSession::accept(runtime, connection, config).await)
         }

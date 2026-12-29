@@ -1,12 +1,12 @@
-//! `moqt` with the programs of moxygen, over plain QUIC: its relay, its clients and its
+//! `moqt` with the programs of moxygen, over plain QUIC or over WebTransport: its relay, its clients and its
 //! servers. README.md says how to build them.
 
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use moq_interop::{
-    Certificate, Mode, Object, Peer, Receiver, Server, connect, draft, free_port, in_time,
-    programs, publish, test_track, track_name,
+    Certificate, IS_WEB_TRANSPORT, Mode, Object, Peer, Receiver, Server, connect, draft, free_port,
+    in_time, programs, publish, test_track, track_name,
 };
 use moqt::proto::{
     FullTrackName, LocationFilter, ObjectStatus, PublishDoneStatusCode, PublishRequest,
@@ -70,16 +70,22 @@ impl TheirServer {
     }
 }
 
+/// Without it, a client of moxygen uses WebTransport.
+fn without_web_transport() -> Option<&'static str> {
+    (!IS_WEB_TRANSPORT).then_some("--quic_transport")
+}
+
 /// moxygen's client. It prints the objects, and ends with the track.
 fn text_client(version: Version, port: u16) -> Result<Peer> {
-    let args = [
-        &format!("--connect_url=https://127.0.0.1:{port}{RELAY_PATH}"),
-        "--quic_transport",
+    let url = format!("--connect_url=https://127.0.0.1:{port}{RELAY_PATH}");
+    let mut args = vec![
+        url.as_str(),
         "--insecure",
         "--connect_timeout=10000",
         "--track_namespace=moq-date",
         "--track_name=date",
     ];
+    args.extend(without_web_transport());
     start("moqtextclient", version, &args)
 }
 
@@ -211,14 +217,14 @@ async fn relay_from_moxygen_to_us_with_a_pause(
         // Once this works, the relay is ready for the other one too.
         let subscriber = relay.connect(RELAY_PATH).await?;
         let args = [
-            &format!("--relay_url=https://127.0.0.1:{}{RELAY_PATH}", relay.port),
-            &format!("--port={}", free_port()?),
-            &format!("--mode={}", mode.name()),
-            &format!("--interval_ms={}", TICK.as_millis()),
-            "--quic_transport",
-            "--publish",
-            "--insecure",
+            format!("--relay_url=https://127.0.0.1:{}{RELAY_PATH}", relay.port),
+            format!("--port={}", free_port()?),
+            format!("--mode={}", mode.name()),
+            format!("--interval_ms={}", TICK.as_millis()),
         ];
+        let mut args: Vec<_> = args.iter().map(String::as_str).collect();
+        args.extend(["--publish", "--insecure"]);
+        args.extend(without_web_transport());
         let _publisher = start("moqdateserver", version, &args)?;
         let subscription = subscribe_when_published(&subscriber).await?;
         let mut receiver = Receiver::new(subscription);

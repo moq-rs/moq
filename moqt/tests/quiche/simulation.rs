@@ -7,8 +7,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use moqt::proto::Version;
-use moqt::transport::quiche::quiche::{self, Config as TransportConfig};
-use moqt::transport::quiche::{ConnectionError, QuicheTransport, client_config, server_config};
+use moqt::transport::quic::quiche::quiche::{self, Config as TransportConfig};
+use moqt::transport::quic::quiche::{
+    ConnectionError, QuicheTransport, client_config, server_config,
+};
 use moqt::{Config, Error, MoQSession, Runtime, Transport};
 
 use crate::network::{Link, Pipe, Rng};
@@ -31,6 +33,8 @@ pub const FIRST_TRY: usize = 60;
 pub const NEARLY_ALL: usize = 95;
 /// Tests that try very many things try only each so many of them.
 pub const STRIDE: usize = 13;
+/// What the server gets if the URI has no path.
+pub const NO_PATH: &str = "";
 /// If both sides know several versions, `quiche` takes the first one of the client.
 pub const SERVER_CHOOSES_VERSION: bool = false;
 

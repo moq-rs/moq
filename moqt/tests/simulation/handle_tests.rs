@@ -26,7 +26,7 @@ use Version::{Draft18, Draft22};
 
 use crate::live::full_track_name;
 use crate::runtime::{TestRuntime, timeout};
-use crate::simulation::{Options, SERVER, STRIDE, Simulation, address};
+use crate::simulation::{NO_PATH, Options, SERVER, STRIDE, Simulation, address};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -869,7 +869,7 @@ fn data_that_nobody_can_take(#[values(Draft18, Draft22)] version: Version) {
 /// SET-5, SET-8: the server gets both from the URI of the client.
 #[rstest]
 #[case("moqt://relay.test:4433/a/b?c=d#e", "relay.test:4433", "/a/b?c=d")]
-#[case("moqt://relay.test:4433", "relay.test:4433", "")]
+#[case("moqt://relay.test:4433", "relay.test:4433", NO_PATH)]
 fn the_uri_reaches_the_server(
     #[values(Draft18, Draft22)] version: Version,
     #[case] uri: &'static str,

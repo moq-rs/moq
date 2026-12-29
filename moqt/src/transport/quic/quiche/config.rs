@@ -65,7 +65,7 @@ fn new_client_config() -> quiche::Result<Config> {
 ///
 /// ```no_run
 /// use moqt::proto::Version;
-/// use moqt::transport::quiche::{quiche, server_config};
+/// use moqt::transport::quic::quiche::{quiche, server_config};
 ///
 /// let mut config = server_config(Version::ALL)?;
 /// config.load_cert_chain_from_pem_file("cert.pem")?;

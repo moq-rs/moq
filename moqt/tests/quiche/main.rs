@@ -10,6 +10,7 @@ mod live;
 mod network;
 #[path = "../simulation/priority_tests.rs"]
 mod priority_tests;
+#[allow(dead_code)]
 #[path = "../simulation/runtime.rs"]
 mod runtime;
 #[path = "../simulation/runtime_tests.rs"]

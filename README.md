@@ -33,5 +33,5 @@
 | [`moqt`](moqt) | The async implementation of MoQ Transport |
 | [`moqr`](moqr) | The relay |
 
-So far, `moqt` comes with `tokio` and `smol` runtimes, both from `quinn`, and with `QUIC` transport
-on `quinn` or on Cloudflare's `quiche`.
+So far, `moqt` comes with `tokio` and `smol` runtimes, both from `quinn`, and with two transports,
+`QUIC` and `WebTransport`, each on `quinn` or on Cloudflare's `quiche`.

@@ -84,3 +84,5 @@ jobs:
         run: |
           cargo test -p moq-interop --test moxygen -- --ignored
           cargo test -p moq-interop --features transport-quiche --test moxygen -- --ignored
+          cargo test -p moq-interop --features web-transport-quinn --test moxygen -- --ignored
+          cargo test -p moq-interop --features web-transport-quiche --test moxygen -- --ignored

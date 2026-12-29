@@ -40,6 +40,16 @@ impl MoQUri {
         &self.path
     }
 
+    /// The server is still the same one. Only what it gets to see is different.
+    pub(crate) fn ask_for(&mut self, authority: Option<&str>, path: Option<&str>) {
+        if let Some(authority) = authority {
+            authority.clone_into(&mut self.authority);
+        }
+        if let Some(path) = path {
+            path.clone_into(&mut self.path);
+        }
+    }
+
     /// Without `#`.
     pub fn fragment(&self) -> Option<&str> {
         self.fragment.as_deref()
