@@ -390,19 +390,7 @@ impl State {
                 request_id,
                 data_stream_id,
                 code,
-            } if has_handle(request_id) => {
-                let key = (request_id, data_stream_id);
-                if let Some(writer) = self.writers.get_mut(&key) {
-                    writer.cancelled = Some(code);
-                    writer.pending = None;
-                    wake(&mut writer.waker);
-                    let (kind, fin) = (writer.kind, writer.fin);
-                    if fin {
-                        self.writers.remove(&key);
-                    }
-                    self.on_stream_ended(request_id, kind);
-                }
-            }
+            } if has_handle(request_id) => self.cancel_writer((request_id, data_stream_id), code),
             Event::Closed { code, by_peer } => {
                 let closed = Error::Closed { code, by_peer };
                 self.finish(self.lost.clone().map_or(closed, Error::Transport));
@@ -710,6 +698,14 @@ impl State {
         self.answers.remove(&request_id);
         if let Some(command) = command {
             let _ = self.command(command); // An error: it has ended.
+            // The core does not report what we have ended ourselves, but a stream may still have
+            // somebody who waits.
+            let first = (request_id, DataStreamId::new(0));
+            let last = (request_id, DataStreamId::new(u64::MAX));
+            let streams = self.writers.range(first..=last);
+            for key in streams.map(|(key, _)| *key).collect::<Vec<_>>() {
+                self.cancel_writer(key, ResetStreamErrorCode::CANCELLED);
+            }
         }
     }
 
@@ -753,6 +749,19 @@ impl State {
             return Poll::Pending;
         }
         Poll::Ready(Err(error))
+    }
+
+    fn cancel_writer(&mut self, key: (RequestId, DataStreamId), code: ResetStreamErrorCode) {
+        if let Some(writer) = self.writers.get_mut(&key) {
+            writer.cancelled.get_or_insert(code);
+            writer.pending = None;
+            wake(&mut writer.waker);
+            let (kind, fin) = (writer.kind, writer.fin);
+            if fin {
+                self.writers.remove(&key); // The application knows it no more.
+            }
+            self.on_stream_ended(key.0, kind);
+        }
     }
 
     /// The publisher of a FETCH does not have to wait for updates any more.
