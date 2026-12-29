@@ -9,10 +9,12 @@ use moqt::transport::quic::quinn::quinn::crypto::rustls::NoInitialCipherSuite;
 use moqt::transport::quic::quinn::quinn::{
     self, ClientConfig, ConnectionError, ServerConfig, TransportConfig,
 };
-use moqt::transport::quic::quinn::{QuinnTransport, rustls, transport_config};
+use moqt::transport::quic::quinn::{self as native, QuinnTransport, rustls, transport_config};
 use moqt::transport::web_transport::quinn::{QuinnWebTransport, QuinnWebTransportConnection};
 use moqt::transport::web_transport::{WebTransportError, quinn as web};
 use moqt::{Error, Runtime};
+
+use crate::simulation::{Options, Simulation, client_tls, server_tls};
 
 pub type Kind = QuinnWebTransport;
 pub type Accepted = QuinnWebTransportConnection;
@@ -46,6 +48,22 @@ pub fn poll_incoming(server: &Kind, cx: &mut Context<'_>) -> Poll<Option<Accepte
 
 pub fn quinn(connection: &Accepted) -> Option<&quinn::Connection> {
     connection.quic().quinn()
+}
+
+/// What the client's QUIC opens from now on is native.
+pub fn use_native_client(simulation: &Simulation, version: Version) {
+    let config = native::client_config(client_tls(), &[version], transport_config());
+    let quic = simulation.client.quic();
+    quic.set_client_config(config.unwrap());
+}
+
+/// The server does not know `h3`.
+pub fn only_native_server() -> Simulation {
+    let simulation = Simulation::new(&Options::new(Version::Draft22));
+    let config = native::server_config(server_tls(), Version::ALL, transport_config());
+    let endpoint = simulation.server.quic().quinn();
+    endpoint.set_server_config(Some(config.unwrap()));
+    simulation
 }
 
 pub fn few_streams() -> TransportConfig {

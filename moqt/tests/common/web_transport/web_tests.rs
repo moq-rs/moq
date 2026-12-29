@@ -1,44 +1,38 @@
-//! What only WebTransport has, and what it does next to native QUIC. The other side is often
-//! one without our code: it speaks HTTP/3 with the streams of `quinn`, in bytes that are written
-//! down here.
+//! What only WebTransport has, and what it does next to native QUIC. The other side is often a
+//! `Peer`: it has nothing of our HTTP/3, only streams, and sends bytes that are written down here.
 
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use moqt::proto::{SessionCloseErrorCode, Version};
-use moqt::transport::quic::quinn::{
-    QuinnTransport, client_config, quinn, server_config, transport_config,
-};
-use moqt::transport::web_transport::quinn as web;
+use moqt::proto::{SessionCloseErrorCode, StreamId, Version};
 use moqt::{Config, Error, MoQSession, Runtime, Transport};
 use rstest::rstest;
 
 use Version::{Draft18, Draft22};
 
 use crate::common::runtime::{Slot, timeout};
-use crate::simulation::{
-    NAME, Options, Reason, SERVER, Simulation, address, client_tls, reason, server_tls,
-};
+use crate::kind::{only_native_server, use_native_client};
+use crate::peer::Peer;
+use crate::simulation::{NAME, Options, Reason, SERVER, Simulation, address, reason};
 
 const SECOND: Duration = Duration::from_secs(1);
 
+/// The code with which HTTP/3 ends without an error.
+const NO_ERROR: u64 = 0x100;
+
 /// A connection of the client of `simulation` for which nobody has done anything yet.
-async fn plain(simulation: &Simulation) -> quinn::Connection {
-    let quic = simulation.client.quic();
-    let config = web::client_config(client_tls(), transport_config()).unwrap();
-    let connecting = quic.quinn().connect_with(config, address(SERVER), NAME);
-    connecting.unwrap().await.unwrap()
+async fn plain(simulation: &Simulation) -> Peer {
+    let connection = simulation.client.quic().open(address(SERVER), NAME);
+    Peer::new(&simulation.runtime, connection.unwrap()).await
 }
 
-/// A client that has no code of ours.
+/// A client that has no HTTP/3 of ours.
 struct Stranger {
-    quinn: quinn::Connection,
-    /// These have to stay open.
-    _control: (quinn::SendStream, quinn::RecvStream),
-    send: quinn::SendStream,
-    receive: quinn::RecvStream,
+    peer: Peer,
+    /// The stream of the session.
+    session: StreamId,
     /// What has come after the headers of the answer.
     rest: Vec<u8>,
 }
@@ -73,7 +67,7 @@ fn short(bytes: &[u8]) -> Option<(usize, &[u8])> {
 }
 
 /// Reads the next frame. Returns its type and its content, and leaves what comes after it.
-async fn read(stream: &mut quinn::RecvStream, buffer: &mut Vec<u8>) -> (usize, Vec<u8>) {
+async fn read(peer: &Peer, stream_id: StreamId, buffer: &mut Vec<u8>) -> (usize, Vec<u8>) {
     loop {
         let frame = short(buffer).and_then(|(kind, rest)| {
             let (length, rest) = short(rest)?;
@@ -84,8 +78,7 @@ async fn read(stream: &mut quinn::RecvStream, buffer: &mut Vec<u8>) -> (usize, V
             *buffer = rest;
             return (kind, content);
         }
-        let chunk = stream.read_chunk(100, true).await.unwrap();
-        buffer.extend_from_slice(&chunk.expect("more").bytes);
+        buffer.extend(peer.read(stream_id).await);
     }
 }
 
@@ -105,17 +98,16 @@ fn accepted(version: &str) -> Vec<u8> {
 
 impl Stranger {
     async fn new(simulation: &Simulation, protocols: &str) -> (Self, Vec<u8>) {
-        let quinn = plain(simulation).await;
-        let mut control = quinn.open_uni().await.unwrap();
+        let peer = plain(simulation).await;
+        let control = peer.open_uni();
         // SETTINGS_H3_DATAGRAM, and SETTINGS_WT_MAX_SESSIONS of draft 14.
         let settings = frame(&[4], &[0x33, 1, 0x94, 0xe9, 0xcd, 0x29, 1]);
-        control.write_all(&[0]).await.unwrap();
-        control.write_all(&settings).await.unwrap();
-        let mut server = quinn.accept_uni().await.unwrap();
-        let mut kind = [0xff];
-        server.read_exact(&mut kind).await.unwrap();
-        assert_eq!(kind, [0]);
-        let (kind, settings) = read(&mut server, &mut Vec::new()).await;
+        peer.write(control, &[0]);
+        peer.write(control, &settings);
+        let server = peer.accept_uni().await;
+        let mut buffer = peer.read(server).await;
+        assert_eq!(buffer.remove(0), 0);
+        let (kind, settings) = read(&peer, server, &mut buffer).await;
         assert_eq!(kind, 4);
         // The server says the same, among others.
         for setting in [&[0x33, 1][..], &[0x94, 0xe9, 0xcd, 0x29, 1]] {
@@ -131,17 +123,14 @@ impl Stranger {
             &header(":protocol", "webtransport"),
             &header("wt-available-protocols", protocols),
         ];
-        let (mut send, mut receive) = quinn.open_bi().await.unwrap();
-        let request = frame(&[1], &request.concat());
-        send.write_all(&request).await.unwrap();
+        let session = peer.open_bidi();
+        peer.write(session, &frame(&[1], &request.concat()));
         let mut rest = Vec::new();
-        let (kind, response) = read(&mut receive, &mut rest).await;
+        let (kind, response) = read(&peer, session, &mut rest).await;
         assert_eq!(kind, 1);
         let this = Self {
-            quinn,
-            _control: (control, server),
-            send,
-            receive,
+            peer,
+            session,
             rest,
         };
         (this, response)
@@ -203,14 +192,16 @@ fn no_stream_is_empty() {
     let runtime = &simulation.runtime;
     runtime.block_on(async {
         let client = Stranger::connect(&simulation).await;
-        let mut control = client.quinn.accept_uni().await.unwrap();
-        let begin = control.read_chunk(100, true).await.unwrap().unwrap();
+        let control = client.peer.accept_uni().await;
         // The type, the session, and at least one byte of ours.
-        assert_eq!(begin.bytes[..3], [0x40, 0x54, 0]);
-        assert!(begin.bytes.len() > 3);
-        let next = timeout(runtime, SECOND, client.quinn.accept_uni()).await;
+        let mut begin = client.peer.read(control).await;
+        while begin.len() <= 3 {
+            begin.extend(client.peer.read(control).await);
+        }
+        assert_eq!(begin[..3], [0x40, 0x54, 0]);
+        let next = timeout(runtime, SECOND, client.peer.accept_uni()).await;
         assert!(next.is_none());
-        let next = timeout(runtime, SECOND, client.quinn.accept_bi()).await;
+        let next = timeout(runtime, SECOND, client.peer.accept_bidi()).await;
         assert!(next.is_none());
     });
     simulation.finish();
@@ -243,17 +234,16 @@ fn native_quic_and_web_transport_side_by_side(#[values(Draft18, Draft22)] versio
     let accepted = Arc::new(Slot::default());
     let same = accepted.clone();
     simulation.accept_all(move |session| same.set(session.unwrap()));
-    let endpoint = simulation.client.quic().quinn().clone();
-    let native = QuinnTransport::new(simulation.dyn_runtime(), endpoint);
-    let config = client_config(client_tls(), &[version], transport_config());
-    native.set_client_config(config.unwrap());
     let runtime = &simulation.runtime;
     runtime.block_on(async {
         let uri = "moqt://relay.test:4433/x";
         let (server, config) = (address(SERVER), Config::default());
         let mut sessions = Vec::new();
-        let transports: [&dyn Transport; 2] = [&native, &simulation.client];
-        for transport in transports {
+        let transports: [&dyn Transport; 2] = [&simulation.client, simulation.client.quic()];
+        for (transport, is_native) in transports.into_iter().zip([false, true]) {
+            if is_native {
+                use_native_client(&simulation, version);
+            }
             let runtime = simulation.dyn_runtime();
             let session = MoQSession::connect(runtime, transport, server, uri, config.clone());
             let session = session.await.unwrap();
@@ -270,17 +260,13 @@ fn native_quic_and_web_transport_side_by_side(#[values(Draft18, Draft22)] versio
             client.close().await;
         }
     });
-    drop(native);
     simulation.finish();
 }
 
 /// The server has only native QUIC.
 #[test]
 fn a_server_without_web_transport() {
-    let simulation = Simulation::new(&Options::new(Draft22));
-    let config = server_config(server_tls(), Version::ALL, transport_config());
-    let endpoint = simulation.server.quic().quinn();
-    endpoint.set_server_config(Some(config.unwrap()));
+    let simulation = only_native_server();
     simulation.accept_all(drop);
     let error = simulation.runtime.block_on(simulation.connect()).err();
     assert_eq!(reason(&error.unwrap()), Reason::NoHttp);
@@ -298,10 +284,10 @@ fn the_end_is_a_capsule() {
     simulation.runtime.block_on(async {
         let mut client = Stranger::connect(&simulation).await;
         // It breaks the rules: this is no SETUP.
-        let mut control = client.quinn.open_uni().await.unwrap();
+        let control = client.peer.open_uni();
         let bytes = [&[0x40, 0x54, 0][..], &[0; 100]].concat();
-        control.write_all(&bytes).await.unwrap();
-        let (kind, capsule) = read(&mut client.receive, &mut client.rest).await;
+        client.peer.write(control, &bytes);
+        let (kind, capsule) = read(&client.peer, client.session, &mut client.rest).await;
         assert_eq!(kind, 0);
         // The type, a length, the code, and a reason.
         let (kind, rest) = short(&capsule).unwrap();
@@ -310,10 +296,7 @@ fn the_end_is_a_capsule() {
         assert_eq!(end[..4], [0, 0, 0, 3]);
         assert!(end.len() > 4 && end.is_ascii());
         assert!(accepted.get().await.is_err());
-        let quinn::ConnectionError::ApplicationClosed(close) = client.quinn.closed().await else {
-            panic!("not closed by HTTP/3");
-        };
-        assert_eq!(close.error_code.into_inner(), 0x100);
+        assert_eq!(client.peer.closed().await, Some(NO_ERROR));
     });
     simulation.finish();
 }
@@ -328,18 +311,18 @@ fn the_client_ends_the_session(#[case] capsule: Option<u32>, #[case] told: u64) 
     let same = accepted.clone();
     simulation.accept_all(move |session| same.set(session.map(drop)));
     simulation.runtime.block_on(async {
-        let mut client = Stranger::connect(&simulation).await;
+        let client = Stranger::connect(&simulation).await;
         if let Some(code) = capsule {
             let end = [&code.to_be_bytes()[..], b"enough"].concat();
             let bytes = frame(&[0], &frame(&[0x68, 0x43], &end));
-            client.send.write_all(&bytes).await.unwrap();
+            client.peer.write(client.session, &bytes);
         }
-        client.send.finish().unwrap();
+        client.peer.finish(client.session);
         let Err(Error::Closed { code, by_peer }) = accepted.get().await else {
             panic!("no end");
         };
         assert_eq!((code, by_peer), (SessionCloseErrorCode::new(told), true));
-        client.quinn.closed().await;
+        client.peer.closed().await;
     });
     simulation.finish();
 }
@@ -363,10 +346,7 @@ fn a_connection_that_is_dropped() {
     }));
     simulation.runtime.block_on(async {
         let client = Stranger::connect(&simulation).await;
-        let quinn::ConnectionError::ApplicationClosed(close) = client.quinn.closed().await else {
-            panic!("not closed by HTTP/3");
-        };
-        assert_eq!(close.error_code.into_inner(), 0x100);
+        assert_eq!(client.peer.closed().await, Some(NO_ERROR));
     });
     simulation.finish();
 }
