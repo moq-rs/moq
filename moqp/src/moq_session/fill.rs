@@ -15,6 +15,7 @@ use super::{MoQSession, api_error};
 use crate::compat18::{FetchType, JoiningStart, fill_to_18, fills_are_fetches};
 use crate::moq_codec::{MoQControlCodec, MoQObjectStreamWriter};
 use crate::moq_framer::{Frame, FrameType, StreamContext};
+use crate::timers::TimerId;
 use crate::{
     AbsoluteLocation, DataStreamId, Error, Fetch, FetchParameters, FillParameters, GroupOrder,
     LocationFilter, MoQPublishError, RequestError, RequestErrorCode, RequestId,
@@ -103,7 +104,10 @@ impl MoQSession {
                 self.expect_fetch(wire_id, ExpectedFetch::fill(request_id, None, &fill));
             }
             (FillPlan::Join(_, fetch), Some(message)) => {
-                self.add_fill_fetch(request_id, &fetch, message);
+                let fetch_id = self.add_fill_fetch(request_id, &fetch, message);
+                if let Some(state) = self.fetch_state(fetch_id) {
+                    state.instead_of_joining = Some(Box::new(fetch));
+                }
             }
             (FillPlan::Join(..), None) => {}
             (FillPlan::AfterOk(fetch), _) => {
@@ -133,7 +137,12 @@ impl MoQSession {
         self.encode(StreamContext::None, frame).map(Some)
     }
 
-    fn add_fill_fetch(&mut self, subscription: RequestId, fetch: &Fetch, message: bytes::Bytes) {
+    fn add_fill_fetch(
+        &mut self,
+        subscription: RequestId,
+        fetch: &Fetch,
+        message: bytes::Bytes,
+    ) -> RequestId {
         let wire_id = self.next_request_id;
         // The session names the requests of the peer, and counts from the other end.
         let request_id = RequestId::Peer(u64::MAX - wire_id);
@@ -145,6 +154,7 @@ impl MoQSession {
             TrackSettings::from_fetch(&fetch.params),
             Track::Fetch(FetchReceiveState {
                 fill_of: Some(subscription),
+                instead_of_joining: None,
                 data: FetchData::NotBegun,
             }),
         );
@@ -154,6 +164,7 @@ impl MoQSession {
             subscriber.fill_fetches.insert(request_id);
         }
         self.add_our_request(request_id, request, message);
+        request_id
     }
 
     /// The subscription is accepted, so its fills can be read.
@@ -171,25 +182,63 @@ impl MoQSession {
         if let Some(code) = failed {
             self.fail_fill(request_id, code);
         }
-        if let Some(mut fetch) = after_ok {
-            let filter = fetch.params.filter.unwrap_or(LocationFilter::None);
-            // Without what the subscription delivers.
-            if let Some(range) = to_fetch_range(filter, largest) {
-                fetch.params.filter = Some(LocationFilter::AbsoluteRange {
-                    start: range.start,
-                    end: range.end,
-                });
-                let frame = Frame::Fetch {
-                    request_id: self.next_request_id,
-                    fetch: fetch.clone(),
-                };
-                match self.encode(StreamContext::None, frame) {
-                    Ok(message) => self.add_fill_fetch(request_id, &fetch, message),
-                    Err(_) => self.fail_fill(request_id, ResetStreamErrorCode::INTERNAL_ERROR),
-                }
-            }
+        if let Some(fetch) = after_ok {
+            self.fetch_fill(request_id, fetch, largest);
         }
         self.release_fill_streams(request_id);
+    }
+
+    /// `largest`: what SUBSCRIBE_OK says. The subscription delivers what is behind it.
+    fn fetch_fill(
+        &mut self,
+        subscription: RequestId,
+        mut fetch: Fetch,
+        largest: Option<AbsoluteLocation>,
+    ) {
+        let filter = fetch.params.filter.unwrap_or(LocationFilter::None);
+        let Some(range) = to_fetch_range(filter, largest) else {
+            return;
+        };
+        fetch.params.filter = Some(LocationFilter::AbsoluteRange {
+            start: range.start,
+            end: range.end,
+        });
+        let frame = Frame::Fetch {
+            request_id: self.next_request_id,
+            fetch: fetch.clone(),
+        };
+        match self.encode(StreamContext::None, frame) {
+            Ok(message) => {
+                self.add_fill_fetch(subscription, &fetch, message);
+            }
+            Err(_) => self.fail_fill(subscription, ResetStreamErrorCode::INTERNAL_ERROR),
+        }
+    }
+
+    /// The peer does not know the subscription. SUBSCRIBE and the FETCH are on two streams, so
+    /// the subscription may have ended before the FETCH came. What it had to fill is still
+    /// there, and a FETCH of its own can get it.
+    fn fetch_instead_of_joining(&mut self, subscription: RequestId, fetch: Fetch) {
+        let Some(request) = self.requests.get_mut(&subscription) else {
+            return;
+        };
+        let is_accepted = request.accepted;
+        let Track::Subscriber(subscriber) = &mut request.track else {
+            return;
+        };
+        if !is_accepted {
+            // If it is refused, there is nothing to do.
+            subscriber.fill_after_ok = Some(fetch);
+            return;
+        }
+        let largest = subscriber.largest;
+        let has_ended = subscriber.publish_done.is_some();
+        self.fetch_fill(subscription, fetch, largest);
+        if has_ended {
+            // This one gets as much time as the first.
+            let wait = self.settings.publish_done_stream_count_timeout;
+            self.arm(TimerId::PublishDoneStreamCount(subscription), wait);
+        }
     }
 
     /// The application waits for a fill that will not come.
@@ -220,6 +269,15 @@ impl MoQSession {
         subscription: RequestId,
         error: RequestError,
     ) {
+        if error.error_code == RequestErrorCode::INVALID_JOINING_REQUEST_ID
+            && let Some(state) = self.fetch_state(fetch_id)
+            && state.data == FetchData::NotBegun
+            && let Some(fetch) = state.instead_of_joining.take()
+        {
+            state.data = FetchData::Ended;
+            // Before the first one ends, because PUBLISH_DONE may only wait for that.
+            self.fetch_instead_of_joining(subscription, *fetch);
+        }
         if error.error_code == RequestErrorCode::INVALID_RANGE {
             // There is nothing to fill. Then a fill has no stream.
             if let Some(fetch) = self.fetch_state(fetch_id)

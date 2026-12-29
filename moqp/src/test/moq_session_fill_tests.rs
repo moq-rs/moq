@@ -359,6 +359,101 @@ fn a_fill_that_outlives_the_subscription(#[values(Draft18, Draft22)] version: Ve
     });
 }
 
+/// The track has ended already, so PUBLISH_DONE goes out right behind the answer. At draft 18,
+/// the FETCH may come after both, and then it finds no subscription to join.
+#[rstest]
+fn a_fill_of_a_track_that_has_ended(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(
+        (LocationFilter::None, at(0, 0)),
+        (LocationFilter::AbsoluteStart(at(1, 1)), at(1, 1)),
+        (LocationFilter::RelativeStart(2), at(0, 0)),
+        (LocationFilter::AbsoluteStart(at(5, 0)), at(5, 0)),
+    )]
+    fill: (LocationFilter, AbsoluteLocation),
+) {
+    let (filter, first) = fill;
+    for_random_orders(300, |choices| {
+        let mut pair = Pair::connected(version, Options::default());
+        let mut publisher = Publisher::new(Some(at(1, 2)));
+        pair.control(Client, Local(0), subscribe_with_fill(filter))
+            .unwrap();
+        loop {
+            let goes_on = pair.step(choices);
+            publisher.serve(&mut pair);
+            publisher.finish(&mut pair);
+            if !goes_on {
+                break;
+            }
+        }
+        pair.run(choices);
+        let received = locations(&pair.end(Client).data);
+        assert_eq!(received, objects(first, at(1, 2)));
+        let done = pair.received(Client, Local(0)).done;
+        assert_eq!(done, Some(Done::TRACK_ENDED));
+        pair.assert_clean();
+    });
+}
+
+/// Nothing but the order of the two requests has to be wrong: the peer has never heard of the
+/// subscription when it refuses the FETCH, and refuses the subscription later, or not.
+#[rstest]
+fn a_joining_fetch_is_refused_before_the_answer(#[values(true, false)] is_accepted: bool) {
+    let mut solo = Solo::connected(Draft18, Client);
+    solo.give_credit();
+    let subscribe = subscribe_with_fill(LocationFilter::None);
+    solo.control(Local(0), subscribe).unwrap();
+    let streams = |solo: &Solo| -> Vec<StreamId> {
+        let is_created = |action: &TransportAction| match action {
+            TransportAction::CreateBidiStream { stream_id, .. } => Some(*stream_id),
+            _ => None,
+        };
+        solo.actions.iter().filter_map(is_created).collect()
+    };
+    let refuse = |solo: &mut Solo, stream_id, code| {
+        let error = RequestError::new(code, "");
+        solo.data(
+            stream_id,
+            &encoded(Draft18, Frame::RequestError(error)),
+            true,
+        );
+    };
+    let first = streams(&solo);
+    assert_eq!(first.len(), 2);
+    let unknown = RequestErrorCode::INVALID_JOINING_REQUEST_ID;
+    refuse(&mut solo, first[1], unknown);
+    assert_eq!(streams(&solo).len(), 2, "nobody knows the range yet");
+    if !is_accepted {
+        refuse(&mut solo, first[0], RequestErrorCode::DOES_NOT_EXIST);
+        assert_eq!(streams(&solo).len(), 2);
+        solo.assert_open();
+        return;
+    }
+    let mut subscribe_ok = SubscribeOk::default();
+    subscribe_ok.largest = Some(at(3, 4));
+    let ok = Frame::SubscribeOk {
+        track_alias: 1,
+        subscribe_ok,
+    };
+    solo.data(first[0], &encoded(Draft18, ok), false);
+    let second = streams(&solo);
+    assert_eq!(second.len(), 3);
+    let frames = solo.sent_frames(second[2], StreamContext::None);
+    let range = LocationFilter::AbsoluteRange {
+        start: at(0, 0),
+        end: at(3, 4),
+    };
+    assert!(
+        matches!(&frames[..], [Frame::Fetch { request_id: 4, fetch }]
+            if fetch.params.filter == Some(range)),
+        "{frames:?}"
+    );
+    // It is not asked for a third time.
+    refuse(&mut solo, second[2], unknown);
+    assert_eq!(streams(&solo).len(), 3);
+    solo.assert_open();
+}
+
 /// The publisher cannot fill. The subscription goes on, and the application learns of it.
 #[rstest]
 fn a_fill_that_fails(

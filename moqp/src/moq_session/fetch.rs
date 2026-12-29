@@ -23,6 +23,9 @@ pub(super) struct FetchReceiveState {
     /// At draft 18, it stands in for a fill of this subscription, which gets the data. The
     /// application knows nothing of the FETCH.
     pub(super) fill_of: Option<RequestId>,
+    /// What to ask for if the peer does not know the subscription (any more) that this FETCH
+    /// joins.
+    pub(super) instead_of_joining: Option<Box<Fetch>>,
     pub(super) data: FetchData,
 }
 
