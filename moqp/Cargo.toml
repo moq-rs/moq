@@ -1,7 +1,7 @@
 [package]
-name = "moqn"
-description = "Media over QUIC - Network"
-documentation = "https://docs.rs/moqn"
+name = "moqp"
+description = "Media over QUIC - Protocol"
+documentation = "https://docs.rs/moqp"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -14,5 +14,10 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-moqt.workspace = true
 sansio.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true

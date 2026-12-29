@@ -18,9 +18,9 @@ workspace = true
 [dependencies]
 
 [dev-dependencies]
+moqp.workspace = true
 moqt.workspace = true
 moqr.workspace = true
-moqn.workspace = true
 
 sansio.workspace = true
 tokio.workspace = true
