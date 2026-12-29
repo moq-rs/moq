@@ -49,7 +49,6 @@ web-transport-quiche = ["transport-quiche", "dep:url", "dep:web-transport-proto"
 rcgen.workspace = true
 rstest.workspace = true
 smol.workspace = true
-url.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [[test]]
@@ -64,7 +63,12 @@ required-features = ["transport-quiche"]
 [[test]]
 name = "web_transport"
 path = "tests/web_transport/main.rs"
-required-features = ["runtime-tokio", "web-transport-quinn"]
+required-features = ["web-transport-quinn"]
+
+[[test]]
+name = "web_transport_quiche"
+path = "tests/web_transport_quiche/main.rs"
+required-features = ["web-transport-quiche"]
 
 [[test]]
 name = "tokio_test"

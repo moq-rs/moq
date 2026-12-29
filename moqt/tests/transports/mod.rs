@@ -30,19 +30,6 @@ pub enum Kind {
     QuicheWeb,
 }
 
-impl Kind {
-    /// Whether a client finds out that a certificate is for this host. If not, it refuses
-    /// all of them.
-    #[allow(dead_code)]
-    pub fn can_check(self, host: &str) -> bool {
-        match self {
-            #[cfg(feature = "web-transport-quiche")]
-            Self::QuicheWeb => host.parse::<std::net::IpAddr>().is_err(),
-            _ => !host.is_empty(),
-        }
-    }
-}
-
 pub struct Certificate {
     certificate: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
@@ -122,6 +109,13 @@ impl Certificate {
             .with_no_client_auth()
     }
 
+    #[cfg(feature = "transport-quiche")]
+    fn identify(&self, quic: &mut quiche::quiche::Config) {
+        quic.load_cert_chain_from_pem_file(&self.files.cert)
+            .unwrap();
+        quic.load_priv_key_from_pem_file(&self.files.key).unwrap();
+    }
+
     /// It has all versions.
     #[allow(dead_code)]
     pub fn server(&self, kind: Kind, runtime: Arc<dyn Runtime>) -> Arc<dyn Transport> {
@@ -150,18 +144,15 @@ impl Certificate {
             }
             #[cfg(feature = "web-transport-quiche")]
             Kind::QuicheWeb => {
-                let builder = web_quiche::server_builder().with_bind(local).unwrap();
-                let chain = vec![self.certificate.clone()];
-                let server = builder.with_single_cert(chain, self.key.clone_key());
-                let server = server.unwrap();
-                Arc::new(QuicheWebTransport::server(runtime, server, versions))
+                let mut quic = web_quiche::server_config(versions).unwrap();
+                self.identify(&mut quic);
+                let server = QuicheWebTransport::server(runtime, local, quic, versions);
+                Arc::new(server.unwrap())
             }
             #[cfg(feature = "transport-quiche")]
             Kind::Quiche => {
                 let mut quic = quiche::server_config(versions).unwrap();
-                quic.load_cert_chain_from_pem_file(&self.files.cert)
-                    .unwrap();
-                quic.load_priv_key_from_pem_file(&self.files.key).unwrap();
+                self.identify(&mut quic);
                 Arc::new(QuicheTransport::server(runtime, local, quic).unwrap())
             }
         }
@@ -189,10 +180,11 @@ impl Certificate {
             }
             #[cfg(feature = "web-transport-quiche")]
             Kind::QuicheWeb => {
-                let roots = vec![self.certificate.clone()];
-                let builder =
-                    move || Ok(web_quiche::client_builder().with_root_certificates(roots.clone()));
-                Arc::new(QuicheWebTransport::client(runtime, builder, &[version]))
+                let mut quic = web_quiche::client_config().unwrap();
+                quic.load_verify_locations_from_file(&self.files.cert)
+                    .unwrap();
+                let client = QuicheWebTransport::client(runtime, local, quic, &[version]);
+                Arc::new(client.unwrap())
             }
             #[cfg(feature = "transport-quiche")]
             Kind::Quiche => {

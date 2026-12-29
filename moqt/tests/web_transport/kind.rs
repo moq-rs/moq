@@ -7,25 +7,18 @@ use std::task::{Context, Poll};
 use moqt::proto::Version;
 use moqt::transport::quic::quinn::quinn::crypto::rustls::NoInitialCipherSuite;
 use moqt::transport::quic::quinn::quinn::{
-    ClientConfig, ConnectionError, ServerConfig, TransportConfig,
+    self, ClientConfig, ConnectionError, ServerConfig, TransportConfig,
 };
 use moqt::transport::quic::quinn::{QuinnTransport, rustls, transport_config};
-use moqt::transport::web_transport::quinn as web;
 use moqt::transport::web_transport::quinn::{QuinnWebTransport, QuinnWebTransportConnection};
+use moqt::transport::web_transport::{WebTransportError, quinn as web};
 use moqt::{Error, Runtime};
-use web::web_transport_quinn::ConnectError;
-
-use crate::runtime::TestRuntime;
 
 pub type Kind = QuinnWebTransport;
 pub type Accepted = QuinnWebTransportConnection;
 
 /// What the server gets if the URI has no path: that is how HTTP has it.
 pub const NO_PATH: &str = "/";
-
-pub fn runtime() -> TestRuntime {
-    TestRuntime::with_tokio()
-}
 
 pub fn client_config(
     tls: rustls::ClientConfig,
@@ -49,6 +42,10 @@ pub fn kind(runtime: Arc<dyn Runtime>, quic: QuinnTransport, versions: &[Version
 
 pub fn poll_incoming(server: &Kind, cx: &mut Context<'_>) -> Poll<Option<Accepted>> {
     server.poll_incoming(cx)
+}
+
+pub fn quinn(connection: &Accepted) -> Option<&quinn::Connection> {
+    connection.quic().quinn()
 }
 
 pub fn few_streams() -> TransportConfig {
@@ -80,8 +77,7 @@ pub fn reason(error: &Error) -> Reason {
         if let Some(error) = error.downcast_ref::<ConnectionError>() {
             return reason_of_quic(error);
         }
-        if let Some(ConnectError::ErrorStatus(response)) = error.downcast_ref() {
-            assert_eq!(response.status, 400);
+        if let Some(WebTransportError::Rejected { status: 400 }) = error.downcast_ref() {
             return Reason::NoCommonVersion;
         }
         source = error.source();
