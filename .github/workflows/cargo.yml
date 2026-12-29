@@ -82,7 +82,7 @@ jobs:
         run: |
           leaks=$(
             grep -rnE 'quinn_proto|rustls' moqt/src --include='*.rs' \
-              | grep -v '^moqt/src/transport/quinn\.rs:'
+              | grep -v '^moqt/src/transport/quinn/'
             grep -rnE '(tokio|quinn_udp)::' moqt/src --include='*.rs' \
               | grep -vE '^moqt/src/runtime/tokio\.rs:|self::tokio::'
           ) || true

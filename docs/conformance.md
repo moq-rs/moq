@@ -15,8 +15,8 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | --- | --- | --- | --- | --- | --- | --- |
 | EST-1 | Over QUIC, the DATAGRAM extension is negotiated | MUST | 3.1 | 6.2 | 5 | no_datagram_extension_is_no_session |
 | EST-2 | The version is chosen by ALPN: `moqt-18`, `moqt-22` | MUST | 3.1 | 6.2 | 1, 5 | versions_have_their_alpn, alpn_chooses_the_version, no_common_version_is_no_session |
-| EST-3 | Over WebTransport, the version is offered in `WT-Available-Protocols` | MUST | 3.1.3 | 6.2.1 | 9 | |
-| EST-4 | Over WebTransport, the `moqt` URI becomes an `https` URI for the CONNECT request | MUST | 3.1.3 | 6.2.1 | 9 | |
+| EST-3 | Over WebTransport, the version is offered in `WT-Available-Protocols` | MUST | 3.1.3 | 6.2.1 | 10 | |
+| EST-4 | Over WebTransport, the `moqt` URI becomes an `https` URI for the CONNECT request | MUST | 3.1.3 | 6.2.1 | 10 | |
 
 ## Control streams
 
@@ -84,10 +84,10 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | SET-2 | An unknown option is ignored, also when it is repeated | MUST | 10.3 | 9.1 | 1 | setup_options |
 | SET-3 | We never repeat an option, unless its definition allows it | MUST | 10.3 | 9.1 | 1 | None: our type holds each option only once |
 | SET-4 | SETUP contains every option that the version requires | MUST | 3.2 | 6.3.2 | 2 | the_control_stream_comes_first_with_our_setup (neither version requires an option of every endpoint) |
-| SET-5 | AUTHORITY is sent only by a client and only over QUIC, with the authority of the URI | MUST | 10.3.1.1 | 9.1.1 | 2, 5 | options_that_we_cannot_send_are_refused (who may send it; the value from the URI in phase 5) |
+| SET-5 | AUTHORITY is sent only by a client and only over QUIC, with the authority of the URI | MUST | 10.3.1.1 | 9.1.1 | 2, 5 | options_that_we_cannot_send_are_refused, the_uri_reaches_the_server |
 | SET-6 | AUTHORITY from a server, over WebTransport, or not supported by us: close INVALID_AUTHORITY | MUST | 10.3.1.1 | 9.1.1 | 2 | path_and_authority_come_only_from_a_quic_client, the_application_can_close_with_a_reason |
 | SET-7 | AUTHORITY that is no valid authority: close MALFORMED_AUTHORITY | MUST | 10.3.1.1 | 9.1.1 | 2 | authorities, path_and_authority_come_only_from_a_quic_client |
-| SET-8 | PATH is sent only by a client and only over QUIC, with the path of the URI and `?` and the query, if any | MUST | 10.3.1.2 | 9.1.2 | 2, 5 | options_that_we_cannot_send_are_refused (who may send it; the value from the URI in phase 5) |
+| SET-8 | PATH is sent only by a client and only over QUIC, with the path of the URI and `?` and the query, if any | MUST | 10.3.1.2 | 9.1.2 | 2, 5 | options_that_we_cannot_send_are_refused, the_uri_reaches_the_server |
 | SET-9 | PATH from a server, over WebTransport, or not supported by us: close INVALID_PATH | MUST | 10.3.1.2 | 9.1.2 | 2 | path_and_authority_come_only_from_a_quic_client, the_application_can_close_with_a_reason |
 | SET-10 | PATH that is no valid path: close MALFORMED_PATH | MUST | 10.3.1.2 | 9.1.2 | 2 | paths, path_and_authority_come_only_from_a_quic_client |
 | SET-11 | No MAX_AUTH_TOKEN_CACHE_SIZE means 0: the peer may not use token aliases. We do not send it | MUST | 10.3.1.3 | 9.1.3 | 2 | the_control_stream_comes_first_with_our_setup, options_that_we_cannot_send_are_refused |
@@ -95,7 +95,7 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | SET-13 | A server that gets a token with DELETE or USE_ALIAS in SETUP: close PROTOCOL_VIOLATION | MUST | 10.2.2 | 9.1.4 | 2 | tokens_in_setup |
 | SET-14 | A token that cannot be decoded: close KEY_VALUE_FORMATTING_ERROR | MUST | 10.2.2 | 8.9 | 1 | auth_tokens, bad_parameters |
 | SET-15 | MOQT_IMPLEMENTATION is sent with name and version, unless it is turned off | SHOULD | 10.3.1.5 | 9.1.5 | 2 | the_control_stream_comes_first_with_our_setup, options_that_we_cannot_send_are_refused |
-| SET-16 | No MAX_FILTER_RANGES means 0: the peer may not send range filters, and a request with one gets REQUEST_ERROR with INVALID_FILTER. We do not send it until phase 11 | MUST | - | 9.1.6 | 3 | requests_that_are_refused, updates_that_are_refused |
+| SET-16 | No MAX_FILTER_RANGES means 0: the peer may not send range filters, and a request with one gets REQUEST_ERROR with INVALID_FILTER. We do not send it until phase 12 | MUST | - | 9.1.6 | 3 | requests_that_are_refused, updates_that_are_refused |
 | SET-17 | MAX_REQUEST_UPDATES: missing and 0 both mean no limit. We send a value above 0 (see note 2) | MUST | - | 9.1.7 | 2 | the_control_stream_comes_first_with_our_setup, options_that_we_cannot_send_are_refused |
 | SET-18 | We keep to the peer's MAX_REQUEST_UPDATES on each request stream | MUST | - | 9.1.7 | 3 | too_many_updates |
 | SET-19 | More updates than we allow on one stream: close TOO_MANY_REQUEST_UPDATES | MUST | - | 9.1.7 | 3 | too_many_updates |
@@ -181,7 +181,7 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | DEL-3 | SUBSCRIPTION_ENDED is not a status of PUBLISH_DONE: the end of the filter does not end a subscription | MUST | - | 3.3.1 | 3 | the_end_of_the_filter |
 | DEL-4 | A subscriber may stop one subgroup. The publisher resets it, and the subscription goes on | MAY | 11.4.3 | 11.3.2 | 3 | stop_sending_for_one_stream |
 | DEL-5 | A stream that is reset in the middle of an object is no error, but a FIN there is: close PROTOCOL_VIOLATION | SHOULD | 11.4 | 11.3 | 3 | a_reset_in_an_object |
-| DEL-6 | A relay changes no field of an object | MUST | 9.7 | 7.8 | 3 | every_field_gets_through (the core; the relay in phase 13) |
+| DEL-6 | A relay changes no field of an object | MUST | 9.7 | 7.8 | 3 | every_field_gets_through (the core; the relay in phase 11) |
 
 ## Priorities
 
@@ -192,7 +192,7 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | PRI-3 | Control streams go first, then request streams, then objects | SHOULD | 7.2 | 5.1.2 | 2, 5 | the_control_stream_comes_first_with_our_setup (the order in which we ask), important_ones_go_first, numbers_for_the_library_follow_the_order (the transport) |
 | PRI-4 | A new subscriber priority also counts for what is not sent yet | SHOULD | 7.1 | 5.1.1 | 4 | a_new_priority_for_open_streams, a_new_priority_for_blocked_streams, a_priority_in_the_answer_to_a_publish |
 | PRI-5 | A priority that nobody sets is 128 | SHOULD | 7.3 | 5.1.3 | 3 | a_priority_in_the_answer_to_a_publish, the_priority_of_a_stream |
-| PRI-6 | Objects of a fill and of its subscription have an order among them | SHOULD | - | 5.1.2 | 6 | |
+| PRI-6 | Objects of a fill and of its subscription have an order among them | SHOULD | - | 5.1.2 | 7 | |
 
 ## Delivery timeouts
 
@@ -201,7 +201,7 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | TMO-1 | Of the timeouts of publisher and subscriber, the smaller one that is not 0 counts | MUST | 8 | 5.2 | 4 | both_sides_set_timeouts, the_smaller_timeout_counts, an_update_changes_the_timeout |
 | TMO-2 | The first object of a subgroup may replace the publisher's timeouts for its subgroup. On any other object they are ignored | MUST | - | 5.2 | 4 | the_first_object_changes_the_timeout, a_first_object_that_names_the_subgroup, timeouts_of_the_first_object |
 | TMO-3 | Before an object goes to the transport, its age is checked. If it is too old, the stream is reset with DELIVERY_TIMEOUT | MUST | 8 | 5.2 | 4 | an_object_that_comes_too_late, an_object_that_waits_too_long, the_first_deadline_counts |
-| TMO-4 | After that, no new stream is opened for the subgroup | SHOULD | 8 | 5.2 | 4, 8 | credit_that_comes_too_late (a stream that still waits; a new one is up to the application) |
+| TMO-4 | After that, no new stream is opened for the subgroup | SHOULD | 8 | 5.2 | 4, 9 | credit_that_comes_too_late (a stream that still waits; a new one is up to the application) |
 | TMO-5 | Little data waits in the transport, because it cannot time out there | SHOULD | 8 | 5.2 | 4 | the_transport_gets_little_at_a_time |
 | TMO-6 | A datagram that is too old is dropped. Both timeouts count for it, the smaller one first | MUST | 8 | 5.2 | 4 | datagrams_that_come_too_late |
 | TMO-7 | When all objects of a subgroup are known, its timer starts. If it runs out before the peer has all of it, the stream is reset, also after its FIN | MUST | 8 | 5.2 | 4 | a_subgroup_that_takes_too_long, the_rest_of_a_complete_subgroup, timeouts_after_the_end |
@@ -214,10 +214,10 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | --- | --- | --- | --- | --- | --- | --- |
 | GOA-1 | A client sends GOAWAY only with an empty URI. A server that gets one with a URI: close PROTOCOL_VIOLATION | MUST | 10.4 | 9.2 | 2 | goaway_with_mistakes, goaway_that_we_cannot_send |
 | GOA-2 | A URI longer than 8,192 bytes: close PROTOCOL_VIOLATION | MUST | 10.4 | 9.2 | 1 | reasons_and_uris_have_limits |
-| GOA-3 | A second GOAWAY on the same stream: close PROTOCOL_VIOLATION | MUST | 10.4 | 9.2 | 2, 6 | goaway_with_mistakes (control stream; request streams in phase 6) |
+| GOA-3 | A second GOAWAY on the same stream: close PROTOCOL_VIOLATION | MUST | 10.4 | 9.2 | 2, 7 | goaway_with_mistakes (control stream; request streams in phase 7) |
 | GOA-4 | After a GOAWAY on the control stream, the receiver starts no new requests | SHOULD | 10.4 | 9.2 | 2 | after_a_goaway_we_make_no_requests |
 | GOA-5 | The sender closes with GOAWAY_TIMEOUT if requests are still open after its timeout | MUST | 10.4 | 9.2 | 2 | goaway_timeout |
-| GOA-6 | On a request stream, the sender resets the stream with GOING_AWAY after its timeout | SHOULD | 10.4 | 9.2 | 6 | |
+| GOA-6 | On a request stream, the sender resets the stream with GOING_AWAY after its timeout | SHOULD | 10.4 | 9.2 | 7 | |
 | GOA-7 | On the control stream, GOAWAY holds a Request ID at 18, and none at 22 | MUST | 10.4 | 9.2 | 1 | messages_match_the_drafts |
 | GOA-8 | That Request ID has the wrong parity: close INVALID_REQUEST_ID | MUST | 10.4 | - | 2 | goaway_with_mistakes |
 | GOA-9 | Requests at or above that Request ID, and later ones, get REQUEST_ERROR with GOING_AWAY | MUST | 10.4 | - | 3 | requests_that_are_refused, a_draining_session_refuses_requests |

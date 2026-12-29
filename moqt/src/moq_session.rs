@@ -310,10 +310,10 @@ impl MoQSession {
     /// is for what has no method here.
     ///
     /// A request that is made there needs a `RequestId::Local` below 2^63, and its events
-    /// come from `next_event`. Its data has nowhere to go, so a subscription that is made there is cancelled when the first
-    /// data comes. Do not poll the core: what comes out then is missing here. Nothing
-    /// else happens in this session meanwhile, so do not wait in there, and do not use a
-    /// handle of this session.
+    /// come from `next_event`. Its data has nowhere to go, so a subscription that is made
+    /// there is cancelled when the first data comes. Do not poll the core: what comes out
+    /// then is missing here. Nothing else happens in this session meanwhile, so do not
+    /// wait in there, and do not use a handle of this session.
     pub fn with<T>(
         &self,
         action: impl FnOnce(&mut moqp::MoQSession, Instant) -> T,
