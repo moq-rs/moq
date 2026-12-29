@@ -1,5 +1,7 @@
 //! Sessions on `tokio`, with real sockets and the real clock.
 
+mod transports;
+
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::io::IoSliceMut;
@@ -12,12 +14,6 @@ use moqt::proto::{
     BeginSubgroupOptions, FullTrackName, ObjectHeader, PublishDone, PublishDoneStatusCode,
     SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackItem, TrackNamespace, Version,
 };
-use moqt::transport::quinn::rustls::pki_types::{
-    CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer,
-};
-use moqt::transport::quinn::{
-    QuinnTransport, client_config, rustls, server_config, transport_config,
-};
 use moqt::udp::{EcnCodepoint, RecvMeta, Transmit};
 use moqt::{
     Config, Error, IncomingRequest, MoQSession, Request, Runtime, TokioRuntime, TrackPublisher,
@@ -26,7 +22,8 @@ use moqt::{
 use tokio::net::UdpSocket;
 use tokio::time::{sleep_until, timeout};
 
-const LOCALHOST: &str = "127.0.0.1:0";
+use transports::{Certificate, Kind, LOCALHOST};
+
 const LIMIT: Duration = Duration::from_secs(20);
 
 fn runtime() -> Arc<dyn Runtime> {
@@ -47,53 +44,9 @@ struct Track {
     count: u64,
 }
 
-struct Certificate {
-    certificate: CertificateDer<'static>,
-    key: PrivateKeyDer<'static>,
-}
-
-impl Certificate {
-    fn new() -> Self {
-        let names = ["localhost", "127.0.0.1"].map(str::to_owned);
-        let made = rcgen::generate_simple_self_signed(names).unwrap();
-        let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
-        Self {
-            certificate: made.cert.into(),
-            key: key.into(),
-        }
-    }
-
-    fn server(&self) -> Arc<QuinnTransport> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let tls = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![self.certificate.clone()], self.key.clone_key())
-            .unwrap();
-        let quic = server_config(tls, Version::ALL, transport_config()).unwrap();
-        let local = LOCALHOST.parse().unwrap();
-        Arc::new(QuinnTransport::server(runtime(), local, quic).unwrap())
-    }
-
-    fn client(&self, version: Version) -> QuinnTransport {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(self.certificate.clone()).unwrap();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let quic = client_config(tls, &[version], transport_config()).unwrap();
-        let local = LOCALHOST.parse().unwrap();
-        QuinnTransport::client(runtime(), local, quic).unwrap()
-    }
-}
-
 /// Every session and every track has a task, until the transport is closed.
-async fn serve(transport: Arc<QuinnTransport>, tracks: Vec<Track>) {
-    while let Some(connection) = transport.accept().await {
+async fn serve(transport: Arc<dyn Transport>, tracks: Vec<Track>) {
+    while let Some(connection) = poll_fn(|cx| transport.poll_accept(cx)).await {
         let tracks = tracks.clone();
         tokio::spawn(async move {
             let session = MoQSession::accept(runtime(), connection, Config::default()).await?;
@@ -172,15 +125,57 @@ async fn subscribe(session: MoQSession, track: Track) -> Result<Vec<Duration>, E
 }
 
 /// `client` has to live as long as the session needs new connections: not at all.
-async fn connect(client: &QuinnTransport, remote: SocketAddr) -> Result<MoQSession, Error> {
+async fn connect(client: &dyn Transport, remote: SocketAddr) -> Result<MoQSession, Error> {
     let uri = format!("moqt://{remote}");
     MoQSession::connect(runtime(), client, remote, &uri, Config::default()).await
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn several_clients_on_one_server() {
+/// Each test, with every transport on both sides.
+macro_rules! on_all_transports {
+    ($($(#[$meta:meta])* $test:ident,)*) => {
+        on_all_transports! {
+            @ quinn (Quinn, Quinn) $($(#[$meta])* $test,)*
+        }
+        #[cfg(feature = "transport-quiche")]
+        on_all_transports! {
+            @ quiche (Quiche, Quiche) $($(#[$meta])* $test,)*
+        }
+        #[cfg(feature = "transport-quiche")]
+        on_all_transports! {
+            @ quiche_client (Quiche, Quinn) $($(#[$meta])* $test,)*
+        }
+        #[cfg(feature = "transport-quiche")]
+        on_all_transports! {
+            @ quiche_server (Quinn, Quiche) $($(#[$meta])* $test,)*
+        }
+    };
+    (@ $module:ident ($client:ident, $server:ident) $($(#[$meta:meta])* $test:ident,)*) => {
+        mod $module {
+            use super::transports::Kind;
+            $(
+                #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+                $(#[$meta])*
+                async fn $test() {
+                    super::$test(Kind::$client, Kind::$server).await;
+                }
+            )*
+        }
+    };
+}
+
+on_all_transports! {
+    several_clients_on_one_server,
+    futures_dropped_on_many_threads,
+    important_data_overtakes_the_rest_on_a_slow_line,
+    the_name_of_a_host,
+    a_certificate_of_another_host,
+    #[ignore = "it only measures"]
+    throughput,
+}
+
+async fn several_clients_on_one_server(client: Kind, server: Kind) {
     let certificate = Certificate::new();
-    let server = certificate.server();
+    let server = certificate.server(server, runtime());
     let track = Track {
         name: "large",
         priority: 128,
@@ -192,10 +187,10 @@ async fn several_clients_on_one_server() {
     let test = async {
         let mut clients = tokio::task::JoinSet::new();
         for version in [Version::Draft18, Version::Draft22, Version::Draft22] {
-            let client = certificate.client(version);
+            let client = certificate.client(client, runtime(), version);
             let remote = server.local_addr().unwrap();
             clients.spawn(async move {
-                let session = connect(&client, remote).await?;
+                let session = connect(&*client, remote).await?;
                 assert_eq!(session.version(), version);
                 let arrivals = subscribe(session.clone(), track).await?;
                 session.close().await;
@@ -213,10 +208,9 @@ async fn several_clients_on_one_server() {
 
 /// Threads that do everything at the same time, and futures that are dropped at any
 /// moment. In the end everything still works.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn futures_dropped_on_many_threads() {
+async fn futures_dropped_on_many_threads(client: Kind, server: Kind) {
     let certificate = Certificate::new();
-    let server = certificate.server();
+    let server = certificate.server(server, runtime());
     let track = Track {
         name: "short",
         priority: 128,
@@ -225,7 +219,7 @@ async fn futures_dropped_on_many_threads() {
         count: 20,
     };
     let serve = tokio::spawn(serve(server.clone(), vec![track]));
-    let client = Arc::new(certificate.client(Version::Draft22));
+    let client = certificate.client(client, runtime(), Version::Draft22);
     let remote = server.local_addr().unwrap();
     let test = async {
         let mut clients = tokio::task::JoinSet::new();
@@ -233,7 +227,7 @@ async fn futures_dropped_on_many_threads() {
             let client = client.clone();
             clients.spawn(async move {
                 let whole = async {
-                    let session = connect(&client, remote).await?;
+                    let session = connect(&*client, remote).await?;
                     let both = tokio::join!(
                         subscribe(session.clone(), track),
                         subscribe(session.clone(), track)
@@ -246,7 +240,7 @@ async fn futures_dropped_on_many_threads() {
         while let Some(result) = clients.join_next().await {
             result.unwrap();
         }
-        let session = connect(&client, remote).await.unwrap();
+        let session = connect(&*client, remote).await.unwrap();
         let arrivals = subscribe(session.clone(), track).await.unwrap();
         assert_eq!(arrivals.len(), 20);
         session.close().await;
@@ -296,10 +290,9 @@ async fn slow_line(socket: UdpSocket, server: SocketAddr, bytes_per_second: u32,
 
 /// PRI-1, PRI-3: as in the simulation, but with the clock and the sockets of the
 /// operating system.
-#[tokio::test]
-async fn important_data_overtakes_the_rest_on_a_slow_line() {
+async fn important_data_overtakes_the_rest_on_a_slow_line(client: Kind, server: Kind) {
     let certificate = Certificate::new();
-    let server = certificate.server();
+    let server = certificate.server(server, runtime());
     let line = UdpSocket::bind(LOCALHOST).await.unwrap();
     let remote = line.local_addr().unwrap();
     // 4 Mbit/s, and the video alone has 6.
@@ -320,9 +313,9 @@ async fn important_data_overtakes_the_rest_on_a_slow_line() {
         count: 150,
     };
     tokio::spawn(serve(server.clone(), vec![video, audio]));
-    let client = certificate.client(Version::Draft22);
+    let client = certificate.client(client, runtime(), Version::Draft22);
     let test = async {
-        let session = connect(&client, remote).await.unwrap();
+        let session = connect(&*client, remote).await.unwrap();
         tokio::try_join!(
             subscribe(session.clone(), video),
             subscribe(session.clone(), audio)
@@ -352,17 +345,43 @@ async fn important_data_overtakes_the_rest_on_a_slow_line() {
 }
 
 /// The certificate is for the name in the URI, not for the address.
-#[tokio::test]
-async fn the_name_of_a_host() {
+async fn the_name_of_a_host(client: Kind, server: Kind) {
     let certificate = Certificate::new();
-    let server = certificate.server();
+    let server = certificate.server(server, runtime());
     tokio::spawn(serve(server.clone(), Vec::new()));
-    let client = certificate.client(Version::Draft22);
+    let client = certificate.client(client, runtime(), Version::Draft22);
     let addr = server.local_addr().unwrap();
     let uri = format!("moqt://localhost:{}", addr.port());
-    let session = MoQSession::connect(runtime(), &client, addr, &uri, Config::default());
+    let session = MoQSession::connect(runtime(), &*client, addr, &uri, Config::default());
     let session = timeout(LIMIT, session).await.expect("too slow").unwrap();
     session.close().await;
+}
+
+async fn a_certificate_of_another_host(client: Kind, server: Kind) {
+    for (is_for, host) in [("localhost", "127.0.0.1"), ("127.0.0.1", "localhost")] {
+        let certificate = Certificate::of(&[is_for]);
+        let server = certificate.server(server, runtime());
+        let acceptor = server.clone();
+        tokio::spawn(async move {
+            let mut sessions = Vec::new();
+            while let Some(connection) = poll_fn(|cx| acceptor.poll_accept(cx)).await {
+                // An error: the client has not trusted us.
+                let session = MoQSession::accept(runtime(), connection, Config::default()).await;
+                sessions.extend(session);
+            }
+        });
+        let client = certificate.client(client, runtime(), Version::Draft22);
+        let addr = server.local_addr().unwrap();
+        for (host, is_right) in [(host, false), (is_for, true)] {
+            let uri = format!("moqt://{host}:{}", addr.port());
+            let session = MoQSession::connect(runtime(), &*client, addr, &uri, Config::default());
+            let session = timeout(LIMIT, session).await.expect("too slow");
+            println!("{host} with one for {is_for}: {session:?}");
+            assert_eq!(session.is_ok(), is_right);
+            // It is us who refuses, not the server.
+            assert!(is_right || matches!(session, Err(Error::Transport(_))));
+        }
+    }
 }
 
 /// What `tokio` alone does not do: ECN, our own address, and many datagrams with one
@@ -433,12 +452,12 @@ async fn the_socket_knows_ecn_and_batches() {
     }
 }
 
-/// `cargo test --release -p moqt --test tokio_test -- --ignored --nocapture throughput`
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "it only measures"]
-async fn throughput() {
+/// `cargo test --release -p moqt --test tokio_test -- --ignored --nocapture
+/// --test-threads 1 throughput`
+async fn throughput(client: Kind, server: Kind) {
     let certificate = Certificate::new();
-    let server = certificate.server();
+    println!("{client:?} to {server:?}");
+    let server = certificate.server(server, runtime());
     let track = Track {
         name: "bulk",
         priority: 128,
@@ -453,9 +472,9 @@ async fn throughput() {
             let mut tasks = tokio::task::JoinSet::new();
             let start = Instant::now();
             for _ in 0..clients {
-                let client = certificate.client(Version::Draft22);
+                let client = certificate.client(client, runtime(), Version::Draft22);
                 tasks.spawn(async move {
-                    let session = connect(&client, remote).await?;
+                    let session = connect(&*client, remote).await?;
                     let arrivals = subscribe(session.clone(), track).await?;
                     session.close().await;
                     Ok::<_, Error>(arrivals.len() * track.size)

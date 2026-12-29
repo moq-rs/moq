@@ -7,13 +7,19 @@ mod peer;
 mod sessions;
 mod track;
 
+use std::future::poll_fn;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+#[cfg(feature = "transport-quiche")]
+use moqt::MoQUri;
 use moqt::proto::Version;
+#[cfg(feature = "transport-quiche")]
+use moqt::transport::quiche::{QuicheTransport, client_config, server_config};
+#[cfg(not(feature = "transport-quiche"))]
 use moqt::transport::quinn::{QuinnTransport, server_config, transport_config};
 use moqt::{Config, MoQSession, Transport};
 
@@ -87,19 +93,33 @@ impl Drop for Certificate {
     }
 }
 
+#[cfg(not(feature = "transport-quiche"))]
+fn listen(certificate: &Certificate, version: Version) -> Result<Box<dyn Transport>> {
+    let tls = sessions::server_tls(&certificate.cert, &certificate.key)?;
+    let quic = server_config(tls, &[version], transport_config())?;
+    let transport = QuinnTransport::server(sessions::runtime()?, "127.0.0.1:0".parse()?, quic)?;
+    Ok(Box::new(transport))
+}
+
+#[cfg(feature = "transport-quiche")]
+fn listen(certificate: &Certificate, version: Version) -> Result<Box<dyn Transport>> {
+    let mut quic = server_config(&[version])?;
+    quic.load_cert_chain_from_pem_file(&certificate.cert.to_string_lossy())?;
+    quic.load_priv_key_from_pem_file(&certificate.key.to_string_lossy())?;
+    let transport = QuicheTransport::server(sessions::runtime()?, "127.0.0.1:0".parse()?, quic)?;
+    Ok(Box::new(transport))
+}
+
 /// Our side, when the peer connects to us.
 #[derive(Debug)]
 pub struct Server {
-    transport: QuinnTransport,
+    transport: Box<dyn Transport>,
 }
 
 impl Server {
     /// It listens when this returns.
     pub fn new(version: Version) -> Result<Self> {
-        let certificate = Certificate::new()?;
-        let tls = sessions::server_tls(&certificate.cert, &certificate.key)?;
-        let quic = server_config(tls, &[version], transport_config())?;
-        let transport = QuinnTransport::server(sessions::runtime()?, "127.0.0.1:0".parse()?, quic)?;
+        let transport = listen(&Certificate::new()?, version)?;
         Ok(Self { transport })
     }
 
@@ -108,7 +128,8 @@ impl Server {
     }
 
     pub async fn accept(&self) -> Result<MoQSession> {
-        let connection = self.transport.accept().await.context("no connection")?;
+        let connection = poll_fn(|cx| self.transport.poll_accept(cx)).await;
+        let connection = connection.context("no connection")?;
         let session = MoQSession::accept(sessions::runtime()?, connection, Config::default());
         Ok(session.await?)
     }
@@ -121,6 +142,22 @@ pub async fn connect(
     certificate: &Certificate,
     version: Version,
 ) -> Result<MoQSession> {
-    let uri = format!("moqt://127.0.0.1:{port}{path}").parse()?;
-    sessions::connect(&uri, &certificate.cert, &[version]).await
+    let uri = format!("moqt://127.0.0.1:{port}{path}");
+    connect_to(&uri, certificate, version).await
+}
+
+#[cfg(not(feature = "transport-quiche"))]
+async fn connect_to(uri: &str, certificate: &Certificate, version: Version) -> Result<MoQSession> {
+    sessions::connect(&uri.parse()?, &certificate.cert, &[version]).await
+}
+
+#[cfg(feature = "transport-quiche")]
+async fn connect_to(uri: &str, certificate: &Certificate, version: Version) -> Result<MoQSession> {
+    let mut quic = client_config(&[version])?;
+    quic.load_verify_locations_from_file(&certificate.cert.to_string_lossy())?;
+    let runtime = sessions::runtime()?;
+    let transport = QuicheTransport::client(runtime.clone(), "127.0.0.1:0".parse()?, quic)?;
+    let remote: MoQUri = uri.parse()?;
+    let remote = format!("{}:{}", remote.host(), remote.port()).parse()?;
+    Ok(MoQSession::connect(runtime, &transport, remote, uri, Config::default()).await?)
 }
