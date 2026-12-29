@@ -1,21 +1,32 @@
+pub(crate) mod bidi_stream_control;
 mod goaway;
+mod publish;
+mod request_update;
 pub(crate) mod setup;
 pub(crate) mod streams;
+mod subscribe;
+mod track_publisher;
+pub(crate) mod track_receive_state;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 
+use self::bidi_stream_control::Request;
+pub(crate) use self::bidi_stream_control::TrackSettings;
 use self::streams::{EarlyStreams, PeerStream};
+use self::track_receive_state::{HeldDatagrams, QueuedData, TrackAliases};
 use crate::egress_ack_tracker::EgressAckTracker;
 use crate::error::ParseError;
 use crate::event_queue::EventQueue;
 use crate::moq_framer::{Frame, StreamContext, write_frame};
+use crate::peer_request_ids::PeerRequestIds;
 use crate::timers::{TimerId, Timers};
 use crate::{
-    Command, ControlMessage, Direction, Error, Event, MoQPublishError, SessionCloseErrorCode,
-    Setup, StreamId, Timed, TrackData, TransportAction, TransportInput, Version,
+    Command, ControlMessage, DataStreamId, Direction, Error, Event, MoQPublishError, RequestId,
+    ResetStreamErrorCode, SessionCloseErrorCode, Setup, StreamId, Timed, TrackData,
+    TransportAction, TransportInput, Version,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,7 +74,11 @@ pub struct MoQSettings {
     /// peer has received everything.
     pub drain_flush_timeout: Duration,
     pub unknown_alias_timeout: Duration,
+    /// After PUBLISH_DONE: how long to wait for data streams that are missing. It
+    /// is longer if the track has a longer delivery timeout,
     pub publish_done_stream_count_timeout: Duration,
+    /// but not longer than this.
+    pub max_publish_done_timeout: Duration,
 }
 
 impl Default for MoQSettings {
@@ -75,6 +90,7 @@ impl Default for MoQSettings {
             drain_flush_timeout: Duration::from_secs(2),
             unknown_alias_timeout: Duration::from_secs(2),
             publish_done_stream_count_timeout: Duration::from_secs(2),
+            max_publish_done_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -130,7 +146,7 @@ pub struct MoQSession {
     settings: MoQSettings,
 
     actions: VecDeque<Timed<TransportAction>>,
-    data: VecDeque<Timed<TrackData>>,
+    data: VecDeque<QueuedData>,
     events: EventQueue,
     /// `Event::Closed`, which waits for all the others and for the data.
     closing: Option<Timed<Event>>,
@@ -140,6 +156,8 @@ pub struct MoQSession {
     /// Of the streams that we open.
     next_stream_id: u64,
     uni_credit: u64,
+    bidi_credit: u64,
+    max_datagram_size: Option<usize>,
     /// `None`: it waits for credit, and `control_messages` with it.
     control_stream: Option<StreamId>,
     /// Our SETUP, and maybe a GOAWAY.
@@ -151,10 +169,43 @@ pub struct MoQSession {
     early_streams: EarlyStreams,
     egress: EgressAckTracker,
 
-    /// The smallest Request ID that we have not seen, nor any above it.
-    next_peer_request_id: u64,
+    /// On the wire.
+    next_request_id: u64,
+    peer_request_ids: PeerRequestIds,
     /// The name of the next incoming request, for the application.
     next_peer_request: u64,
+
+    requests: BTreeMap<RequestId, Request>,
+    /// Updates that wait for an answer, and their requests.
+    updates: HashMap<RequestId, RequestId>,
+    request_streams: HashMap<StreamId, RequestId>,
+    /// Requests of ours that wait for credit.
+    waiting_requests: VecDeque<RequestId>,
+    /// On each request.
+    max_request_updates: usize,
+    /// 0: no limit.
+    peer_max_request_updates: u64,
+
+    // Data that we send.
+    next_track_alias: u64,
+    data_streams: HashMap<StreamId, (RequestId, DataStreamId)>,
+    /// They wait for credit.
+    waiting_streams: VecDeque<(RequestId, DataStreamId)>,
+    /// Of all streams that wait.
+    unsent_bytes: usize,
+    /// The application has not polled the event that says so.
+    cancelled_streams: HashSet<(RequestId, DataStreamId)>,
+
+    // Data that we receive.
+    next_data_stream_id: u64,
+    aliases: TrackAliases,
+    /// Nobody can take their data yet. In the order in which they came.
+    held_streams: Vec<StreamId>,
+    held_datagrams: HeldDatagrams,
+    /// Not taken by the application yet.
+    received_bytes: usize,
+    /// We stopped reading them.
+    paused_streams: BTreeSet<StreamId>,
 
     draining: bool,
     goaway_sent: bool,
@@ -188,6 +239,7 @@ impl MoQSession {
         settings: MoQSettings,
     ) -> Result<Self, Error> {
         let setup = setup::check_our_setup(role, transport_type, setup)?;
+        let max_request_updates = setup.max_request_updates.unwrap_or(u64::MAX);
         let mut session = Self {
             now,
             version,
@@ -202,6 +254,8 @@ impl MoQSession {
             timers: Timers::default(),
             next_stream_id: 0,
             uni_credit: 0,
+            bidi_credit: 0,
+            max_datagram_size: None,
             control_stream: None,
             control_messages: Vec::new(),
             peer_control_stream: None,
@@ -209,8 +263,26 @@ impl MoQSession {
             peer_streams: HashMap::new(),
             early_streams: EarlyStreams::default(),
             egress: EgressAckTracker::default(),
-            next_peer_request_id: role.peer().first_request_id(),
+            next_request_id: role.first_request_id(),
+            peer_request_ids: PeerRequestIds::new(role.peer().first_request_id()),
             next_peer_request: 0,
+            requests: BTreeMap::new(),
+            updates: HashMap::new(),
+            request_streams: HashMap::new(),
+            waiting_requests: VecDeque::new(),
+            max_request_updates: usize::try_from(max_request_updates).unwrap_or(usize::MAX),
+            peer_max_request_updates: 0,
+            next_track_alias: 0,
+            data_streams: HashMap::new(),
+            waiting_streams: VecDeque::new(),
+            unsent_bytes: 0,
+            cancelled_streams: HashSet::new(),
+            next_data_stream_id: 0,
+            aliases: TrackAliases::default(),
+            held_streams: Vec::new(),
+            held_datagrams: HeldDatagrams::default(),
+            received_bytes: 0,
+            paused_streams: BTreeSet::new(),
             draining: false,
             goaway_sent: false,
             goaway_received: false,
@@ -229,10 +301,45 @@ impl MoQSession {
         self.role
     }
 
+    /// What the session still remembers of its requests. For tests: nothing may
+    /// be left when all have ended.
+    #[cfg(test)]
+    pub(crate) fn leftovers(&self) -> Vec<(&'static str, usize)> {
+        let mut leftovers = vec![
+            ("requests", self.requests.len()),
+            ("updates", self.updates.len()),
+            ("request streams", self.request_streams.len()),
+            ("waiting requests", self.waiting_requests.len()),
+            ("data streams", self.data_streams.len()),
+            ("waiting streams", self.waiting_streams.len()),
+            ("unsent bytes", self.unsent_bytes),
+            ("cancelled streams", self.cancelled_streams.len()),
+            ("aliases", self.aliases.len()),
+            ("held streams", self.held_streams.len()),
+            ("received bytes", self.received_bytes),
+            ("paused streams", self.paused_streams.len()),
+        ];
+        leftovers.retain(|(_, count)| *count > 0);
+        leftovers
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffered_bytes(&self) -> (usize, usize) {
+        (self.unsent_bytes, self.received_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_datagram_bytes(&self) -> usize {
+        self.held_datagrams.bytes()
+    }
+
     // --- Output
 
+    /// Nothing goes out behind CloseSession.
     fn act(&mut self, action: TransportAction) {
-        self.actions.push_back(Timed::new(self.now, action));
+        if !self.closed {
+            self.actions.push_back(Timed::new(self.now, action));
+        }
     }
 
     fn emit(&mut self, event: Event) {
@@ -299,24 +406,54 @@ impl MoQSession {
     /// Nothing comes after this but the events and the data that wait already.
     fn end(&mut self, code: SessionCloseErrorCode, by_peer: bool) {
         self.closed = true;
+        let request_ids: Vec<_> = self.requests.keys().copied().collect();
+        for request_id in request_ids {
+            let code = ResetStreamErrorCode::SESSION_CLOSED;
+            self.on_request_failed(request_id, code, "the session has ended");
+        }
         self.timers = Timers::default();
         self.control_messages.clear();
+        self.drop_held_streams();
         self.peer_streams.clear();
         self.early_streams = EarlyStreams::default();
+        self.held_datagrams = HeldDatagrams::default();
+        self.paused_streams.clear();
         self.egress = EgressAckTracker::default();
         self.closing = Some(Timed::new(self.now, Event::Closed { code, by_peer }));
     }
 
     // --- Commands
 
-    fn on_control(&mut self, message: &ControlMessage) -> Result<(), Error> {
-        if !message.is_request() {
-            return Err(Error::UnknownId); // No request is open.
+    fn on_control(&mut self, request_id: RequestId, message: ControlMessage) -> Result<(), Error> {
+        match message {
+            ControlMessage::Subscribe(subscribe) => self.subscribe(request_id, subscribe),
+            ControlMessage::Publish(publish) => self.publish(request_id, publish),
+            message if message.is_request() => {
+                self.check_new_request(request_id)?;
+                Err(Error::NotSupported("this request is not built yet"))
+            }
+            ControlMessage::RequestUpdate(update) => self.request_update(request_id, update),
+            ControlMessage::SubscribeOk(ok) => self.subscribe_ok(request_id, ok),
+            ControlMessage::PublishOk(ok) => self.publish_ok(request_id, ok),
+            ControlMessage::RequestUpdateOk(ok) => self.answer_request_update(request_id, Ok(ok)),
+            ControlMessage::RequestError(error) => self.request_error(request_id, error),
+            ControlMessage::PublishStateNotify(_) | ControlMessage::Goaway(_) => {
+                self.check_open(request_id)?;
+                Err(Error::NotSupported("this message is not built yet"))
+            }
+            _ => {
+                self.check_open(request_id)?;
+                Err(api_error("the message does not fit its request"))
+            }
         }
-        if self.draining || self.goaway_received {
-            return Err(Error::Draining);
+    }
+
+    fn check_open(&self, request_id: RequestId) -> Result<(), Error> {
+        if self.requests.contains_key(&request_id) || self.updates.contains_key(&request_id) {
+            Ok(())
+        } else {
+            Err(Error::UnknownId)
         }
-        Err(Error::NotSupported("requests are not built yet"))
     }
 }
 
@@ -341,21 +478,29 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
                 data,
                 fin,
             } => self.on_stream_data(stream_id, data, fin),
-            TransportInput::ResetStream { stream_id, .. } => self.on_reset_stream(stream_id),
-            TransportInput::StopSending { stream_id, .. } => self.on_stop_sending(stream_id),
+            TransportInput::ResetStream { stream_id, code } => {
+                self.on_reset_stream(stream_id, code)
+            }
+            TransportInput::StopSending { stream_id, code } => {
+                self.on_stop_sending(stream_id, code)
+            }
             TransportInput::Datagram(data) => self.on_datagram(&data),
             TransportInput::UniStreamCredit { additional } => {
                 self.uni_credit = self.uni_credit.saturating_add(additional);
                 self.open_control_stream();
+                self.open_waiting_streams();
             }
+            TransportInput::BidiStreamCredit { additional } => {
+                self.bidi_credit = self.bidi_credit.saturating_add(additional);
+                self.open_request_streams();
+            }
+            TransportInput::MaxDatagramSize(size) => self.max_datagram_size = size,
             TransportInput::Finished { stream_id } => {
                 self.egress.on_write_complete(stream_id);
                 self.check_for_close_on_drain();
             }
-            // Nothing that we send needs these yet.
-            TransportInput::BidiStreamCredit { .. }
-            | TransportInput::Written { .. }
-            | TransportInput::MaxDatagramSize(_) => {}
+            // For back-pressure, which is not built yet.
+            TransportInput::Written { .. } => {}
             TransportInput::SessionEnd { code } => {
                 self.actions.clear(); // Nobody can carry them out.
                 let by_peer = code.is_some();
@@ -376,16 +521,15 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
     /// Data plane, from the application.
     fn handle_write(&mut self, data: Timed<TrackData>) -> Result<(), Error> {
         self.now = self.now.max(data.now);
-        Err(if self.closed {
-            Error::Closed
-        } else {
-            Error::UnknownId // No request is open.
-        })
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        self.on_track_data(data.message)
     }
 
     /// Data plane, to the application.
     fn poll_read(&mut self) -> Option<Timed<TrackData>> {
-        self.data.pop_front()
+        self.next_data()
     }
 
     /// Control plane, from the application.
@@ -395,10 +539,16 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
             return Err(Error::Closed);
         }
         match command.message {
-            Command::Control { message, .. } => self.on_control(&message),
-            Command::Cancel { .. }
-            | Command::SubgroupComplete { .. }
-            | Command::FlowControl { .. } => Err(Error::UnknownId),
+            Command::Control {
+                request_id,
+                message,
+            } => self.on_control(request_id, message),
+            Command::Cancel { request_id, code } => self.cancel(request_id, code),
+            Command::SubgroupComplete { request_id, .. }
+            | Command::FlowControl { request_id, .. } => {
+                self.check_open(request_id)?;
+                Err(Error::NotSupported("this command is not built yet"))
+            }
             Command::Goaway(goaway) => self.goaway(goaway),
             Command::Drain => {
                 self.drain();
@@ -413,7 +563,18 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
 
     /// Control plane, to the application.
     fn poll_event(&mut self) -> Option<Timed<Event>> {
-        self.events.pop().or_else(|| {
+        let event = self.events.pop();
+        if let Some(Event::DeliveryCancelled {
+            request_id,
+            data_stream_id,
+            ..
+        }) = event.as_ref().map(|event| &event.message)
+        {
+            // From now on, the application knows.
+            self.cancelled_streams
+                .remove(&(*request_id, *data_stream_id));
+        }
+        event.or_else(|| {
             if self.data.is_empty() {
                 self.closing.take()
             } else {
@@ -432,6 +593,8 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
                 ),
                 TimerId::Goaway(None) => self.on_goaway_timeout(),
                 TimerId::Goaway(Some(_)) => {} // Requests cannot send one yet.
+                TimerId::UnknownAlias(stream_id) => self.on_unknown_alias_timeout(stream_id),
+                TimerId::PublishDoneStreamCount(id) => self.on_publish_done_timeout(id),
                 TimerId::DrainFlush => self.close_with(SessionCloseErrorCode::NO_ERROR, ""),
             }
         }

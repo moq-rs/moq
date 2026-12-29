@@ -123,6 +123,7 @@ impl MoQSession {
         for message in std::mem::take(&mut self.control_messages) {
             self.send_message(stream_id, message, false);
         }
+        self.open_request_streams();
         self.check_setup_complete();
     }
 
@@ -133,6 +134,7 @@ impl MoQSession {
         match check_peer_setup(self.role.peer(), self.transport_type, setup) {
             Ok(setup) => {
                 self.peer_setup_received = true;
+                self.peer_max_request_updates = setup.max_request_updates.unwrap_or(0);
                 self.emit(Event::Setup(setup));
                 self.check_setup_complete();
             }

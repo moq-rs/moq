@@ -15,7 +15,7 @@ impl MoQSession {
             return Err(api_error("a client cannot send the server to another URI"));
         }
         let timeout = goaway.timeout.filter(|timeout| !timeout.is_zero());
-        let request_id = goaway_request_id(self.version, self.next_peer_request_id);
+        let request_id = goaway_request_id(self.version, self.peer_request_ids.next());
         let frame = Frame::Goaway { goaway, request_id };
         let message = self.encode(StreamContext::None, frame)?;
         match self.control_stream {

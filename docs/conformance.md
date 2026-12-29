@@ -1,7 +1,7 @@
 # Conformance table
 
 Which rules of [draft 18](rfc/draft-ietf-moq-transport-18.txt) and [draft 22](rfc/draft-ietf-moq-transport-22.txt) the library follows,
-and which test shows it. Each phase of the work adds the rules of its own area. So far: setup, GOAWAY and closing, framing, and the encoding of messages, streams and datagrams.
+and which test shows it. Each phase of the work adds the rules of its own area. So far: setup, GOAWAY and closing, framing, the encoding of messages, streams and datagrams, and subscriptions with their data.
 
 - **Rule** is a summary in our own words. The text of the draft decides.
 - **Level**: `MUST` and `SHOULD` stand also for their negative forms. Where a draft states a format or an action without such a word, it is `MUST`. A `MAY` is listed only if we have to cope with a peer that uses it.
@@ -25,9 +25,9 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | CTL-1 | Each side opens one unidirectional control stream, and SETUP is the first message on it | MUST | 3.3 | 6.3 | 2 | two_sessions_connect_in_every_order, the_control_stream_comes_first_with_our_setup, setup_comes_once |
 | CTL-2 | A control stream stays open as long as the session. If the peer ends it: close PROTOCOL_VIOLATION | MUST | 3.3 | 6.3 | 2 | control_streams_stay_open |
 | CTL-3 | Request and data streams that arrive before setup is complete are buffered | SHOULD | 3.3 | 6.3 | 2 | early_streams_wait_for_the_setup, two_sessions_connect_in_every_order; with limits (see note 8): early_streams_have_a_limit, early_streams_do_not_fill_the_memory |
-| CTL-4 | A peer that does not buffer may reset such streams: at 18 only bidirectional ones, at 22 both kinds | MAY | 3.3 | 6.3 | 3 | |
+| CTL-4 | A peer that does not buffer may reset such streams: at 18 only bidirectional ones, at 22 both kinds | MAY | 3.3 | 6.3 | 3 | a_peer_that_resets_early_streams |
 | CTL-5 | A peer may send other control messages right after its SETUP, without waiting for ours | MAY | 10.3 | 9.1 | 2 | goaway_may_follow_setup_at_once |
-| CTL-6 | Parameters that need negotiation are not sent before the peer's SETUP arrived | SHOULD | 3.3 | 6.3 | 3 | |
+| CTL-6 | Parameters that need negotiation are not sent before the peer's SETUP arrived | SHOULD | 3.3 | 6.3 | 3 | requests_wait_for_the_control_stream; what needs negotiation is refused until it is built: mistakes_of_the_application |
 
 ## Stream and datagram types
 
@@ -95,10 +95,10 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | SET-13 | A server that gets a token with DELETE or USE_ALIAS in SETUP: close PROTOCOL_VIOLATION | MUST | 10.2.2 | 9.1.4 | 2 | tokens_in_setup |
 | SET-14 | A token that cannot be decoded: close KEY_VALUE_FORMATTING_ERROR | MUST | 10.2.2 | 8.9 | 1 | auth_tokens, bad_parameters |
 | SET-15 | MOQT_IMPLEMENTATION is sent with name and version, unless it is turned off | SHOULD | 10.3.1.5 | 9.1.5 | 2 | the_control_stream_comes_first_with_our_setup, options_that_we_cannot_send_are_refused |
-| SET-16 | No MAX_FILTER_RANGES means 0: the peer may not send range filters, and a request with one gets REQUEST_ERROR with INVALID_FILTER. We do not send it until phase 11 | MUST | - | 9.1.6 | 3 | |
+| SET-16 | No MAX_FILTER_RANGES means 0: the peer may not send range filters, and a request with one gets REQUEST_ERROR with INVALID_FILTER. We do not send it until phase 11 | MUST | - | 9.1.6 | 3 | requests_that_are_refused, updates_that_are_refused |
 | SET-17 | MAX_REQUEST_UPDATES: missing and 0 both mean no limit. We send a value above 0 (see note 2) | MUST | - | 9.1.7 | 2 | the_control_stream_comes_first_with_our_setup, options_that_we_cannot_send_are_refused |
-| SET-18 | We keep to the peer's MAX_REQUEST_UPDATES on each request stream | MUST | - | 9.1.7 | 3 | |
-| SET-19 | More updates than we allow on one stream: close TOO_MANY_REQUEST_UPDATES | MUST | - | 9.1.7 | 3 | |
+| SET-18 | We keep to the peer's MAX_REQUEST_UPDATES on each request stream | MUST | - | 9.1.7 | 3 | too_many_updates |
+| SET-19 | More updates than we allow on one stream: close TOO_MANY_REQUEST_UPDATES | MUST | - | 9.1.7 | 3 | too_many_updates |
 
 ## Message contents
 
@@ -130,8 +130,58 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| RID-1 | A client uses 0, 2, 4 and so on, a server 1, 3, 5. Each request takes the next one, REQUEST_UPDATE too | MUST | 10.1 | 6.4.2.1 | 3 | |
-| RID-2 | An ID of the wrong parity, or one used before: close INVALID_REQUEST_ID | MUST | 10.1 | 6.4.2.1 | 3 | |
+| RID-1 | A client uses 0, 2, 4 and so on, a server 1, 3, 5. Each request takes the next one, REQUEST_UPDATE too | MUST | 10.1 | 6.4.2.1 | 3 | our_request_ids, the_ids_of_our_updates |
+| RID-2 | An ID of the wrong parity, or one used before: close INVALID_REQUEST_ID | MUST | 10.1 | 6.4.2.1 | 3 | request_ids_of_the_peer, the_ids_of_updates, request_ids_in_any_order |
+
+## Requests
+
+| ID | Rule | Level | 18 | 22 | Phase | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| REQ-1 | A request gets exactly one answer. A second one: close PROTOCOL_VIOLATION | SHOULD | 5.1 | 3.1 | 3 | wrong_answers, wrong_messages_on_a_publish |
+| REQ-2 | To cancel, an endpoint resets its half of the stream and sends STOP_SENDING for the other | SHOULD | 3.3.2 | 6.4.2.3 | 3 | cancelling_a_subscription_in_every_order, cancelling_a_publish, a_stream_that_ends_too_early |
+| REQ-3 | FIN is not a cancel. If a message that has to come is missing, the request has failed. At 18 we do the same | MUST | - | 6.4.2.2 | 3 | a_stream_that_ends_too_early, a_publish_without_an_answer, wrong_messages_on_a_publish |
+| REQ-4 | The requester ends its half after the other side has ended. At 18 we do the same | SHOULD | - | 6.4.2.2 | 3 | publish_done_with_all_streams, unknown_codes_do_not_close_the_session |
+| REQ-5 | A token alias from the peer without a cache of ours: close AUTH_TOKEN_CACHE_OVERFLOW or UNKNOWN_AUTH_TOKEN_ALIAS | MUST | 10.2.2 | 8.9 | 3 | tokens_that_need_a_cache |
+
+## Subscriptions
+
+| ID | Rule | Level | 18 | 22 | Phase | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| SUB-1 | At most one subscription for each track and role. The second one gets REQUEST_ERROR with DUPLICATE_SUBSCRIPTION | MUST | 5.1 | - | 3 | a_second_subscription_to_a_track, a_publish_of_a_track_that_we_have |
+| SUB-2 | Our own SUBSCRIBE that has no answer ends before we accept a PUBLISH of the same track | MUST | 5.1 | - | 3 | our_subscribe_gives_way, publish_and_subscribe_cross |
+| SUB-3 | Several subscriptions to one track are independent | MAY | - | 3.1 | 3 | a_second_subscription_to_a_track, a_publish_of_a_track_that_we_have |
+| SUB-4 | The publisher sends only objects that the Location Filter selects | MUST | 5.1.2 | 3.3.1 | 3 | location_filters, the_publisher_keeps_to_the_filter |
+| SUB-5 | A range that ends inside a group is asked for up to the end of the group, and the session drops the rest (our choice) | MUST | 5.1.2 | - | 3 | a_range_that_ends_inside_a_group |
+| SUB-6 | No objects are sent while FORWARD is 0 | MUST | 10.2.12 | 3.1.1 | 3 | an_update_changes_the_subscription, the_subscriber_agrees_to_what_was_proposed |
+| SUB-7 | The publisher may send data before its PUBLISH is accepted. After a rejection, the receiver drops it | MAY | 5.1 | 3.1 | 3 | publishing_in_every_order |
+| SUB-8 | The subscriber's settings for a PUBLISH are in PUBLISH_OK, with defaults for what is missing | MUST | 10.5 | - | 3 | the_subscriber_changes_what_was_proposed, an_answer_without_parameters |
+| SUB-9 | The subscriber changes what PUBLISH proposes with a REQUEST_UPDATE. It cannot change GROUP_ORDER | MUST | - | 9.8 | 3 | the_subscriber_changes_what_was_proposed, the_group_order_of_a_publish |
+| SUB-10 | A track with a mandatory property that we do not know: a PUBLISH gets UNSUPPORTED_EXTENSION, a SUBSCRIBE is cancelled | MUST | 2.5.1 | 3.7 | 3 | track_properties_that_we_do_not_know, a_publish_with_properties_that_we_do_not_know |
+
+## REQUEST_UPDATE
+
+| ID | Rule | Level | 18 | 22 | Phase | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| UPD-1 | Only the subscriber updates a SUBSCRIBE. An update from the publisher: close PROTOCOL_VIOLATION. At 18 we do the same | MUST | - | 9.5 | 3 | wrong_answers, updates_that_are_refused |
+| UPD-2 | Both sides may update a PUBLISH, once it is accepted | MAY | 10.9 | 9.5 | 3 | updates_of_a_publish_in_both_directions |
+| UPD-3 | Every update gets an answer, in the order of the updates | MUST | 10.9 | 9.5 | 3 | answers_go_out_in_order, updates_and_the_end_cross |
+| UPD-4 | After an update that failed, the publisher ends the subscription with PUBLISH_DONE and UPDATE_FAILED | MUST | 10.9.1 | 9.5.1 | 3 | a_failed_update, updates_of_a_publish_in_both_directions |
+| UPD-5 | What an update leaves out stays as it is | MUST | 10.9 | 9.5 | 3 | an_update_changes_the_subscription |
+
+## Track aliases and delivery
+
+| ID | Rule | Level | 18 | 22 | Phase | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| ALI-1 | An alias of the peer that belongs to another track with a live subscription: close DUPLICATE_TRACK_ALIAS | MUST | 11.1 | 3.1.3 | 3 | one_alias_for_two_tracks |
+| ALI-2 | Data with an unknown alias is dropped or kept for a short time | MAY | 11.4.2 | 3.1.3.1 | 3 | data_waits_for_its_alias, datagrams_without_an_alias_have_a_limit, held_streams_have_a_limit, datagrams_of_the_track_before |
+| ALI-3 | Late data of a subscription that has ended is discarded quickly | SHOULD | 11.1 | 3.1.3 | 3 | aliases_that_have_ended, publish_done_with_all_streams |
+| ALI-4 | If subscriptions share an alias, each object goes to those whose filters select it | MUST | - | 3.1 | 3 | a_shared_alias, a_subgroup_that_is_not_complete, joining_an_open_stream, a_shared_alias_with_a_publish, a_filter_on_its_way |
+| DEL-1 | PUBLISH_DONE is sent when all data streams of the subscription are closed, with the number of streams that were opened | MUST | 10.11 | 9.9 | 3 | publish_done_waits_for_credit, publish_done_behind_a_stopped_stream, stop_sending_for_one_stream |
+| DEL-2 | The receiver waits for the streams that PUBLISH_DONE counts, but not for ever | SHOULD | 10.11 | 9.9 | 3 | waiting_for_missing_streams, publish_done_with_all_streams, the_wait_follows_the_delivery_timeout (see note 9) |
+| DEL-3 | SUBSCRIPTION_ENDED is not a status of PUBLISH_DONE: the end of the filter does not end a subscription | MUST | - | 3.3.1 | 3 | the_end_of_the_filter |
+| DEL-4 | A subscriber may stop one subgroup. The publisher resets it, and the subscription goes on | MAY | 11.4.3 | 11.3.2 | 3 | stop_sending_for_one_stream |
+| DEL-5 | A stream that is reset in the middle of an object is no error, but a FIN there is: close PROTOCOL_VIOLATION | SHOULD | 11.4 | 11.3 | 3 | a_reset_in_an_object |
+| DEL-6 | A relay changes no field of an object | MUST | 9.7 | 7.8 | 3 | every_field_gets_through (the core; the relay in phase 13) |
 
 ## GOAWAY and closing
 
@@ -145,7 +195,7 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | GOA-6 | On a request stream, the sender resets the stream with GOING_AWAY after its timeout | SHOULD | 10.4 | 9.2 | 6 | |
 | GOA-7 | On the control stream, GOAWAY holds a Request ID at 18, and none at 22 | MUST | 10.4 | 9.2 | 1 | messages_match_the_drafts |
 | GOA-8 | That Request ID has the wrong parity: close INVALID_REQUEST_ID | MUST | 10.4 | - | 2 | goaway_with_mistakes |
-| GOA-9 | Requests at or above that Request ID, and later ones, get REQUEST_ERROR with GOING_AWAY | MUST | 10.4 | - | 3 | |
+| GOA-9 | Requests at or above that Request ID, and later ones, get REQUEST_ERROR with GOING_AWAY | MUST | 10.4 | - | 3 | requests_that_are_refused, a_draining_session_refuses_requests |
 | END-1 | The session is closed with a code that fits the reason | SHOULD | 3.5 | 12.2 | 2 | closing, the_application_can_close_with_a_reason, setup_timeout, goaway_timeout, and all tests that close |
 
 ## Unknown values
@@ -153,7 +203,7 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
 | --- | --- | --- | --- | --- | --- | --- |
 | UNK-1 | An unknown error code, in any place, counts as INTERNAL_ERROR | MUST | 14 | 13 | 1 | unknown_codes_count_as_internal_error |
-| UNK-2 | An unknown code in REQUEST_ERROR or PUBLISH_DONE never closes the session | MUST | 14 | 13 | 3 | |
+| UNK-2 | An unknown code in REQUEST_ERROR or PUBLISH_DONE never closes the session | MUST | 14 | 13 | 3 | unknown_codes_do_not_close_the_session |
 | UNK-3 | A reserved value `0x7F * N + 0x9D` is treated like any unknown value of its kind | MUST | 14 | 13 | 1 | setup_options, bad_parameters, every_message_has_a_vector, bad_subgroup_objects, unknown_codes_count_as_internal_error |
 
 ## Notes
@@ -173,3 +223,6 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 8. **Streams before the end of the setup.** We keep 100 of them, as moxygen does for data streams, and stop reading when they hold too many
    bytes. A stream above that number is reset with EXCESSIVE_LOAD, at 18 a data stream too, although 18 mentions only bidirectional ones.
    moxygen closes the session.
+9. **After PUBLISH_DONE.** We wait for missing streams for 2 seconds, or for the larger delivery timeout of the track if that is longer, but
+   for at most 30 seconds; all three can be changed. After that, no new stream is taken, but those that are open go on until they end. With
+   a shared alias, nobody can tell which streams PUBLISH_DONE counts, so there the time alone decides.

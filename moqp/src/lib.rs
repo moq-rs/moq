@@ -10,7 +10,7 @@
 #![warn(rust_2018_idioms)]
 #![deny(clippy::disallowed_methods)] // No clock is read here: see clippy.toml.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
-#![allow(dead_code)] // Until the session uses the whole codec.
+#![allow(dead_code)] // Until the session uses the whole codec: FETCH and fills.
 
 mod compat18;
 mod egress_ack_tracker;
@@ -19,12 +19,14 @@ mod event_queue;
 mod moq_codec;
 mod moq_consumers;
 mod moq_framer;
+mod moq_location;
 mod moq_publish_error;
 mod moq_session;
 mod moq_track_properties;
 mod moq_types;
 mod moq_varint;
 mod moq_versions;
+mod peer_request_ids;
 mod protocol;
 mod publisher;
 mod reply_context;
@@ -36,6 +38,7 @@ mod timers;
 
 pub use error::Error;
 pub use moq_consumers::{BeginSubgroupOptions, TrackConsumer, TrackItem};
+pub use moq_location::{SubscribeRange, to_subscribe_range};
 pub use moq_publish_error::MoQPublishError;
 pub use moq_session::{
     BufferingThresholds, EventSettings, MoQSession, MoQSettings, Role, TransportType,

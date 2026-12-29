@@ -1,11 +1,20 @@
+// An application has to write it this way: the types are `non_exhaustive`.
+#![allow(clippy::field_reassign_with_default)]
+
 mod fuzz_test;
 mod moq_codec_test;
 mod moq_framer_test;
+mod moq_session_object_delivery_tests;
+mod moq_session_publish_tests;
+mod moq_session_random_tests;
+mod moq_session_request_update_tests;
+mod moq_session_subscribe_tests;
 mod moq_session_test_common;
 mod moq_session_tests;
 mod moq_track_properties_test;
 mod moq_types_test;
 mod moq_varint_test;
+mod peer_request_ids_test;
 
 use bytes::{BufMut, Bytes, BytesMut};
 

@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
-use crate::RequestId;
+use crate::{RequestId, StreamId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum TimerId {
@@ -9,6 +9,10 @@ pub(crate) enum TimerId {
     Setup,
     /// `None`: the GOAWAY was for the whole session.
     Goaway(Option<RequestId>),
+    /// Nobody has told us which track this data stream belongs to.
+    UnknownAlias(StreamId),
+    /// PUBLISH_DONE is there, but some of its streams may still come.
+    PublishDoneStreamCount(RequestId),
     /// Everything has ended, but the peer may not have received it yet.
     DrainFlush,
 }
