@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use moqp::{Role, SessionCloseErrorCode, Timed, TransportAction, TransportInput};
 
-use crate::moq_session::Config;
-use crate::moq_session::state::{MoQSessionRef, State};
+use crate::session::Config;
+use crate::session::state::{MoQSessionRef, State};
 use crate::transport::{Connected, Connection};
 use crate::{AsyncTimer, Error};
 
