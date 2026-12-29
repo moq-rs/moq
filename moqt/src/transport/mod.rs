@@ -12,6 +12,8 @@ pub mod quiche;
 pub mod quinn;
 #[cfg(any(feature = "transport-quiche", feature = "transport-quinn"))]
 mod send_queue;
+#[cfg(feature = "transport-quinn")]
+mod streams;
 
 use std::fmt::Debug;
 use std::future::poll_fn;

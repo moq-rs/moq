@@ -7,8 +7,7 @@
 mod config;
 mod connection;
 mod endpoint;
-mod signals;
-mod streams;
+mod library;
 
 /// For the types of the configuration.
 pub use quinn;
