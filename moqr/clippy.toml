@@ -1,0 +1,8 @@
+# The core is told the time, it does not ask. Otherwise a test could not control it.
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "take the time from the input" },
+    { path = "std::time::Instant::elapsed", reason = "it reads the clock; subtract two given times" },
+    { path = "std::time::SystemTime::now", reason = "take the time from the input" },
+    { path = "std::time::SystemTime::elapsed", reason = "it reads the clock; subtract two given times" },
+    { path = "std::thread::sleep", reason = "set a timer and return it from poll_timeout" },
+]
