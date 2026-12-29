@@ -25,3 +25,8 @@ that the session is closed:
 | SUBSCRIBE with a Location Filter | 18 | the types of the filters. The other tests at 18 do without |
 | GOAWAY | 18 | QUICHE leaves out the Request ID, and does not expect one |
 | FETCH | 22 | QUICHE writes a Fetch Type and the locations, which are parameters at 22 |
+
+FETCH is tested at draft 18, both ways. PUBLISH_STATE_NOTIFY is new in draft 22 and tested there,
+and TRACK_STATUS at both. QUICHE knows the parameters of a fill, but sends none and does not take
+the stream: the live track is complete all the same. It has no joining FETCH, so there is no fill at
+draft 18.
