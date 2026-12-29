@@ -1,0 +1,42 @@
+mod fuzz_test;
+mod moq_codec_test;
+mod moq_framer_test;
+mod moq_track_properties_test;
+mod moq_types_test;
+mod moq_varint_test;
+
+use bytes::{BufMut, Bytes, BytesMut};
+
+use crate::error::ParseError;
+use crate::{Error, MoQPublishError, SessionCloseErrorCode};
+
+/// Hex digits, with spaces anywhere. A word after `'` is text: `02 'ab`.
+fn hex(text: &str) -> Bytes {
+    let mut bytes = BytesMut::new();
+    for word in text.split_whitespace() {
+        match word.strip_prefix('\'') {
+            Some(text) => bytes.put_slice(text.as_bytes()),
+            None => {
+                assert!(word.len() % 2 == 0, "{word}");
+                for i in (0..word.len()).step_by(2) {
+                    bytes.put_u8(u8::from_str_radix(&word[i..i + 2], 16).expect(word));
+                }
+            }
+        }
+    }
+    bytes.freeze()
+}
+
+fn code(error: ParseError) -> SessionCloseErrorCode {
+    match error {
+        ParseError::Underflow => panic!("not enough data"),
+        ParseError::Invalid { code, .. } => code,
+    }
+}
+
+fn is_api_error(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::MoQPublishError(MoQPublishError::ApiError(_) | MoQPublishError::MalformedTrack(_))
+    )
+}
