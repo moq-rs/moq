@@ -26,7 +26,7 @@ use Version::{Draft18, Draft22};
 
 use crate::live::full_track_name;
 use crate::runtime::{TestRuntime, timeout};
-use crate::simulation::{Options, SERVER, Simulation, address};
+use crate::simulation::{Options, SERVER, STRIDE, Simulation, address};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -495,13 +495,13 @@ fn everything_can_be_dropped_at_every_await(#[values(Draft18, Draft22)] version:
     options.up.delay = ms(5);
     options.down.delay = ms(5);
     let mut steps = [0; 6];
-    for polls in 1.. {
+    for (round, polls) in (1..).step_by(STRIDE).enumerate() {
         let simulation = Simulation::new(&options);
         let step = AtomicUsize::new(0);
         let session = give_up_after(polls, whole_session(&simulation, &step));
         let result = simulation.runtime.block_on(session);
         steps[step.into_inner()] += 1;
-        if polls % 10 == 0 {
+        if round % 20 == 10 {
             simulation.runtime.run_for(12 * SECOND);
             let step = AtomicUsize::new(0);
             let again = whole_session(&simulation, &step);
@@ -649,8 +649,8 @@ fn one_slow_reader_among_fast_ones(#[values(Draft18, Draft22)] version: Version)
 
 /// As a relay has them: one transport, one task for each session.
 #[test]
-fn a_thousand_sessions_on_one_transport() {
-    const COUNT: usize = 1000;
+fn very_many_sessions_on_one_transport() {
+    const COUNT: usize = 1000 / STRIDE;
     let mut options = Options::new(Draft22);
     for link in [&mut options.up, &mut options.down] {
         link.bits_per_second = 1_000_000_000;

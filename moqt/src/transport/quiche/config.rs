@@ -1,0 +1,79 @@
+//! The settings of `quiche` that suit MOQT.
+
+use moqp::Version;
+use quiche::Config;
+
+/// Streams of each kind that the peer can have open.
+const MAX_STREAMS: u64 = 1024;
+
+/// Received data of one stream that waits in `quiche`.
+const STREAM_WINDOW: u64 = 1 << 20;
+
+/// The same for the whole connection. It is much more than the session holds itself,
+/// so that streams that nobody reads do not hold up the control messages.
+const RECEIVE_WINDOW: u64 = 128 << 20;
+
+/// Datagrams of the application that wait, in each direction.
+const MAX_DATAGRAMS: usize = 1024;
+
+/// In milliseconds. A connection that is silent keeps itself alive.
+const IDLE_TIMEOUT: u64 = 30_000;
+
+/// What Ethernet can carry, without the headers of IP and UDP.
+pub(super) const MAX_PACKET: usize = 1472;
+
+/// The same with IPv6. `quiche` looks for the largest size up to this one that the path can
+/// carry.
+const MAX_SENT_PACKET: usize = 1452;
+
+/// What every path of QUIC can carry.
+pub(super) const MIN_PACKET: usize = 1200;
+
+/// For clients. It offers these versions, by ALPN, the best one first. The server has to have
+/// a certificate that the system trusts, or one from `load_verify_locations_from_file`.
+pub fn client_config(versions: &[Version]) -> quiche::Result<Config> {
+    let mut config = Config::new(quiche::PROTOCOL_VERSION)?;
+    configure(&mut config, versions)?;
+    config.verify_peer(true); // `quiche` trusts everybody without this.
+    Ok(config)
+}
+
+/// For a server. It accepts these versions, by ALPN: the first one of the client that is
+/// here is chosen. It still needs a certificate and its key.
+///
+/// ```no_run
+/// use moqt::proto::Version;
+/// use moqt::transport::quiche::{quiche, server_config};
+///
+/// let mut config = server_config(Version::ALL)?;
+/// config.load_cert_chain_from_pem_file("cert.pem")?;
+/// config.load_priv_key_from_pem_file("key.pem")?;
+/// # Ok::<(), quiche::Error>(())
+/// ```
+pub fn server_config(versions: &[Version]) -> quiche::Result<Config> {
+    let mut config = Config::new(quiche::PROTOCOL_VERSION)?;
+    configure(&mut config, versions)?;
+    Ok(config)
+}
+
+/// The same settings for a `Config` that is there already, for example one with its own TLS
+/// context. This does not touch `verify_peer`, and a client needs that: without it, `quiche`
+/// does not check who the server is.
+pub fn configure(config: &mut Config, versions: &[Version]) -> quiche::Result<()> {
+    let names: Vec<_> = versions.iter().map(|v| v.alpn().as_bytes()).collect();
+    config.set_application_protos(&names)?;
+    config.set_max_idle_timeout(IDLE_TIMEOUT);
+    config.set_initial_max_streams_uni(MAX_STREAMS);
+    config.set_initial_max_streams_bidi(MAX_STREAMS);
+    config.set_initial_max_stream_data_uni(STREAM_WINDOW);
+    config.set_initial_max_stream_data_bidi_local(STREAM_WINDOW);
+    config.set_initial_max_stream_data_bidi_remote(STREAM_WINDOW);
+    config.set_max_stream_window(STREAM_WINDOW);
+    config.set_initial_max_data(RECEIVE_WINDOW);
+    config.set_max_connection_window(RECEIVE_WINDOW);
+    config.enable_dgram(true, MAX_DATAGRAMS, MAX_DATAGRAMS);
+    config.set_max_recv_udp_payload_size(MAX_PACKET);
+    config.set_max_send_udp_payload_size(MAX_SENT_PACKET);
+    config.discover_pmtu(true);
+    Ok(())
+}

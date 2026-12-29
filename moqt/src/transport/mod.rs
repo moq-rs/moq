@@ -6,8 +6,12 @@
 //!
 //! Only the modules in here know a transport library.
 
+#[cfg(feature = "transport-quiche")]
+pub mod quiche;
 #[cfg(feature = "transport-quinn")]
 pub mod quinn;
+#[cfg(any(feature = "transport-quiche", feature = "transport-quinn"))]
+mod send_queue;
 
 use std::fmt::Debug;
 use std::future::poll_fn;

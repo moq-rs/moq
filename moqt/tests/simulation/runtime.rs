@@ -30,8 +30,10 @@ const MAIN: u64 = 0;
 
 pub struct World {
     pub now: Instant,
-    /// What the next call of `poll_recv` finds.
-    pub error: Option<io::ErrorKind>,
+    /// The clock is the one of the system, for a library that reads that itself.
+    is_real: bool,
+    /// What the next call of `poll_recv` finds at this socket.
+    pub error: Option<(SocketAddr, io::ErrorKind)>,
     /// Every so many times, the socket takes no packet for a millisecond.
     pub block_every: Option<u64>,
     pub times_blocked: u64,
@@ -139,6 +141,7 @@ impl TestRuntime {
     pub fn new() -> Self {
         let world = World {
             now: Instant::now(), // Only the time since then is used.
+            is_real: false,
             error: None,
             block_every: None,
             times_blocked: 0,
@@ -157,6 +160,14 @@ impl TestRuntime {
             tasks: Mutex::default(),
             ready: Arc::default(),
         }))
+    }
+
+    /// It waits until something happens, instead of moving its clock. So its programs do
+    /// not always do the same.
+    pub fn in_real_time() -> Self {
+        let this = Self::new();
+        this.world().is_real = true;
+        this
     }
 
     pub fn world(&self) -> MutexGuard<'_, World> {
@@ -232,7 +243,12 @@ impl TestRuntime {
                 if next > self.world().now {
                     steps_at_this_time = 0;
                 }
-                self.world().advance_to(next);
+                let is_real = self.world().is_real;
+                if is_real {
+                    std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                }
+                let now = if is_real { Instant::now() } else { next };
+                self.world().advance_to(now);
                 continue;
             }
             steps_at_this_time += 1;
@@ -289,7 +305,12 @@ impl Runtime for TestRuntime {
     }
 
     fn now(&self) -> Instant {
-        self.world().now
+        let world = self.world();
+        if world.is_real {
+            Instant::now()
+        } else {
+            world.now
+        }
     }
 }
 
@@ -369,7 +390,7 @@ impl AsyncUdpSocket for TestSocket {
         metas: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
         let mut world = self.runtime.world();
-        if let Some(error) = world.error.take() {
+        if let Some((_, error)) = world.error.take_if(|(at, _)| *at == self.local) {
             if error != io::ErrorKind::ConnectionReset {
                 world.sockets.remove(&self.local); // Nobody will read it any more.
             }
