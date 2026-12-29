@@ -627,10 +627,46 @@ fn the_end_is_a_capsule(#[values(1, 10_000)] size: usize) {
     let code = Some(code);
     assert_eq!(news.last(), Some(&TransportInput::SessionEnd { code }));
     assert!(!server.http3.handle_quiet());
+    // Whoever began with it ends QUIC, when it knows that the other one knows.
+    assert!(!client.http3.is_over() && !server.http3.is_over());
+    one_way(&mut server, &mut client, size);
     assert!(!client.http3.is_over());
+    let stream_id = REQUEST;
+    client.read(TransportInput::Finished { stream_id });
+    assert!(client.http3.is_over() && !server.http3.is_over());
     carry(&mut client, &mut server, size);
     assert!(client.http3.is_over() && server.http3.is_over());
     assert_eq!(client.inputs(), []);
+}
+
+/// Neither gives up before the other one has its capsule. The end of QUIC would overtake it.
+#[test]
+fn both_end_the_session() {
+    let (mut client, mut server) = open(100);
+    let close = TransportAction::CloseSession {
+        code: SessionCloseErrorCode::new(7),
+        reason: String::new(),
+    };
+    client.write(close.clone());
+    server.write(close);
+    let (from_client, from_server) = (client.actions(), server.actions());
+    for (end, actions) in [(&mut client, from_server), (&mut server, from_client)] {
+        let [
+            TransportAction::WriteStreamData {
+                data, fin: true, ..
+            },
+        ] = &actions[..]
+        else {
+            panic!("{actions:?}");
+        };
+        let stream_id = end.http3.session.unwrap();
+        end.read(data_of(stream_id, data, true));
+        end.http3.handle_quiet();
+        assert_eq!((end.closed(), end.http3.is_over()), (None, false));
+        end.read(TransportInput::Finished { stream_id });
+        assert_eq!(end.closed(), Some(NO_ERROR));
+        assert!(end.http3.is_over());
+    }
 }
 
 #[test]
@@ -674,13 +710,23 @@ fn other_ends() {
     let end = |input| {
         let (_, mut server) = open(100);
         server.news();
+        let is_of_quic = matches!(input, TransportInput::SessionEnd { .. });
         server.read(input);
         server.http3.handle_quiet();
         let error = server.http3.error().cloned();
         let [TransportInput::SessionEnd { code }] = server.news()[..] else {
             panic!("no end");
         };
+        // Without QUIC, there is nobody to answer.
+        assert_eq!(server.http3.is_over(), is_of_quic);
+        if !is_of_quic {
+            assert_eq!(server.actions(), [write(StreamId::Peer(0), b"", true)]);
+        }
+        // The client should end QUIC now, but it does not.
+        server.read(TransportInput::Datagram(Bytes::from_static(b"\x00abc")));
+        server.wait(FAREWELL);
         assert!(server.http3.is_over());
+        assert_eq!(server.inputs(), []);
         (code, error)
     };
     let stream_id = StreamId::Peer(0);

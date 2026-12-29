@@ -92,6 +92,12 @@ pub(super) struct Http3 {
     session: Option<StreamId>,
     /// The peer has sent its request or its answer.
     has_headers: bool,
+    /// The peer has ended the session.
+    has_ended: bool,
+    /// QUIC of the peer has all that we have to say about the session.
+    is_known: bool,
+    /// The peer was the first to end the session, so it ends QUIC too.
+    has_agreed: bool,
     /// Of the server: it waits for the settings.
     request: Option<Bytes>,
     frames: Parts,
@@ -135,8 +141,9 @@ enum State {
     Open,
     /// The peer has ended the session. The session gets what is here before it learns that.
     Ending(Option<SessionCloseErrorCode>),
-    /// We have told the peer why there is no session any more. When it knows, or too late,
-    /// QUIC ends.
+    /// We have told the peer that there is no session any more, and why. Whoever began with
+    /// that ends QUIC when it hears the same. Or when it takes too long. If both began, each of
+    /// them waits until the other one has its capsule.
     Closing,
     /// Of QUIC, too.
     Over,
@@ -298,6 +305,9 @@ impl Http3 {
             has_settings: false,
             session: None,
             has_headers: false,
+            has_ended: false,
+            is_known: false,
+            has_agreed: false,
             request: None,
             frames: Parts::default(),
             capsules: Parts::default(),
@@ -331,7 +341,7 @@ impl Http3 {
             return false;
         };
         self.inputs.push_back(TransportInput::SessionEnd { code });
-        self.close_quic(NO_ERROR, "");
+        self.agree();
         true
     }
 
@@ -349,7 +359,18 @@ impl Http3 {
     fn close_later(&mut self) {
         self.state = State::Closing;
         self.deadline = Some(self.now + FAREWELL);
-        self.inputs.clear();
+    }
+
+    /// The peer has ended the session. It ends QUIC as well when it hears that we know.
+    ///
+    /// We could do that at once. But the end of QUIC does not wait for what is under way, and
+    /// `quinn` cannot even send it as long as the network takes no more data.
+    fn agree(&mut self) {
+        self.has_agreed = true;
+        if let Some(stream_id) = self.session {
+            self.write(stream_id, Bytes::new(), true);
+        }
+        self.close_later();
     }
 
     /// There will be no session, or not any more.
@@ -387,15 +408,17 @@ impl Http3 {
 
     /// The peer has ended the session, or its half of that stream.
     fn on_session_end(&mut self, code: Option<SessionCloseErrorCode>) {
+        // The first one counts: after the capsule comes the end of the stream.
+        if std::mem::replace(&mut self.has_ended, true) {
+            return;
+        }
         match self.state {
             State::Handshake => {
                 self.break_off(code::REQUEST_INCOMPLETE, "the request ends too early");
             }
             State::Open => self.state = State::Ending(code),
-            // The first one counts: after the capsule comes the end of the stream.
-            State::Ending(_) => {}
-            State::Closing => self.close_quic(NO_ERROR, ""),
-            State::Over => {}
+            State::Closing if self.is_known => self.close_quic(NO_ERROR, ""),
+            State::Closing | State::Ending(_) | State::Over => {}
         }
     }
 
@@ -496,6 +519,7 @@ impl Http3 {
         self.event = Some(Err(refused.clone()));
         self.error = Some(refused);
         self.respond(stream_id, &StatusCode::BAD_REQUEST.into(), true);
+        self.inputs.clear();
         self.close_later();
     }
 
@@ -850,7 +874,11 @@ impl Http3 {
                     self.inputs
                         .push_back(TransportInput::Finished { stream_id });
                 } else if self.session == Some(stream_id) && self.state == State::Closing {
-                    // QUIC of the peer has it. Now the peer only has to read it.
+                    self.is_known = true;
+                    if self.has_ended && !self.has_agreed {
+                        return self.close_quic(NO_ERROR, "");
+                    }
+                    // Now the peer only has to read it.
                     let soon = self.now + SHORT_FAREWELL;
                     self.deadline = self.deadline.map(|deadline| deadline.min(soon));
                 }
@@ -908,17 +936,14 @@ impl Http3 {
                 return self.write(stream_id, data, fin);
             }
             TransportAction::CloseSession { code, reason } => {
+                self.inputs.clear();
                 match (self.state, self.session) {
                     (State::Open, Some(stream_id)) => {
                         self.write(stream_id, close_capsule(code, reason), true);
                         self.close_later();
                     }
-                    // The peer waits for nothing any more, or there was no session yet.
-                    (State::Handshake | State::Open | State::Ending(_), _) => {
-                        self.inputs.clear();
-                        self.close_quic(NO_ERROR, "");
-                    }
-                    (State::Closing | State::Over, _) => {}
+                    (State::Ending(_), _) => self.agree(),
+                    _ => self.close_quic(NO_ERROR, ""), // There was no session yet.
                 }
                 return;
             }
@@ -953,17 +978,19 @@ impl Protocol<Timed<TransportInput>, Timed<TransportAction>, Infallible> for Htt
 
     fn handle_read(&mut self, input: Timed<TransportInput>) -> Result<(), Infallible> {
         self.now = input.now;
+        let count = self.inputs.len();
+        let is_closing = self.state == State::Closing;
         if !self.is_over() {
             self.on_input(input.message);
         }
-        if self.state == State::Closing {
-            self.inputs.clear(); // Nobody wants it any more.
+        if is_closing {
+            self.inputs.truncate(count); // The session has ended.
         }
         Ok(())
     }
 
     fn poll_read(&mut self) -> Option<TransportInput> {
-        if matches!(self.state, State::Handshake | State::Closing) {
+        if self.state == State::Handshake {
             return None;
         }
         if matches!(self.state, State::Open | State::Ending(_)) {
