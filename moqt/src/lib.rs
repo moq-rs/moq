@@ -1,4 +1,86 @@
 //! The async layer of MoQ Transport, drafts 18 and 22.
+//!
+//! The protocol itself is in [`moqp`](proto), without I/O. This crate connects it with two
+//! things, each behind a trait:
+//!
+//! - a [`Runtime`] for tasks, timers and sockets. With the feature `runtime-tokio`, there is
+//!   `TokioRuntime`;
+//! - a [`Transport`], which makes a [`Connection`] for each session. With the feature
+//!   `transport-quinn`, there is `QuinnTransport` in `transport::quinn`, for QUIC.
+//!
+//! A [`MoQSession`] is one session with one peer, for clients and servers alike. A task in the
+//! background moves its messages and keeps its time. The session and the handles that it gives
+//! out can go to other tasks, and any future can be dropped without losing anything.
+//!
+//! # A subscriber
+//!
+//! ```rust,no_run
+//! use std::sync::Arc;
+//!
+//! use moqt::proto::{FullTrackName, SubscribeRequest, TrackItem, TrackNamespace};
+//! use moqt::{Config, Error, MoQSession, Runtime, Transport};
+//!
+//! async fn watch(runtime: Arc<dyn Runtime>, transport: &dyn Transport) -> Result<(), Error> {
+//!     let uri = "moqt://relay.example.com:4433/live";
+//!     let session = MoQSession::connect(runtime, transport, uri, Config::default()).await?;
+//!     let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
+//!     let mut subscription = session.subscribe(SubscribeRequest::new(track)).await?;
+//!     while let Some(item) = subscription.next().await? {
+//!         if let TrackItem::ObjectPayload { payload, .. } = item {
+//!             println!("{} bytes", payload.len());
+//!         }
+//!     }
+//!     session.close().await;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # A server
+//!
+//! Each connection has a session of its own, and any number of them run at once. How many
+//! clients may be connected is up to the transport.
+//!
+//! ```rust,no_run
+//! use std::sync::Arc;
+//!
+//! use moqt::proto::{RequestError, RequestErrorCode, SubscribeOk};
+//! use moqt::{Config, Error, MoQSession, Request, Runtime, TrackPublisher, Transport};
+//!
+//! async fn serve(runtime: Arc<dyn Runtime>, transport: &dyn Transport) {
+//!     while let Some(connection) = transport.accept().await {
+//!         let session = MoQSession::accept(runtime.clone(), connection, Config::default());
+//!         // The next client does not wait for this one, not even for its handshake.
+//!         runtime.spawn(Box::pin(async {
+//!             if let Err(error) = serve_session(session.await).await {
+//!                 eprintln!("a session has ended: {error}");
+//!             }
+//!         }));
+//!     }
+//! }
+//!
+//! async fn serve_session(session: Result<MoQSession, Error>) -> Result<(), Error> {
+//!     let session = session?;
+//!     while let Some(request) = session.next_request().await? {
+//!         match request {
+//!             // A real server gives each track a task of its own.
+//!             Request::Subscribe(request) => publish(request.accept(SubscribeOk::default())?).await?,
+//!             other => other.reject(RequestError::new(RequestErrorCode::NOT_SUPPORTED, ""))?,
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//! # async fn publish(_: TrackPublisher) -> Result<(), Error> { Ok(()) }
+//! ```
+//!
+//! # What a handle does when it is dropped
+//!
+//! | Handle | Dropped |
+//! | --- | --- |
+//! | [`MoQSession`] | The session goes on as long as another handle is there |
+//! | [`Request`], [`IncomingRequest`] | The request is refused |
+//! | [`SubscriptionHandle`] | The subscription is cancelled |
+//! | [`TrackPublisher`] | The track ends with an error. `publish_done` ends it in good order |
+//! | [`StreamPublisher`] | The stream is reset. `end_of_subgroup` ends it in good order |
 
 #![warn(rust_2018_idioms)]
 
