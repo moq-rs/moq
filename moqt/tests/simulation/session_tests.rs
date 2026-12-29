@@ -1,25 +1,26 @@
 //! That sessions work over a real transport, from the handshake to the end.
 
+use std::error::Error as _;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use moqt::proto::{
-    BeginSubgroupOptions, Command, ControlMessage, DataStreamId, Event, FlowControlState,
-    ObjectHeader, PublishDone, PublishDoneStatusCode, PublishOk, PublishRequest, RequestId,
-    ResetStreamErrorCode, SessionCloseErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRequest,
-    TrackData, TrackItem, Version,
+    BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, PublishOk,
+    PublishRequest, ResetStreamErrorCode, SessionCloseErrorCode, SubgroupIdFormat, SubscribeOk,
+    SubscribeRequest, TrackItem, Version,
 };
 use moqt::transport::quinn::quinn_proto::{ConnectionError, TransportConfig, VarInt};
 use moqt::transport::quinn::transport_config;
-use moqt::{Connection, SessionId};
+use moqt::{Error, Request, Runtime, Transport};
 use rstest::rstest;
-use sansio::Protocol;
 
 use Version::{Draft18, Draft22};
 
 use crate::live::{Show, Track, full_track_name};
 use crate::network::{Link, Rng};
-use crate::simulation::{Options, Output, Simulation};
+use crate::runtime::{Slot, timeout};
+use crate::simulation::{Options, Simulation};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -92,7 +93,7 @@ fn streams_wait_for_credit(#[values(Draft18, Draft22)] version: Version) {
 #[rstest]
 fn the_publisher_learns_what_has_arrived(#[values(Draft18, Draft22)] version: Version) {
     let mut options = Options::new(version);
-    options.server.events.delivery = true;
+    options.server.settings.events.delivery = true;
     let track = Track::new("video", 128, 2_000, 25);
     let report = Show::run(&options, &[track], 5 * SECOND);
     let mut streams: Vec<_> = report.delivered.iter().map(|(_, id, _)| id.0).collect();
@@ -112,23 +113,19 @@ fn a_paused_track_does_not_hold_up_the_others(#[values(Draft18, Draft22)] versio
     let mut paused = Track::new("paused", 0, 5_000, 25);
     paused.objects_per_group = 1000; // One stream.
     let tracks = [paused, Track::new("other", 128, 1_000, 25)];
-    let mut show = Show::begin(&options, &tracks, 6 * SECOND);
+    let show = Show::begin(&options, &tracks, 6 * SECOND);
     show.play_until(ms(500));
-    let flow_control = |show: &mut Show, state| {
-        let request_id = RequestId::Local(0);
-        let command = Command::FlowControl { request_id, state };
-        show.simulation.client_command(command).unwrap();
-    };
-    flow_control(&mut show, FlowControlState::Blocked);
-    let before = show.report.arrivals["paused"].len();
+    show.pause("paused");
+    let before = show.arrived("paused");
     show.play_until(5 * SECOND);
-    assert_eq!(show.report.arrivals["paused"].len(), before);
-    assert!(show.report.arrivals["other"].len() > 120);
-    let sent = show.simulation.down.delivered_bytes;
-    // The objects made so far have 3.75 MB. The window of a stream is 1 MiB.
+    assert_eq!(show.arrived("paused"), before);
+    assert!(show.arrived("other") > 120);
+    let sent = show.simulation.down(|down| down.delivered_bytes);
+    // The objects made so far have 3.75 MB. The window of a stream is 1 MiB, and the
+    // handle takes 256 KiB.
     assert!(sent < 2_500_000, "{sent}");
 
-    flow_control(&mut show, FlowControlState::Unblocked);
+    show.resume("paused");
     show.play();
     let report = show.finish();
     assert_eq!(report.arrivals["paused"].len(), 150);
@@ -147,15 +144,13 @@ fn a_reset_gets_past_unread_data(#[values(Draft18, Draft22)] version: Version) {
     paused.params.object_delivery_timeout = Some(ms(200));
     let mut other = Track::new("other", 128, 500, 25);
     other.begin = 5 * SECOND;
-    let mut show = Show::begin(&options, &[paused, other], 9 * SECOND);
-    let command = Command::FlowControl {
-        request_id: RequestId::Local(0),
-        state: FlowControlState::Blocked,
-    };
-    show.simulation.client_command(command).unwrap();
+    let show = Show::begin(&options, &[paused, other], 9 * SECOND);
+    show.pause("paused");
     show.play_until(10 * SECOND);
-    assert!(!show.report.arrivals.contains_key("paused"));
-    assert_eq!(show.report.arrivals["other"].len(), 100);
+    assert_eq!(show.arrived("paused"), 0);
+    assert_eq!(show.arrived("other"), 100);
+    show.resume("paused"); // Or its reader would never end.
+    show.finish();
 }
 
 /// The publisher has to wait for the application, and goes on as soon as that reads.
@@ -164,11 +159,12 @@ fn an_application_that_reads_late(#[values(Draft18, Draft22)] version: Version) 
     let options = Options::new(version);
     let mut track = Track::new("video", 128, 4_000, 25);
     track.objects_per_group = 1000;
-    let mut show = Show::begin(&options, &[track], 5 * SECOND);
-    show.simulation.client_reads = false;
+    let show = Show::begin(&options, &[track], 5 * SECOND);
+    show.pause("video");
     show.play_until(8 * SECOND);
-    assert!(show.simulation.down.delivered_bytes < 1_600_000); // Of 2.5 MB.
-    show.simulation.client_reads = true;
+    let sent = show.simulation.down(|down| down.delivered_bytes);
+    assert!(sent < 1_600_000, "{sent}"); // Of 2.5 MB.
+    show.resume("video");
     show.play();
     // 1.5 MB at 10 Mbit/s, and nobody waited for a timer.
     let report = show.finish();
@@ -184,144 +180,117 @@ fn a_marked_packet_slows_the_sender_down(#[values(Draft18, Draft22)] version: Ve
     options.down.bits_per_second = 3_000_000;
     options.down.marks = true;
     let track = Track::new("video", 128, 20_000, 25);
-    let mut show = Show::begin(&options, &[track], 5 * SECOND);
+    let show = Show::begin(&options, &[track], 5 * SECOND);
     show.play_until(5 * SECOND);
-    let connection = show.simulation.server.connection(SessionId::new(0));
-    let path = connection.unwrap().quinn().stats().path;
-    assert!(show.simulation.down.marked > 0);
+    let path = *show.simulation.server_path.lock().unwrap();
+    let (marked, lost) = show.simulation.down(|down| (down.marked, down.lost));
+    assert!(marked > 0);
     assert!(path.congestion_events > 0);
-    assert_eq!((path.lost_packets, show.simulation.down.lost), (0, 0));
+    assert_eq!((path.lost_packets, lost), (0, 0));
 }
 
 /// The subscriber has enough of it in the middle of a large object.
 #[rstest]
 fn a_cancelled_subscription_sends_no_more_data(#[values(Draft18, Draft22)] version: Version) {
     const SIZE: usize = 500_000; // It would take 400 ms.
-    let mut simulation = Simulation::new(&Options::new(version));
-    let session_id = simulation.connect();
-    let id = RequestId::Local(0);
-    let subscribe = SubscribeRequest::new(full_track_name("video"));
-    let control = |request_id, message| Command::Control {
-        request_id,
-        message,
-    };
-    let command = control(id, ControlMessage::Subscribe(subscribe));
-    simulation.client_command(command).unwrap();
-
-    let code = ResetStreamErrorCode::CANCELLED;
-    let (mut is_cancelled, mut has_ended) = (false, false);
-    while let Some(output) = simulation.next(simulation.start + 10 * SECOND) {
-        match output {
-            Output::Server(_, Event::Control { request_id, .. }) => {
-                let ok = ControlMessage::SubscribeOk(SubscribeOk::default());
-                let command = control(request_id, ok);
-                simulation.server_command(session_id, command).unwrap();
-                let data_stream_id = DataStreamId::new(0);
-                let mut header = ObjectHeader::new(0, 0);
-                header.subgroup = Some(0);
-                for item in [
-                    TrackItem::BeginSubgroup {
-                        data_stream_id,
-                        group: 0,
-                        subgroup: SubgroupIdFormat::Zero,
-                        priority: None,
-                        options: BeginSubgroupOptions::default(),
-                    },
-                    TrackItem::BeginObject {
-                        data_stream_id,
-                        header,
-                        length: SIZE as u64,
-                        at: simulation.now,
-                    },
-                    TrackItem::ObjectPayload {
-                        data_stream_id,
-                        payload: Bytes::from(vec![7; SIZE]),
-                    },
-                ] {
-                    let data = TrackData::new(request_id, item);
-                    simulation.server_write(session_id, data).unwrap();
-                }
+    let simulation = Simulation::new(&Options::new(version));
+    let (client, server) = simulation.sessions();
+    let code = ResetStreamErrorCode::new(0x42);
+    let publish = async move {
+        let Ok(Some(Request::Subscribe(request))) = server.next_request().await else {
+            panic!("not the subscription");
+        };
+        let mut track = request.accept(SubscribeOk::default()).unwrap();
+        let options = BeginSubgroupOptions::default();
+        let begin = track.begin_subgroup(0, SubgroupIdFormat::Zero, None, options);
+        let mut stream = begin.await.unwrap();
+        let payload = Bytes::from(vec![7; SIZE]);
+        for id in 0.. {
+            let mut header = ObjectHeader::new(0, id);
+            header.subgroup = Some(0);
+            if let Err(error) = stream.object(header, payload.clone()).await {
+                assert_eq!(track.next_update().await.unwrap().map(drop), None);
+                return error;
             }
-            Output::Server(_, Event::Cancel { code: reason, .. }) => {
-                assert_eq!(reason, Some(code));
-                has_ended = true;
-            }
-            Output::ClientData(data) => {
-                assert!(!is_cancelled, "{data:?}");
-                if matches!(data.item, TrackItem::ObjectPayload { .. }) {
-                    is_cancelled = true;
-                    let command = Command::Cancel {
-                        request_id: id,
-                        code: Some(code),
-                    };
-                    simulation.client_command(command).unwrap();
-                }
-            }
-            _ => {}
         }
-    }
-    assert!(has_ended);
-    let bytes = simulation.down.delivered_bytes;
+        unreachable!()
+    };
+    let cancelled = Arc::new(Slot::default());
+    let result = cancelled.clone();
+    simulation
+        .runtime
+        .spawn(Box::pin(async move { result.set(publish.await) }));
+    simulation.runtime.block_on(async {
+        let request = SubscribeRequest::new(full_track_name("video"));
+        let mut subscription = client.subscribe(request).await.unwrap();
+        loop {
+            let item = subscription.next().await.unwrap().unwrap();
+            if matches!(item, TrackItem::ObjectPayload { .. }) {
+                break;
+            }
+        }
+        subscription.unsubscribe(code);
+        let error = cancelled.get().await;
+        assert!(
+            matches!(error, Error::DeliveryCancelled(c) if c == code),
+            "{error:?}"
+        );
+    });
+    simulation.runtime.run_for(5 * SECOND);
+    let bytes = simulation.down(|down| down.delivered_bytes);
     assert!(bytes < SIZE as u64 / 2, "{bytes}");
+    drop(client);
+    simulation.finish();
 }
 
 /// A track in the other direction, with datagrams.
 #[rstest]
 fn a_client_publishes(#[values(Draft18, Draft22)] version: Version) {
-    let mut simulation = Simulation::new(&Options::new(version));
-    let session_id = simulation.connect();
-    let publish = PublishRequest::new(full_track_name("mine"));
-    let command = Command::Control {
-        request_id: RequestId::Local(0),
-        message: ControlMessage::Publish(publish),
-    };
-    simulation.client_command(command).unwrap();
-    let asked = simulation.next(simulation.start + SECOND);
-    let Some(Output::Server(_, Event::Control { request_id, .. })) = asked else {
-        panic!("{asked:?}");
-    };
-    let command = Command::Control {
-        request_id,
-        message: ControlMessage::PublishOk(PublishOk::default()),
-    };
-    simulation.server_command(session_id, command).unwrap();
-    let accepted = simulation.next(simulation.start + SECOND);
-    assert!(matches!(
-        accepted,
-        Some(Output::Client(Event::Control { .. }))
-    ));
-
-    let at = simulation.now;
-    let datagram = |id| TrackItem::Datagram {
-        header: ObjectHeader::new(0, id),
-        payload: Bytes::from(format!("datagram {id}")),
-        last_in_group: false,
-        at,
-    };
+    let simulation = Simulation::new(&Options::new(version));
+    let (client, server) = simulation.sessions();
     let done = PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "");
-    let mut sent: Vec<_> = (0..5).map(datagram).collect();
-    sent.push(TrackItem::PublishDone(done));
-    for item in &sent {
-        let data = TrackData::new(RequestId::Local(0), item.clone());
-        simulation.client_write(data).unwrap();
-    }
-    let mut received = Vec::new();
-    while let Some(output) = simulation.next(simulation.start + 5 * SECOND) {
-        match output {
-            Output::ServerData(id, data) => {
-                assert_eq!((id, data.request_id), (session_id, request_id));
-                received.push(data.item);
-            }
-            other => panic!("{other:?}"),
+    let last = done.clone();
+    simulation.runtime.spawn(Box::pin(async move {
+        let request = PublishRequest::new(full_track_name("mine"));
+        let mut track = client.publish(request).await.unwrap();
+        assert!(track.publish_ok().is_some());
+        for id in 0..5 {
+            let payload = Bytes::from(format!("datagram {id}"));
+            let header = ObjectHeader::new(0, id);
+            track.datagram(header, payload, id == 4).unwrap();
         }
-    }
-    // Only the time of arrival is another one.
-    for item in sent.iter_mut().chain(&mut received) {
-        if let TrackItem::Datagram { at: time, .. } = item {
-            *time = at;
+        track.publish_done(last).unwrap();
+        // The session is gone now, but not before all of that has gone out.
+    }));
+    simulation.runtime.block_on(async {
+        let Ok(Some(Request::Publish(request))) = server.next_request().await else {
+            panic!("not the PUBLISH");
+        };
+        assert_eq!(request.full_track_name, full_track_name("mine"));
+        let mut subscription = request.accept(PublishOk::default()).unwrap();
+        assert!(subscription.subscribe_ok().is_none());
+        for id in 0..5 {
+            let item = subscription.next().await.unwrap().unwrap();
+            let TrackItem::Datagram {
+                header,
+                payload,
+                last_in_group,
+                ..
+            } = item
+            else {
+                panic!("{item:?}");
+            };
+            assert_eq!((header.group, header.id), (0, id));
+            assert_eq!(payload, format!("datagram {id}"));
+            assert_eq!(last_in_group, id == 4);
         }
-    }
-    assert_eq!(received, sent);
+        let end = subscription.next().await.unwrap();
+        assert_eq!(end, Some(TrackItem::PublishDone(done)));
+        assert_eq!(subscription.next().await.unwrap(), None);
+        assert!(server.next_request().await.unwrap().is_none());
+    });
+    drop(server);
+    simulation.finish();
 }
 
 // ---------------------------------------------------------------------------
@@ -341,46 +310,47 @@ fn alpn_chooses_the_version(
     let mut options = Options::new(Draft22);
     options.client_versions = client.to_vec();
     options.server_versions = server.to_vec();
-    let mut simulation = Simulation::new(&options);
-    let session_id = simulation.connect();
-    assert_eq!(simulation.client.connection().version(), Some(chosen));
-    let connection = simulation.server.connection(session_id).unwrap();
-    assert_eq!(connection.version(), Some(chosen));
+    let simulation = Simulation::new(&options);
+    let (client, server) = simulation.sessions();
+    assert_eq!((client.version(), server.version()), (chosen, chosen));
+    drop((client, server));
+    simulation.finish();
 }
 
-/// Only the client hears of it. What the server knows is gone at the end.
-fn assert_no_session(options: &Options) -> Simulation {
-    let mut simulation = Simulation::new(options);
-    let until = simulation.start + 60 * SECOND;
-    let mut outputs = Vec::new();
-    while let Some(output) = simulation.next(until) {
-        outputs.push(output);
-    }
-    assert!(
-        matches!(outputs[..], [Output::Client(Event::Closed { .. })]),
-        "{outputs:?}"
-    );
-    assert!(simulation.client.is_closed() && simulation.client.session().is_none());
-    assert!(simulation.server.is_idle());
-    simulation
+/// What the client hears of it. The server has nothing at the end.
+fn assert_no_session(simulation: Simulation) -> Error {
+    simulation.accept_all(|result| assert!(result.is_err(), "{result:?}"));
+    let connect = timeout(&simulation.runtime, 60 * SECOND, simulation.connect());
+    let result = simulation.runtime.block_on(connect);
+    let error = result.expect("the client still waits").unwrap_err();
+    simulation.finish();
+    error
+}
+
+/// What QUIC says.
+fn quic_error(error: &Error) -> &ConnectionError {
+    let Error::Transport(error) = error else {
+        panic!("{error:?}");
+    };
+    error.source().unwrap().downcast_ref().unwrap()
 }
 
 #[rstest]
 fn no_common_version_is_no_session() {
     let mut options = Options::new(Draft18);
     options.server_versions = vec![Draft22];
-    let simulation = assert_no_session(&options);
-    let error = simulation.client.connection().error();
-    assert!(matches!(error, Some(ConnectionError::ConnectionClosed(_))));
+    let error = assert_no_session(Simulation::new(&options));
+    let error = quic_error(&error);
+    assert!(matches!(error, ConnectionError::ConnectionClosed(_)));
 }
 
 #[rstest]
 fn a_wrong_certificate_is_no_session(#[values(Draft18, Draft22)] version: Version) {
     let mut options = Options::new(version);
-    options.server_name = "another.test";
-    let simulation = assert_no_session(&options);
-    let error = simulation.client.connection().error();
-    assert!(matches!(error, Some(ConnectionError::TransportError(_))));
+    options.uri = "moqt://another.test:4433";
+    let error = assert_no_session(Simulation::new(&options));
+    let error = quic_error(&error);
+    assert!(matches!(error, ConnectionError::TransportError(_)));
 }
 
 fn no_datagrams() -> TransportConfig {
@@ -394,87 +364,85 @@ fn no_datagrams() -> TransportConfig {
 fn no_datagram_extension_is_no_session(#[values(Draft18, Draft22)] version: Version) {
     let mut options = Options::new(version);
     options.server_transport = no_datagrams;
-    let mut simulation = Simulation::new(&options);
-    let until = simulation.start + 60 * SECOND;
-    let mut closed = None;
-    while let Some(output) = simulation.next(until) {
-        if let Output::Client(event) = output {
-            assert_eq!(closed.replace(event), None);
-        }
-    }
-    let event = Event::Closed {
-        code: SessionCloseErrorCode::PROTOCOL_VIOLATION,
-        by_peer: false,
+    let error = assert_no_session(Simulation::new(&options));
+    let Error::Closed { code, by_peer, .. } = error else {
+        panic!("{error:?}");
     };
-    assert_eq!(closed, Some(event));
-    assert!(simulation.server.is_idle());
+    let violation = SessionCloseErrorCode::PROTOCOL_VIOLATION;
+    assert_eq!((code, by_peer), (violation, false));
 }
 
 #[rstest]
 fn a_server_that_is_not_there(#[values(Draft18, Draft22)] version: Version) {
     let mut options = Options::new(version);
     options.up.lost_per_mille = 1000;
-    let simulation = assert_no_session(&options);
-    let error = simulation.client.connection().error();
-    assert_eq!(error, Some(&ConnectionError::TimedOut));
+    let error = assert_no_session(Simulation::new(&options));
+    assert_eq!(quic_error(&error), &ConnectionError::TimedOut);
 }
 
 #[rstest]
 fn a_full_server_refuses(#[values(Draft18, Draft22)] version: Version) {
-    let options = Options::new(version);
-    let mut simulation = Simulation::new(&options);
+    let simulation = Simulation::new(&Options::new(version));
     simulation.server.set_max_connections(0);
-    let event = simulation.next(simulation.start + SECOND);
-    assert!(matches!(event, Some(Output::Client(Event::Closed { .. }))));
-    assert!(simulation.server.is_idle());
+    let error = assert_no_session(simulation);
+    let error = quic_error(&error);
+    assert!(matches!(error, ConnectionError::ConnectionClosed(_)));
 }
 
 #[rstest]
 fn a_closed_server_takes_nobody(#[values(Draft18, Draft22)] version: Version) {
-    let mut simulation = Simulation::new(&Options::new(version));
-    simulation.server.close(simulation.now).unwrap();
-    let event = simulation.next(simulation.start + 60 * SECOND);
-    assert!(matches!(event, Some(Output::Client(Event::Closed { .. }))));
-    assert!(simulation.server.is_idle());
+    let simulation = Simulation::new(&Options::new(version));
+    simulation.server.close();
+    let error = assert_no_session(simulation);
+    quic_error(&error);
 }
 
 // ---------------------------------------------------------------------------
 // The end
 
-/// Whether the client or the server closes: each side hears it once, and the server
-/// forgets the connection.
+/// Whether the client or the server closes: everybody who waits hears it on both sides,
+/// and nothing is left of the connection.
 #[rstest]
 fn both_sides_learn_of_the_end(
     #[values(Draft18, Draft22)] version: Version,
     #[values(true, false)] by_client: bool,
 ) {
-    let mut simulation = Simulation::new(&Options::new(version));
-    let session_id = simulation.connect();
+    let simulation = Simulation::new(&Options::new(version));
+    let (client, server) = simulation.sessions();
     let code = SessionCloseErrorCode::new(0x42);
-    let close = Command::Close {
-        code,
-        reason: "enough".to_owned(),
-    };
-    if by_client {
-        simulation.client_command(close).unwrap();
-    } else {
-        simulation.server_command(session_id, close).unwrap();
-    }
-    let (mut client, mut server) = (Vec::new(), Vec::new());
-    while let Some(output) = simulation.next(simulation.start + 10 * SECOND) {
-        match output {
-            Output::Client(event) => client.push(event),
-            Output::Server(id, event) => {
-                assert_eq!(id, session_id);
-                server.push(event);
-            }
-            other => panic!("{other:?}"),
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    for (session, by_peer) in [(&client, !by_client), (&server, by_client)] {
+        for wants_request in [true, false] {
+            let (session, ends) = (session.clone(), ends.clone());
+            simulation.runtime.spawn(Box::pin(async move {
+                let error = if wants_request {
+                    session.next_request().await.unwrap_err()
+                } else {
+                    session.next_event().await.unwrap_err()
+                };
+                let Error::Closed { code, by_peer: by } = error else {
+                    panic!("{error:?}");
+                };
+                ends.lock().unwrap().push((code, by == by_peer));
+            }));
         }
     }
-    let closed = |by_peer| [Event::Closed { code, by_peer }];
-    assert_eq!(client, closed(!by_client));
-    assert_eq!(server, closed(by_client));
-    assert!(simulation.client.is_closed() && simulation.server.is_idle());
+    simulation.runtime.block_on(async {
+        let session = if by_client { &client } else { &server };
+        session.close_with(code, "enough").await;
+        simulation.runtime.sleep(ms(200)).await;
+        // It has ended, so this is no error.
+        client.close().await;
+        server.close().await;
+        for session in [&client, &server] {
+            let request = SubscribeRequest::new(full_track_name("video"));
+            let error = session.subscribe(request).await.unwrap_err();
+            assert!(matches!(error, Error::Closed { code: c, .. } if c == code));
+        }
+    });
+    assert_eq!(*ends.lock().unwrap(), [(code, true); 4]);
+    drop((client, server));
+    simulation.finish();
 }
 
 fn impatient() -> TransportConfig {
@@ -485,35 +453,28 @@ fn impatient() -> TransportConfig {
     config
 }
 
-/// With a subscription that is open. The keep-alive holds the connection as long as
-/// the link works.
+/// The keep-alive holds the connection as long as the link works.
 #[rstest]
 fn a_connection_that_is_lost_ends_the_sessions(#[values(Draft18, Draft22)] version: Version) {
     let mut options = Options::new(version);
     (options.client_transport, options.server_transport) = (impatient, impatient);
-    let mut simulation = Simulation::new(&options);
-    let session_id = simulation.connect();
-    let output = simulation.next(simulation.start + 20 * SECOND);
-    assert_eq!(output, None, "nothing happens on an idle connection");
+    let simulation = Simulation::new(&options);
+    let (client, server) = simulation.sessions();
+    let runtime = &simulation.runtime;
+    let waiting = timeout(runtime, 20 * SECOND, client.next_event());
+    let event = runtime.block_on(waiting);
+    assert!(event.is_none(), "nothing happens on an idle connection");
 
-    simulation.up.link.lost_per_mille = 1000;
-    simulation.down.link.lost_per_mille = 1000;
-    let since = simulation.now;
-    let closed = Event::Closed {
-        code: SessionCloseErrorCode::INTERNAL_ERROR,
-        by_peer: false,
-    };
-    let mut outputs = Vec::new();
-    while let Some(output) = simulation.next(since + 20 * SECOND) {
-        assert!(simulation.now - since < 7 * SECOND);
-        outputs.push(output);
+    simulation.up(|up| up.link.lost_per_mille = 1000);
+    simulation.down(|down| down.link.lost_per_mille = 1000);
+    let since = runtime.now();
+    for session in [&client, &server] {
+        let error = runtime.block_on(session.next_event()).unwrap_err();
+        assert_eq!(quic_error(&error), &ConnectionError::TimedOut);
     }
-    assert_eq!(outputs.len(), 2);
-    assert!(outputs.contains(&Output::Client(closed.clone())));
-    assert!(outputs.contains(&Output::Server(session_id, closed)));
-    assert!(simulation.server.is_idle());
-    let error = simulation.client.connection().error();
-    assert_eq!(error, Some(&ConnectionError::TimedOut));
+    assert!(runtime.now() - since < 7 * SECOND);
+    drop((client, server));
+    simulation.finish();
 }
 
 // ---------------------------------------------------------------------------
@@ -542,9 +503,9 @@ fn random_links_lose_nothing(
         if below(3) == 0 {
             options.client_transport = few_streams;
         }
-        options.server.events.delivery = true;
+        options.server.settings.events.delivery = true;
         // A stream that is late must not be given up.
-        options.client.publish_done_stream_count_timeout = 30 * SECOND;
+        options.client.settings.publish_done_stream_count_timeout = 30 * SECOND;
         let tracks = ["a", "b", "c"].map(|name| {
             let (priority, kbps) = (u8::try_from(below(3)).unwrap(), 20 + below(1_500));
             let mut track = Track::new(name, priority, kbps, 1 + below(30));

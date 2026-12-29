@@ -2,9 +2,7 @@
 
 use std::time::Duration;
 
-use moqt::proto::{
-    Command, ControlMessage, GroupOrder, RequestId, RequestUpdate, RequestUpdateParameters, Version,
-};
+use moqt::proto::{GroupOrder, RequestUpdateParameters, Version};
 use rstest::rstest;
 
 use Version::{Draft18, Draft22};
@@ -125,16 +123,11 @@ fn an_update_changes_the_priority(#[values(Draft18, Draft22)] version: Version) 
         Track::new("a", 100, 2_000, 25),
         Track::new("b", 200, 2_000, 25),
     ];
-    let mut show = Show::begin(&options, &tracks, 10 * SECOND);
+    let show = Show::begin(&options, &tracks, 10 * SECOND);
     show.play_until(4 * SECOND - ms(500));
     let mut params = RequestUpdateParameters::default();
     params.priority = Some(250);
-    let update = RequestUpdate::new(RequestId::Local(0), params);
-    let command = Command::Control {
-        request_id: RequestId::Local(2),
-        message: ControlMessage::RequestUpdate(update),
-    };
-    show.simulation.client_command(command).unwrap();
+    show.update("a", params);
     show.play();
     let report = show.finish();
     let mean = |name, from: Duration, to: Duration| {

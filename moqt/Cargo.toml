@@ -27,7 +27,7 @@ tokio = { workspace = true, features = ["net", "rt", "time"], optional = true }
 [features]
 # All features only add something, so Cargo may switch on any of them together.
 default = ["runtime-tokio", "transport-quinn"]
-## A `Runtime` on `tokio`. Without it, bring your own, or do the I/O yourself.
+## A `Runtime` on `tokio`. Without it, bring your own `Runtime`.
 runtime-tokio = ["dep:quinn-udp", "dep:tokio"]
 ## Native QUIC on `quinn-proto`. Without it, bring your own `Transport`.
 transport-quinn = ["dep:quinn-proto", "dep:rustls"]
@@ -35,12 +35,12 @@ transport-quinn = ["dep:quinn-proto", "dep:rustls"]
 [dev-dependencies]
 rcgen.workspace = true
 rstest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [[test]]
 name = "simulation"
 required-features = ["transport-quinn"]
 
 [[test]]
-name = "udp_test"
+name = "tokio_test"
 required-features = ["runtime-tokio", "transport-quinn"]

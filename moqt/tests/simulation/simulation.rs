@@ -1,26 +1,33 @@
 //! A client and a server on two ends of a simulated link. Everything between the
-//! commands of the applications and the wire is the code that production uses.
+//! handles of the applications and the wire is the code that production uses.
 
-use std::collections::BTreeSet;
+use std::future::poll_fn;
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 
-use moqt::proto::{Command, Error, Event, MoQSettings, Setup, Timed, TrackData, Version};
+use moqt::proto::{Timed, TransportAction, TransportInput, Version};
 use moqt::transport::quinn::quinn_proto::{
-    Endpoint, EndpointConfig, HashedConnectionIdGenerator, TransportConfig,
+    Endpoint, EndpointConfig, HashedConnectionIdGenerator, PathStats, TransportConfig,
 };
 use moqt::transport::quinn::rustls::{self, pki_types};
-use moqt::transport::quinn::{QuinnTransport, client_config, server_config, transport_config};
-use moqt::{MoQClient, MoQServer, SessionId};
+use moqt::transport::quinn::{
+    QuinnConnection, QuinnTransport, client_config, server_config, transport_config,
+};
+use moqt::{Config, Connected, Connection, Error, MoQSession, Runtime, Transport, TransportError};
 use pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use sansio::Protocol;
 
 use crate::network::{Link, Pipe, Rng};
+use crate::runtime::{Slot, TestRuntime};
 
 pub const CLIENT: &str = "192.0.2.1:50000";
 pub const SERVER: &str = "192.0.2.2:4433";
 pub const NAME: &str = "relay.test";
+pub const URI: &str = "moqt://relay.test:4433";
+
+pub fn address(text: &str) -> SocketAddr {
+    text.parse().unwrap()
+}
 
 /// Always the same one, so that the handshake has always the same size.
 pub fn certificate() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
@@ -46,12 +53,12 @@ pub struct Options {
     pub server_versions: Vec<Version>,
     pub up: Link,
     pub down: Link,
-    pub client: MoQSettings,
-    pub server: MoQSettings,
+    pub client: Config,
+    pub server: Config,
     pub client_transport: fn() -> TransportConfig,
     pub server_transport: fn() -> TransportConfig,
-    /// What the client wants the certificate to be for.
-    pub server_name: &'static str,
+    /// What the client wants to have.
+    pub uri: &'static str,
 }
 
 impl Options {
@@ -62,43 +69,59 @@ impl Options {
             server_versions: Version::ALL.to_vec(),
             up: Link::default(),
             down: Link::default(),
-            client: MoQSettings::default(),
-            server: MoQSettings::default(),
+            client: Config::default(),
+            server: Config::default(),
             client_transport: transport_config,
             server_transport: transport_config,
-            server_name: NAME,
+            uri: URI,
         }
     }
 }
 
-/// Something for one of the applications.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(clippy::large_enum_variant)]
-pub enum Output {
-    Client(Event),
-    ClientData(TrackData),
-    Server(SessionId, Event),
-    ServerData(SessionId, TrackData),
-    /// `wake_at` has set it.
-    Wake,
+pub struct Simulation {
+    pub options: Options,
+    pub runtime: TestRuntime,
+    pub client: QuinnTransport,
+    pub server: Arc<QuinnTransport>,
+    /// Of the connection that was accepted last, for the statistics of QUIC.
+    pub server_path: Arc<Mutex<PathStats>>,
 }
 
-pub struct Simulation {
-    pub start: Instant,
-    pub now: Instant,
-    pub client: MoQClient<QuinnTransport>,
-    pub server: MoQServer<QuinnTransport>,
-    pub up: Pipe,
-    pub down: Pipe,
-    /// The applications do not take data now.
-    pub client_reads: bool,
-    wakes: BTreeSet<Instant>,
+/// A layer on top of QUIC.
+#[derive(Debug)]
+struct Watched {
+    connection: QuinnConnection,
+    path: Arc<Mutex<PathStats>>,
+}
+
+impl Connection for Watched {
+    fn poll_connected(&mut self, cx: &mut Context<'_>) -> Poll<Result<Connected, TransportError>> {
+        self.connection.poll_connected(cx)
+    }
+
+    fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Timed<TransportInput>> {
+        *self.path.lock().unwrap() = self.connection.quinn().stats().path;
+        self.connection.poll_read(cx)
+    }
+
+    fn handle_write(&mut self, action: Timed<TransportAction>) {
+        self.connection.handle_write(action);
+    }
+
+    fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.connection.poll_closed(cx)
+    }
+
+    fn error(&self) -> Option<TransportError> {
+        self.connection.error()
+    }
 }
 
 impl Simulation {
     pub fn new(options: &Options) -> Self {
         let mut rng = Rng(options.seed);
-        let start = Instant::now(); // Only the time since then is used.
+        let runtime = TestRuntime::new();
+        let start = runtime.now();
         let mut endpoint_config = || {
             let mut config = EndpointConfig::default();
             let key = rng.next();
@@ -121,8 +144,8 @@ impl Simulation {
         let quic =
             server_config(tls, &options.server_versions, (options.server_transport)()).unwrap();
         let endpoint = Endpoint::new(server_endpoint, Some(Arc::new(quic)), true, server_seed);
-        let adapter = QuinnTransport::new(start, endpoint, None);
-        let server = MoQServer::new(start, adapter, Setup::default(), options.server).unwrap();
+        let socket = runtime.socket(address(SERVER));
+        let server = QuinnTransport::new(Arc::new(runtime.clone()), socket, endpoint, None);
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate).unwrap();
@@ -134,139 +157,93 @@ impl Simulation {
         let quic =
             client_config(tls, &options.client_versions, (options.client_transport)()).unwrap();
         let endpoint = Endpoint::new(client_endpoint, None, true, client_seed);
-        let adapter = QuinnTransport::new(start, endpoint, Some(quic));
-        let remote: SocketAddr = SERVER.parse().unwrap();
-        let client = MoQClient::new(
-            start,
-            adapter,
-            remote,
-            options.server_name,
-            Setup::default(),
-            options.client,
-        );
-        Self {
-            start,
-            now: start,
-            client: client.unwrap(),
-            server,
-            up: Pipe::new(start, options.up, Rng(rng.next())),
-            down: Pipe::new(start, options.down, Rng(rng.next())),
-            client_reads: true,
-            wakes: BTreeSet::new(),
-        }
-    }
+        let socket = runtime.socket(address(CLIENT));
+        let client = QuinnTransport::new(Arc::new(runtime.clone()), socket, endpoint, Some(quic));
 
-    pub fn wake_at(&mut self, at: Instant) {
-        self.wakes.insert(at);
-    }
-
-    pub fn client_command(&mut self, command: Command) -> Result<(), Error> {
-        self.client.handle_event(Timed::new(self.now, command))
-    }
-
-    pub fn server_command(&mut self, id: SessionId, command: Command) -> Result<(), Error> {
-        self.server
-            .handle_event(Timed::new(self.now, (id, command)))
-    }
-
-    pub fn client_write(&mut self, data: TrackData) -> Result<(), Error> {
-        self.client.handle_write(Timed::new(self.now, data))
-    }
-
-    pub fn server_write(&mut self, id: SessionId, data: TrackData) -> Result<(), Error> {
-        self.server.handle_write(Timed::new(self.now, (id, data)))
-    }
-
-    /// Runs until an application has something to do, but not longer than `until`.
-    pub fn next(&mut self, until: Instant) -> Option<Output> {
-        let mut steps_at_this_time = 0;
-        loop {
-            while let Some(packet) = self.client.poll_write() {
-                let mut packet = packet.message;
-                assert_eq!(packet.remote, SERVER.parse().unwrap());
-                packet.remote = CLIENT.parse().unwrap();
-                self.up.send(self.now, packet);
-            }
-            while let Some(packet) = self.server.poll_write() {
-                let mut packet = packet.message;
-                assert_eq!(packet.remote, CLIENT.parse().unwrap());
-                packet.remote = SERVER.parse().unwrap();
-                self.down.send(self.now, packet);
-            }
-            if let Some(output) = self.poll_output() {
-                return Some(output);
-            }
-
-            let next = [
-                self.up.next_arrival(),
-                self.down.next_arrival(),
-                self.client.poll_timeout(),
-                self.server.poll_timeout(),
-                self.wakes.first().copied(),
-            ];
-            let next = next.into_iter().flatten().min();
-            let Some(next) = next.filter(|next| *next <= until) else {
-                self.now = until;
-                return None;
-            };
-            if next > self.now {
-                steps_at_this_time = 0;
-                self.now = next;
-            }
-            steps_at_this_time += 1;
-            assert!(steps_at_this_time < 10_000, "the time stands still");
-
-            if let Some(packet) = self.up.receive(self.now) {
-                self.server
-                    .handle_read(Timed::new(self.now, packet))
-                    .unwrap();
-            }
-            if let Some(packet) = self.down.receive(self.now) {
-                self.client
-                    .handle_read(Timed::new(self.now, packet))
-                    .unwrap();
-            }
-            if self.client.poll_timeout().is_some_and(|at| at <= self.now) {
-                self.client.handle_timeout(self.now).unwrap();
-            }
-            if self.server.poll_timeout().is_some_and(|at| at <= self.now) {
-                self.server.handle_timeout(self.now).unwrap();
-            }
-            if self.wakes.first().is_some_and(|at| *at <= self.now) {
-                self.wakes.pop_first();
-                return Some(Output::Wake);
-            }
-        }
-    }
-
-    fn poll_output(&mut self) -> Option<Output> {
-        if let Some(event) = self.client.poll_event() {
-            return Some(Output::Client(event.message));
-        }
-        if let Some(event) = self.server.poll_event() {
-            let (session_id, event) = event.message;
-            return Some(Output::Server(session_id, event));
-        }
-        if self.client_reads
-            && let Some(data) = self.client.poll_read()
         {
-            return Some(Output::ClientData(data.message));
+            let mut world = runtime.world();
+            for name in [NAME, "another.test"] {
+                let ip = address(SERVER).ip();
+                world.hosts.insert(name.to_owned(), vec![ip]);
+            }
+            let (client, server) = (address(CLIENT), address(SERVER));
+            let up = Pipe::new(start, options.up, Rng(rng.next()));
+            world.pipes.insert((client, server), up);
+            let down = Pipe::new(start, options.down, Rng(rng.next()));
+            world.pipes.insert((server, client), down);
         }
-        let data = self.server.poll_read()?;
-        let (session_id, data) = data.message;
-        Some(Output::ServerData(session_id, data))
+        Self {
+            options: options.clone(),
+            runtime,
+            client: client.unwrap(),
+            server: Arc::new(server.unwrap()),
+            server_path: Arc::default(),
+        }
     }
 
-    pub fn connect(&mut self) -> SessionId {
-        let (mut client, mut server) = (false, None);
-        while !client || server.is_none() {
-            match self.next(self.start + Duration::from_secs(60)) {
-                Some(Output::Client(Event::Setup(_))) => client = true,
-                Some(Output::Server(session_id, Event::Setup(_))) => server = Some(session_id),
-                Some(other) => panic!("expected the setup, not {other:?}"),
-                None => panic!("no connection within a minute"),
-            }
+    pub fn dyn_runtime(&self) -> Arc<dyn Runtime> {
+        Arc::new(self.runtime.clone())
+    }
+
+    pub fn connect(&self) -> impl Future<Output = Result<MoQSession, Error>> + Send + '_ {
+        let config = self.options.client.clone();
+        MoQSession::connect(self.dyn_runtime(), &self.client, self.options.uri, config)
+    }
+
+    /// `None`: the server is closed.
+    pub fn accept(
+        &self,
+    ) -> impl Future<Output = Option<Result<MoQSession, Error>>> + Send + 'static + use<> {
+        let (server, runtime) = (self.server.clone(), self.dyn_runtime());
+        let (config, path) = (self.options.server.clone(), self.server_path.clone());
+        async move {
+            let connection = poll_fn(|cx| server.poll_incoming(cx)).await?;
+            let connection = Box::new(Watched { connection, path });
+            Some(MoQSession::accept(runtime, connection, config).await)
         }
-        server.unwrap()
+    }
+
+    /// In the background, until the server is closed.
+    pub fn accept_all(&self, serve: impl Fn(Result<MoQSession, Error>) + Send + Sync + 'static) {
+        let (server, runtime) = (self.server.clone(), self.dyn_runtime());
+        let config = self.options.server.clone();
+        self.runtime.spawn(Box::pin(async move {
+            while let Some(connection) = server.accept().await {
+                serve(MoQSession::accept(runtime.clone(), connection, config.clone()).await);
+            }
+        }));
+    }
+
+    /// The client and the server.
+    pub fn sessions(&self) -> (MoQSession, MoQSession) {
+        let both = self.runtime.block_on(async {
+            let accepted = Arc::new(Slot::default());
+            let (accept, same) = (self.accept(), accepted.clone());
+            self.runtime.spawn(Box::pin(async move {
+                same.set(accept.await);
+            }));
+            (self.connect().await, accepted.get().await)
+        });
+        (both.0.unwrap(), both.1.unwrap().unwrap())
+    }
+
+    pub fn up<T>(&self, action: impl FnOnce(&mut Pipe) -> T) -> T {
+        let mut world = self.runtime.world();
+        let path = (address(CLIENT), address(SERVER));
+        action(world.pipes.get_mut(&path).unwrap())
+    }
+
+    pub fn down<T>(&self, action: impl FnOnce(&mut Pipe) -> T) -> T {
+        let mut world = self.runtime.world();
+        let path = (address(SERVER), address(CLIENT));
+        action(world.pipes.get_mut(&path).unwrap())
+    }
+
+    /// Nothing is left behind: every task ends, and with them the sockets.
+    pub fn finish(self) {
+        let runtime = self.runtime.clone();
+        self.server.close(); // Somebody may still wait for a connection.
+        drop(self);
+        runtime.finish();
     }
 }
