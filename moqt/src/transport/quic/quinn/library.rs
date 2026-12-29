@@ -92,8 +92,8 @@ impl Library for Native {
         self.quinn.max_datagram_size()
     }
 
-    fn network(&self) -> Option<Network> {
-        Some(network(&self.quinn))
+    fn network(&self) -> Network {
+        network(&self.quinn)
     }
 
     fn set_send_window(&self, bytes: u64) {
@@ -114,7 +114,7 @@ impl Library for Native {
     }
 }
 
-pub(in crate::transport) fn network(quinn: &quinn::Connection) -> Network {
+fn network(quinn: &quinn::Connection) -> Network {
     let congestion = quinn.congestion_state();
     let window = congestion.window();
     let threshold = congestion.metrics().ssthresh;
@@ -130,7 +130,7 @@ fn to_var_int(code: u64) -> VarInt {
 }
 
 /// `quinn` forgets who waits for the end of a stream if the future goes.
-pub(in crate::transport) struct Sending {
+pub(super) struct Sending {
     stream: quinn::SendStream,
     end: Option<Later<Result<Option<VarInt>, StoppedError>>>,
 }
@@ -142,7 +142,7 @@ impl fmt::Debug for Sending {
 }
 
 impl Sending {
-    pub(in crate::transport) fn new(stream: quinn::SendStream) -> Self {
+    fn new(stream: quinn::SendStream) -> Self {
         let end = Some(Box::pin(stream.stopped()) as _);
         Self { stream, end }
     }

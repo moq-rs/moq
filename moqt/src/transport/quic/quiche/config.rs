@@ -37,8 +37,12 @@ pub(super) const MIN_PACKET: usize = 1200;
 /// On Windows it cannot connect to a host that is an IP address. That needs a TLS context
 /// of `boring`, which does not know whom Windows trusts: see `configure`.
 pub fn client_config(versions: &[Version]) -> quiche::Result<Config> {
+    client_config_for(&alpn(versions))
+}
+
+pub(in crate::transport) fn client_config_for(protocols: &[&[u8]]) -> quiche::Result<Config> {
     let mut config = new_client_config()?;
-    configure(&mut config, versions)?;
+    configure_for(&mut config, protocols)?;
     config.verify_peer(true); // `quiche` trusts everybody without this.
     Ok(config)
 }
@@ -73,8 +77,12 @@ fn new_client_config() -> quiche::Result<Config> {
 /// # Ok::<(), quiche::Error>(())
 /// ```
 pub fn server_config(versions: &[Version]) -> quiche::Result<Config> {
+    server_config_for(&alpn(versions))
+}
+
+pub(in crate::transport) fn server_config_for(protocols: &[&[u8]]) -> quiche::Result<Config> {
     let mut config = Config::new(quiche::PROTOCOL_VERSION)?;
-    configure(&mut config, versions)?;
+    configure_for(&mut config, protocols)?;
     Ok(config)
 }
 
@@ -82,8 +90,19 @@ pub fn server_config(versions: &[Version]) -> quiche::Result<Config> {
 /// context, from `Config::with_boring_ssl_ctx_builder`. This does not touch `verify_peer`, and a client needs that: without it, `quiche`
 /// does not check who the server is.
 pub fn configure(config: &mut Config, versions: &[Version]) -> quiche::Result<()> {
-    let names: Vec<_> = versions.iter().map(|v| v.alpn().as_bytes()).collect();
-    config.set_application_protos(&names)?;
+    configure_for(config, &alpn(versions))
+}
+
+pub(in crate::transport) fn alpn(versions: &[Version]) -> Vec<&'static [u8]> {
+    let names = versions.iter().map(|version| version.alpn());
+    names.map(str::as_bytes).collect()
+}
+
+pub(in crate::transport) fn configure_for(
+    config: &mut Config,
+    protocols: &[&[u8]],
+) -> quiche::Result<()> {
+    config.set_application_protos(protocols)?;
     config.set_max_idle_timeout(IDLE_TIMEOUT);
     config.set_initial_max_streams_uni(MAX_STREAMS);
     config.set_initial_max_streams_bidi(MAX_STREAMS);

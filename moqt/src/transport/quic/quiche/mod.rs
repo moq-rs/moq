@@ -21,7 +21,7 @@
 //!   congestion window, that takes some milliseconds.
 
 mod carrier;
-mod config;
+pub(in crate::transport) mod config;
 mod connection;
 mod endpoint;
 mod streams;
