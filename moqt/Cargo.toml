@@ -26,8 +26,6 @@ boring = { workspace = true, optional = true }
 quiche = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
-web-transport-proto = { workspace = true, optional = true }
 
 [features]
 # All features only add something, so Cargo may switch on any of them together.
@@ -41,9 +39,9 @@ transport-quinn = ["dep:rustls", "quinn/rustls-aws-lc-rs"]
 ## Native QUIC on Cloudflare's `quiche`. It builds BoringSSL, which needs a C++ compiler and `cmake`.
 transport-quiche = ["dep:boring", "dep:quiche", "dep:rand"]
 ## WebTransport on `transport-quinn`, next to native QUIC on the same socket.
-web-transport-quinn = ["transport-quinn", "dep:url", "dep:web-transport-proto"]
+web-transport-quinn = ["transport-quinn"]
 ## The same on `transport-quiche`.
-web-transport-quiche = ["transport-quiche", "dep:url", "dep:web-transport-proto"]
+web-transport-quiche = ["transport-quiche"]
 
 [dev-dependencies]
 rcgen.workspace = true

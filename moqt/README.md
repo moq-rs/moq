@@ -43,10 +43,6 @@ datagrams of a connection. So it also works on a QUIC transport of yours, one wi
 `QuicTransport` and `QuicConnection`. It opens one session per connection, and serves nothing else
 over HTTP/3.
 
-The format of its messages is that of the crate `web-transport-proto`.
-
-`moqt` needs Rust 1.95, with any features.
-
 There is one type for a session, `MoQSession`, for clients and servers. `connect` and
 `accept` make one, and then both sides can publish and subscribe. A task in the background
 does the work, so an application only awaits what it wants, in as many tasks as it likes:

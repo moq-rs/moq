@@ -2,20 +2,16 @@ use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use moqp::{
     ResetStreamErrorCode, SendPriority, SessionCloseErrorCode, StreamId, Timed, TransportAction,
     TransportInput, TransportType, Version,
 };
 use sansio::Protocol;
-use web_transport_proto::http::StatusCode;
-use web_transport_proto::{
-    Capsule, ConnectRequest, ConnectResponse, Frame, Settings, StreamUni, VarInt, error_from_http3,
-    error_to_http3,
-};
 
-use super::WebTransportError;
+use super::messages::{self, HeaderError, PeerSettings, Request, Response, frame, stream};
 use super::parts::{Broken, Part, Parts, Treat};
+use super::{WebTransportError, varint};
 use crate::MoQUri;
 use crate::transport::Connected;
 
@@ -39,7 +35,7 @@ const SMALL: usize = 1024;
 
 /// The session has the ID of the stream with its CONNECT request. We have one session on each
 /// connection, and that is the first request.
-const SESSION_ID: VarInt = VarInt::from_u32(0);
+const SESSION_ID: u64 = 0;
 
 /// In front of each stream of the session: a type of two bytes, and the ID.
 const HEADER_LENGTH: usize = 3;
@@ -50,9 +46,6 @@ const DATAGRAM_HEADER: u8 = 0;
 // The core counts its own streams from 0. These two are ours.
 const CONTROL: StreamId = StreamId::Local(u64::MAX);
 const REQUEST: StreamId = StreamId::Local(u64::MAX - 1);
-
-/// The capsule that ends a session.
-const CLOSE: u64 = 0x2843;
 
 /// HTTP/3 ends a connection with it that has done its work.
 pub(super) const NO_ERROR: u64 = 0x100;
@@ -67,6 +60,7 @@ mod code {
     pub(super) const REQUEST_REJECTED: u64 = 0x10b;
     pub(super) const REQUEST_INCOMPLETE: u64 = 0x10d;
     pub(super) const MESSAGE_ERROR: u64 = 0x10e;
+    pub(super) const QPACK_DECOMPRESSION_FAILED: u64 = 0x200;
     pub(super) const BUFFERED_STREAM_REJECTED: u64 = 0x3994_bd84;
 }
 
@@ -86,8 +80,8 @@ pub(super) struct Http3 {
     has_control: bool,
     /// Of the client: QUIC lets it open the stream for its request.
     has_request: bool,
-    /// The peer has sent its settings.
-    has_settings: bool,
+    /// The peer has sent them.
+    settings: Option<PeerSettings>,
     /// The stream of the session itself, as soon as there is one.
     session: Option<StreamId>,
     /// The peer has sent its request or its answer.
@@ -98,7 +92,7 @@ pub(super) struct Http3 {
     is_known: bool,
     /// The peer was the first to end the session, so it ends QUIC too.
     has_agreed: bool,
-    /// Of the server: it waits for the settings.
+    /// Of the server: it waits for the settings. What is in the frame.
     request: Option<Bytes>,
     frames: Parts,
     capsules: Parts,
@@ -131,7 +125,7 @@ pub(super) struct Http3 {
 #[derive(Debug)]
 pub(super) enum Side {
     /// It offers these versions.
-    Client(Box<ConnectRequest>, Vec<Version>),
+    Client(Request, Vec<Version>),
     Server(Vec<Version>),
 }
 
@@ -177,14 +171,9 @@ enum Purpose {
 
 /// `None`: more has to come first.
 fn purpose(mut bytes: &[u8], is_uni: bool) -> Option<Purpose> {
-    let kind = VarInt::decode(&mut bytes).ok()?;
-    let is_for_session = if is_uni {
-        StreamUni(kind) == StreamUni::WEBTRANSPORT
-    } else {
-        Frame(kind) == Frame::WEBTRANSPORT
-    };
-    if is_for_session {
-        let session_id = VarInt::decode(&mut bytes).ok()?;
+    let kind = varint::read(&mut bytes)?;
+    if kind == type_of_session(is_uni) {
+        let session_id = varint::read(&mut bytes)?;
         let is_ours = session_id == SESSION_ID;
         return Some(if is_ours {
             Purpose::Session
@@ -195,55 +184,67 @@ fn purpose(mut bytes: &[u8], is_uni: bool) -> Option<Purpose> {
     if !is_uni {
         return Some(Purpose::Request);
     }
-    Some(match StreamUni(kind) {
-        StreamUni::CONTROL => Purpose::Control,
-        StreamUni::QPACK_ENCODER | StreamUni::QPACK_DECODER => Purpose::Compression,
+    Some(match kind {
+        stream::CONTROL => Purpose::Control,
+        stream::QPACK_ENCODER | stream::QPACK_DECODER => Purpose::Compression,
         _ => Purpose::Nothing,
     })
 }
 
 /// What comes after so many numbers. They may be longer than ours.
-fn after(numbers: usize, mut bytes: Bytes) -> Bytes {
+fn after(numbers: usize, bytes: &Bytes) -> Bytes {
+    let mut rest = &bytes[..];
     for _ in 0..numbers {
-        let _ = VarInt::decode(&mut bytes); // They are there.
+        varint::read(&mut rest); // They are there.
     }
-    bytes
+    bytes.slice_ref(rest)
+}
+
+fn type_of_session(is_uni: bool) -> u64 {
+    if is_uni {
+        stream::WEB_TRANSPORT
+    } else {
+        frame::WEB_TRANSPORT
+    }
 }
 
 fn header(is_uni: bool) -> BytesMut {
     let mut header = BytesMut::with_capacity(HEADER_LENGTH);
-    if is_uni {
-        StreamUni::WEBTRANSPORT.encode(&mut header);
-    } else {
-        Frame::WEBTRANSPORT.encode(&mut header);
-    }
-    SESSION_ID.encode(&mut header);
+    varint::write(&mut header, type_of_session(is_uni));
+    varint::write(&mut header, SESSION_ID);
     header
 }
 
 // --- The request
 
 /// Offers these versions.
-pub(super) fn request(
-    uri: &MoQUri,
-    versions: &[Version],
-) -> Result<ConnectRequest, url::ParseError> {
-    let url = format!("https://{}{}", uri.authority(), uri.path());
-    let url: url::Url = url.parse()?;
+pub(super) fn request(uri: &MoQUri, versions: &[Version]) -> Result<Request, WebTransportError> {
+    let (authority, mut path) = (uri.authority().to_owned(), uri.path().to_owned());
+    if !path.starts_with('/') {
+        path.insert(0, '/'); // HTTP always has one.
+    }
+    if !messages::is_uri(&authority, &path) {
+        let reason = "the URI has letters that do not belong there".to_owned();
+        return Err(WebTransportError::WrongRequest { reason });
+    }
     let protocols = versions.iter().map(|version| version.alpn().to_owned());
-    Ok(ConnectRequest::new(url).with_protocols(protocols))
+    Ok(Request {
+        authority,
+        path,
+        protocols: protocols.collect(),
+    })
 }
 
 /// The first one of ours that the client offers.
-fn choose(request: &ConnectRequest, versions: &[Version]) -> Option<Version> {
+fn choose(request: &Request, versions: &[Version]) -> Option<Version> {
     let mut versions = versions.iter().copied();
     versions.find(|version| request.protocols.iter().any(|name| name == version.alpn()))
 }
 
 /// What the client wants to have.
-fn uri(request: &ConnectRequest) -> Option<MoQUri> {
-    let url = request.url.as_str().strip_prefix("https")?;
-    format!("moqt{url}").parse().ok()
+fn uri(request: &Request) -> Option<MoQUri> {
+    let uri = format!("moqt://{}{}", request.authority, request.path);
+    uri.parse().ok()
 }
 
 // --- Codes
@@ -254,13 +255,13 @@ fn to_u32(code: u64) -> u32 {
 }
 
 fn to_http3(code: ResetStreamErrorCode) -> ResetStreamErrorCode {
-    ResetStreamErrorCode::new(error_to_http3(to_u32(code.0)))
+    ResetStreamErrorCode::new(messages::to_http3(to_u32(code.0)))
 }
 
 /// A code that is not one of WebTransport comes from HTTP/3 itself, and says nothing to a
 /// session.
 fn from_http3(code: ResetStreamErrorCode) -> ResetStreamErrorCode {
-    let code = error_from_http3(code.0);
+    let code = messages::from_http3(code.0);
     code.map_or(ResetStreamErrorCode::INTERNAL_ERROR, |code| {
         ResetStreamErrorCode::new(code.into())
     })
@@ -268,27 +269,19 @@ fn from_http3(code: ResetStreamErrorCode) -> ResetStreamErrorCode {
 
 /// Of a connection that ended without a word of WebTransport.
 fn closed_by_http3(code: u64) -> Option<SessionCloseErrorCode> {
-    match error_from_http3(code) {
+    match messages::from_http3(code) {
         Some(code) => Some(SessionCloseErrorCode::new(code.into())),
         None => (code == NO_ERROR).then_some(SessionCloseErrorCode::NO_ERROR),
     }
 }
 
 /// A DATA frame with the capsule.
-fn close_capsule(code: SessionCloseErrorCode, mut reason: String) -> Bytes {
+fn close_capsule(code: SessionCloseErrorCode, reason: &str) -> Bytes {
     let mut length = reason.len().min(MAX_REASON);
     while !reason.is_char_boundary(length) {
         length -= 1;
     }
-    reason.truncate(length);
-    let code = to_u32(code.0);
-    let mut capsule = Vec::new();
-    Capsule::CloseWebTransportSession { code, reason }.encode(&mut capsule);
-    let mut frame = Vec::new();
-    Frame::DATA.encode(&mut frame);
-    VarInt::from_u32(u32::try_from(capsule.len()).unwrap_or(u32::MAX)).encode(&mut frame);
-    frame.extend_from_slice(&capsule);
-    frame.into()
+    messages::close_session(to_u32(code.0), &reason[..length]).into()
 }
 
 impl Http3 {
@@ -302,7 +295,7 @@ impl Http3 {
             supports_datagrams,
             has_control: false,
             has_request: false,
-            has_settings: false,
+            settings: None,
             session: None,
             has_headers: false,
             has_ended: false,
@@ -439,46 +432,32 @@ impl Http3 {
             stream_id: CONTROL,
             priority: SendPriority::Control,
         });
-        let mut settings = Settings::default();
-        settings.enable_webtransport(1);
-        let mut data = Vec::new();
-        settings.encode(&mut data);
-        self.write(CONTROL, data.into(), false);
+        self.write(CONTROL, messages::control_stream().into(), false);
     }
 
-    /// `frame` is complete.
-    fn on_settings(&mut self, frame: &[u8]) {
-        self.has_settings = true;
-        let mut stream = Vec::with_capacity(1 + frame.len());
-        StreamUni::CONTROL.encode(&mut stream);
-        stream.extend_from_slice(frame);
-        let settings = match Settings::decode(&mut &stream[..]) {
+    /// `bytes`: what is in the frame.
+    fn on_settings(&mut self, bytes: &[u8]) {
+        let settings = match PeerSettings::decode(bytes) {
             Ok(settings) => settings,
-            Err(error) => return self.break_off(code::SETTINGS_ERROR, error.to_string()),
+            Err(reason) => return self.break_off(code::SETTINGS_ERROR, reason),
         };
-        if settings.supports_webtransport() == 0 {
+        if !settings.has_web_transport {
             return self.fail(NO_ERROR, WebTransportError::NotSupported);
         }
-        if let Side::Client(request, _) = &mut self.side {
-            **request = request.clone().with_peer_settings(&settings);
-        }
+        self.settings = Some(settings);
         self.ask();
         self.answer();
     }
 
     /// The client needs the settings of the server first.
     fn ask(&mut self) {
-        let Side::Client(request, _) = &self.side else {
+        let (Side::Client(request, _), Some(settings)) = (&self.side, self.settings) else {
             return;
         };
-        if !self.has_settings || !self.has_request || self.session.is_some() {
+        if !self.has_request || self.session.is_some() {
             return;
         }
-        let mut data = Vec::new();
-        if let Err(error) = request.encode(&mut data) {
-            let reason = error.to_string();
-            return self.fail(NO_ERROR, WebTransportError::WrongRequest { reason });
-        }
+        let data = request.encode(settings);
         self.session = Some(REQUEST);
         self.others.insert(REQUEST, Other::Session);
         self.actions.push_back(TransportAction::CreateBidiStream {
@@ -493,17 +472,16 @@ impl Http3 {
         let (Side::Server(versions), Some(stream_id)) = (&self.side, self.session) else {
             return;
         };
-        if !self.has_settings || self.state != State::Handshake {
+        if self.settings.is_none() || self.state != State::Handshake {
             return;
         }
-        let Some(frame) = self.request.take() else {
+        let Some(bytes) = self.request.take() else {
             return;
         };
-        let refused = match ConnectRequest::decode(&mut &frame[..]) {
+        let refused = match Request::decode(&bytes) {
             Ok(request) => match (choose(&request, versions), uri(&request)) {
                 (Some(version), Some(uri)) => {
-                    let response = ConnectResponse::default().with_protocol(version.alpn());
-                    self.respond(stream_id, &response, false);
+                    self.respond(stream_id, 200, Some(version));
                     return self.begin(Some(version), Some(uri));
                 }
                 (None, _) => WebTransportError::NoCommonVersion,
@@ -511,37 +489,46 @@ impl Http3 {
                     reason: "its URI is not one of MOQT".to_owned(),
                 },
             },
-            Err(error) => WebTransportError::WrongRequest {
-                reason: error.to_string(),
+            Err(HeaderError::Compression(_)) => return self.on_wrong_compression(),
+            Err(HeaderError::Malformed(reason)) => WebTransportError::WrongRequest {
+                reason: reason.to_owned(),
             },
         };
         log::debug!("{refused}");
         self.event = Some(Err(refused.clone()));
         self.error = Some(refused);
-        self.respond(stream_id, &StatusCode::BAD_REQUEST.into(), true);
+        self.respond(stream_id, 400, None);
         self.inputs.clear();
         self.close_later();
     }
 
-    fn respond(&mut self, stream_id: StreamId, response: &ConnectResponse, fin: bool) {
-        let mut data = Vec::new();
-        if let Err(error) = response.encode(&mut data) {
-            log::error!("no answer to the client: {error}"); // Ours always work.
-        }
-        self.write(stream_id, data.into(), fin);
+    /// Without a version, there is no session, and nothing follows.
+    fn respond(&mut self, stream_id: StreamId, status: u16, version: Option<Version>) {
+        let protocol = version.map(|version| version.alpn().to_owned());
+        let response = Response { status, protocol };
+        self.write(stream_id, response.encode().into(), version.is_none());
     }
 
-    fn on_response(&mut self, frame: &[u8]) {
-        let response = match ConnectResponse::decode(&mut &frame[..]) {
+    fn on_wrong_compression(&mut self) {
+        let reason = "the headers cannot be read";
+        self.break_off(code::QPACK_DECOMPRESSION_FAILED, reason);
+    }
+
+    /// `bytes`: what is in the frame.
+    fn on_response(&mut self, bytes: &[u8]) {
+        let response = match Response::decode(bytes) {
             Ok(response) => response,
-            Err(error) => return self.break_off(code::MESSAGE_ERROR, error.to_string()),
+            Err(HeaderError::Compression(_)) => return self.on_wrong_compression(),
+            Err(HeaderError::Malformed(reason)) => {
+                return self.break_off(code::MESSAGE_ERROR, reason);
+            }
         };
-        if response.status.is_informational() {
+        let status = response.status;
+        if (100..200).contains(&status) {
             return; // Another one follows.
         }
         self.has_headers = true;
-        if !response.status.is_success() {
-            let status = response.status.as_u16();
+        if !(200..300).contains(&status) {
             return self.fail(NO_ERROR, WebTransportError::Rejected { status });
         }
         let Side::Client(_, versions) = &self.side else {
@@ -626,7 +613,7 @@ impl Http3 {
                 } else {
                     TransportInput::NewBidiStream { stream_id }
                 });
-                let data = after(2, bytes);
+                let data = after(2, &bytes);
                 if fin || !data.is_empty() {
                     self.on_data(stream_id, data, fin);
                 }
@@ -642,7 +629,7 @@ impl Http3 {
                 }
                 let parts = Parts::default();
                 self.others.insert(stream_id, Other::Control(parts));
-                self.on_control(stream_id, after(1, bytes), fin);
+                self.on_control(stream_id, after(1, &bytes), fin);
             }
             Purpose::Compression => {
                 // One of each kind.
@@ -654,7 +641,7 @@ impl Http3 {
                 self.others.insert(stream_id, Other::Quiet);
             }
             Purpose::Request => match self.side {
-                Side::Server(_) if stream_id == StreamId::Peer(SESSION_ID.into_inner()) => {
+                Side::Server(_) if stream_id == StreamId::Peer(SESSION_ID) => {
                     self.session = Some(stream_id);
                     self.others.insert(stream_id, Other::Session);
                     self.on_session(bytes, fin);
@@ -686,19 +673,16 @@ impl Http3 {
             let Some(Other::Control(frames)) = self.others.get_mut(&stream_id) else {
                 return;
             };
-            let has_settings = self.has_settings;
-            let part = frames.next(&mut data, |kind| {
-                let frame = VarInt::from_u64(kind).map(Frame);
-                match frame {
-                    Ok(Frame::SETTINGS) if !has_settings => Treat::Keep,
-                    Ok(Frame::SETTINGS | Frame::DATA | Frame::HEADERS) => Treat::Refuse,
-                    // The settings come first.
-                    Ok(frame) if !has_settings && !frame.is_grease() => Treat::Refuse,
-                    _ => Treat::Skip,
-                }
+            let has_settings = self.settings.is_some();
+            let part = frames.next(&mut data, |kind| match kind {
+                frame::SETTINGS if !has_settings => Treat::Keep,
+                frame::SETTINGS | frame::DATA | frame::HEADERS => Treat::Refuse,
+                // The settings come first.
+                _ if !has_settings && !messages::is_reserved(kind) => Treat::Refuse,
+                _ => Treat::Skip,
             });
             match part {
-                Ok(Some(Part::Whole { bytes, .. })) => self.on_settings(&bytes),
+                Ok(Some(Part::Whole(bytes))) => self.on_settings(&bytes),
                 Ok(Some(Part::Piece(_))) => {}
                 Ok(None) => break,
                 Err(broken) => return self.on_broken(broken),
@@ -721,16 +705,14 @@ impl Http3 {
     fn on_session(&mut self, mut data: Bytes, fin: bool) {
         while !self.is_over() {
             let has_headers = self.has_headers;
-            let part =
-                self.frames
-                    .next(&mut data, |kind| match VarInt::from_u64(kind).map(Frame) {
-                        Ok(Frame::HEADERS) if !has_headers => Treat::Keep,
-                        Ok(Frame::DATA) if has_headers => Treat::Pass,
-                        Ok(Frame::DATA | Frame::SETTINGS) => Treat::Refuse,
-                        _ => Treat::Skip,
-                    });
+            let part = self.frames.next(&mut data, |kind| match kind {
+                frame::HEADERS if !has_headers => Treat::Keep,
+                frame::DATA if has_headers => Treat::Pass,
+                frame::DATA | frame::SETTINGS => Treat::Refuse,
+                _ => Treat::Skip,
+            });
             match part {
-                Ok(Some(Part::Whole { bytes, .. })) => match self.side {
+                Ok(Some(Part::Whole(bytes))) => match self.side {
                     Side::Client(..) => self.on_response(&bytes),
                     Side::Server(_) => {
                         self.has_headers = true;
@@ -750,20 +732,20 @@ impl Http3 {
 
     fn on_capsules(&mut self, mut data: Bytes) {
         let treat = |kind| match kind {
-            CLOSE => Treat::Keep,
+            messages::CLOSE_SESSION => Treat::Keep,
             _ => Treat::Skip,
         };
         while !self.is_over() {
             match self.capsules.next(&mut data, treat) {
-                Ok(Some(Part::Whole { bytes, .. })) => match Capsule::decode(&mut &bytes[..]) {
-                    Ok(Capsule::CloseWebTransportSession { code, reason }) => {
+                Ok(Some(Part::Whole(bytes))) => match messages::read_close_session(&bytes) {
+                    Some((code, reason)) => {
                         log::debug!("the peer closes the session with {code}: {reason:?}");
                         let code = SessionCloseErrorCode::new(code.into());
                         self.on_session_end(Some(code));
                     }
-                    Ok(_) => {}
-                    Err(error) => {
-                        return self.break_off(code::MESSAGE_ERROR, error.to_string());
+                    None => {
+                        let reason = "the capsule for the end cannot be read";
+                        return self.break_off(code::MESSAGE_ERROR, reason);
                     }
                 },
                 Ok(Some(Part::Piece(_))) => {}
@@ -811,8 +793,10 @@ impl Http3 {
 
     fn on_datagram(&mut self, mut data: Bytes) {
         // Those of other sessions do not concern us.
-        let session_id = VarInt::decode(&mut data);
-        if session_id.is_ok_and(|id| id.into_inner() == u64::from(DATAGRAM_HEADER)) {
+        let mut rest = &data[..];
+        let session_id = varint::read(&mut rest);
+        data.advance(data.len() - rest.len());
+        if session_id == Some(u64::from(DATAGRAM_HEADER)) {
             if self.state == State::Handshake {
                 if self.early_datagrams == MAX_EARLY {
                     return;
@@ -939,7 +923,7 @@ impl Http3 {
                 self.inputs.clear();
                 match (self.state, self.session) {
                     (State::Open, Some(stream_id)) => {
-                        self.write(stream_id, close_capsule(code, reason), true);
+                        self.write(stream_id, close_capsule(code, &reason), true);
                         self.close_later();
                     }
                     (State::Ending(_), _) => self.agree(),

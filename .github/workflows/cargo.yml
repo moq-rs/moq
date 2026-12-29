@@ -117,8 +117,6 @@ jobs:
               | grep -vE '^moqt/src/transport/(quic|web_transport)/quinn/|^moqt/src/lib\.rs:[0-9]+:pub use quinn::'
             grep -rnE '(\bquiche|boring)::' moqt/src --include='*.rs' \
               | grep -vE '^moqt/src/transport/(quic|web_transport)/quiche/'
-            grep -rnE 'web_transport_[a-z]+::' moqt/src --include='*.rs' \
-              | grep -v '^moqt/src/transport/web_transport/'
             grep -rnE '(tokio|smol|async_io)::' moqt/src --include='*.rs' \
               | grep -v 'tokio::sync::'
           ) || true
