@@ -1,0 +1,965 @@
+//! What the handles of an application and the driver share.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+use std::time::Instant;
+
+use bytes::Bytes;
+use moqp::{
+    Command, ControlMessage, DataStreamId, Event, FlowControlState, MoQPublishError, RequestError,
+    RequestErrorCode, RequestId, RequestUpdate, ResetStreamErrorCode, SessionCloseErrorCode, Setup,
+    Timed, TrackData, TrackItem, TransportAction, TransportInput, Version,
+};
+use sansio::Protocol;
+
+use super::events::Events;
+use crate::runtime::Runtime;
+use crate::sync::{Shared, Wakes, register};
+use crate::{Error, TransportError};
+
+/// The session of the core, and who waits for what.
+pub(crate) struct MoQSessionRef {
+    pub(crate) runtime: Arc<dyn Runtime>,
+    /// Never locked during a system call or an `await`.
+    state: Shared<State>,
+}
+
+/// Every handle prints this, and the state is long.
+impl fmt::Debug for MoQSessionRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MoQSessionRef").finish_non_exhaustive()
+    }
+}
+
+impl MoQSessionRef {
+    /// `max_items`: see `Config::subscription_receive`.
+    pub(super) fn new(runtime: Arc<dyn Runtime>, max_items: usize) -> Self {
+        let state = Shared::new(State::new(runtime.now(), max_items));
+        Self { runtime, state }
+    }
+
+    pub(crate) fn with<T>(&self, action: impl FnOnce(&mut State) -> T) -> T {
+        let now = self.runtime.now();
+        self.state.with(|state| {
+            state.now = state.now.max(now);
+            action(state)
+        })
+    }
+}
+
+/// Every handle of the application has one. When the last one goes, the session ends.
+#[derive(Debug)]
+pub(crate) struct Handle(Arc<MoQSessionRef>);
+
+impl Handle {
+    pub(super) fn new(inner: Arc<MoQSessionRef>) -> Self {
+        inner.with(|state| state.handles += 1);
+        Self(inner)
+    }
+}
+
+impl std::ops::Deref for Handle {
+    type Target = MoQSessionRef;
+
+    fn deref(&self) -> &MoQSessionRef {
+        &self.0
+    }
+}
+
+impl Clone for Handle {
+    fn clone(&self) -> Self {
+        Self::new(self.0.clone())
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.0.with(|state| {
+            state.handles -= 1;
+            if state.handles == 0 {
+                // What was written still goes out.
+                let _ = state.command(Command::Drain);
+                state.wake_driver();
+            }
+        });
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct State {
+    now: Instant,
+    /// `None`: the handshake is not through, or the driver has seen the end.
+    core: Option<moqp::MoQSession>,
+    /// From the peer. Then the session has begun.
+    setup: Option<Arc<Setup>>,
+    pub(super) handles: usize,
+    /// Those of `MoQSession`. Without one, nobody can answer new requests.
+    pub(super) sessions: usize,
+    next_request_id: u64,
+    next_data_stream_id: u64,
+    max_items: usize,
+
+    /// Of the peer. Nobody has fetched them yet.
+    requests: VecDeque<(RequestId, ControlMessage)>,
+    pub(super) events: Events,
+    /// Our requests and updates that wait for an answer.
+    answers: BTreeMap<RequestId, Answer>,
+    /// Those with a handle.
+    tracks: BTreeMap<RequestId, Track>,
+    writers: BTreeMap<(RequestId, DataStreamId), Writer>,
+
+    /// Why the connection was lost.
+    lost: Option<TransportError>,
+    /// Set once. Everybody who waits, or comes later, gets it.
+    end: Option<Error>,
+    /// The peer has been told, or cannot be.
+    is_told: bool,
+
+    /// Set when it sleeps.
+    driver: Option<Waker>,
+    has_beginners: bool,
+    request_readers: Vec<Waker>,
+    event_readers: Vec<Waker>,
+    /// They wait for the begin or the end of the session.
+    observers: Vec<Waker>,
+    /// Woken as soon as the state is free.
+    wakers: Vec<Waker>,
+}
+
+#[derive(Debug, Default)]
+struct Answer {
+    message: Option<ControlMessage>,
+    waker: Option<Waker>,
+    /// Nobody waits any more, but it still comes.
+    is_abandoned: bool,
+}
+
+/// A SUBSCRIBE or a PUBLISH, on either side.
+#[derive(Debug, Default)]
+struct Track {
+    items: VecDeque<TrackItem>,
+    bytes: usize,
+    /// The core keeps the rest.
+    is_blocked: bool,
+    /// The application has got `PublishDone`.
+    is_done: bool,
+    reader: Option<Waker>,
+
+    /// From the peer.
+    updates: VecDeque<(RequestId, RequestUpdate)>,
+    update_reader: Option<Waker>,
+    /// The peer has ended the request.
+    cancelled: Option<ResetStreamErrorCode>,
+    /// Waits for room to begin a stream.
+    beginner: Option<Waker>,
+}
+
+/// A stream that we write.
+#[derive(Debug, Default)]
+struct Writer {
+    is_unblocked: bool,
+    /// The payload of an object whose header has gone already.
+    pending: Option<Bytes>,
+    /// The end follows `pending`. The application knows this stream no more.
+    fin: bool,
+    cancelled: Option<ResetStreamErrorCode>,
+    waker: Option<Waker>,
+}
+
+/// Requests of ours begin here. Those below are free for `MoQSession::with`.
+const FIRST_REQUEST_ID: u64 = 1 << 63;
+
+/// `false`: it was made in `MoQSession::with`, so its events go to `next_event`. A handle
+/// that is gone needs none.
+fn has_handle(request_id: RequestId) -> bool {
+    !matches!(request_id, RequestId::Local(id) if id < FIRST_REQUEST_ID)
+}
+
+/// Every item takes some memory, also an empty one.
+fn size(item: &TrackItem) -> usize {
+    const ITEM: usize = 64;
+    ITEM + match item {
+        TrackItem::ObjectPayload { payload, .. } => payload.len(),
+        TrackItem::BeginObject { header, .. } => header.extensions.len(),
+        TrackItem::Datagram {
+            header, payload, ..
+        } => header.extensions.len() + payload.len(),
+        _ => 0,
+    }
+}
+
+fn is_too_far_behind(error: &Error) -> bool {
+    let too_far_behind = MoQPublishError::TooFarBehind;
+    matches!(error, Error::Api(moqp::Error::MoQPublishError(error)) if *error == too_far_behind)
+}
+
+impl Wakes for State {
+    fn take_wakers(&mut self) -> Vec<Waker> {
+        std::mem::take(&mut self.wakers)
+    }
+}
+
+impl State {
+    fn new(now: Instant, max_items: usize) -> Self {
+        Self {
+            now,
+            core: None,
+            setup: None,
+            handles: 0,
+            sessions: 1,
+            next_request_id: FIRST_REQUEST_ID,
+            next_data_stream_id: 0,
+            max_items,
+            requests: VecDeque::new(),
+            events: Events::default(),
+            answers: BTreeMap::new(),
+            tracks: BTreeMap::new(),
+            writers: BTreeMap::new(),
+            lost: None,
+            end: None,
+            is_told: false,
+            driver: None,
+            has_beginners: false,
+            request_readers: Vec::new(),
+            event_readers: Vec::new(),
+            observers: Vec::new(),
+            wakers: Vec::new(),
+        }
+    }
+
+    pub(super) fn now(&self) -> Instant {
+        self.now
+    }
+
+    fn wake_driver(&mut self) {
+        self.wakers.extend(self.driver.take());
+    }
+
+    // --- To the core
+
+    /// Every call goes through here, so that nothing stays in the core that somebody
+    /// waits for.
+    pub(super) fn call<T>(
+        &mut self,
+        action: impl FnOnce(&mut moqp::MoQSession, Instant) -> Result<T, moqp::Error>,
+    ) -> Result<T, Error> {
+        if let Some(end) = &self.end {
+            return Err(end.clone());
+        }
+        let Some(core) = &mut self.core else {
+            let error = MoQPublishError::ApiError("the session has not begun");
+            return Err(Error::Api(error.into()));
+        };
+        let result = action(core, self.now);
+        self.sort();
+        self.wake_driver();
+        result.map_err(Error::Api)
+    }
+
+    pub(super) fn command(&mut self, command: Command) -> Result<(), Error> {
+        self.call(|core, now| core.handle_event(Timed::new(now, command)))
+    }
+
+    fn write(&mut self, request_id: RequestId, item: TrackItem) -> Result<(), Error> {
+        let data = TrackData::new(request_id, item);
+        self.call(|core, now| core.handle_write(Timed::new(now, data)))
+    }
+
+    // --- From the core
+
+    /// Gives everybody what they wait for. Events come first, so that an answer is there
+    /// before the data that follows it.
+    fn sort(&mut self) {
+        while let Some(core) = &mut self.core {
+            if let Some(event) = core.poll_event() {
+                self.on_event(event.message);
+            } else if let Some(data) = core.poll_read() {
+                self.on_data(data.message);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn on_event(&mut self, event: Event) {
+        match event {
+            Event::Setup(setup) => {
+                self.setup = Some(Arc::new(setup));
+                self.wakers.append(&mut self.observers);
+            }
+            Event::Control {
+                request_id,
+                message,
+            } => self.on_control(request_id, message),
+            Event::Cancel { request_id, code } => self.on_cancel(request_id, code),
+            Event::FlowControl {
+                request_id,
+                data_stream_id,
+                state,
+            } if has_handle(request_id) => {
+                let key = (request_id, data_stream_id);
+                let is_unblocked = state == FlowControlState::Unblocked;
+                if let Some(writer) = self.writers.get_mut(&key) {
+                    writer.is_unblocked = is_unblocked;
+                    if is_unblocked {
+                        self.wakers.extend(writer.waker.take());
+                        self.flush(key);
+                    }
+                }
+            }
+            Event::DeliveryCancelled {
+                request_id,
+                data_stream_id,
+                code,
+            } if has_handle(request_id) => {
+                let key = (request_id, data_stream_id);
+                if let Some(writer) = self.writers.get_mut(&key) {
+                    writer.cancelled = Some(code);
+                    writer.pending = None;
+                    self.wakers.extend(writer.waker.take());
+                    if writer.fin {
+                        self.writers.remove(&key);
+                    }
+                }
+            }
+            Event::Closed { code, by_peer } => {
+                let closed = Error::Closed { code, by_peer };
+                self.finish(self.lost.clone().map_or(closed, Error::Transport));
+            }
+            event => self.report(event),
+        }
+    }
+
+    /// For `next_event`.
+    fn report(&mut self, event: Event) {
+        self.events.push(event);
+        self.wakers.append(&mut self.event_readers);
+    }
+
+    fn on_control(&mut self, request_id: RequestId, message: ControlMessage) {
+        match message {
+            ControlMessage::Subscribe(_) | ControlMessage::Publish(_) => {
+                self.tracks.insert(request_id, Track::default());
+                self.requests.push_back((request_id, message));
+                self.wakers.append(&mut self.request_readers);
+                self.refuse_if_alone();
+            }
+            ControlMessage::RequestUpdate(update) if has_handle(update.existing_request_id) => {
+                if let Some(track) = self.tracks.get_mut(&update.existing_request_id) {
+                    track.updates.push_back((request_id, update));
+                    self.wakers.extend(track.update_reader.take());
+                }
+            }
+            ControlMessage::RequestUpdate(_) => self.report(Event::Control {
+                request_id,
+                message,
+            }),
+            message => match self.answers.get_mut(&request_id) {
+                Some(answer) if answer.is_abandoned => {
+                    self.answers.remove(&request_id);
+                }
+                Some(answer) => {
+                    answer.message = Some(message);
+                    self.wakers.extend(answer.waker.take());
+                }
+                None if has_handle(request_id) => {}
+                None => self.report(Event::Control {
+                    request_id,
+                    message,
+                }),
+            },
+        }
+    }
+
+    fn on_cancel(&mut self, request_id: RequestId, code: Option<ResetStreamErrorCode>) {
+        let before = self.requests.len();
+        self.requests.retain(|(id, _)| *id != request_id);
+        if self.requests.len() < before {
+            self.tracks.remove(&request_id); // Nobody has seen it.
+            return;
+        }
+        match self.tracks.get_mut(&request_id) {
+            Some(track) => {
+                track.cancelled = Some(code.unwrap_or(ResetStreamErrorCode::CANCELLED));
+                track.updates.clear(); // The core has forgotten them.
+                let waiting = [&mut track.reader, &mut track.update_reader];
+                let waiting = waiting.into_iter().chain([&mut track.beginner]);
+                self.wakers.extend(waiting.filter_map(Option::take));
+            }
+            None if has_handle(request_id) => {}
+            None => self.report(Event::Cancel { request_id, code }),
+        }
+    }
+
+    fn on_data(&mut self, data: TrackData) {
+        let TrackData {
+            request_id, item, ..
+        } = data;
+        let Some(track) = self.tracks.get_mut(&request_id) else {
+            log::warn!("{request_id:?} has no handle that takes its data: it is cancelled");
+            let code = Some(ResetStreamErrorCode::CANCELLED);
+            return self.command_quietly(Command::Cancel { request_id, code });
+        };
+        track.bytes += size(&item);
+        track.items.push_back(item);
+        self.wakers.extend(track.reader.take());
+        if !track.is_blocked && track.bytes >= self.max_items {
+            track.is_blocked = true;
+            let state = FlowControlState::Blocked;
+            // An error: the request has ended, and only what the core has comes.
+            self.command_quietly(Command::FlowControl { request_id, state });
+        }
+    }
+
+    /// While the core is being sorted. An error means that there is nothing to do.
+    fn command_quietly(&mut self, command: Command) {
+        let now = self.now;
+        if let Some(core) = &mut self.core
+            && let Err(error) = core.handle_event(Timed::new(now, command))
+        {
+            log::trace!("{error}");
+        }
+    }
+
+    // --- Requests of the peer
+
+    /// Nobody can fetch them without a `MoQSession`.
+    fn refuse_if_alone(&mut self) {
+        while self.sessions == 0
+            && let Some((request_id, message)) = self.requests.pop_front()
+        {
+            self.tracks.remove(&request_id);
+            let error = refusal(&message);
+            self.command_quietly(Command::Control {
+                request_id,
+                message: ControlMessage::RequestError(error),
+            });
+        }
+    }
+
+    pub(super) fn drop_session(&mut self) {
+        self.sessions -= 1;
+        self.refuse_if_alone();
+        self.sort();
+        self.wake_driver();
+    }
+
+    pub(super) fn poll_request(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<(RequestId, ControlMessage)>, Error>> {
+        if let Some((request_id, message)) = self.requests.pop_front() {
+            return Poll::Ready(Ok(Some((request_id, message))));
+        }
+        register(&mut self.request_readers, cx.waker());
+        self.poll_no_more()
+    }
+
+    /// For those who wait for one thing after the other: `None` if the session has ended
+    /// in good order.
+    fn poll_no_more<T>(&self) -> Poll<Result<Option<T>, Error>> {
+        match &self.end {
+            None => Poll::Pending,
+            Some(end) if end.is_no_error() => Poll::Ready(Ok(None)),
+            Some(end) => Poll::Ready(Err(end.clone())),
+        }
+    }
+
+    /// It does not matter if the peer has cancelled the request: whoever has the track
+    /// learns that next.
+    pub(super) fn answer(&mut self, request_id: RequestId, command: Command) -> Result<(), Error> {
+        let track = self.tracks.get(&request_id);
+        if track.is_some_and(|track| track.cancelled.is_some()) {
+            return Ok(());
+        }
+        self.command(command)
+    }
+
+    pub(super) fn poll_event(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Event>, Error>> {
+        if let Some(event) = self.events.pop() {
+            return Poll::Ready(Ok(Some(event)));
+        }
+        register(&mut self.event_readers, cx.waker());
+        self.poll_no_more()
+    }
+
+    // --- Requests of ours
+
+    /// Sends a request or an update, which then waits for its answer.
+    pub(super) fn request(&mut self, message: ControlMessage) -> Result<RequestId, Error> {
+        let has_track = !matches!(message, ControlMessage::RequestUpdate(_));
+        let request_id = RequestId::Local(self.next_request_id);
+        self.next_request_id += 1;
+        self.answers.insert(request_id, Answer::default());
+        if has_track {
+            self.tracks.insert(request_id, Track::default());
+        }
+        let result = self.command(Command::Control {
+            request_id,
+            message,
+        });
+        if result.is_err() {
+            self.answers.remove(&request_id);
+            self.tracks.remove(&request_id);
+        }
+        result.map(|()| request_id)
+    }
+
+    pub(super) fn poll_answer(
+        &mut self,
+        request_id: RequestId,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<ControlMessage, Error>> {
+        let answer = self.answers.get_mut(&request_id);
+        let message = answer.and_then(|answer| {
+            answer.waker = Some(cx.waker().clone());
+            answer.message.take()
+        });
+        match message {
+            // The core says so when the session ends. Why it ended helps more.
+            Some(ControlMessage::RequestError(error))
+                if error.error_code == RequestErrorCode::INTERNAL_ERROR && self.end.is_some() => {}
+            Some(ControlMessage::RequestError(error)) => {
+                self.answers.remove(&request_id);
+                return Poll::Ready(Err(Error::Request(error)));
+            }
+            Some(message) => {
+                self.answers.remove(&request_id);
+                return Poll::Ready(Ok(message));
+            }
+            None => {}
+        }
+        match &self.end {
+            Some(end) => Poll::Ready(Err(end.clone())),
+            None => Poll::Pending,
+        }
+    }
+
+    /// Nobody waits for it any more.
+    pub(super) fn abandon_answer(&mut self, request_id: RequestId) {
+        if let Some(answer) = self.answers.get_mut(&request_id) {
+            if answer.message.is_some() {
+                self.answers.remove(&request_id);
+            } else {
+                answer.is_abandoned = true;
+            }
+        }
+    }
+
+    // --- Tracks
+
+    pub(super) fn poll_item(
+        &mut self,
+        request_id: RequestId,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<TrackItem>, Error>> {
+        let Some(track) = self.tracks.get_mut(&request_id) else {
+            return Poll::Ready(Ok(None));
+        };
+        if let Some(item) = track.items.pop_front() {
+            track.bytes -= size(&item);
+            track.is_done = matches!(item, TrackItem::PublishDone(_));
+            if track.is_blocked && track.bytes <= self.max_items / 2 {
+                track.is_blocked = false;
+                let state = FlowControlState::Unblocked;
+                // An error: all of it is here already.
+                let _ = self.command(Command::FlowControl { request_id, state });
+            }
+            return Poll::Ready(Ok(Some(item)));
+        }
+        if track.is_done {
+            return Poll::Ready(Ok(None));
+        }
+        if let Some(code) = track.cancelled {
+            return Poll::Ready(Err(Error::DeliveryCancelled(code)));
+        }
+        if let Some(end) = &self.end {
+            return Poll::Ready(Err(end.clone()));
+        }
+        track.reader = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    pub(super) fn poll_update(
+        &mut self,
+        request_id: RequestId,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<(RequestId, RequestUpdate)>, Error>> {
+        let Some(track) = self.tracks.get_mut(&request_id) else {
+            return Poll::Ready(Ok(None));
+        };
+        if let Some(update) = track.updates.pop_front() {
+            return Poll::Ready(Ok(Some(update)));
+        }
+        if track.cancelled.is_some() {
+            return Poll::Ready(Ok(None));
+        }
+        track.update_reader = Some(cx.waker().clone());
+        self.poll_no_more()
+    }
+
+    /// Its handle goes. `command` ends the request, if it has not ended before.
+    pub(super) fn drop_track(&mut self, request_id: RequestId, command: Option<Command>) {
+        self.tracks.remove(&request_id);
+        self.answers.remove(&request_id);
+        if let Some(command) = command {
+            let _ = self.command(command); // An error: it has ended.
+        }
+    }
+
+    pub(super) fn publish(&mut self, request_id: RequestId, item: TrackItem) -> Result<(), Error> {
+        let track = self.tracks.get(&request_id);
+        if let Some(code) = track.and_then(|track| track.cancelled) {
+            return Err(Error::DeliveryCancelled(code));
+        }
+        self.write(request_id, item)
+    }
+
+    // --- Streams
+
+    /// `item`: what the stream begins with, by its ID.
+    pub(super) fn poll_begin_stream(
+        &mut self,
+        request_id: RequestId,
+        item: impl FnOnce(DataStreamId) -> TrackItem,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<DataStreamId, Error>> {
+        let data_stream_id = DataStreamId::new(self.next_data_stream_id);
+        self.next_data_stream_id += 1;
+        let key = (request_id, data_stream_id);
+        self.writers.insert(key, Writer::default());
+        let result = self.publish(request_id, item(data_stream_id));
+        let Err(error) = result else {
+            return Poll::Ready(Ok(data_stream_id));
+        };
+        self.writers.remove(&key);
+        if is_too_far_behind(&error)
+            && let Some(track) = self.tracks.get_mut(&request_id)
+        {
+            // There is no stream, so there will be no event for it.
+            track.beginner = Some(cx.waker().clone());
+            self.has_beginners = true;
+            return Poll::Pending;
+        }
+        Poll::Ready(Err(error))
+    }
+
+    /// There may be room now.
+    fn wake_beginners(&mut self) {
+        if std::mem::take(&mut self.has_beginners) {
+            let beginners = self.tracks.values_mut();
+            let beginners = beginners.filter_map(|track| track.beginner.take());
+            self.wakers.extend(beginners);
+        }
+    }
+
+    fn check_writer(&self, key: (RequestId, DataStreamId)) -> Result<&Writer, Error> {
+        if let Some(writer) = self.writers.get(&key)
+            && writer.cancelled.is_none()
+            && self.end.is_none()
+        {
+            return Ok(writer);
+        }
+        let cancelled = self.writers.get(&key).and_then(|writer| writer.cancelled);
+        // The core cancels all streams when the session ends.
+        Err(match (&self.end, cancelled) {
+            (Some(end), _) => end.clone(),
+            (None, Some(code)) => Error::DeliveryCancelled(code),
+            (None, None) => Error::Api(moqp::Error::UnknownId),
+        })
+    }
+
+    /// Ready when the stream takes an object.
+    pub(super) fn poll_stream(
+        &mut self,
+        key: (RequestId, DataStreamId),
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Error>> {
+        let writer = self.check_writer(key)?;
+        if writer.pending.is_none() && writer.is_unblocked {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(writer) = self.writers.get_mut(&key) {
+            writer.waker = Some(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+
+    /// Ready when all payload has gone.
+    pub(super) fn poll_flushed(
+        &mut self,
+        key: (RequestId, DataStreamId),
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Error>> {
+        if self.check_writer(key)?.pending.is_none() {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(writer) = self.writers.get_mut(&key) {
+            writer.waker = Some(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+
+    /// `false`: there is no room now, and nothing has changed.
+    pub(super) fn write_header(
+        &mut self,
+        key: (RequestId, DataStreamId),
+        item: TrackItem,
+    ) -> Result<bool, Error> {
+        match self.write(key.0, item) {
+            Ok(()) => Ok(true),
+            // It has said that there is room again later. Otherwise nobody would wake us.
+            Err(error)
+                if is_too_far_behind(&error)
+                    && self.writers.get(&key).is_some_and(|w| !w.is_unblocked) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Takes it in any case. If there is no room now, it goes out later, also if nobody
+    /// waits for that.
+    pub(super) fn write_payload(
+        &mut self,
+        key: (RequestId, DataStreamId),
+        payload: Bytes,
+    ) -> Result<(), Error> {
+        self.check_writer(key)?;
+        let item = TrackItem::ObjectPayload {
+            data_stream_id: key.1,
+            payload: payload.clone(),
+        };
+        match self.write(key.0, item) {
+            Err(error) if is_too_far_behind(&error) => {
+                if let Some(writer) = self.writers.get_mut(&key) {
+                    writer.pending = Some(payload);
+                }
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    /// What `write_payload` has left. While the core is being sorted.
+    fn flush(&mut self, key: (RequestId, DataStreamId)) {
+        let now = self.now;
+        let (Some(writer), Some(core)) = (self.writers.get_mut(&key), &mut self.core) else {
+            return;
+        };
+        let (request_id, data_stream_id) = key;
+        let mut write = |item| {
+            let data = Timed::new(now, TrackData::new(request_id, item));
+            core.handle_write(data)
+        };
+        if let Some(payload) = &writer.pending {
+            let payload = payload.clone();
+            let item = TrackItem::ObjectPayload {
+                data_stream_id,
+                payload,
+            };
+            let too_far_behind = moqp::Error::from(MoQPublishError::TooFarBehind);
+            if write(item) == Err(too_far_behind) {
+                return;
+            }
+            writer.pending = None;
+        }
+        if writer.fin {
+            // An error: it was cancelled in this moment.
+            let _ = write(TrackItem::EndOfSubgroup { data_stream_id });
+            self.writers.remove(&key);
+        }
+    }
+
+    pub(super) fn end_stream(&mut self, key: (RequestId, DataStreamId)) -> Result<(), Error> {
+        self.check_writer(key)?;
+        if let Some(writer) = self.writers.get_mut(&key)
+            && writer.pending.is_some()
+        {
+            writer.fin = true;
+            return Ok(());
+        }
+        let item = TrackItem::EndOfSubgroup {
+            data_stream_id: key.1,
+        };
+        self.write(key.0, item)?;
+        self.writers.remove(&key);
+        Ok(())
+    }
+
+    pub(super) fn reset_stream(
+        &mut self,
+        key: (RequestId, DataStreamId),
+        code: ResetStreamErrorCode,
+    ) -> Result<(), Error> {
+        let result = self.check_writer(key).map(|_| ());
+        self.writers.remove(&key);
+        result?;
+        let data_stream_id = key.1;
+        let item = TrackItem::Reset {
+            data_stream_id,
+            code,
+        };
+        let result = self.write(key.0, item);
+        self.wake_beginners();
+        result
+    }
+
+    pub(super) fn write_complete(&mut self, key: (RequestId, DataStreamId)) -> Result<(), Error> {
+        self.check_writer(key)?;
+        self.command(Command::SubgroupComplete {
+            request_id: key.0,
+            data_stream_id: key.1,
+            at: self.now,
+        })
+    }
+
+    // --- The begin and the end
+
+    pub(super) fn poll_begun(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(Arc<Setup>, Version), Error>> {
+        if let Some(end) = &self.end {
+            return Poll::Ready(Err(end.clone()));
+        }
+        if let (Some(setup), Some(core)) = (&self.setup, &self.core) {
+            return Poll::Ready(Ok((setup.clone(), core.version())));
+        }
+        register(&mut self.observers, cx.waker());
+        Poll::Pending
+    }
+
+    /// Ready when the session is over and the peer has been told.
+    pub(super) fn poll_over(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+        match &self.end {
+            Some(end) if self.is_told => Poll::Ready(if end.is_no_error() {
+                Ok(())
+            } else {
+                Err(end.clone())
+            }),
+            _ => {
+                register(&mut self.observers, cx.waker());
+                Poll::Pending
+            }
+        }
+    }
+
+    /// Wakes everybody. The first reason counts.
+    pub(crate) fn finish(&mut self, end: Error) {
+        if self.end.is_some() {
+            return;
+        }
+        log::debug!("the session has ended: {end}");
+        self.end = Some(end);
+        // Nobody can answer them.
+        self.requests.clear();
+        for track in self.tracks.values_mut() {
+            track.updates.clear();
+            let waiting = [&mut track.reader, &mut track.update_reader];
+            let waiting = waiting.into_iter().chain([&mut track.beginner]);
+            self.wakers.extend(waiting.filter_map(Option::take));
+        }
+        let answers = self.answers.values_mut();
+        self.wakers
+            .extend(answers.filter_map(|answer| answer.waker.take()));
+        let writers = self.writers.values_mut();
+        self.wakers
+            .extend(writers.filter_map(|writer| writer.waker.take()));
+        self.wakers.append(&mut self.request_readers);
+        self.wakers.append(&mut self.event_readers);
+        self.wakers.append(&mut self.observers);
+    }
+
+    // --- For the driver
+
+    /// The handshake is through.
+    pub(crate) fn begin(&mut self, core: moqp::MoQSession) {
+        self.core = Some(core);
+        if self.is_abandoned() {
+            let _ = self.command(Command::Drain);
+        }
+    }
+
+    /// The application has dropped everything.
+    pub(crate) fn is_abandoned(&self) -> bool {
+        self.handles == 0
+    }
+
+    pub(crate) fn has_ended(&self) -> bool {
+        self.end.is_some()
+    }
+
+    /// `error`: why the connection was lost, if this says so.
+    pub(crate) fn handle_input(
+        &mut self,
+        input: Timed<TransportInput>,
+        error: Option<TransportError>,
+    ) {
+        self.lost = self.lost.take().or(error);
+        if let Some(core) = &mut self.core
+            && let Err(error) = core.handle_read(input)
+        {
+            log::error!("the session refused an input: {error}");
+        }
+        self.sort();
+        self.wake_beginners();
+    }
+
+    pub(crate) fn poll_timeout(&mut self) -> Option<Instant> {
+        self.core.as_mut()?.poll_timeout()
+    }
+
+    pub(crate) fn handle_timeout(&mut self, now: Instant) {
+        self.now = self.now.max(now);
+        if let Some(core) = &mut self.core
+            && let Err(error) = core.handle_timeout(self.now)
+        {
+            log::error!("the session refused a timeout: {error}");
+        }
+        self.sort();
+        self.wake_beginners();
+    }
+
+    /// At once, whatever is still open.
+    pub(crate) fn close(&mut self) {
+        let _ = self.call(|core, now| core.close(now));
+    }
+
+    pub(crate) fn take_actions(&mut self) -> Vec<Timed<TransportAction>> {
+        let core = self.core.as_mut();
+        let actions = core.map(|core| std::iter::from_fn(|| core.poll_write()).collect());
+        actions.unwrap_or_default()
+    }
+
+    /// Wakes it when a handle has done something.
+    pub(crate) fn set_driver(&mut self, waker: &Waker) {
+        self.driver = Some(waker.clone());
+    }
+
+    /// The driver has nothing more to do.
+    pub(crate) fn set_told(&mut self) {
+        self.finish(Error::Closed {
+            code: SessionCloseErrorCode::INTERNAL_ERROR,
+            by_peer: false,
+        });
+        self.is_told = true;
+        self.core = None;
+        self.wakers.append(&mut self.observers);
+    }
+}
+
+/// For a request that nobody has answered.
+pub(super) fn refusal(message: &ControlMessage) -> RequestError {
+    let code = match message {
+        ControlMessage::Publish(_) => RequestErrorCode::UNINTERESTED,
+        _ => RequestErrorCode::NOT_SUPPORTED,
+    };
+    RequestError::new(code, "the application does not take it")
+}

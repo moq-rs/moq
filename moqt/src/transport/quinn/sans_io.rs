@@ -1,192 +1,25 @@
-//! The adapter for native QUIC, on `quinn-proto`. It does no I/O either.
+//! One QUIC connection without I/O, for the core on one side and packets on the other.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::ops::Bound;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use moqp::{
     ResetStreamErrorCode, SendPriority, SessionCloseErrorCode, StreamId, Timed, TransportAction,
-    TransportInput, TransportType, Version,
+    TransportInput, Version,
 };
-use quinn_proto::crypto::rustls::{
-    HandshakeData, NoInitialCipherSuite, QuicClientConfig, QuicServerConfig,
-};
+use quinn_proto::crypto::rustls::HandshakeData;
 use quinn_proto::{
-    ClientConfig, ConnectError, ConnectionError, ConnectionHandle, DatagramEvent, Dir, Endpoint,
-    IdleTimeout, Incoming, ReadError, ServerConfig, StreamEvent, Transmit, TransportConfig, VarInt,
+    ConnectionError, ConnectionEvent, Dir, EndpointEvent, ReadError, StreamEvent, Transmit, VarInt,
     WriteError,
 };
 
-use super::{
-    AdapterEvent, Connection, ConnectionEvent, EcnCodepoint, Packet, SessionId, Transport,
-};
+use crate::TransportError;
+use crate::runtime::{EcnCodepoint, Packet};
 use crate::send_queue::SendQueue;
 
-/// For the types of the configuration.
-pub use quinn_proto;
-pub use rustls;
-
-/// All connections of one socket.
-///
-/// `quinn_proto` uses its number for a connection again. A `SessionId` is never used
-/// again.
-#[derive(Debug)]
-pub struct QuinnTransport {
-    now: Instant,
-    endpoint: Endpoint,
-    client: Option<ClientConfig>,
-    session_ids: HashMap<ConnectionHandle, SessionId>,
-    handles: HashMap<SessionId, ConnectionHandle>,
-    next_session_id: u64,
-    packets: VecDeque<Timed<Packet>>,
-}
-
-impl QuinnTransport {
-    /// For a `MoQClient`. `config` comes from `client_config`.
-    pub fn client(now: Instant, config: ClientConfig) -> Self {
-        let endpoint = Endpoint::new(Arc::default(), None, false, None);
-        Self::new(now, endpoint, Some(config))
-    }
-
-    /// For a `MoQServer`. `config` comes from `server_config`.
-    pub fn server(now: Instant, config: ServerConfig) -> Self {
-        let endpoint = Endpoint::new(Arc::default(), Some(Arc::new(config)), false, None);
-        Self::new(now, endpoint, None)
-    }
-
-    /// With an endpoint that is configured in another way, for example so that it
-    /// does the same on every run, or so that it looks for the path MTU. That needs a
-    /// socket that does not let packets be fragmented.
-    pub fn new(now: Instant, endpoint: Endpoint, client: Option<ClientConfig>) -> Self {
-        Self {
-            now,
-            endpoint,
-            client,
-            session_ids: HashMap::new(),
-            handles: HashMap::new(),
-            next_session_id: 0,
-            packets: VecDeque::new(),
-        }
-    }
-
-    fn add(
-        &mut self,
-        handle: ConnectionHandle,
-        connection: quinn_proto::Connection,
-    ) -> (SessionId, QuinnConnection) {
-        let session_id = SessionId(self.next_session_id);
-        self.next_session_id += 1;
-        self.session_ids.insert(handle, session_id);
-        self.handles.insert(session_id, handle);
-        (session_id, QuinnConnection::new(self.now, connection))
-    }
-
-    fn answer(&mut self, transmit: &Transmit, contents: Vec<u8>) {
-        let packet = to_packet(transmit, contents);
-        self.packets.push_back(Timed::new(self.now, packet));
-    }
-}
-
-impl Transport for QuinnTransport {
-    type Connection = QuinnConnection;
-    type Incoming = Incoming;
-    type ConnectError = ConnectError;
-
-    fn connect(
-        &mut self,
-        now: Instant,
-        remote: SocketAddr,
-        server_name: &str,
-    ) -> Result<(SessionId, QuinnConnection), ConnectError> {
-        self.now = self.now.max(now);
-        let config = self.client.clone();
-        let config = config.ok_or(ConnectError::NoDefaultClientConfig)?;
-        let connection = self.endpoint.connect(self.now, config, remote, server_name);
-        let (handle, connection) = connection?;
-        Ok(self.add(handle, connection))
-    }
-
-    fn handle_read(&mut self, packet: Timed<Packet>) -> Option<AdapterEvent<Self>> {
-        self.now = self.now.max(packet.now);
-        let Packet {
-            remote,
-            local_ip,
-            ecn,
-            contents,
-        } = packet.message;
-        let ecn = ecn.map(|ecn| match ecn {
-            EcnCodepoint::Ect0 => quinn_proto::EcnCodepoint::Ect0,
-            EcnCodepoint::Ect1 => quinn_proto::EcnCodepoint::Ect1,
-            EcnCodepoint::Ce => quinn_proto::EcnCodepoint::Ce,
-        });
-        let data = BytesMut::from(&contents[..]);
-        let mut answer = Vec::new();
-        let event = self
-            .endpoint
-            .handle(self.now, remote, local_ip, ecn, data, &mut answer)?;
-        match event {
-            DatagramEvent::ConnectionEvent(handle, event) => {
-                let session_id = self.session_ids.get(&handle)?;
-                Some(AdapterEvent::Input(*session_id, event))
-            }
-            DatagramEvent::NewConnection(incoming) => Some(AdapterEvent::Incoming(incoming)),
-            DatagramEvent::Response(transmit) => {
-                self.answer(&transmit, answer);
-                None
-            }
-        }
-    }
-
-    fn accept(&mut self, now: Instant, incoming: Incoming) -> Option<(SessionId, QuinnConnection)> {
-        self.now = self.now.max(now);
-        let mut answer = Vec::new();
-        match self.endpoint.accept(incoming, self.now, &mut answer, None) {
-            Ok((handle, connection)) => Some(self.add(handle, connection)),
-            Err(error) => {
-                log::debug!("a connection could not be accepted: {}", error.cause);
-                if let Some(transmit) = error.response {
-                    self.answer(&transmit, answer);
-                }
-                None
-            }
-        }
-    }
-
-    fn refuse(&mut self, now: Instant, incoming: Incoming) {
-        self.now = self.now.max(now);
-        let mut answer = Vec::new();
-        let transmit = self.endpoint.refuse(incoming, &mut answer);
-        self.answer(&transmit, answer);
-    }
-
-    fn handle_event(
-        &mut self,
-        session_id: SessionId,
-        event: quinn_proto::EndpointEvent,
-    ) -> Option<quinn_proto::ConnectionEvent> {
-        let handle = *self.handles.get(&session_id)?;
-        if event.is_drained() {
-            // The next connection may get this number.
-            self.handles.remove(&session_id);
-            self.session_ids.remove(&handle);
-        }
-        self.endpoint.handle_event(handle, event)
-    }
-
-    fn poll_write(&mut self) -> Option<Timed<Packet>> {
-        self.packets.pop_front()
-    }
-
-    fn close(&mut self) {
-        self.endpoint.set_server_config(None);
-    }
-}
-
-fn to_packet(transmit: &Transmit, contents: Vec<u8>) -> Packet {
+pub(super) fn to_packet(transmit: &Transmit, contents: Vec<u8>) -> Packet {
     let mut packet = Packet::new(transmit.destination, contents);
     packet.local_ip = transmit.src_ip;
     packet.ecn = transmit.ecn.map(|ecn| match ecn {
@@ -206,14 +39,14 @@ const CHUNK: usize = 4 << 10;
 /// much is free again: many small writes are slow.
 const AHEAD: u64 = 4 << 10;
 
-/// One QUIC connection for one `MoQSession`.
+/// The protocol of a connection. It has no task and no waker.
 ///
 /// `quinn-proto` sends in the order of a number for each stream, and that can only
 /// come close to the order of MOQT. It also cannot take data back that has become too
 /// old. So it gets only a little more than the network can take now. The rest waits
 /// here, where the most important data can overtake it.
 #[derive(Debug)]
-pub struct QuinnConnection {
+pub(super) struct SansIoConnection {
     now: Instant,
     connection: quinn_proto::Connection,
     is_connected: bool,
@@ -222,10 +55,10 @@ pub struct QuinnConnection {
     is_over: bool,
     /// It has ended, but the session does not know yet: it gets the data first.
     end: Option<Option<SessionCloseErrorCode>>,
-    error: Option<ConnectionError>,
+    error: Option<TransportError>,
 
     inputs: VecDeque<Timed<TransportInput>>,
-    events: VecDeque<ConnectionEvent<quinn_proto::EndpointEvent>>,
+    events: VecDeque<EndpointEvent>,
 
     streams: HashMap<StreamId, Stream>,
     /// Of the streams that we have opened.
@@ -300,8 +133,8 @@ impl ReceiveHalf {
     }
 }
 
-impl QuinnConnection {
-    pub fn new(now: Instant, connection: quinn_proto::Connection) -> Self {
+impl SansIoConnection {
+    pub(super) fn new(now: Instant, connection: quinn_proto::Connection) -> Self {
         Self {
             now,
             connection,
@@ -324,12 +157,12 @@ impl QuinnConnection {
     }
 
     /// Why the connection was lost.
-    pub fn error(&self) -> Option<&ConnectionError> {
+    pub(super) fn error(&self) -> Option<&TransportError> {
         self.error.as_ref()
     }
 
     /// For statistics.
-    pub fn quinn(&self) -> &quinn_proto::Connection {
+    pub(super) fn quinn(&self) -> &quinn_proto::Connection {
         &self.connection
     }
 
@@ -356,7 +189,6 @@ impl QuinnConnection {
                     self.is_connected = true;
                     let max_size = self.connection.datagrams().max_size();
                     self.supports_datagrams = max_size.is_some();
-                    self.events.push_back(ConnectionEvent::Connected);
                 }
                 quinn_proto::Event::ConnectionLost { reason } => {
                     let code = match &reason {
@@ -366,8 +198,7 @@ impl QuinnConnection {
                         _ => None,
                     };
                     log::debug!("the connection has ended: {reason}");
-                    self.error = Some(reason);
-                    self.end = Some(code);
+                    self.lose(TransportError::new(reason), code);
                 }
                 quinn_proto::Event::Stream(event) => self.on_stream_event(event),
                 quinn_proto::Event::DatagramReceived => {
@@ -380,7 +211,7 @@ impl QuinnConnection {
             }
         }
         while let Some(event) = self.connection.poll_endpoint_events() {
-            self.events.push_back(ConnectionEvent::Adapter(event));
+            self.events.push_back(event);
         }
         if self.is_connected && !self.is_over && self.end.is_none() {
             self.report_limits();
@@ -775,28 +606,39 @@ impl QuinnConnection {
     }
 }
 
-impl sansio::Protocol<Timed<quinn_proto::ConnectionEvent>, Timed<TransportAction>, ()>
-    for QuinnConnection
-{
-    type Rout = Timed<TransportInput>;
-    type Wout = Timed<Packet>;
-    type Eout = ConnectionEvent<quinn_proto::EndpointEvent>;
-    /// A connection that is lost is a `TransportInput::SessionEnd`.
-    type Error = Infallible;
-    type Time = Instant;
+impl SansIoConnection {
+    // --- From and to the network
 
     /// From the `quinn_proto::Endpoint`, which sorts the packets by connection.
-    fn handle_read(
-        &mut self,
-        event: Timed<quinn_proto::ConnectionEvent>,
-    ) -> Result<(), Infallible> {
-        self.now = self.now.max(event.now);
-        self.connection.handle_event(event.message);
-        Ok(())
+    pub(super) fn handle_event(&mut self, now: Instant, event: ConnectionEvent) {
+        self.now = self.now.max(now);
+        self.connection.handle_event(event);
     }
 
-    /// To the session.
-    fn poll_read(&mut self) -> Option<Timed<TransportInput>> {
+    /// For the `quinn_proto::Endpoint`.
+    pub(super) fn poll_endpoint_event(&mut self) -> Option<EndpointEvent> {
+        self.poll_connection();
+        self.events.pop_front()
+    }
+
+    pub(super) fn poll_packet(&mut self) -> Option<Packet> {
+        let mut contents = Vec::new();
+        let transmit = self.connection.poll_transmit(self.now, 1, &mut contents)?;
+        Some(to_packet(&transmit, contents))
+    }
+
+    pub(super) fn handle_timeout(&mut self, now: Instant) {
+        self.now = self.now.max(now);
+        self.connection.handle_timeout(self.now);
+    }
+
+    pub(super) fn poll_timeout(&mut self) -> Option<Instant> {
+        self.connection.poll_timeout()
+    }
+
+    // --- To and from the session
+
+    pub(super) fn poll_input(&mut self) -> Option<Timed<TransportInput>> {
         self.poll_connection();
         if self.is_over {
             self.inputs.clear();
@@ -819,11 +661,10 @@ impl sansio::Protocol<Timed<quinn_proto::ConnectionEvent>, Timed<TransportAction
         Some(Timed::new(self.now, message))
     }
 
-    /// From the session.
-    fn handle_write(&mut self, action: Timed<TransportAction>) -> Result<(), Infallible> {
+    pub(super) fn handle_action(&mut self, action: Timed<TransportAction>) {
         self.now = self.now.max(action.now);
         if self.is_over {
-            return Ok(());
+            return;
         }
         match action.message {
             TransportAction::CreateUniStream {
@@ -887,408 +728,54 @@ impl sansio::Protocol<Timed<quinn_proto::ConnectionEvent>, Timed<TransportAction
                 self.connection
                     .close(self.now, to_var_int(code.0), Bytes::from(reason));
             }
-            _ => log::error!("an action that this adapter does not know"),
+            _ => log::error!("an action that this transport does not know"),
         }
-        Ok(())
     }
 
-    /// To the network.
-    fn poll_write(&mut self) -> Option<Timed<Packet>> {
-        let mut contents = Vec::new();
-        let transmit = self.connection.poll_transmit(self.now, 1, &mut contents)?;
-        let packet = to_packet(&transmit, contents);
-        Some(Timed::new(self.now, packet))
-    }
+    // --- The end
 
-    fn poll_event(&mut self) -> Option<Self::Eout> {
-        self.poll_connection();
-        self.events.pop_front()
-    }
-
-    fn handle_timeout(&mut self, now: Instant) -> Result<(), Infallible> {
-        self.now = self.now.max(now);
-        self.connection.handle_timeout(self.now);
-        Ok(())
-    }
-
-    fn poll_timeout(&mut self) -> Option<Instant> {
-        self.connection.poll_timeout()
-    }
-
-    /// Without a session. With one, close that.
-    fn close(&mut self, now: Instant) -> Result<(), Infallible> {
+    /// Without a session. With one, that closes it.
+    pub(super) fn close(&mut self, now: Instant) {
         self.now = self.now.max(now);
         if !self.is_over {
             self.is_over = true;
             let code = to_var_int(SessionCloseErrorCode::NO_ERROR.0);
             self.connection.close(self.now, code, Bytes::new());
         }
-        Ok(())
-    }
-}
-
-impl Connection for QuinnConnection {
-    type Input = quinn_proto::ConnectionEvent;
-    type ToAdapter = quinn_proto::EndpointEvent;
-
-    fn transport_type(&self) -> TransportType {
-        TransportType::Quic
     }
 
-    /// By ALPN.
-    fn version(&self) -> Option<Version> {
+    /// The first reason counts. The session gets what is here before it learns of this.
+    pub(super) fn lose(&mut self, error: TransportError, code: Option<SessionCloseErrorCode>) {
+        if self.error.is_none() && !self.is_over {
+            self.error = Some(error);
+            self.end = Some(code);
+        }
+    }
+
+    // --- The handshake
+
+    pub(super) fn is_connected(&self) -> bool {
+        self.is_connected
+    }
+
+    /// By ALPN. `None`: not yet, or none that we know.
+    pub(super) fn version(&self) -> Option<Version> {
         let data = self.connection.crypto_session().handshake_data()?;
         let protocol = data.downcast::<HandshakeData>().ok()?.protocol?;
         Version::from_alpn(std::str::from_utf8(&protocol).ok()?)
     }
 
-    fn supports_datagrams(&self) -> bool {
+    #[cfg(test)]
+    pub(super) fn has_streams(&self) -> bool {
+        !self.streams.is_empty()
+    }
+
+    /// Known when the handshake is through.
+    pub(super) fn supports_datagrams(&self) -> bool {
         self.supports_datagrams
-    }
-
-    fn error(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.error.as_ref().map(|error| error as _)
-    }
-
-    fn is_drained(&self) -> bool {
-        self.connection.is_drained()
     }
 }
 
 fn to_var_int(code: u64) -> VarInt {
     VarInt::from_u64(code).unwrap_or(VarInt::MAX)
-}
-
-// --- Configuration
-
-/// Streams of each kind that the peer can have open.
-const MAX_STREAMS: u32 = 1024;
-
-/// Received data of one stream that waits in `quinn-proto`.
-const STREAM_WINDOW: u32 = 1 << 20;
-
-/// The same for the whole connection. It is much more than the session holds itself,
-/// so that streams that nobody reads do not hold up the control messages.
-const RECEIVE_WINDOW: u32 = 128 << 20;
-
-/// The settings of `quinn-proto` that suit MOQT. Change them before they go into
-/// `client_config` or `server_config`. `send_window` has no effect.
-pub fn transport_config() -> TransportConfig {
-    let mut config = TransportConfig::default();
-    config
-        .max_concurrent_uni_streams(MAX_STREAMS.into())
-        .max_concurrent_bidi_streams(MAX_STREAMS.into())
-        .stream_receive_window(STREAM_WINDOW.into())
-        .receive_window(RECEIVE_WINDOW.into())
-        // A subscription can be silent for a long time.
-        .keep_alive_interval(Some(Duration::from_secs(10)))
-        .max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(30_000))));
-    config
-}
-
-fn alpn(versions: &[Version]) -> Vec<Vec<u8>> {
-    let names = versions.iter().map(|version| version.alpn());
-    names.map(|name| name.as_bytes().to_vec()).collect()
-}
-
-/// Offers these versions, by ALPN. The server chooses.
-pub fn client_config(
-    mut tls: rustls::ClientConfig,
-    versions: &[Version],
-    transport: TransportConfig,
-) -> Result<ClientConfig, NoInitialCipherSuite> {
-    tls.alpn_protocols = alpn(versions);
-    let tls = QuicClientConfig::try_from(tls)?;
-    let mut config = ClientConfig::new(Arc::new(tls));
-    config.transport_config(Arc::new(transport));
-    Ok(config)
-}
-
-/// Accepts these versions, by ALPN. If the client offers several, the first one
-/// here wins.
-pub fn server_config(
-    mut tls: rustls::ServerConfig,
-    versions: &[Version],
-    transport: TransportConfig,
-) -> Result<ServerConfig, NoInitialCipherSuite> {
-    tls.alpn_protocols = alpn(versions);
-    let tls = QuicServerConfig::try_from(tls)?;
-    let mut config = ServerConfig::with_crypto(Arc::new(tls));
-    config.transport_config(Arc::new(transport));
-    Ok(config)
-}
-
-#[cfg(test)]
-mod tests {
-    use rustls::pki_types::PrivatePkcs8KeyDer;
-    use sansio::Protocol;
-
-    use super::*;
-
-    fn adapters(now: Instant) -> (QuinnTransport, QuinnTransport) {
-        let made = rcgen::generate_simple_self_signed(["relay.test".to_string()]).unwrap();
-        let certificate = made.cert.der().clone();
-        let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(certificate.clone()).unwrap();
-        let tls = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let client = client_config(tls, Version::ALL, transport_config()).unwrap();
-
-        let tls = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate], key.into())
-            .unwrap();
-        let server = server_config(tls, Version::ALL, transport_config()).unwrap();
-        (
-            QuinnTransport::client(now, client),
-            QuinnTransport::server(now, server),
-        )
-    }
-
-    fn address(last: u8) -> SocketAddr {
-        SocketAddr::from(([192, 0, 2, last], 4433))
-    }
-
-    /// What the connection has for its adapter, and the answers.
-    fn settle(
-        adapter: &mut QuinnTransport,
-        session_id: SessionId,
-        connection: &mut QuinnConnection,
-    ) {
-        while let Some(event) = connection.poll_event() {
-            if let ConnectionEvent::Adapter(event) = event
-                && let Some(answer) = adapter.handle_event(session_id, event)
-            {
-                let Ok(()) = connection.handle_read(Timed::new(connection.now, answer));
-            }
-        }
-    }
-
-    #[test]
-    fn a_session_id_is_never_used_again() {
-        let mut now = Instant::now();
-        let (mut client, _) = adapters(now);
-        for round in 0..3 {
-            let (session_id, mut connection) =
-                client.connect(now, address(2), "relay.test").unwrap();
-            assert_eq!(session_id, SessionId(round));
-            // The library gives this connection the number of the last one.
-            assert_eq!(client.handles[&session_id], ConnectionHandle(0));
-
-            let Ok(()) = connection.close(now);
-            while let Some(at) = connection.poll_timeout() {
-                now = now.max(at);
-                let Ok(()) = connection.handle_timeout(now);
-                settle(&mut client, session_id, &mut connection);
-            }
-            assert!(connection.is_drained());
-            assert!(client.handles.is_empty() && client.session_ids.is_empty());
-        }
-    }
-
-    #[test]
-    fn a_packet_of_an_unknown_quic_version_gets_an_answer() {
-        let now = Instant::now();
-        let (_, mut server) = adapters(now);
-        let mut contents = vec![0xc0, 0x1a, 0x2a, 0x3a, 0x4a];
-        for _ in 0..2 {
-            contents.push(8); // A connection ID.
-            contents.extend([7; 8]);
-        }
-        contents.resize(1200, 0);
-        let packet = Packet::new(address(1), contents);
-        assert!(server.handle_read(Timed::new(now, packet)).is_none());
-        let answer = server.poll_write().unwrap().message;
-        assert_eq!(answer.remote, address(1));
-        assert_eq!(answer.contents[1..5], [0; 4], "version negotiation");
-        assert!(server.poll_write().is_none());
-    }
-
-    struct Side {
-        adapter: QuinnTransport,
-        address: SocketAddr,
-        connection: Option<(SessionId, QuinnConnection)>,
-        inputs: Vec<TransportInput>,
-    }
-
-    impl Side {
-        fn new(adapter: QuinnTransport, address: SocketAddr) -> Self {
-            Self {
-                adapter,
-                address,
-                connection: None,
-                inputs: Vec::new(),
-            }
-        }
-
-        fn action(&mut self, now: Instant, action: TransportAction) {
-            let (_, connection) = self.connection.as_mut().unwrap();
-            let Ok(()) = connection.handle_write(Timed::new(now, action));
-        }
-
-        fn receive(&mut self, now: Instant, packet: Packet) {
-            match self.adapter.handle_read(Timed::new(now, packet)) {
-                Some(AdapterEvent::Incoming(incoming)) => {
-                    self.connection = self.adapter.accept(now, incoming);
-                }
-                Some(AdapterEvent::Input(_, input)) => {
-                    let (_, connection) = self.connection.as_mut().unwrap();
-                    let Ok(()) = connection.handle_read(Timed::new(now, input));
-                }
-                None => {}
-            }
-        }
-
-        /// What it sends now.
-        fn send(&mut self) -> Vec<Packet> {
-            let Some((session_id, connection)) = &mut self.connection else {
-                return Vec::new();
-            };
-            settle(&mut self.adapter, *session_id, connection);
-            let inputs = std::iter::from_fn(|| connection.poll_read());
-            self.inputs.extend(inputs.map(|input| input.message));
-            let packets = std::iter::from_fn(|| connection.poll_write());
-            let packets = packets.map(|packet| Packet {
-                remote: self.address,
-                ..packet.message
-            });
-            packets.collect()
-        }
-    }
-
-    /// Until neither has anything to say.
-    fn run(now: Instant, sides: &mut [Side; 2]) {
-        loop {
-            let packets = sides.each_mut().map(Side::send);
-            if packets.iter().all(Vec::is_empty) {
-                return;
-            }
-            let [a, b] = packets;
-            let [first, second] = &mut *sides;
-            a.into_iter().for_each(|packet| second.receive(now, packet));
-            b.into_iter().for_each(|packet| first.receive(now, packet));
-        }
-    }
-
-    fn connected(now: Instant) -> [Side; 2] {
-        let (client, server) = adapters(now);
-        let mut client = Side::new(client, address(1));
-        client.connection = client.adapter.connect(now, address(2), "relay.test").ok();
-        let mut sides = [client, Side::new(server, address(2))];
-        run(now, &mut sides);
-        sides
-    }
-
-    /// From the client. What each side calls it.
-    fn open_stream(now: Instant, sides: &mut [Side; 2]) -> (StreamId, StreamId) {
-        let ours = StreamId::Local(0);
-        let priority = SendPriority::Request;
-        let create = TransportAction::CreateBidiStream {
-            stream_id: ours,
-            priority,
-        };
-        sides[0].action(now, create);
-        let write = TransportAction::WriteStreamData {
-            stream_id: ours,
-            data: Bytes::from_static(b"hello"),
-            fin: false,
-        };
-        sides[0].action(now, write);
-        run(now, sides);
-        let inputs = std::mem::take(&mut sides[1].inputs);
-        let new = inputs.iter().find_map(|input| match input {
-            TransportInput::NewBidiStream { stream_id } => Some(*stream_id),
-            _ => None,
-        });
-        (ours, new.unwrap())
-    }
-
-    /// In both directions of one stream, with the code.
-    #[test]
-    fn stop_sending_and_reset_reach_the_peer() {
-        let now = Instant::now();
-        let mut sides = connected(now);
-        let (ours, theirs) = open_stream(now, &mut sides);
-        sides[0].inputs.clear();
-        let stop = |stream_id, code| TransportAction::StopSending {
-            stream_id,
-            code: ResetStreamErrorCode::new(code),
-        };
-        sides[1].action(now, stop(theirs, 0x42));
-        run(now, &mut sides);
-        let stopped = TransportInput::StopSending {
-            stream_id: ours,
-            code: ResetStreamErrorCode::new(0x42),
-        };
-        assert_eq!(sides[0].inputs, [stopped]);
-
-        sides[1].inputs.clear();
-        let reset = TransportAction::ResetStream {
-            stream_id: theirs,
-            code: ResetStreamErrorCode::new(0x43),
-        };
-        sides[0].inputs.clear();
-        sides[1].action(now, reset);
-        run(now, &mut sides);
-        let reset = TransportInput::ResetStream {
-            stream_id: ours,
-            code: ResetStreamErrorCode::new(0x43),
-        };
-        assert_eq!(sides[0].inputs, [reset]);
-    }
-
-    /// The session acts before it hears that the peer has ended a stream.
-    #[test]
-    fn late_actions_do_no_harm() {
-        let now = Instant::now();
-        let mut sides = connected(now);
-        let (ours, theirs) = open_stream(now, &mut sides);
-        let code = ResetStreamErrorCode::new(1);
-        let stop = |stream_id| TransportAction::StopSending { stream_id, code };
-        let reset = |stream_id| TransportAction::ResetStream { stream_id, code };
-        let write = |stream_id| TransportAction::WriteStreamData {
-            stream_id,
-            data: Bytes::from_static(b"more"),
-            fin: true,
-        };
-        sides[1].action(now, stop(theirs));
-        sides[1].action(now, reset(theirs));
-        run(now, &mut sides);
-        sides[1].inputs.clear();
-        // Nobody wants this any more, and it does not arrive.
-        sides[0].action(now, write(ours));
-        run(now, &mut sides);
-        for _ in 0..2 {
-            sides[0].action(now, stop(ours));
-            sides[0].action(now, reset(ours));
-            sides[1].action(now, write(theirs));
-            sides[1].action(now, reset(theirs));
-        }
-        run(now, &mut sides);
-        let is_data = |input: &TransportInput| matches!(input, TransportInput::StreamData { .. });
-        assert!(!sides[1].inputs.iter().any(is_data));
-        for side in &sides {
-            assert!(side.connection.as_ref().unwrap().1.streams.is_empty());
-        }
-
-        // The connection still works, until it is closed.
-        let close = TransportAction::CloseSession {
-            code: SessionCloseErrorCode::new(0x44),
-            reason: "enough".to_owned(),
-        };
-        sides[0].action(now, close);
-        sides[0].action(now, write(ours));
-        sides[1].inputs.clear();
-        run(now, &mut sides);
-        let code = Some(SessionCloseErrorCode::new(0x44));
-        assert_eq!(sides[1].inputs, [TransportInput::SessionEnd { code }]);
-    }
 }

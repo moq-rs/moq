@@ -1,9 +1,11 @@
-//! Whole connections in simulated time: sessions, the adapter on `quinn-proto`, TLS
-//! and a link that is slow and loses packets.
+//! Whole connections in simulated time: sessions, the QUIC transport on `quinn-proto`,
+//! TLS, and a link that is slow and loses packets.
 
+mod handle_tests;
 mod live;
 mod network;
 mod priority_tests;
+mod runtime;
 mod runtime_tests;
 mod session_tests;
 mod simulation;
