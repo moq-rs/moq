@@ -1,6 +1,8 @@
 //! The tests of `simulation`, with the transport on `quiche`. It reads the clock itself, so
 //! they run in real time, and have a little more of it.
 
+#[path = "../simulation/fetch_tests.rs"]
+mod fetch_tests;
 #[path = "../simulation/handle_tests.rs"]
 mod handle_tests;
 mod kind;
@@ -18,3 +20,5 @@ mod runtime_tests;
 #[path = "../simulation/session_tests.rs"]
 mod session_tests;
 mod simulation;
+#[path = "../simulation/stock.rs"]
+mod stock;

@@ -101,7 +101,7 @@ pub async fn join<A, B>(a: impl Future<Output = A>, b: impl Future<Output = B>) 
 }
 
 /// Polls the future so many times, and then drops it. `None`: it was not ready.
-async fn give_up_after<T>(polls: usize, future: impl Future<Output = T>) -> Option<T> {
+pub async fn give_up_after<T>(polls: usize, future: impl Future<Output = T>) -> Option<T> {
     let mut future = Box::pin(future);
     let mut left = polls;
     std::future::poll_fn(move |cx| {
@@ -118,7 +118,7 @@ async fn give_up_after<T>(polls: usize, future: impl Future<Output = T>) -> Opti
     .await
 }
 
-fn code(error: &Error) -> RequestErrorCode {
+pub fn code(error: &Error) -> RequestErrorCode {
     match error {
         Error::Request(error) => error.error_code,
         other => panic!("{other:?}"),
