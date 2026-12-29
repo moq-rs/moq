@@ -231,10 +231,17 @@ pub enum Command {
         request_id: RequestId,
         state: FlowControlState,
     },
-    /// For the whole session.
+    /// For the whole session. Drains it, and closes it with GOAWAY_TIMEOUT if
+    /// requests are still open after the timeout.
     Goaway(Goaway),
     /// Refuse new requests, close when the open ones have ended.
     Drain,
+    /// At once, with a reason of the application: a PATH that the server does not
+    /// have, or a token that does not authorize the client.
+    Close {
+        code: SessionCloseErrorCode,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -292,7 +299,8 @@ pub enum Event {
     },
     /// The session reached a `BufferingThresholds` limit, or drained. Optional.
     Buffered { send: usize, receive: usize },
-    /// One control message, encoded. For logs. Optional.
+    /// One control message, encoded. For logs, but it may hold authorization
+    /// tokens. Optional.
     Frame {
         direction: Direction,
         stream_id: StreamId,
@@ -300,9 +308,10 @@ pub enum Event {
     },
     /// The application polled too slowly: this many optional events are gone.
     Lost { count: u64 },
-    /// The peer is going away.
+    /// The peer is going away. From now on we can make no new requests.
     Goaway(Goaway),
-    /// Always the last event.
+    /// Always the last event. If the connection was lost without a code, this
+    /// is INTERNAL_ERROR and `by_peer` is false.
     Closed {
         code: SessionCloseErrorCode,
         by_peer: bool,

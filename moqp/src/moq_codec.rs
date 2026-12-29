@@ -86,7 +86,16 @@ impl MoQControlCodec {
         self.buffer.read(parse_raw_frame)
     }
 
-    /// The same, decoded. `context` must be up to date for this very message.
+    /// The same, and all its bytes with type and length, to report it.
+    pub(crate) fn poll_encoded_frame(&mut self) -> Result<Option<(RawFrame, Bytes)>, ParseError> {
+        let data = self.buffer.data.clone();
+        Ok(self.poll_raw_frame()?.map(|frame| {
+            let len = data.len() - self.buffer.data.len();
+            (frame, data.slice(..len))
+        }))
+    }
+
+    /// The same as `poll_raw_frame`, decoded. `context` must be up to date for this very message.
     pub(crate) fn poll_frame(
         &mut self,
         context: StreamContext,
@@ -305,6 +314,11 @@ impl MoQObjectStreamCodec {
                 "a stream ends inside a header or an object",
             )),
         }
+    }
+
+    /// Bytes that are not decoded yet.
+    pub(crate) fn buffered(&self) -> usize {
+        self.buffer.data.len()
     }
 
     /// The bytes that were not decoded, to give them to a `MoQControlCodec`.
