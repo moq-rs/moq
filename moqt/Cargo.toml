@@ -29,7 +29,7 @@ rustls = { workspace = true, optional = true }
 
 [features]
 # All features only add something, so Cargo may switch on any of them together.
-default = ["runtime-tokio", "transport-quinn"]
+default = ["runtime-tokio", "web-transport-quinn"]
 ## `TokioRuntime`. Without a runtime, bring your own `Runtime`.
 runtime-tokio = ["quinn/runtime-tokio"]
 ## `SmolRuntime`.
