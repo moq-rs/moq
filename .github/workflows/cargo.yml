@@ -27,6 +27,23 @@ jobs:
       - name: Run tests
         run: cargo test --verbose
 
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read rust-version
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      # There is no Cargo.lock, so take versions of the dependencies that support this Rust.
+      - name: Build with the oldest supported Rust
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+        run: cargo check --workspace --all-targets --verbose
+
   rustfmt_and_clippy:
     name: Check rustfmt style && run clippy
     runs-on: ubuntu-latest
@@ -43,10 +60,13 @@ jobs:
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+      # Also fails when moqt or moqr reads a clock (their clippy.toml), or when a
+      # public type is not `#[non_exhaustive]` (the workspace lints).
       - name: Run clippy
         uses: actions-rs/cargo@v1
         with:
           command: clippy
+          args: --workspace --all-targets
       - name: Check formating
         uses: actions-rs/cargo@v1
         with:
