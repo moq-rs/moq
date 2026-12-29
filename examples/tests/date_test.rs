@@ -13,7 +13,7 @@ use moqt::proto::{
     RequestUpdateParameters, Setup, Timed, TrackData, TrackItem, TrackNamespace, Version,
 };
 use moqt::transport::quinn::rustls::{self, pki_types};
-use moqt::transport::quinn::{QuinnAdapter, server_config, transport_config};
+use moqt::transport::quinn::{QuinnTransport, server_config, transport_config};
 use moqt::{Connection, MoQServer, UdpHandle, UdpOutput, default_runtime};
 use pki_types::pem::PemObject;
 use pki_types::{CertificateDer, PrivateKeyDer};
@@ -214,7 +214,7 @@ fn a_version_that_nobody_knows() {
 }
 
 /// The date server connects to a relay, which is played by this test.
-async fn relay(mut server: UdpHandle<MoQServer<QuinnAdapter>>, version: Version) {
+async fn relay(mut server: UdpHandle<MoQServer<QuinnTransport>>, version: Version) {
     let mut objects = 0;
     loop {
         let (session_id, event) = match server.next().await.unwrap() {
@@ -245,7 +245,7 @@ async fn relay(mut server: UdpHandle<MoQServer<QuinnAdapter>>, version: Version)
         match event {
             Event::Setup(setup) => {
                 assert_eq!(setup.path.as_deref(), Some("/live"));
-                let chosen = |server: &mut MoQServer<QuinnAdapter>, _| {
+                let chosen = |server: &mut MoQServer<QuinnTransport>, _| {
                     server.connection(session_id).unwrap().version()
                 };
                 assert_eq!(server.with(chosen), Some(version));
@@ -297,7 +297,7 @@ async fn assert_a_relay_gets_the_time(name: &str, version: Version, versions: &s
         .unwrap();
     let quic = server_config(tls, Version::ALL, transport_config()).unwrap();
     let now = Instant::now();
-    let adapter = QuinnAdapter::server(now, quic);
+    let adapter = QuinnTransport::server(now, quic);
     let server = MoQServer::new(now, adapter, Setup::default(), MoQSettings::default()).unwrap();
     let runtime = default_runtime().unwrap();
     let server = UdpHandle::bind(runtime, "127.0.0.1:0".parse().unwrap(), server).unwrap();

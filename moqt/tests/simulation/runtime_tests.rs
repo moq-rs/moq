@@ -17,7 +17,7 @@ use moqt::proto::{
     ObjectHeader, RequestId, SubgroupIdFormat, SubscribeOk, SubscribeRequest, Timed, TrackData,
     TrackItem, TrackNamespace, Version,
 };
-use moqt::transport::quinn::QuinnAdapter;
+use moqt::transport::quinn::QuinnTransport;
 use moqt::{
     AsyncTimer, AsyncUdpSocket, MoQClient, MoQServer, Packet, Runtime, UdpHandle, UdpOutput,
 };
@@ -285,8 +285,8 @@ fn start(
     options: &Options,
 ) -> (
     TestRuntime,
-    UdpHandle<MoQServer<QuinnAdapter>>,
-    UdpHandle<MoQClient<QuinnAdapter>>,
+    UdpHandle<MoQServer<QuinnTransport>>,
+    UdpHandle<MoQClient<QuinnTransport>>,
 ) {
     let Simulation {
         start,
@@ -303,7 +303,7 @@ fn start(
 }
 
 /// Answers one subscription with one large object.
-async fn publish(mut server: UdpHandle<MoQServer<QuinnAdapter>>) {
+async fn publish(mut server: UdpHandle<MoQServer<QuinnTransport>>) {
     loop {
         let UdpOutput::Event(event) = server.next().await.unwrap() else {
             panic!("data for the publisher");
@@ -365,7 +365,7 @@ fn wants_one() -> Command {
 }
 
 /// What is left of the object, and what came already.
-async fn receive(client: &mut UdpHandle<MoQClient<QuinnAdapter>>) {
+async fn receive(client: &mut UdpHandle<MoQClient<QuinnTransport>>) {
     let mut received = 0;
     while received < SIZE {
         if let UdpOutput::Data(data) = client.next().await.unwrap()
@@ -377,7 +377,7 @@ async fn receive(client: &mut UdpHandle<MoQClient<QuinnAdapter>>) {
 }
 
 async fn subscribe(
-    mut client: UdpHandle<MoQClient<QuinnAdapter>>,
+    mut client: UdpHandle<MoQClient<QuinnTransport>>,
     runtime: TestRuntime,
     took: Arc<Mutex<Option<Duration>>>,
 ) {

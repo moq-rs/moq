@@ -11,7 +11,7 @@ use moqt::transport::quinn::quinn_proto::{
     Endpoint, EndpointConfig, HashedConnectionIdGenerator, TransportConfig,
 };
 use moqt::transport::quinn::rustls::{self, pki_types};
-use moqt::transport::quinn::{QuinnAdapter, client_config, server_config, transport_config};
+use moqt::transport::quinn::{QuinnTransport, client_config, server_config, transport_config};
 use moqt::{MoQClient, MoQServer, SessionId};
 use pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sansio::Protocol;
@@ -86,8 +86,8 @@ pub enum Output {
 pub struct Simulation {
     pub start: Instant,
     pub now: Instant,
-    pub client: MoQClient<QuinnAdapter>,
-    pub server: MoQServer<QuinnAdapter>,
+    pub client: MoQClient<QuinnTransport>,
+    pub server: MoQServer<QuinnTransport>,
     pub up: Pipe,
     pub down: Pipe,
     /// The applications do not take data now.
@@ -121,7 +121,7 @@ impl Simulation {
         let quic =
             server_config(tls, &options.server_versions, (options.server_transport)()).unwrap();
         let endpoint = Endpoint::new(server_endpoint, Some(Arc::new(quic)), true, server_seed);
-        let adapter = QuinnAdapter::new(start, endpoint, None);
+        let adapter = QuinnTransport::new(start, endpoint, None);
         let server = MoQServer::new(start, adapter, Setup::default(), options.server).unwrap();
 
         let mut roots = rustls::RootCertStore::empty();
@@ -134,7 +134,7 @@ impl Simulation {
         let quic =
             client_config(tls, &options.client_versions, (options.client_transport)()).unwrap();
         let endpoint = Endpoint::new(client_endpoint, None, true, client_seed);
-        let adapter = QuinnAdapter::new(start, endpoint, Some(quic));
+        let adapter = QuinnTransport::new(start, endpoint, Some(quic));
         let remote: SocketAddr = SERVER.parse().unwrap();
         let client = MoQClient::new(
             start,

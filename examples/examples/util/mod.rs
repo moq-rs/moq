@@ -12,7 +12,7 @@ use moqt::proto::{Setup, Version};
 use moqt::transport::quinn::rustls::pki_types::pem::PemObject;
 use moqt::transport::quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use moqt::transport::quinn::rustls::{self, RootCertStore};
-use moqt::transport::quinn::{QuinnAdapter, client_config, transport_config};
+use moqt::transport::quinn::{QuinnTransport, client_config, transport_config};
 use moqt::{MoQClient, Runtime, UdpHandle, default_runtime};
 
 /// A `clap` parser: "18,22".
@@ -105,7 +105,7 @@ pub async fn connect(
     url: &Url,
     ca: &Path,
     versions: &[Version],
-) -> Result<UdpHandle<MoQClient<QuinnAdapter>>> {
+) -> Result<UdpHandle<MoQClient<QuinnTransport>>> {
     let mut addresses = tokio::net::lookup_host((url.host.as_str(), url.port)).await?;
     let remote: SocketAddr = addresses.next().context("the host has no address")?;
     let quic = client_config(client_tls(ca)?, versions, transport_config())?;
@@ -113,7 +113,7 @@ pub async fn connect(
     let now = Instant::now();
     let client = MoQClient::new(
         now,
-        QuinnAdapter::client(now, quic),
+        QuinnTransport::client(now, quic),
         remote,
         &url.host,
         url.setup(),

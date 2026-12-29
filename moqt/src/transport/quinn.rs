@@ -35,7 +35,7 @@ pub use rustls;
 /// `quinn_proto` uses its number for a connection again. A `SessionId` is never used
 /// again.
 #[derive(Debug)]
-pub struct QuinnAdapter {
+pub struct QuinnTransport {
     now: Instant,
     endpoint: Endpoint,
     client: Option<ClientConfig>,
@@ -45,7 +45,7 @@ pub struct QuinnAdapter {
     packets: VecDeque<Timed<Packet>>,
 }
 
-impl QuinnAdapter {
+impl QuinnTransport {
     /// For a `MoQClient`. `config` comes from `client_config`.
     pub fn client(now: Instant, config: ClientConfig) -> Self {
         let endpoint = Endpoint::new(Arc::default(), None, false, None);
@@ -91,7 +91,7 @@ impl QuinnAdapter {
     }
 }
 
-impl Transport for QuinnAdapter {
+impl Transport for QuinnTransport {
     type Connection = QuinnConnection;
     type Incoming = Incoming;
     type ConnectError = ConnectError;
@@ -1025,7 +1025,7 @@ mod tests {
 
     use super::*;
 
-    fn adapters(now: Instant) -> (QuinnAdapter, QuinnAdapter) {
+    fn adapters(now: Instant) -> (QuinnTransport, QuinnTransport) {
         let made = rcgen::generate_simple_self_signed(["relay.test".to_string()]).unwrap();
         let certificate = made.cert.der().clone();
         let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
@@ -1048,8 +1048,8 @@ mod tests {
             .unwrap();
         let server = server_config(tls, Version::ALL, transport_config()).unwrap();
         (
-            QuinnAdapter::client(now, client),
-            QuinnAdapter::server(now, server),
+            QuinnTransport::client(now, client),
+            QuinnTransport::server(now, server),
         )
     }
 
@@ -1058,7 +1058,11 @@ mod tests {
     }
 
     /// What the connection has for its adapter, and the answers.
-    fn settle(adapter: &mut QuinnAdapter, session_id: SessionId, connection: &mut QuinnConnection) {
+    fn settle(
+        adapter: &mut QuinnTransport,
+        session_id: SessionId,
+        connection: &mut QuinnConnection,
+    ) {
         while let Some(event) = connection.poll_event() {
             if let ConnectionEvent::Adapter(event) = event
                 && let Some(answer) = adapter.handle_event(session_id, event)
@@ -1109,14 +1113,14 @@ mod tests {
     }
 
     struct Side {
-        adapter: QuinnAdapter,
+        adapter: QuinnTransport,
         address: SocketAddr,
         connection: Option<(SessionId, QuinnConnection)>,
         inputs: Vec<TransportInput>,
     }
 
     impl Side {
-        fn new(adapter: QuinnAdapter, address: SocketAddr) -> Self {
+        fn new(adapter: QuinnTransport, address: SocketAddr) -> Self {
             Self {
                 adapter,
                 address,
