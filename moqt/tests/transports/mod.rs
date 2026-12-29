@@ -122,17 +122,28 @@ impl Certificate {
             .with_no_client_auth()
     }
 
+    /// It has all versions.
+    #[allow(dead_code)]
     pub fn server(&self, kind: Kind, runtime: Arc<dyn Runtime>) -> Arc<dyn Transport> {
+        self.server_with(kind, runtime, Version::ALL)
+    }
+
+    pub fn server_with(
+        &self,
+        kind: Kind,
+        runtime: Arc<dyn Runtime>,
+        versions: &[Version],
+    ) -> Arc<dyn Transport> {
         let local = LOCALHOST.parse().unwrap();
         match kind {
             Kind::Quinn => {
                 let tls = self.server_tls();
-                let quic = quinn::server_config(tls, Version::ALL, transport_config()).unwrap();
+                let quic = quinn::server_config(tls, versions, transport_config()).unwrap();
                 Arc::new(QuinnTransport::server(runtime, local, quic).unwrap())
             }
             #[cfg(feature = "web-transport-quinn")]
             Kind::QuinnWeb => {
-                let (tls, versions) = (self.server_tls(), Version::ALL);
+                let tls = self.server_tls();
                 let quic = web_quinn::server_config(tls, versions, transport_config()).unwrap();
                 let server = QuinnWebTransport::server(runtime, local, quic, versions);
                 Arc::new(server.unwrap())
@@ -143,11 +154,11 @@ impl Certificate {
                 let chain = vec![self.certificate.clone()];
                 let server = builder.with_single_cert(chain, self.key.clone_key());
                 let server = server.unwrap();
-                Arc::new(QuicheWebTransport::server(runtime, server, Version::ALL))
+                Arc::new(QuicheWebTransport::server(runtime, server, versions))
             }
             #[cfg(feature = "transport-quiche")]
             Kind::Quiche => {
-                let mut quic = quiche::server_config(Version::ALL).unwrap();
+                let mut quic = quiche::server_config(versions).unwrap();
                 quic.load_cert_chain_from_pem_file(&self.files.cert)
                     .unwrap();
                 quic.load_priv_key_from_pem_file(&self.files.key).unwrap();

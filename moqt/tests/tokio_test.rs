@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use moqt::proto::{
     BeginSubgroupOptions, FullTrackName, ObjectHeader, PublishDone, PublishDoneStatusCode,
-    SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackItem, TrackNamespace, Version,
+    SessionCloseErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackItem,
+    TrackNamespace, Version,
 };
 use moqt::udp::{EcnCodepoint, RecvMeta, Transmit};
 use moqt::{
@@ -190,6 +191,8 @@ on_all_transports! {
     important_data_overtakes_the_rest_on_a_slow_line,
     the_name_of_a_host,
     a_certificate_of_another_host,
+    both_sides_hear_how_it_begins_and_ends,
+    a_server_without_the_version,
     #[ignore = "it only measures"]
     throughput,
 }
@@ -363,6 +366,87 @@ async fn important_data_overtakes_the_rest_on_a_slow_line(client: Kind, server: 
     let (video, audio) = (percentiles("video"), percentiles("audio"));
     assert!(audio < Duration::from_millis(400));
     assert!(video > 2 * audio);
+}
+
+/// What the client wants, a datagram, and the code of the side that closes.
+async fn both_sides_hear_how_it_begins_and_ends(client: Kind, server: Kind) {
+    let certificate = Certificate::new();
+    let server = certificate.server(server, runtime());
+    let addr = server.local_addr().unwrap();
+    let uri = format!("moqt://localhost:{}/a?b=c", addr.port());
+    let code = SessionCloseErrorCode::new(0x12);
+    for version in [Version::Draft18, Version::Draft22] {
+        for client_closes in [true, false] {
+            let client = certificate.client(client, runtime(), version);
+            let connect = MoQSession::connect(runtime(), &*client, addr, &uri, Config::default());
+            let accept = async {
+                let connection = poll_fn(|cx| server.poll_accept(cx)).await.unwrap();
+                MoQSession::accept(runtime(), connection, Config::default()).await
+            };
+            let test = async {
+                let (client, server) = tokio::try_join!(connect, accept).unwrap();
+                assert_eq!((client.version(), server.version()), (version, version));
+                let setup = server.peer_setup();
+                assert_eq!(setup.path.as_deref(), Some("/a?b=c"));
+                let authority = uri["moqt://".len()..].split('/').next();
+                assert_eq!(setup.authority.as_deref(), authority);
+
+                let subscribe = client.subscribe(SubscribeRequest::new(full_track_name("one")));
+                let publish = async {
+                    let Some(Request::Subscribe(request)) = server.next_request().await? else {
+                        panic!("no subscription");
+                    };
+                    let mut track = request.accept(SubscribeOk::default())?;
+                    let payload = Bytes::from_static(b"in one packet");
+                    track.datagram(ObjectHeader::new(0, 0), payload, false)?;
+                    Ok(track)
+                };
+                let (mut subscription, _track) = tokio::try_join!(subscribe, publish).unwrap();
+                loop {
+                    let item = subscription.next().await.unwrap().expect("no datagram");
+                    if let TrackItem::Datagram { payload, .. } = item {
+                        assert_eq!(payload, "in one packet");
+                        break;
+                    }
+                }
+
+                let (closes, hears) = if client_closes {
+                    (&client, &server)
+                } else {
+                    (&server, &client)
+                };
+                closes.close_with(code, "enough").await;
+                let error = loop {
+                    match hears.next_event().await {
+                        Ok(event) => assert!(event.is_some()),
+                        Err(error) => break error,
+                    }
+                };
+                assert!(
+                    matches!(error, Error::Closed { code: heard, by_peer: true } if heard == code),
+                    "{error:?}"
+                );
+            };
+            timeout(LIMIT, test).await.expect("too slow");
+        }
+    }
+}
+
+/// Neither side has a session then.
+async fn a_server_without_the_version(client: Kind, server: Kind) {
+    let certificate = Certificate::new();
+    let server = certificate.server_with(server, runtime(), &[Version::Draft18]);
+    let client = certificate.client(client, runtime(), Version::Draft22);
+    let addr = server.local_addr().unwrap();
+    let accept = async {
+        let connection = poll_fn(|cx| server.poll_accept(cx)).await.unwrap();
+        MoQSession::accept(runtime(), connection, Config::default()).await
+    };
+    let both = async { tokio::join!(connect(&*client, addr), accept) };
+    let (client, server) = timeout(LIMIT, both).await.expect("too slow");
+    println!("client: {client:?}\nserver: {server:?}");
+    assert!(matches!(client, Err(Error::Transport(_))));
+    assert!(matches!(server, Err(Error::Transport(_))));
 }
 
 /// The certificate is for the name in the URI, not for the address.
