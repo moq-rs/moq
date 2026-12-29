@@ -42,6 +42,17 @@ jobs:
           cargo test -p moqt --features transport-quiche,runtime-smol \
             --lib --test quiche --test tokio_test --test smol_test -- --skip priority_tests
 
+  web_transport:
+    name: Test over WebTransport
+    # On both libraries. The one on `quiche` builds BoringSSL.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests
+        run: |
+          cargo test -p moqt --features web-transport-quinn,web-transport-quiche,runtime-smol \
+            --lib --test web_transport --test tokio_test --test smol_test
+
   msrv:
     name: MSRV
     runs-on: ubuntu-latest
@@ -94,15 +105,18 @@ jobs:
             | grep -vE '^moqp/src/(moq_versions|moq_framer|moq_codec|compat18)\.rs:|^moqp/src/test/'
       # The rest of `moqt` knows a transport and a runtime by their traits. Those of the
       # runtime come from `quinn`, by way of `lib.rs`. `tokio::sync` works on any runtime.
-      - name: Check that only their modules know quinn, quiche and tokio
+      # `web-transport-quiche` works on `tokio` only, so its module may name that.
+      - name: Check that only their modules know a transport library and tokio
         run: |
           leaks=$(
             grep -rnE '(quinn|quinn_proto|rustls)::' moqt/src --include='*.rs' \
-              | grep -vE '^moqt/src/transport/quic/quinn/|^moqt/src/lib\.rs:[0-9]+:pub use quinn::'
+              | grep -vE '^moqt/src/transport/(quic|web_transport)/quinn/|^moqt/src/lib\.rs:[0-9]+:pub use quinn::'
             grep -rnE '(\bquiche|boring)::' moqt/src --include='*.rs' \
-              | grep -v '^moqt/src/transport/quic/quiche/'
+              | grep -vE '^moqt/src/transport/(quic|web_transport)/quiche/'
+            grep -rnE 'web_transport_[a-z]+::' moqt/src --include='*.rs' \
+              | grep -v '^moqt/src/transport/web_transport/'
             grep -rnE '(tokio|smol|async_io)::' moqt/src --include='*.rs' \
-              | grep -v 'tokio::sync::'
+              | grep -vE 'tokio::sync::|^moqt/src/transport/web_transport/quiche/'
           ) || true
           echo "$leaks"
           test -z "$leaks"
@@ -113,3 +127,5 @@ jobs:
           cargo check -p moqt --no-default-features --features runtime-smol
           cargo check -p moqt --no-default-features --features transport-quinn
           cargo check -p moqt --no-default-features --features transport-quiche
+          cargo check -p moqt --no-default-features --features web-transport-quinn
+          cargo check -p moqt --no-default-features --features web-transport-quiche

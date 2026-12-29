@@ -1,6 +1,7 @@
 # Interop tests
 
-`moqt` against other implementations of MoQ Transport, at drafts 18 and 22, over plain QUIC.
+`moqt` against other implementations of MoQ Transport, at drafts 18 and 22, over plain QUIC and over
+WebTransport.
 
 | Peer | Test | What runs |
 | --- | --- | --- |
@@ -18,7 +19,16 @@ A plain `cargo test` leaves these tests out, because the programs must be built 
     interop/facebookexperimental/moxygen/build.sh
     cargo test -p moq-interop --test moxygen -- --ignored
 
-With `--features transport-quiche`, our side is on Cloudflare's `quiche` instead of `quinn`.
+A feature of this crate chooses the transport:
+
+| Feature | Between the peers | Our side is on |
+| --- | --- | --- |
+| none | QUIC | `quinn` |
+| `transport-quiche` | QUIC | Cloudflare's `quiche` |
+| `web-transport-quinn` | WebTransport | `web-transport-quinn` |
+| `web-transport-quiche` | WebTransport | `web-transport-quiche` |
+
+WebTransport is tested with moxygen only: our program for QUICHE speaks plain QUIC.
 
 The builds go to `target/interop`. To test programs from elsewhere, name their folder in
 `QUICHE_BIN` or `MOXYGEN_BIN`. If a test fails, it shows the log of the peer. `RUST_LOG=debug` adds
@@ -28,4 +38,4 @@ CI does the same for every pull request (`.github/workflows/interop.yml`). Each 
 `REVISION` with the commit that we test. A change there makes CI build it again, else the programs
 come from the cache.
 
-Not covered yet, because `moqt` does not have it: WebTransport, FETCH and namespaces.
+Not covered yet, because `moqt` does not have it: FETCH and namespaces.
