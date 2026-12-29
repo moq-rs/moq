@@ -3,8 +3,51 @@
 //! The core of the library: types, codec, session and traits. It implements
 //! `sansio::Protocol`, reads no clock and knows no QUIC library. Applications
 //! that want a connection use `moqt`, which has this crate as `moqt::proto`.
+//!
+//! Section numbers in the documentation are those of draft 22, unless they say
+//! otherwise. Both drafts are in `docs/rfc`.
 
 #![warn(rust_2018_idioms)]
 #![deny(clippy::disallowed_methods)] // No clock is read here: see clippy.toml.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
-#![allow(dead_code)]
+#![allow(dead_code)] // Until the session uses the codec.
+
+mod compat18;
+mod error;
+mod moq_codec;
+mod moq_consumers;
+mod moq_framer;
+mod moq_publish_error;
+mod moq_session;
+mod moq_track_properties;
+mod moq_types;
+mod moq_varint;
+mod moq_versions;
+mod protocol;
+mod publisher;
+mod reply_context;
+mod stats;
+mod subscriber;
+#[cfg(test)]
+mod test;
+
+pub use error::Error;
+pub use moq_consumers::{BeginSubgroupOptions, TrackConsumer, TrackItem};
+pub use moq_publish_error::MoQPublishError;
+pub use moq_session::{BufferingThresholds, EventSettings, MoQSettings, Role};
+pub use moq_track_properties::{
+    Extensions, Properties, PropertyValue, TrackProperties, encode_properties, property,
+};
+pub use moq_types::*;
+pub use moq_versions::Version;
+pub use protocol::{
+    Command, Direction, Event, FlowControlState, RankInRequest, SendPriority, StreamId, Timed,
+    TrackData, TransportAction, TransportInput,
+};
+pub use publisher::{
+    FetchResult, Publisher, SubscribeNamespaceResult, SubscribeResult, SubscribeTracksResult,
+    TrackStatusResult,
+};
+pub use reply_context::{ReplyContext, RequestMessage};
+pub use stats::MoQStatsEvent;
+pub use subscriber::{PublishNamespaceResult, PublishResult, Subscriber, dispatch};
