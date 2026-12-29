@@ -80,10 +80,14 @@ jobs:
       # The rest of `moqt` knows a transport and a runtime by their traits.
       - name: Check that only their modules know quinn-proto and tokio
         run: |
-          ! grep -rnE 'quinn_proto|rustls' moqt/src --include='*.rs' \
-            | grep -v '^moqt/src/transport/quinn\.rs:'
-          ! grep -rnE '(tokio|quinn_udp)::' moqt/src --include='*.rs' \
-            | grep -v '^moqt/src/runtime/tokio\.rs:'
+          leaks=$(
+            grep -rnE 'quinn_proto|rustls' moqt/src --include='*.rs' \
+              | grep -v '^moqt/src/transport/quinn\.rs:'
+            grep -rnE '(tokio|quinn_udp)::' moqt/src --include='*.rs' \
+              | grep -vE '^moqt/src/runtime/tokio\.rs:|self::tokio::'
+          ) || true
+          echo "$leaks"
+          test -z "$leaks"
       - name: Build with other sets of features
         run: |
           cargo check -p moqt --no-default-features
