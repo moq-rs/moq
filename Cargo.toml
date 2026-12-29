@@ -4,6 +4,7 @@ members = [
     "moqt", # Async layer: runtimes and transports
     "moqr", # Relay
     "examples", # Examples
+    "interop", # Tests with other implementations
     "reserved/moqa", # Agent
     "reserved/moqb", # Broker
     "reserved/moqc", # Client

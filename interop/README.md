@@ -1,0 +1,29 @@
+# Interop tests
+
+`moqt` against other implementations of MoQ Transport, at drafts 18 and 22, over plain QUIC.
+
+| Peer | Test | What runs |
+| --- | --- | --- |
+| [google/quiche](google/quiche) | `quiche` | its `MoqtSession`, in a small program of ours |
+| [facebookexperimental/moxygen](facebookexperimental/moxygen) | `moxygen` | its relay, client, date server and test server |
+
+Our side is a session of `moqt` in the test itself. The peer is a program that the test starts on
+a free port of 127.0.0.1. So a test sees each object, and compares it with what was sent.
+
+A plain `cargo test` leaves these tests out, because the programs must be built first:
+
+    interop/google/quiche/build.sh
+    cargo test -p moq-interop --test quiche -- --ignored
+
+    interop/facebookexperimental/moxygen/build.sh
+    cargo test -p moq-interop --test moxygen -- --ignored
+
+The builds go to `target/interop`. To test programs from elsewhere, name their folder in
+`QUICHE_BIN` or `MOXYGEN_BIN`. If a test fails, it shows the log of the peer. `RUST_LOG=debug` adds
+ours.
+
+CI does the same for every pull request (`.github/workflows/interop.yml`). Each peer has a file
+`REVISION` with the commit that we test. A change there makes CI build it again, else the programs
+come from the cache.
+
+Not covered yet, because `moqt` does not have it: WebTransport, FETCH and namespaces.

@@ -13,8 +13,7 @@ use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::time::{Sleep, sleep_until};
 
-use super::{AsyncTimer, AsyncUdpSocket, Runtime};
-use crate::transport::{EcnCodepoint, Packet};
+use super::{AsyncTimer, AsyncUdpSocket, EcnCodepoint, Packet, ResolveHost, Runtime};
 
 /// Messages that one system call may read.
 const MESSAGES: usize = if quinn_udp::BATCH_SIZE < 8 {
@@ -59,6 +58,14 @@ impl Runtime for TokioRuntime {
 
     fn new_timer(&self, deadline: Instant) -> Box<dyn AsyncTimer> {
         Box::new(TokioTimer(Box::pin(sleep_until(deadline.into()))))
+    }
+
+    fn resolve_host(&self, host: &str, port: u16) -> ResolveHost {
+        let host = host.to_owned();
+        Box::pin(async move {
+            let addresses = tokio::net::lookup_host((host.as_str(), port)).await?;
+            Ok(addresses.collect())
+        })
     }
 
     /// The same as `Instant::now`, unless a test has paused the clock of `tokio`.

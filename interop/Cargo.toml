@@ -1,0 +1,40 @@
+[package]
+name = "moq-interop"
+description = "Interop tests of MOQ with other implementations"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+autotests = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "util/lib.rs"
+doctest = false
+
+[dependencies]
+moqt.workspace = true
+
+anyhow = "1.0.100"
+bytes.workspace = true
+env_logger.workspace = true
+log.workspace = true
+rcgen.workspace = true
+tokio = { workspace = true, features = ["full"] }
+
+[dev-dependencies]
+rstest.workspace = true
+
+[[test]]
+name = "quiche"
+path = "google/quiche/quiche_test.rs"
+
+[[test]]
+name = "moxygen"
+path = "facebookexperimental/moxygen/moxygen_test.rs"
