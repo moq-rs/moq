@@ -19,22 +19,25 @@ sansio.workspace = true
 bytes.workspace = true
 log.workspace = true
 thiserror.workspace = true
-quinn-proto = { workspace = true, optional = true }
-quinn-udp = { workspace = true, optional = true }
+quinn.workspace = true
+## Only what works on any runtime. `quinn` needs the same.
+tokio = { workspace = true, features = ["sync"] }
 rustls = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["net", "rt", "time"], optional = true }
 
 [features]
 # All features only add something, so Cargo may switch on any of them together.
 default = ["runtime-tokio", "transport-quinn"]
-## A `Runtime` on `tokio`. Without it, bring your own `Runtime`.
-runtime-tokio = ["dep:quinn-udp", "dep:tokio"]
-## Native QUIC on `quinn-proto`. Without it, bring your own `Transport`.
-transport-quinn = ["dep:quinn-proto", "dep:rustls"]
+## `TokioRuntime`. Without a runtime, bring your own `Runtime`.
+runtime-tokio = ["quinn/runtime-tokio"]
+## `SmolRuntime`.
+runtime-smol = ["quinn/runtime-smol"]
+## Native QUIC on `quinn`. Without it, bring your own `Transport`.
+transport-quinn = ["dep:rustls", "quinn/rustls-aws-lc-rs"]
 
 [dev-dependencies]
 rcgen.workspace = true
 rstest.workspace = true
+smol.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [[test]]
@@ -44,3 +47,7 @@ required-features = ["transport-quinn"]
 [[test]]
 name = "tokio_test"
 required-features = ["runtime-tokio", "transport-quinn"]
+
+[[test]]
+name = "smol_test"
+required-features = ["runtime-smol", "transport-quinn"]

@@ -352,7 +352,8 @@ mod tests {
             .with_no_client_auth();
         let quic = client_config(tls, Version::ALL, transport_config()).unwrap();
         let client = QuinnTransport::client(runtime.clone(), local, quic).unwrap();
-        let uri = format!("moqt://{}", server.local_addr().unwrap());
+        let address = server.local_addr().unwrap();
+        let uri = format!("moqt://{address}");
 
         let accept = async {
             let connection = server.accept().await.unwrap();
@@ -364,9 +365,10 @@ mod tests {
             request.accept(SubscribeOk::default()).unwrap()
         };
         let subscribe = async {
-            let session = MoQSession::connect(runtime.clone(), &client, &uri, Config::default());
+            let (runtime, config) = (runtime.clone(), Config::default());
+            let session = MoQSession::connect(runtime, &client, address, &uri, config).await;
             let request = SubscribeRequest::new(track_name("test"));
-            session.await.unwrap().subscribe(request).await.unwrap()
+            session.unwrap().subscribe(request).await.unwrap()
         };
         tokio::join!(subscribe, accept)
     }

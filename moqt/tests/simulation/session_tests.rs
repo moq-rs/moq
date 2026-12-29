@@ -10,7 +10,7 @@ use moqt::proto::{
     PublishRequest, ResetStreamErrorCode, SessionCloseErrorCode, SubgroupIdFormat, SubscribeOk,
     SubscribeRequest, TrackItem, Version,
 };
-use moqt::transport::quinn::quinn_proto::{ConnectionError, TransportConfig, VarInt};
+use moqt::transport::quinn::quinn::{ConnectionError, TransportConfig, VarInt};
 use moqt::transport::quinn::transport_config;
 use moqt::{Error, Request, Runtime, Transport};
 use rstest::rstest;

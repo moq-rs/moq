@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Instant;
 
-use crate::runtime::{AsyncTimer, AsyncUdpSocket, ResolveHost, Runtime};
+use crate::{AsyncTimer, AsyncUdpSocket, Runtime};
 
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -31,21 +31,15 @@ impl StillRuntime {
             tasks: Mutex::default(),
         })
     }
-
-    /// The one that was spawned last.
-    #[cfg(feature = "transport-quinn")]
-    pub(crate) fn take_task(&self) -> Task {
-        self.tasks.lock().unwrap().pop().unwrap()
-    }
 }
 
 #[derive(Debug)]
 struct Never;
 
 impl AsyncTimer for Never {
-    fn reset(&mut self, _: Instant) {}
+    fn reset(self: Pin<&mut Self>, _: Instant) {}
 
-    fn poll(&mut self, _: &mut Context<'_>) -> Poll<()> {
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
         Poll::Pending
     }
 }
@@ -55,16 +49,12 @@ impl Runtime for StillRuntime {
         self.tasks.lock().unwrap().push(task);
     }
 
-    fn wrap_udp_socket(&self, _: std::net::UdpSocket) -> io::Result<Box<dyn AsyncUdpSocket>> {
+    fn wrap_udp_socket(&self, _: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    fn new_timer(&self, _: Instant) -> Box<dyn AsyncTimer> {
-        Box::new(Never)
-    }
-
-    fn resolve_host(&self, _: &str, _: u16) -> ResolveHost {
-        Box::pin(async { Err(io::ErrorKind::Unsupported.into()) })
+    fn new_timer(&self, _: Instant) -> Pin<Box<dyn AsyncTimer>> {
+        Box::pin(Never)
     }
 
     fn now(&self) -> Instant {

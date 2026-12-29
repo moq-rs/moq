@@ -1,10 +1,19 @@
 //! A link between two hosts, in simulated time.
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use moqt::proto::Timed;
-use moqt::{EcnCodepoint, Packet};
+use moqt::udp::EcnCodepoint;
+
+#[derive(Debug, Clone)]
+pub struct Packet {
+    /// Who has sent it.
+    pub from: SocketAddr,
+    pub ecn: Option<EcnCodepoint>,
+    pub contents: Vec<u8>,
+}
 
 /// Small and always the same, unlike the generators of a library.
 #[derive(Debug, Clone)]
@@ -113,10 +122,14 @@ impl Pipe {
         self.under_way.front().map(|packet| packet.now)
     }
 
+    /// What `receive` returns.
+    pub fn peek(&self, now: Instant) -> Option<&Packet> {
+        let packet = self.under_way.front()?;
+        (packet.now <= now).then_some(&packet.message)
+    }
+
     pub fn receive(&mut self, now: Instant) -> Option<Packet> {
-        if self.next_arrival()? > now {
-            return None;
-        }
+        self.peek(now)?;
         let packet = self.under_way.pop_front()?.message;
         self.delivered_bytes += packet.contents.len() as u64;
         Some(packet)

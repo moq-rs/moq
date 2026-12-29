@@ -426,9 +426,6 @@ struct TestTransport {
 
 impl TestTransport {
     fn new(runtime: &TestRuntime, scripts: [Script; 2]) -> Arc<Self> {
-        let ip = [192, 0, 2, 1].into();
-        let mut world = runtime.world();
-        world.hosts.insert("relay.test".to_owned(), vec![ip]);
         Arc::new(Self {
             runtime: runtime.clone(),
             scripts,
@@ -521,6 +518,14 @@ async fn receive(session: &MoQSession) -> Result<(), Error> {
     Err(session.next_event().await.unwrap_err())
 }
 
+async fn connect(
+    runtime: Arc<dyn Runtime>,
+    transport: &TestTransport,
+) -> Result<MoQSession, Error> {
+    let addr = ([192, 0, 2, 1], 443).into();
+    MoQSession::connect(runtime, transport, addr, URI, Config::default()).await
+}
+
 /// Runs a whole session. Returns what the client and the server say.
 fn play(scripts: [Script; 2]) -> (Result<(), Error>, Result<(), Error>) {
     let runtime = TestRuntime::new();
@@ -531,7 +536,7 @@ fn play(scripts: [Script; 2]) -> (Result<(), Error>, Result<(), Error>) {
     runtime.spawn(Box::pin(async move { result.set(serve.await) }));
     let results = runtime.block_on(async {
         let client = async {
-            let session = MoQSession::connect(shared, &*transport, URI, Config::default());
+            let session = connect(shared, &transport);
             let session = session.await?;
             receive(&session).await?;
             session.close().await;
@@ -614,7 +619,7 @@ fn sessions(runtime: &TestRuntime) -> (Arc<TestTransport>, MoQSession, MoQSessio
         let connection = same.accept().await.unwrap();
         result.set(MoQSession::accept(inner, connection, Config::default()).await);
     }));
-    let client = MoQSession::connect(shared, &*transport, URI, Config::default());
+    let client = connect(shared, &transport);
     let client = runtime.block_on(client).unwrap();
     let server = runtime.block_on(accepted.get()).unwrap();
     (transport, client, server)

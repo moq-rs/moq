@@ -1,21 +1,24 @@
-//! The settings of `quinn-proto` that suit MOQT.
+//! The settings of `quinn` that suit MOQT.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use moqp::Version;
-use quinn_proto::crypto::rustls::{NoInitialCipherSuite, QuicClientConfig, QuicServerConfig};
-use quinn_proto::{ClientConfig, IdleTimeout, ServerConfig, TransportConfig, VarInt};
+use quinn::crypto::rustls::{NoInitialCipherSuite, QuicClientConfig, QuicServerConfig};
+use quinn::{ClientConfig, IdleTimeout, ServerConfig, TransportConfig, VarInt};
 
 /// Streams of each kind that the peer can have open.
 const MAX_STREAMS: u32 = 1024;
 
-/// Received data of one stream that waits in `quinn-proto`.
+/// Received data of one stream that waits in `quinn`.
 const STREAM_WINDOW: u32 = 1 << 20;
 
 /// The same for the whole connection. It is much more than the session holds itself,
 /// so that streams that nobody reads do not hold up the control messages.
 const RECEIVE_WINDOW: u32 = 128 << 20;
+
+/// Clients that wait until the application accepts them. More are refused.
+const MAX_INCOMING: usize = 1024;
 
 /// Bytes that wait for a connection until the application accepts it. A client has
 /// little to say before the handshake.
@@ -24,7 +27,7 @@ const INCOMING_BUFFER: u64 = 64 << 10;
 /// The same for all of them together.
 const INCOMING_BUFFERS: u64 = 16 << 20;
 
-/// The settings of `quinn-proto` that suit MOQT. Change them before they go into
+/// The settings of `quinn` that suit MOQT. Change them before they go into
 /// `client_config` or `server_config`. `send_window` has no effect.
 pub fn transport_config() -> TransportConfig {
     let mut config = TransportConfig::default();
@@ -69,6 +72,7 @@ pub fn server_config(
     let mut config = ServerConfig::with_crypto(Arc::new(tls));
     config
         .transport_config(Arc::new(transport))
+        .max_incoming(MAX_INCOMING)
         .incoming_buffer_size(INCOMING_BUFFER)
         .incoming_buffer_size_total(INCOMING_BUFFERS);
     Ok(config)

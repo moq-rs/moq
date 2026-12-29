@@ -1,6 +1,7 @@
 //! The handles of a session, used in every order: dropped early, not read, many at a
 //! time.
 
+use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,7 +26,7 @@ use Version::{Draft18, Draft22};
 
 use crate::live::full_track_name;
 use crate::runtime::{TestRuntime, timeout};
-use crate::simulation::{Options, Simulation, address};
+use crate::simulation::{Options, SERVER, Simulation, address};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -76,7 +77,7 @@ async fn subscribed(
     (subscription.unwrap(), track)
 }
 
-async fn join<A, B>(a: impl Future<Output = A>, b: impl Future<Output = B>) -> (A, B) {
+pub async fn join<A, B>(a: impl Future<Output = A>, b: impl Future<Output = B>) -> (A, B) {
     let (mut a, mut b) = (pin!(a), pin!(b));
     let (mut first, mut second) = (None, None);
     std::future::poll_fn(|cx| {
@@ -861,52 +862,23 @@ fn a_path_of_the_application(#[values(Draft18, Draft22)] version: Version) {
 #[test]
 fn mistakes_of_the_application() {
     let mut options = Options::new(Draft22);
-    let error = |options: &Options| {
-        let simulation = Simulation::new(options);
+    let error = |options: &Options, addr: SocketAddr| {
+        let mut simulation = Simulation::new(options);
+        simulation.server_address = addr;
         let result = simulation.runtime.block_on(simulation.connect());
         assert_eq!(simulation.up(|up| up.next_arrival()), None);
         simulation.finish();
         result.unwrap_err()
     };
+    let right = address(SERVER);
     options.uri = "https://relay.test";
-    assert!(matches!(error(&options), Error::InvalidUri(_)));
-    options.uri = "moqt://nowhere.test";
-    assert!(matches!(error(&options), Error::Transport(_)));
-    options.uri = "moqt://[2001:db8::1]:4433"; // The socket has IPv4.
-    assert!(matches!(error(&options), Error::Transport(_)));
+    assert!(matches!(error(&options, right), Error::InvalidUri(_)));
+    options = Options::new(Draft22);
+    let wrong = address("[2001:db8::1]:4433"); // The socket has IPv4.
+    assert!(matches!(error(&options, wrong), Error::Transport(_)));
     options = Options::new(Draft22);
     options.client.setup.path = Some("no slash".to_owned());
-    assert!(matches!(error(&options), Error::Api(_)));
-}
-
-/// One of them does not answer, and one cannot be used at all.
-#[test]
-fn a_host_with_several_addresses() {
-    let simulation = Simulation::new(&Options::new(Draft22));
-    let addresses = ["2001:db8::1", "192.0.2.77", "192.0.2.2"];
-    let addresses = addresses.map(|text| text.parse().unwrap());
-    let silent = simulation.runtime.socket(address("192.0.2.77:4433"));
-    simulation
-        .runtime
-        .world()
-        .hosts
-        .insert("relay.test".to_owned(), addresses.to_vec());
-    // This one takes the packets.
-    simulation.runtime.spawn(Box::pin(async move {
-        let (mut silent, mut packets) = (silent, Vec::new());
-        while packets.len() < 3 {
-            use moqt::AsyncUdpSocket;
-            std::future::poll_fn(|cx| silent.poll_recv(cx, &mut packets))
-                .await
-                .unwrap();
-        }
-    }));
-    let start = simulation.runtime.now();
-    let (client, server) = simulation.sessions();
-    let took = simulation.runtime.now() - start;
-    assert!(took > 5 * SECOND && took < 6 * SECOND, "{took:?}");
-    drop((client, server));
-    simulation.finish();
+    assert!(matches!(error(&options, right), Error::Api(_)));
 }
 
 #[rstest]
