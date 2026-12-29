@@ -7,10 +7,10 @@ use moqp::Version;
 use quinn::crypto::rustls::NoInitialCipherSuite;
 use quinn::{ClientConfig, ServerConfig, TransportConfig};
 
-use super::connection::{QuinnWebTransportConnection, Side};
+use super::connection::QuinnWebTransportConnection;
 use crate::transport::quic::quinn::config::{alpn, client_config_for, server_config_for};
 use crate::transport::quic::quinn::{QuinnTransport, rustls};
-use crate::transport::web_transport::{ALPN, request};
+use crate::transport::web_transport::{ALPN, Side, request};
 use crate::transport::{Connection, Transport};
 use crate::{MoQUri, Runtime, TransportError};
 

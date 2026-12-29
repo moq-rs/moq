@@ -1,39 +1,18 @@
 use std::fmt;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use moqp::{Timed, TransportAction, TransportInput, TransportType, Version};
+use moqp::{Timed, TransportAction, TransportInput, Version};
 use web_transport_proto::{ConnectRequest, ConnectResponse};
 use web_transport_quinn::http::StatusCode;
 use web_transport_quinn::{Request, Session};
 
 use super::library::WebTransport;
 use crate::transport::quic::quinn::QuinnConnection;
-use crate::transport::streams::{Later, Library, Streams};
-use crate::transport::web_transport::{ALPN, HANDSHAKE, choose, uri};
+use crate::transport::streams::Streams;
+use crate::transport::web_transport::{ALPN, Answer, Handshake, Side, choose, refused, uri};
 use crate::transport::{Connected, Connection};
-use crate::{AsyncTimer, MoQUri, Runtime, TransportError};
-
-/// Who begins.
-#[derive(Debug)]
-pub(super) enum Side {
-    Client(Box<ConnectRequest>),
-    Server(Arc<[Version]>),
-}
-
-/// What HTTP/3 has settled.
-struct Answer {
-    library: WebTransport,
-    version: Option<Version>,
-    uri: Option<MoQUri>,
-}
-
-/// SETTINGS, and CONNECT with its answer.
-struct Handshake {
-    answer: Later<Result<Answer, TransportError>>,
-    timer: Pin<Box<dyn AsyncTimer>>,
-}
+use crate::{Runtime, TransportError};
 
 /// A connection of a `QuinnWebTransport`.
 pub struct QuinnWebTransportConnection {
@@ -41,7 +20,7 @@ pub struct QuinnWebTransportConnection {
     side: Option<Side>,
     /// Begins as QUIC. A client that wants it native stays here.
     quic: QuinnConnection,
-    handshake: Option<Handshake>,
+    handshake: Option<Handshake<WebTransport>>,
     /// After the handshake.
     streams: Option<Streams<WebTransport>>,
     error: Option<TransportError>,
@@ -92,30 +71,17 @@ impl QuinnWebTransportConnection {
                 let error = "`web-transport-quinn` finds no runtime: it knows `tokio` and `smol`";
                 return Poll::Ready(Err(TransportError::new(error)));
             }
-            let answer: Later<_> = match side {
-                Side::Client(request) => Box::pin(connect(connection, *request)),
-                Side::Server(versions) => Box::pin(accept(connection, versions)),
-            };
-            let deadline = self.runtime.now() + HANDSHAKE;
-            let timer = self.runtime.new_timer(deadline);
-            self.handshake = Some(Handshake { answer, timer });
+            let runtime = self.runtime.clone();
+            self.handshake = Some(match side {
+                Side::Client(request) => Handshake::new(runtime, connect(connection, *request)),
+                Side::Server(versions) => Handshake::new(runtime, accept(connection, versions)),
+            });
         }
         let Some(handshake) = &mut self.handshake else {
             return Poll::Pending;
         };
-        let answer = match handshake.answer.as_mut().poll(cx) {
-            Poll::Ready(answer) => answer?,
-            Poll::Pending => {
-                ready!(handshake.timer.as_mut().poll(cx));
-                let error = "the peer takes too long for WebTransport";
-                return Poll::Ready(Err(TransportError::new(error)));
-            }
-        };
-        let supports_datagrams = answer.library.max_datagram_size().is_some();
-        let transport_type = TransportType::WebTransport;
-        let mut connected = Connected::new(answer.version, transport_type, supports_datagrams);
-        connected.uri = answer.uri;
-        self.streams = Some(Streams::new(self.runtime.clone(), answer.library));
+        let (connected, streams) = ready!(handshake.poll(cx))?;
+        self.streams = Some(streams);
         Poll::Ready(Ok(connected))
     }
 }
@@ -123,7 +89,7 @@ impl QuinnWebTransportConnection {
 async fn connect(
     quinn: quinn::Connection,
     request: ConnectRequest,
-) -> Result<Answer, TransportError> {
+) -> Result<Answer<WebTransport>, TransportError> {
     let session = Session::connect(quinn.clone(), request).await;
     let session = session.map_err(TransportError::new)?;
     Ok(Answer {
@@ -137,15 +103,13 @@ async fn connect(
 async fn accept(
     quinn: quinn::Connection,
     versions: Arc<[Version]>,
-) -> Result<Answer, TransportError> {
+) -> Result<Answer<WebTransport>, TransportError> {
     let request = Request::accept(quinn.clone()).await;
     let request = request.map_err(TransportError::new)?;
     let (Some(version), Some(uri)) = (choose(&request, &versions), uri(&request)) else {
-        // There cannot be a session, so the client may as well learn it here.
         let rejected = request.reject(StatusCode::BAD_REQUEST).await;
         rejected.map_err(TransportError::new)?;
-        let error = "the client offers no version of MOQT that we have";
-        return Err(TransportError::new(error));
+        return Err(refused());
     };
     let response = ConnectResponse::default().with_protocol(version.alpn());
     let session = request.respond(response).await;

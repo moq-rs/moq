@@ -6,13 +6,19 @@
 //!
 //! Only the modules in here know a transport library.
 
+#[cfg(any(feature = "transport-quinn", feature = "web-transport-quiche"))]
+mod guests;
 #[cfg(any(feature = "transport-quiche", feature = "transport-quinn"))]
 pub mod quic;
-#[cfg(any(feature = "transport-quiche", feature = "transport-quinn"))]
+#[cfg(any(
+    feature = "transport-quiche",
+    feature = "transport-quinn",
+    feature = "web-transport-quiche"
+))]
 mod send_queue;
-#[cfg(feature = "transport-quinn")]
+#[cfg(any(feature = "transport-quinn", feature = "web-transport-quiche"))]
 mod streams;
-#[cfg(feature = "web-transport-quinn")]
+#[cfg(any(feature = "web-transport-quiche", feature = "web-transport-quinn"))]
 pub mod web_transport;
 
 use std::fmt::Debug;
