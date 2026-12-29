@@ -1,6 +1,6 @@
 [package]
 name = "moqt"
-description = "Media over QUIC - Transport"
+description = "Async layer of MoQ Transport: async runtimes and transports like QUIC and WebTransport"
 documentation = "https://docs.rs/moqt"
 version.workspace = true
 authors.workspace = true
@@ -16,3 +16,31 @@ workspace = true
 [dependencies]
 moqp.workspace = true
 sansio.workspace = true
+bytes.workspace = true
+log.workspace = true
+thiserror.workspace = true
+quinn-proto = { workspace = true, optional = true }
+quinn-udp = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["net", "rt", "time"], optional = true }
+
+[features]
+# All features only add something, so Cargo may switch on any of them together.
+default = ["runtime-tokio", "transport-quinn"]
+## A `Runtime` on `tokio`. Without it, bring your own, or do the I/O yourself.
+runtime-tokio = ["dep:quinn-udp", "dep:tokio"]
+## Native QUIC on `quinn-proto`. Without it, bring your own `Transport`.
+transport-quinn = ["dep:quinn-proto", "dep:rustls"]
+
+[dev-dependencies]
+rcgen.workspace = true
+rstest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[[test]]
+name = "simulation"
+required-features = ["transport-quinn"]
+
+[[test]]
+name = "udp_test"
+required-features = ["runtime-tokio", "transport-quinn"]

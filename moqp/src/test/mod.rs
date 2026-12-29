@@ -3,6 +3,7 @@
 
 mod fuzz_test;
 mod moq_codec_test;
+mod moq_consumers_test;
 mod moq_delivery_timer_test;
 mod moq_framer_test;
 mod moq_session_delivery_timeout_tests;

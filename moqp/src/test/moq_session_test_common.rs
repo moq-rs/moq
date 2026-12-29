@@ -587,6 +587,7 @@ impl Endpoint {
                 match event.message {
                     Event::PublisherStats { .. }
                     | Event::SubscriberStats { .. }
+                    | Event::Delivered { .. }
                     | Event::Frame { .. }
                     | Event::Buffered { .. }
                     | Event::Lost { .. } => self.optional.push(event.message),
