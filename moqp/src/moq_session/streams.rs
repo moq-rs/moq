@@ -105,8 +105,14 @@ impl MoQSession {
             // A stream that we do not know has ended before.
             match self.peer_streams.get_mut(&stream_id) {
                 Some(PeerStream::Control(codec) | PeerStream::Request(codec)) => codec.push(data),
-                Some(PeerStream::Unknown(codec)) => codec.push(data),
-                Some(PeerStream::Data(stream)) => stream.codec.push(data),
+                Some(PeerStream::Unknown(codec)) => {
+                    codec.push(data);
+                    self.last_data = self.now;
+                }
+                Some(PeerStream::Data(stream)) => {
+                    stream.codec.push(data);
+                    self.last_data = self.now;
+                }
                 Some(PeerStream::JoiningFetch(_)) => {
                     return self.on_joining_fetch_data(stream_id, data, fin);
                 }

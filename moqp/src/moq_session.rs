@@ -83,8 +83,9 @@ pub struct MoQSettings {
     /// peer has received everything.
     pub drain_flush_timeout: Duration,
     pub unknown_alias_timeout: Duration,
-    /// After PUBLISH_DONE: how long to wait for data streams that are missing. It
-    /// is longer if the track has a longer delivery timeout,
+    /// After PUBLISH_DONE: how long to wait for data streams that are missing. As long as data
+    /// comes, on any stream, theirs may be behind it, so only the time after that counts. It is
+    /// longer if the track has a longer delivery timeout,
     pub publish_done_stream_count_timeout: Duration,
     /// but not longer than this.
     pub max_publish_done_timeout: Duration,
@@ -223,6 +224,8 @@ pub struct MoQSession {
     aliases: TrackAliases,
     /// Nobody can take their data yet. In the order in which they came.
     held_streams: Vec<StreamId>,
+    /// When the last data came, on a stream or in a datagram.
+    last_data: Instant,
     held_datagrams: HeldDatagrams,
     /// Not taken by the application yet.
     received_bytes: usize,
@@ -309,6 +312,7 @@ impl MoQSession {
             expected_fetches: HashMap::new(),
             aliases: TrackAliases::default(),
             held_streams: Vec::new(),
+            last_data: now,
             held_datagrams: HeldDatagrams::default(),
             received_bytes: 0,
             paused_streams: BTreeSet::new(),
@@ -426,6 +430,25 @@ impl MoQSession {
         self.timers.arm(id, self.now.checked_add(after));
     }
 
+    /// We have waited since `since` for streams that have to come, and the timer has expired.
+    /// They may still be on their way, behind other data or because we do not read. `None`: it
+    /// was long enough.
+    fn more_time(&self, since: Instant) -> Option<Duration> {
+        let limits = self.settings;
+        let busy = if self.paused_streams.is_empty() {
+            self.last_data
+        } else {
+            self.now
+        };
+        let quiet = self.now.saturating_duration_since(busy);
+        let waited = self.now.saturating_duration_since(since);
+        let more = limits
+            .publish_done_stream_count_timeout
+            .saturating_sub(quiet)
+            .min(limits.max_publish_done_timeout.saturating_sub(waited));
+        (!more.is_zero()).then_some(more)
+    }
+
     // --- The end
 
     fn close_with(&mut self, code: SessionCloseErrorCode, reason: impl Into<String>) {
@@ -537,7 +560,10 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
             TransportInput::StopSending { stream_id, code } => {
                 self.on_stop_sending(stream_id, code)
             }
-            TransportInput::Datagram(data) => self.on_datagram(&data),
+            TransportInput::Datagram(data) => {
+                self.last_data = self.now;
+                self.on_datagram(&data);
+            }
             TransportInput::UniStreamCredit { additional } => {
                 self.uni_credit = self.uni_credit.saturating_add(additional);
                 self.open_control_stream();

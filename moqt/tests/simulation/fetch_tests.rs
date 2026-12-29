@@ -636,6 +636,31 @@ fn a_subscriber_before_the_first_object(#[values(Draft18, Draft22)] version: Ver
     );
 }
 
+/// PUBLISH_DONE overtakes the data, which then takes much longer than anybody waits for a
+/// stream that is missing.
+#[rstest]
+fn the_rest_of_a_track_on_a_slow_line(#[values(Draft18, Draft22)] version: Version) {
+    let mut options = Options::new(version);
+    options.down.bits_per_second = 400_000;
+    with_sessions(&options, async |simulation, client, server| {
+        let stock = Arc::new(Stock::default());
+        let runtime = simulation.dyn_runtime();
+        let serve = stock.clone().serve(runtime.clone(), server.clone());
+        runtime.spawn(Box::pin(async {
+            let _ = serve.await;
+        }));
+        let request = from_the_past(full_track_name("a"), LocationFilter::None);
+        let mut subscription = client.subscribe(request).await.unwrap();
+        for group in 0..100 {
+            stock.push(group, 0, vec![1; 3000]);
+        }
+        stock.finish();
+        let received = collect(&mut subscription).await.unwrap();
+        assert_eq!(received.objects.len(), 100);
+        client.close().await;
+    });
+}
+
 /// Several fills of one subscription, each for its update. Draft 18 cannot say that.
 #[test]
 fn fills_in_updates() {

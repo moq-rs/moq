@@ -3,6 +3,8 @@
 //! A FETCH has an answer on its own stream and data on another one, and either of them
 //! may end first. It is over when both are there.
 
+use std::time::Instant;
+
 use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
 use super::fetch_stream::ExpectedFetch;
 use super::request_update::check_range_filters;
@@ -27,6 +29,8 @@ pub(super) struct FetchReceiveState {
     /// joins.
     pub(super) instead_of_joining: Option<Box<Fetch>>,
     pub(super) data: FetchData,
+    /// Since when nothing but the data is missing.
+    pub(super) waits_since: Option<Instant>,
 }
 
 /// The stream with the objects.
@@ -249,9 +253,11 @@ impl MoQSession {
     /// The publisher has nothing more to say. A stream that was reset may never show whose it
     /// was, so we do not wait for ever.
     pub(super) fn wait_for_fetch_data(&mut self, request_id: RequestId) {
+        let now = self.now;
         if let Some(fetch) = self.fetch_state(request_id)
             && fetch.data == FetchData::NotBegun
         {
+            fetch.waits_since = Some(now);
             let timeout = self.settings.publish_done_stream_count_timeout;
             self.arm(TimerId::FetchData(request_id), timeout);
         }
@@ -261,6 +267,11 @@ impl MoQSession {
         if let Some(fetch) = self.fetch_state(request_id)
             && fetch.data == FetchData::NotBegun
         {
+            if let Some(since) = fetch.waits_since
+                && let Some(more) = self.more_time(since)
+            {
+                return self.arm(TimerId::FetchData(request_id), more);
+            }
             let reason = "the data did not come";
             self.on_request_failed(request_id, ResetStreamErrorCode::INTERNAL_ERROR, reason);
         }
