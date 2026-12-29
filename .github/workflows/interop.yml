@@ -52,6 +52,8 @@ jobs:
         run: |
           cargo test -p moq-interop --test quiche -- --ignored
           cargo test -p moq-interop --features transport-quiche --test quiche -- --ignored
+          cargo test -p moq-interop --features web-transport-quinn --test quiche -- --ignored
+          cargo test -p moq-interop --features web-transport-quiche --test quiche -- --ignored
 
   moxygen:
     name: facebookexperimental/moxygen
