@@ -13,7 +13,7 @@ use crate::transport::{Connected, Connection};
 use crate::{AsyncTimer, Error};
 
 #[cfg(test)]
-mod tests;
+mod driver_test;
 
 /// So many inputs of the connection come before the timer has its turn.
 const INPUTS: usize = 64;
