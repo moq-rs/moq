@@ -1,10 +1,9 @@
 [workspace]
 members = [
-    "examples", # Examples
-    "moqp", # Publish
-    "moqr", # Relay
-    "moqs", # Subscribe
     "moqt", # Transport
+    "moqr", # Relay
+    "moqn", # Network
+    "examples", # Examples
     "reserved/moqa", # Agent
     "reserved/moqb", # Broker
     "reserved/moqc", # Client
@@ -14,7 +13,8 @@ members = [
     "reserved/moqg", # Geocode
     "reserved/moql", # Lite/LOC
     "reserved/moqm", # Media
-    "reserved/moqn", # Network
+    "reserved/moqp", # Publish
+    "reserved/moqs", # Subscribe
     "reserved/moqw", # WebAssembly
     "reserved/moqx", # X-Async
 ]
@@ -27,17 +27,23 @@ opt-level = 0
 version = "0.0.1"
 authors = ["Rain Liu <y@liu.mx>"]
 edition = "2024"
+# The oldest Rust that must work. CI builds with it.
+rust-version = "1.89"
 license = "MIT/Apache-2.0"
 homepage = "https://moq.rs"
 repository = "https://github.com/moq-rs/moq"
 keywords = ["sansio", "networking", "protocols"]
 categories = ["network-programming"]
 
+# Public types can grow without a breaking change. This cannot be added after 1.0.
+[workspace.lints.clippy]
+exhaustive_structs = "deny"
+exhaustive_enums = "deny"
+
 [workspace.dependencies]
-moqp = { version = "0.0.1", path = "moqp" }
-moqr = { version = "0.0.1", path = "moqr" }
-moqs = { version = "0.0.1", path = "moqs" }
 moqt = { version = "0.0.1", path = "moqt" }
+moqr = { version = "0.0.1", path = "moqr" }
+moqn = { version = "0.0.1", path = "moqn" }
 
 # common dependencies
 sansio = "2"

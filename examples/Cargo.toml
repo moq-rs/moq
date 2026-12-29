@@ -5,19 +5,22 @@ documentation = "https://docs.rs/moq-examples"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 
 [dev-dependencies]
-moqp.workspace = true
-moqr.workspace = true
-moqs.workspace = true
 moqt.workspace = true
+moqr.workspace = true
+moqn.workspace = true
 
 sansio.workspace = true
 tokio.workspace = true
