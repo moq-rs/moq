@@ -10,9 +10,19 @@ use web_transport_quinn::{Request, Session};
 use super::library::WebTransport;
 use crate::transport::quic::quinn::QuinnConnection;
 use crate::transport::streams::Streams;
-use crate::transport::web_transport::{ALPN, Answer, Handshake, Side, choose, refused, uri};
+use crate::transport::web_transport::{Answer, Handshake, choose, refused, uri};
 use crate::transport::{Connected, Connection};
 use crate::{Runtime, TransportError};
+
+/// The one of HTTP/3.
+pub(super) const ALPN: &str = "h3";
+
+/// Who begins.
+#[derive(Debug)]
+pub(super) enum Side {
+    Client(Box<ConnectRequest>),
+    Server(Arc<[Version]>),
+}
 
 /// A connection of a `QuinnWebTransport`.
 pub struct QuinnWebTransportConnection {

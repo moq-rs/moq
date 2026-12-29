@@ -6,17 +6,26 @@
 //!
 //! Only the modules in here know a transport library.
 
-#[cfg(any(feature = "transport-quinn", feature = "web-transport-quiche"))]
+#[cfg(any(
+    feature = "transport-quinn",
+    feature = "web-transport-quiche",
+    feature = "web-transport-quinn"
+))]
 mod guests;
 #[cfg(any(feature = "transport-quiche", feature = "transport-quinn"))]
 pub mod quic;
 #[cfg(any(
     feature = "transport-quiche",
     feature = "transport-quinn",
-    feature = "web-transport-quiche"
+    feature = "web-transport-quiche",
+    feature = "web-transport-quinn"
 ))]
 mod send_queue;
-#[cfg(any(feature = "transport-quinn", feature = "web-transport-quiche"))]
+#[cfg(any(
+    feature = "transport-quinn",
+    feature = "web-transport-quiche",
+    feature = "web-transport-quinn"
+))]
 mod streams;
 #[cfg(any(feature = "web-transport-quiche", feature = "web-transport-quinn"))]
 pub mod web_transport;

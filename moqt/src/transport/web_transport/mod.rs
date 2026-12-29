@@ -24,9 +24,6 @@ use super::Connected;
 use super::streams::{Later, Library, ReadError, ReceiveStream, SendEnd, SendStream, Streams};
 use crate::{AsyncTimer, MoQUri, Runtime, TransportError};
 
-/// The one of HTTP/3.
-const ALPN: &str = "h3";
-
 /// How long the peer may take for HTTP/3 and WebTransport.
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
@@ -38,13 +35,6 @@ const H3_NO_ERROR: u64 = 0x100;
 const SESSION_ID: VarInt = VarInt::from_u32(0);
 
 // --- The handshake
-
-/// Who begins.
-#[derive(Debug)]
-enum Side {
-    Client(Box<ConnectRequest>),
-    Server(Arc<[Version]>),
-}
 
 /// What HTTP/3 has settled.
 struct Answer<L> {
