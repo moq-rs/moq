@@ -1,10 +1,10 @@
 [workspace]
 members = [
-    "moqp", # Sans-IO MoQ Transport protocol
-    "moqt", # Async layer: runtimes and transports
-    "moqr", # Relay
+    "moqp", # Sans-IO MoQ Protocol
+    "moqt", # Async MoQ Transport
+    "moqr", # Relay MoQ
     "examples", # Examples
-    "interop", # Tests with other implementations
+    "interop", # Interop Tests with other implementations
     "reserved/moqa", # Agent
     "reserved/moqb", # Broker
     "reserved/moqc", # Client
@@ -29,14 +29,11 @@ version = "0.0.1"
 authors = ["Rain Liu <y@liu.mx>"]
 edition = "2024"
 # The oldest Rust that must work. CI builds with it.
-# `sfv` needs 1.95. It comes with `web-transport-proto`, which only the WebTransport features of
-# `moqt` use. All crates and features have the same version, to keep it simple.
-# CI reads this line, so it has no comment behind it.
-rust-version = "1.95"
+rust-version = "1.89"
 license = "MIT/Apache-2.0"
 homepage = "https://moq.rs"
 repository = "https://github.com/moq-rs/moq"
-keywords = ["sansio", "networking", "protocols"]
+keywords = ["sansio", "async", "networking", "protocols"]
 categories = ["network-programming"]
 
 # Public types can grow without a breaking change. This cannot be added after 1.0.
@@ -63,10 +60,6 @@ rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs
 # The one of `quiche`.
 boring = "5.7.2"
 quiche = "0.30.2"
-# HTTP/3 and WebTransport as bytes: it does no I/O for us.
-web-transport-proto = "0.8.1"
-# The one of `web-transport-proto`.
-url = "2.5.9"
 rcgen = "0.14.12"
 
 # dev dependencies
