@@ -495,7 +495,11 @@ fn everything_can_be_dropped_at_every_await(#[values(Draft18, Draft22)] version:
     options.up.delay = ms(5);
     options.down.delay = ms(5);
     let mut steps = [0; 6];
-    for (round, polls) in (1..).step_by(STRIDE).enumerate() {
+    let mut polls = 0;
+    for round in 0.. {
+        // Most of them are in the second step.
+        let is_long = steps[2] > 0 && steps[3] == 0;
+        polls += if is_long { STRIDE } else { STRIDE.div_ceil(4) };
         let simulation = Simulation::new(&options);
         let step = AtomicUsize::new(0);
         let session = give_up_after(polls, whole_session(&simulation, &step));
