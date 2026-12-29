@@ -1,157 +1,131 @@
+use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
+use std::time::{Duration, Instant};
 
-use moqp::{Timed, TransportAction, TransportInput, TransportType};
-use quinn_proto::ConnectionHandle;
+use moqp::{Timed, TransportAction, TransportInput, TransportType, Version};
+use quinn::crypto::rustls::HandshakeData;
+use quinn::{Connecting, Runtime};
 
-use super::endpoint::{EndpointRef, Mailbox, Parts};
-use super::sans_io::SansIoConnection;
-use crate::TransportError;
-use crate::runtime::Alarm;
+use super::endpoint::Guest;
+use super::streams::Streams;
 use crate::transport::{Connected, Connection};
+use crate::{AsyncTimer, TransportError};
 
-/// A connection of a `QuinnTransport`. It gets its packets from there and sends through
-/// it, and has a timer of its own.
+/// `quinn` does not say when it has sent the end of a connection. So we look this often.
+const LOOK: Duration = Duration::from_millis(1);
+
+/// If the socket takes no packets, the peer will not be told.
+const GIVE_UP: Duration = Duration::from_secs(1);
+
+/// A connection of a `QuinnTransport`. `quinn` moves its packets and keeps its time.
 #[derive(Debug)]
 pub struct QuinnConnection {
-    endpoint: Arc<EndpointRef>,
-    handle: ConnectionHandle,
-    mailbox: Arc<Mailbox>,
-    /// `None`: only in `drop`.
-    connection: Option<SansIoConnection>,
-    alarm: Alarm,
-    /// For `EndpointRef::poll_sent`.
-    last_packet: u64,
-    /// There was no room for a packet, so there may be more.
-    is_blocked: bool,
-    /// The endpoint does not know this connection any more.
-    is_forgotten: bool,
+    runtime: Arc<dyn Runtime>,
+    /// Until the handshake is through.
+    connecting: Option<Connecting>,
+    /// From then on.
+    streams: Option<Streams>,
+    error: Option<TransportError>,
+    /// When `poll_closed` looks again, and when it gives up.
+    closing: Option<(Pin<Box<dyn AsyncTimer>>, Instant)>,
+    _guest: Option<Guest>,
 }
 
 impl QuinnConnection {
-    pub(super) fn new(endpoint: Arc<EndpointRef>, parts: Parts) -> Self {
+    pub(super) fn new(
+        runtime: Arc<dyn Runtime>,
+        connecting: Connecting,
+        guest: Option<Guest>,
+    ) -> Self {
         Self {
-            endpoint,
-            handle: parts.handle,
-            mailbox: parts.mailbox,
-            connection: Some(parts.connection),
-            alarm: Alarm::default(),
-            last_packet: 0,
-            is_blocked: false,
-            is_forgotten: false,
+            runtime,
+            connecting: Some(connecting),
+            streams: None,
+            error: None,
+            closing: None,
+            _guest: guest,
         }
     }
 
-    /// For statistics.
-    pub fn quinn(&self) -> &quinn_proto::Connection {
-        self.connection().quinn()
+    /// For statistics. `None`: before the handshake.
+    pub fn quinn(&self) -> Option<&quinn::Connection> {
+        self.streams.as_ref().map(Streams::quinn)
     }
+}
 
-    fn connection(&self) -> &SansIoConnection {
-        self.connection.as_ref().expect("it is there until the end")
-    }
-
-    /// Everything but the inputs. `false`: there was nothing to do, and something will
-    /// wake the task.
-    fn work(&mut self, cx: &mut Context<'_>) -> bool {
-        let Some(connection) = &mut self.connection else {
-            return false;
-        };
-        let runtime = &*self.endpoint.runtime;
-        let (events, failure) = self.mailbox.poll(cx);
-        let mut has_worked = !events.is_empty() || failure.is_some();
-        for event in events {
-            connection.handle_event(runtime.now(), event);
-        }
-        if let Some(error) = failure {
-            connection.lose(error, None);
-        }
-        if let Some(now) = self.alarm.poll(runtime, connection.poll_timeout(), cx) {
-            has_worked = true;
-            connection.handle_timeout(now);
-        }
-        while let Some(event) = connection.poll_endpoint_event() {
-            has_worked = true;
-            if self.is_forgotten {
-                continue;
-            }
-            self.is_forgotten = event.is_drained();
-            if let Some(answer) = self.endpoint.handle_event(self.handle, event) {
-                connection.handle_event(runtime.now(), answer);
-            }
-        }
-        let room = self.endpoint.poll_room(cx);
-        self.is_blocked = room == 0;
-        let packets = std::iter::from_fn(|| connection.poll_packet());
-        let packets: Vec<_> = packets.take(room).collect();
-        if !packets.is_empty() {
-            has_worked = true;
-            self.last_packet = self.endpoint.send(packets);
-        }
-        has_worked
-    }
+/// By ALPN. `None`: none that we know.
+fn version(connection: &quinn::Connection) -> Option<Version> {
+    let data = connection.handshake_data()?;
+    let protocol = data.downcast::<HandshakeData>().ok()?.protocol?;
+    Version::from_alpn(std::str::from_utf8(&protocol).ok()?)
 }
 
 impl Connection for QuinnConnection {
     fn poll_connected(&mut self, cx: &mut Context<'_>) -> Poll<Result<Connected, TransportError>> {
-        loop {
-            let has_worked = self.work(cx);
-            let connection = self.connection();
-            if connection.is_connected() {
-                return Poll::Ready(Ok(Connected::new(
-                    connection.version(),
+        let Some(connecting) = &mut self.connecting else {
+            let error = self.error.clone();
+            let error = error.unwrap_or_else(|| TransportError::new("the handshake is over"));
+            return Poll::Ready(Err(error));
+        };
+        let result = ready!(Pin::new(connecting).poll(cx));
+        self.connecting = None;
+        Poll::Ready(match result {
+            Ok(connection) => {
+                let supports_datagrams = connection.max_datagram_size().is_some();
+                let version = version(&connection);
+                self.streams = Some(Streams::new(self.runtime.clone(), connection));
+                Ok(Connected::new(
+                    version,
                     TransportType::Quic,
-                    connection.supports_datagrams(),
-                )));
+                    supports_datagrams,
+                ))
             }
-            if let Some(error) = connection.error() {
-                return Poll::Ready(Err(error.clone()));
+            Err(error) => {
+                let error = TransportError::new(error);
+                self.error = Some(error.clone());
+                Err(error)
             }
-            if !has_worked {
-                return Poll::Pending;
-            }
-        }
+        })
     }
 
     fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Timed<TransportInput>> {
-        loop {
-            // First what is here: it may let us send more.
-            if let Some(input) = self.connection.as_mut().and_then(|c| c.poll_input()) {
-                return Poll::Ready(input);
-            }
-            if !self.work(cx) {
-                return Poll::Pending;
-            }
+        match &mut self.streams {
+            Some(streams) => streams.poll_input(cx),
+            None => Poll::Pending,
         }
     }
 
     fn handle_write(&mut self, action: Timed<TransportAction>) {
-        if let Some(connection) = &mut self.connection {
-            connection.handle_action(action);
+        match &mut self.streams {
+            Some(streams) => streams.handle_action(action.message),
+            // Without a session, there is only one action. `quinn` tells the peer.
+            None => self.connecting = None,
         }
     }
 
     fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        while self.work(cx) {}
-        if self.is_blocked {
-            return Poll::Pending;
+        if self.error().is_some() {
+            return Poll::Ready(());
         }
-        self.endpoint.poll_sent(cx, self.last_packet)
+        let runtime = &self.runtime;
+        let (timer, give_up) = self.closing.get_or_insert_with(|| {
+            let now = runtime.now();
+            (runtime.new_timer(now + LOOK), now + GIVE_UP)
+        });
+        loop {
+            ready!(timer.as_mut().poll(cx));
+            let has_told = self.streams.as_ref().is_none_or(Streams::has_told);
+            let now = runtime.now();
+            if has_told || now >= *give_up {
+                return Poll::Ready(());
+            }
+            timer.as_mut().reset(now + LOOK);
+        }
     }
 
     fn error(&self) -> Option<TransportError> {
-        self.connection().error().cloned()
-    }
-}
-
-/// The transport goes on with it until the peer needs no answers any more.
-impl Drop for QuinnConnection {
-    fn drop(&mut self) {
-        if let Some(mut connection) = self.connection.take()
-            && !self.is_forgotten
-        {
-            connection.close(self.endpoint.runtime.now());
-            self.endpoint.take_over(self.handle, connection);
-        }
+        let error = self.streams.as_ref().and_then(Streams::error);
+        error.or(self.error.as_ref()).cloned()
     }
 }

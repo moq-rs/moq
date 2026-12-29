@@ -7,6 +7,7 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,14 +15,14 @@ use moqt::proto::{
     BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, SubgroupIdFormat,
     SubscribeOk, SubscribeRequest, TrackItem, Version,
 };
+use moqt::transport::quinn::quinn::ConnectionError;
 use moqt::transport::quinn::transport_config;
-use moqt::{
-    AsyncUdpSocket, Connection, Error, MoQSession, Packet, Request, Runtime, SubscriptionHandle,
-};
+use moqt::{Config, Connection, Error, MoQSession, Request, Runtime, SubscriptionHandle};
 use rstest::rstest;
 
+use crate::handle_tests::join;
 use crate::live::full_track_name;
-use crate::runtime::{Slot, timeout};
+use crate::runtime::{Either, Slot, select, timeout};
 use crate::simulation::{NAME, Options, SERVER, Simulation, address};
 
 const SIZE: usize = 200_000;
@@ -99,6 +100,26 @@ fn a_socket_that_is_often_busy(#[values(Version::Draft18, Version::Draft22)] ver
     simulation.finish();
 }
 
+/// GSO and GRO: a system call for each packet would be slow.
+#[rstest]
+fn packets_go_in_batches(#[values(Version::Draft18, Version::Draft22)] version: Version) {
+    let mut options = Options::new(version);
+    // So fast that packets arrive at the same time.
+    options.down.bits_per_second = 100_000_000_000_000;
+    let (simulation, client) = start(&options);
+    simulation.runtime.block_on(async {
+        receive(client.subscribe(wants_one()).await.unwrap()).await;
+        client.close().await;
+    });
+    let (sent, received) = {
+        let world = simulation.runtime.world();
+        (world.batches_sent, world.batches_received)
+    };
+    assert!(sent > 10 && received > 10, "{sent} {received}");
+    drop(client);
+    simulation.finish();
+}
+
 #[test]
 fn an_error_of_the_socket_reaches_the_application() {
     let simulation = Simulation::new(&Options::new(Version::Draft22));
@@ -110,8 +131,9 @@ fn an_error_of_the_socket_reaches_the_application() {
         let Err(Error::Transport(error)) = client.subscribe(wants_one()).await else {
             panic!("no error");
         };
-        let error: &io::Error = error.source().unwrap().downcast_ref().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        // `quinn` only logs what the socket says.
+        let error: &ConnectionError = error.source().unwrap().downcast_ref().unwrap();
+        assert!(matches!(error, ConnectionError::TransportError(_)));
         assert!(client.next_request().await.is_err());
         assert!(client.next_event().await.is_err());
         client.close().await; // Nobody can be told, and nobody waits for that.
@@ -184,7 +206,7 @@ fn reading_lets_the_peer_go_on() {
     simulation.finish();
 }
 
-/// `quinn-proto` gives the number of a connection that has ended to the next one.
+/// `quinn` gives the number of a connection that has ended to the next one.
 #[test]
 fn connections_come_and_go() {
     let simulation = Simulation::new(&Options::new(Version::Draft22));
@@ -215,19 +237,12 @@ fn a_packet_of_an_unknown_quic_version_gets_an_answer() {
         contents.extend([7; 8]);
     }
     contents.resize(1200, 0);
-    let mut answers = Vec::new();
-    runtime.block_on(async {
-        let mut socket = runtime.socket(other);
-        let packet = Packet::new(address(SERVER), contents);
-        std::future::poll_fn(|cx| socket.poll_send(cx, &packet))
-            .await
-            .unwrap();
-        std::future::poll_fn(|cx| socket.poll_recv(cx, &mut answers))
-            .await
-            .unwrap();
+    let answer = runtime.block_on(async {
+        let socket = runtime.socket(other);
+        socket.send(address(SERVER), &contents);
+        socket.receive().await
     });
-    assert_eq!(answers[0].remote, address(SERVER));
-    assert_eq!(answers[0].contents[1..5], [0; 4], "version negotiation");
+    assert_eq!(answer[1..5], [0; 4], "version negotiation");
     simulation.finish();
 }
 
@@ -271,23 +286,27 @@ fn a_limit_on_the_number_of_clients() {
     simulation.server.set_max_connections(1);
     for _ in 0..3 {
         runtime.block_on(async {
+            // It counts as soon as the application has it, also before its handshake.
             let mut first = pin!(simulation.connect());
-            assert!(timeout(&runtime, ms(100), first.as_mut()).await.is_none());
+            let accepted = poll_fn(|cx| simulation.server.poll_incoming(cx));
+            let Either::Second(accepted) = select(first.as_mut(), accepted).await else {
+                panic!("nobody has accepted it");
+            };
+            let server = simulation.server.clone();
+            let next = Arc::new(Slot::default());
+            let same = next.clone();
+            runtime.spawn(Box::pin(async move { same.set(server.accept().await) }));
             let start = runtime.now();
             let second = simulation.connect().await;
             assert!(matches!(second, Err(Error::Transport(_))));
             assert!(runtime.now() - start < SECOND);
+            drop(accepted);
+            assert!(first.await.is_err());
 
-            let accept = simulation.accept();
-            let accepted = Arc::new(Slot::default());
-            let same = accepted.clone();
-            runtime.spawn(Box::pin(async move { same.set(accept.await) }));
-            let client = first.await.unwrap();
-            let server = accepted.get().await.unwrap().unwrap();
-            // Now it counts as one that is accepted.
-            assert!(simulation.connect().await.is_err());
-            client.close().await;
-            drop(server);
+            // There is room again.
+            let third = simulation.connect();
+            assert!(timeout(&runtime, SECOND, third).await.is_none());
+            drop(next.get().await.unwrap());
             runtime.sleep(10 * SECOND).await;
         });
     }
@@ -323,5 +342,67 @@ fn a_connection_that_is_dropped_long_after_its_end() {
         client.close().await;
     });
     drop(client);
+    simulation.finish();
+}
+
+/// They share what `quinn` tells one of them.
+#[test]
+fn several_tasks_accept() {
+    let simulation = Simulation::new(&Options::new(Version::Draft22));
+    let runtime = simulation.runtime.clone();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    for _ in 0..3 {
+        let (server, same) = (simulation.server.clone(), simulation.dyn_runtime());
+        let accepted = accepted.clone();
+        runtime.spawn(Box::pin(async move {
+            while let Some(connection) = server.accept().await {
+                accepted.fetch_add(1, Ordering::Relaxed);
+                let session = MoQSession::accept(same.clone(), connection, Config::default());
+                publish(session.await.unwrap()).await;
+            }
+        }));
+    }
+    runtime.block_on(async {
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            // Each keeps the task that has accepted it.
+            clients.push(simulation.connect().await.unwrap());
+        }
+        for client in clients {
+            receive(client.subscribe(wants_one()).await.unwrap()).await;
+            client.close().await;
+        }
+    });
+    assert_eq!(accepted.load(Ordering::Relaxed), 3);
+    simulation.finish(); // All of them learn that it is closed.
+}
+
+/// QUIC finds out what the path can take. This session does nothing but send datagrams,
+/// so nothing else wakes its task.
+#[test]
+fn datagrams_grow_with_the_path() {
+    let simulation = Simulation::new(&Options::new(Version::Draft22));
+    let (client, server) = simulation.sessions();
+    let runtime = simulation.runtime.clone();
+    runtime.block_on(async {
+        let accept = async {
+            let Ok(Some(Request::Subscribe(request))) = server.next_request().await else {
+                panic!("no request");
+            };
+            request.accept(SubscribeOk::default()).unwrap()
+        };
+        let (subscription, mut track) = join(client.subscribe(wants_one()), accept).await;
+        let mut subscription = subscription.unwrap();
+        runtime.sleep(5 * SECOND).await;
+        let large = |id| (ObjectHeader::new(0, id), Bytes::from(vec![7; 1300]));
+        let (header, payload) = large(0);
+        let _ = track.datagram(header, payload, false); // Not before it knows.
+        runtime.sleep(SECOND).await;
+        let (header, payload) = large(1);
+        track.datagram(header, payload, true).unwrap();
+        let item = subscription.next().await.unwrap();
+        assert!(matches!(item, Some(TrackItem::Datagram { .. })), "{item:?}");
+    });
+    drop((client, server));
     simulation.finish();
 }

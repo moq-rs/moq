@@ -10,31 +10,25 @@ mod stream_publisher;
 mod subscription_handle;
 mod track_publisher;
 
-use std::future::poll_fn;
 use std::net::SocketAddr;
-use std::pin::pin;
 use std::sync::Arc;
-use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use moqp::{
     Command, ControlMessage, Event, Goaway, MoQSettings, PublishRequest, Role,
     SessionCloseErrorCode, Setup, SubscribeRequest, TransportType, Version,
 };
 
-use self::state::{Handle, MoQSessionRef};
+use self::state::{Handle, MoQSessionRef, State};
+use crate::Runtime;
 use crate::moq_driver::MoQDriver;
-use crate::runtime::{Alarm, Runtime};
 use crate::transport::{Connection, Transport};
-use crate::{Error, MoQUri, TransportError};
+use crate::{Error, MoQUri};
 
 pub use self::request::{IncomingRequest, Request};
 pub use self::stream_publisher::StreamPublisher;
 pub use self::subscription_handle::SubscriptionHandle;
 pub use self::track_publisher::TrackPublisher;
-
-/// If a host has several addresses, each but the last one has this much time.
-const NEXT_ADDRESS: Duration = Duration::from_secs(5);
 
 /// How a session begins.
 #[derive(Debug, Clone)]
@@ -134,13 +128,15 @@ impl Drop for MoQSession {
 impl MoQSession {
     // --- The begin
 
-    /// Connects to the server at `uri`, which begins with `moqt://`. Returns when the
-    /// server has sent its SETUP.
+    /// Connects to the server at `addr`. Returns when the server has sent its SETUP.
     ///
-    /// If the host has several addresses, they are tried one after the other.
+    /// `uri` begins with `moqt://`. Its host is the one that the certificate must be for,
+    /// and its path is what we want there. Looking up the address is up to the
+    /// application, as each runtime has its own way.
     pub async fn connect(
         runtime: Arc<dyn Runtime>,
         transport: &dyn Transport,
+        addr: SocketAddr,
         uri: &str,
         mut config: Config,
     ) -> Result<Self, Error> {
@@ -150,7 +146,7 @@ impl MoQSession {
         setup
             .authority
             .get_or_insert_with(|| uri.authority().to_owned());
-        // Its mistakes are found before anybody hears of us.
+        // Finds mistakes before anybody hears of us.
         config.begin(
             runtime.now(),
             Version::ALL[0],
@@ -158,32 +154,8 @@ impl MoQSession {
             TransportType::Quic,
         )?;
 
-        let addresses = match uri.host().parse() {
-            Ok(address) => vec![SocketAddr::new(address, uri.port())],
-            Err(_) => {
-                let addresses = runtime.resolve_host(uri.host(), uri.port()).await;
-                addresses.map_err(TransportError::new)?
-            }
-        };
-        let mut result = Err(TransportError::new("the host has no address").into());
-        let last = addresses.len().saturating_sub(1);
-        for (index, remote) in addresses.into_iter().enumerate() {
-            let connection = match transport.connect(remote, &uri) {
-                Ok(connection) => connection,
-                Err(error) => {
-                    log::debug!("{remote}: {error}");
-                    result = Err(error.into());
-                    continue;
-                }
-            };
-            let limit = (index < last).then(|| runtime.now() + NEXT_ADDRESS);
-            let session = Self::begin(runtime.clone(), connection, Role::Client, config.clone());
-            result = before(&*runtime, limit, session).await;
-            if !matches!(result, Err(Error::Transport(_))) {
-                break;
-            }
-        }
-        result
+        let connection = transport.connect(addr, &uri)?;
+        Self::begin(runtime, connection, Role::Client, config).await
     }
 
     /// Takes a connection of `Transport::accept`. Returns when the client has sent its
@@ -213,7 +185,9 @@ impl MoQSession {
         let inner = Arc::new(MoQSessionRef::new(runtime.clone(), max_items));
         let handle = Handle::new(inner.clone());
         runtime.spawn(Box::pin(MoQDriver::new(inner, connection, role, config)));
-        let begun = poll_fn(|cx| handle.with(|state| state.poll_begun(cx))).await;
+        let begun = handle
+            .wait(&handle.shared.phase_changed, |state| state.poll_begun())
+            .await;
         let (setup, version) = begun?;
         Ok(Self {
             handle,
@@ -258,7 +232,10 @@ impl MoQSession {
     /// The next request of the peer. `None`: the session has ended without an error.
     pub async fn next_request(&self) -> Result<Option<Request>, Error> {
         loop {
-            let next = poll_fn(|cx| self.handle.with(|state| state.poll_request(cx))).await?;
+            let next = self
+                .handle
+                .wait(&self.handle.shared.request_received, State::poll_request)
+                .await?;
             let Some((request_id, message)) = next else {
                 return Ok(None);
             };
@@ -276,7 +253,9 @@ impl MoQSession {
     /// Nobody has to call this. If too many optional events wait, the oldest ones go, and
     /// `Event::Lost` counts them.
     pub async fn next_event(&self) -> Result<Option<Event>, Error> {
-        poll_fn(|cx| self.handle.with(|state| state.poll_event(cx))).await
+        self.handle
+            .wait(&self.handle.shared.event_received, State::poll_event)
+            .await
     }
 
     /// Asks the peer to go, and waits until it has. New requests are refused, and the
@@ -287,7 +266,7 @@ impl MoQSession {
     pub async fn goaway(&self, goaway: Goaway) -> Result<(), Error> {
         self.handle
             .with(|state| state.command(Command::Goaway(goaway)))?;
-        poll_fn(|cx| self.handle.with(|state| state.poll_over(cx))).await
+        self.wait_until_over().await
     }
 
     /// Ends the session at once, and waits until the peer has been told. What has not
@@ -303,7 +282,14 @@ impl MoQSession {
         let _ = self
             .handle
             .with(|state| state.command(Command::Close { code, reason }));
-        let _ = poll_fn(|cx| self.handle.with(|state| state.poll_over(cx))).await;
+        let _ = self.wait_until_over().await;
+    }
+
+    async fn wait_until_over(&self) -> Result<(), Error> {
+        let phase_changed = &self.handle.shared.phase_changed;
+        self.handle
+            .wait(phase_changed, |state| state.poll_over())
+            .await
     }
 
     /// Does something with the session of the core, at the time that it gets as well. It
@@ -321,25 +307,4 @@ impl MoQSession {
         self.handle
             .with(|state| state.call(|core, now| Ok(action(core, now))))
     }
-}
-
-/// `deadline`: then the future is dropped.
-async fn before<T>(
-    runtime: &dyn Runtime,
-    deadline: Option<Instant>,
-    future: impl Future<Output = Result<T, Error>>,
-) -> Result<T, Error> {
-    let mut future = pin!(future);
-    let mut alarm = Alarm::default();
-    poll_fn(|cx| {
-        if let Poll::Ready(result) = future.as_mut().poll(cx) {
-            return Poll::Ready(result);
-        }
-        if alarm.poll(runtime, deadline, cx).is_some() {
-            let error = TransportError::new("the server does not answer");
-            return Poll::Ready(Err(error.into()));
-        }
-        Poll::Pending
-    })
-    .await
 }

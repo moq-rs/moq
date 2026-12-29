@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
+use std::io::IoSliceMut;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,9 +18,10 @@ use moqt::transport::quinn::rustls::pki_types::{
 use moqt::transport::quinn::{
     QuinnTransport, client_config, rustls, server_config, transport_config,
 };
+use moqt::udp::{EcnCodepoint, RecvMeta, Transmit};
 use moqt::{
-    Config, EcnCodepoint, Error, IncomingRequest, MoQSession, Packet, Request, Runtime,
-    TokioRuntime, TrackPublisher, Transport,
+    Config, Error, IncomingRequest, MoQSession, Request, Runtime, TokioRuntime, TrackPublisher,
+    Transport,
 };
 use tokio::net::UdpSocket;
 use tokio::time::{sleep_until, timeout};
@@ -28,7 +30,7 @@ const LOCALHOST: &str = "127.0.0.1:0";
 const LIMIT: Duration = Duration::from_secs(20);
 
 fn runtime() -> Arc<dyn Runtime> {
-    Arc::new(TokioRuntime::new())
+    Arc::new(TokioRuntime)
 }
 
 fn full_track_name(name: &'static str) -> FullTrackName {
@@ -172,7 +174,7 @@ async fn subscribe(session: MoQSession, track: Track) -> Result<Vec<Duration>, E
 /// `client` has to live as long as the session needs new connections: not at all.
 async fn connect(client: &QuinnTransport, remote: SocketAddr) -> Result<MoQSession, Error> {
     let uri = format!("moqt://{remote}");
-    MoQSession::connect(runtime(), client, &uri, Config::default()).await
+    MoQSession::connect(runtime(), client, remote, &uri, Config::default()).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -349,47 +351,122 @@ async fn important_data_overtakes_the_rest_on_a_slow_line() {
     assert!(video > 2 * audio);
 }
 
-/// By its name. Not every system has the same addresses for it.
+/// The certificate is for the name in the URI, not for the address.
 #[tokio::test]
 async fn the_name_of_a_host() {
-    let addresses = runtime().resolve_host("localhost", 4433).await.unwrap();
-    assert!(!addresses.is_empty());
-    for address in addresses {
-        assert!(address.ip().is_loopback() && address.port() == 4433);
-    }
+    let certificate = Certificate::new();
+    let server = certificate.server();
+    tokio::spawn(serve(server.clone(), Vec::new()));
+    let client = certificate.client(Version::Draft22);
+    let addr = server.local_addr().unwrap();
+    let uri = format!("moqt://localhost:{}", addr.port());
+    let session = MoQSession::connect(runtime(), &client, addr, &uri, Config::default());
+    let session = timeout(LIMIT, session).await.expect("too slow").unwrap();
+    session.close().await;
 }
 
-/// What `tokio` alone does not do.
+/// What `tokio` alone does not do: ECN, our own address, and many datagrams with one
+/// system call, if the system can do that.
 #[tokio::test]
-async fn the_socket_knows_ecn_and_our_own_address() {
-    let runtime = TokioRuntime::new();
+async fn the_socket_knows_ecn_and_batches() {
+    let runtime = TokioRuntime;
     let socket = |address: &str| {
         let socket = std::net::UdpSocket::bind(address).unwrap();
         runtime.wrap_udp_socket(socket).unwrap()
     };
-    let mut receiver = socket("0.0.0.0:0");
-    let mut sender = socket(LOCALHOST);
+    let receiver = socket("0.0.0.0:0");
+    let socket = socket(LOCALHOST);
+    let mut poller = socket.clone().create_io_poller();
     let remote = (Ipv4Addr::LOCALHOST, receiver.local_addr().unwrap().port()).into();
+    let segments = socket.max_transmit_segments().min(10);
+    println!(
+        "GSO: {}, GRO: {}, may fragment: {}",
+        socket.max_transmit_segments(),
+        receiver.max_receive_segments(),
+        socket.may_fragment()
+    );
     // Windows leaves the last one to routers.
     let codepoints = [EcnCodepoint::Ect0, EcnCodepoint::Ect1, EcnCodepoint::Ce];
-    let codepoint = |index| codepoints[index % if cfg!(windows) { 2 } else { 3 }];
-    // Not all of the same size, or the system could join them.
-    let sizes: Vec<usize> = (0..50).map(|index| 100 + index % 7 * 200).collect();
-    let mut received = Vec::new();
-    for (index, size) in sizes.iter().enumerate() {
-        let mut packet = Packet::new(remote, vec![index as u8; *size]);
-        packet.ecn = Some(codepoint(index));
-        poll_fn(|cx| sender.poll_send(cx, &packet)).await.unwrap();
+    let mut buffer = vec![0; 2048 * receiver.max_receive_segments().max(1)];
+    for round in 0..30 {
+        let ecn = Some(codepoints[round % if cfg!(windows) { 2 } else { 3 }]);
+        let size = 1000 + round;
+        // The last one is shorter.
+        let mut sent: Vec<_> = (0..segments)
+            .map(|index| vec![(round + index) as u8; size])
+            .collect();
+        sent.last_mut().unwrap().truncate(100);
+        let transmit = Transmit {
+            destination: remote,
+            ecn,
+            contents: &sent.concat(),
+            segment_size: (segments > 1).then_some(size),
+            src_ip: None,
+        };
+        loop {
+            poll_fn(|cx| poller.as_mut().poll_writable(cx))
+                .await
+                .unwrap();
+            match socket.try_send(&transmit) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                result => break result.unwrap(),
+            }
+        }
+
+        let mut received = Vec::new();
+        while received.len() < segments {
+            let mut metas = [RecvMeta::default()];
+            let receive = poll_fn(|cx| {
+                let mut buffers = [IoSliceMut::new(&mut buffer)];
+                receiver.poll_recv(cx, &mut buffers, &mut metas)
+            });
+            let receive = timeout(Duration::from_secs(5), receive);
+            assert_eq!(receive.await.expect("a packet is missing").unwrap(), 1);
+            let [meta] = metas;
+            assert_eq!(meta.addr, socket.local_addr().unwrap());
+            assert_eq!(meta.dst_ip, Some(Ipv4Addr::LOCALHOST.into()));
+            assert_eq!(meta.ecn, ecn);
+            let datagrams = buffer[..meta.len].chunks(meta.stride);
+            received.extend(datagrams.map(<[u8]>::to_vec));
+        }
+        assert_eq!(received, sent);
     }
-    while received.len() < sizes.len() {
-        let receive = poll_fn(|cx| receiver.poll_recv(cx, &mut received));
-        let receive = tokio::time::timeout(Duration::from_secs(5), receive);
-        receive.await.expect("a packet is missing").unwrap();
-    }
-    for (index, (packet, size)) in received.iter().zip(sizes).enumerate() {
-        assert_eq!(packet.contents, vec![index as u8; size]);
-        assert_eq!(packet.remote, sender.local_addr().unwrap());
-        assert_eq!(packet.local_ip, Some(Ipv4Addr::LOCALHOST.into()));
-        assert_eq!(packet.ecn, Some(codepoint(index)));
+}
+
+/// `cargo test --release -p moqt --test tokio_test -- --ignored --nocapture throughput`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it only measures"]
+async fn throughput() {
+    let certificate = Certificate::new();
+    let server = certificate.server();
+    let track = Track {
+        name: "bulk",
+        priority: 128,
+        interval: Duration::ZERO,
+        size: 1 << 20,
+        count: 1500,
+    };
+    tokio::spawn(serve(server.clone(), vec![track]));
+    let remote = server.local_addr().unwrap();
+    for clients in [1, 4] {
+        for _ in 0..3 {
+            let mut tasks = tokio::task::JoinSet::new();
+            let start = Instant::now();
+            for _ in 0..clients {
+                let client = certificate.client(Version::Draft22);
+                tasks.spawn(async move {
+                    let session = connect(&client, remote).await?;
+                    let arrivals = subscribe(session.clone(), track).await?;
+                    session.close().await;
+                    Ok::<_, Error>(arrivals.len() * track.size)
+                });
+            }
+            let mut bytes = 0;
+            while let Some(result) = tasks.join_next().await {
+                bytes += result.unwrap().unwrap();
+            }
+            let speed = bytes as f64 * 8.0 / start.elapsed().as_secs_f64() / 1e9;
+            println!("{clients} clients: {speed:.2} Gbit/s");
+        }
     }
 }

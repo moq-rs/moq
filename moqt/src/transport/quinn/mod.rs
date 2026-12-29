@@ -1,17 +1,17 @@
-//! Native QUIC, on `quinn-proto`.
+//! Native QUIC, on `quinn`.
 //!
-//! [`QuinnTransport`] has the socket, with a task that moves the packets. Each
-//! [`QuinnConnection`] does its own work when its session polls it.
+//! `quinn` has the socket, the packets and the time, with tasks of its own.
+//! [`QuinnTransport`] is one of its endpoints. A [`QuinnConnection`] translates between the
+//! messages of the core and the streams of `quinn`, and decides whose data goes first.
 
 mod config;
 mod connection;
 mod endpoint;
-mod sans_io;
-#[cfg(test)]
-mod tests;
+mod signals;
+mod streams;
 
 /// For the types of the configuration.
-pub use quinn_proto;
+pub use quinn;
 pub use rustls;
 
 pub use config::{client_config, server_config, transport_config};

@@ -5,10 +5,11 @@ use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use moqt::proto::{Timed, TransportAction, TransportInput, Version};
-use moqt::transport::quinn::quinn_proto::{
-    Endpoint, EndpointConfig, HashedConnectionIdGenerator, PathStats, TransportConfig,
+use moqt::transport::quinn::quinn::{
+    ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, PathStats, TransportConfig,
 };
 use moqt::transport::quinn::rustls::{self, pki_types};
 use moqt::transport::quinn::{
@@ -83,6 +84,8 @@ pub struct Simulation {
     pub runtime: TestRuntime,
     pub client: QuinnTransport,
     pub server: Arc<QuinnTransport>,
+    /// Where the client looks for the server.
+    pub server_address: SocketAddr,
     /// Of the connection that was accepted last, for the statistics of QUIC.
     pub server_path: Arc<Mutex<PathStats>>,
 }
@@ -100,7 +103,9 @@ impl Connection for Watched {
     }
 
     fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Timed<TransportInput>> {
-        *self.path.lock().unwrap() = self.connection.quinn().stats().path;
+        if let Some(quinn) = self.connection.quinn() {
+            *self.path.lock().unwrap() = quinn.stats().path;
+        }
         self.connection.poll_read(cx)
     }
 
@@ -117,6 +122,23 @@ impl Connection for Watched {
     }
 }
 
+/// Always the same ones.
+struct ConnectionIds(Rng);
+
+impl ConnectionIdGenerator for ConnectionIds {
+    fn generate_cid(&mut self) -> ConnectionId {
+        ConnectionId::new(&self.0.next().to_le_bytes())
+    }
+
+    fn cid_len(&self) -> usize {
+        8
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
+
 impl Simulation {
     pub fn new(options: &Options) -> Self {
         let mut rng = Rng(options.seed);
@@ -127,11 +149,18 @@ impl Simulation {
             let key = rng.next();
             config
                 .rng_seed(Some(rng.seed()))
-                .cid_generator(move || Box::new(HashedConnectionIdGenerator::from_key(key)));
-            (Arc::new(config), Some(rng.seed()))
+                .cid_generator(move || Box::new(ConnectionIds(Rng(key))));
+            config
         };
-        let (client_endpoint, client_seed) = endpoint_config();
-        let (server_endpoint, server_seed) = endpoint_config();
+        let (client_endpoint, server_endpoint) = (endpoint_config(), endpoint_config());
+        let dyn_runtime: Arc<dyn Runtime> = Arc::new(runtime.clone());
+        let transport = |config, server, local| {
+            let socket = runtime.socket(address(local));
+            let runtime = dyn_runtime.clone();
+            let endpoint =
+                Endpoint::new_with_abstract_socket(config, server, socket, runtime.clone());
+            QuinnTransport::new(runtime, endpoint.unwrap())
+        };
 
         let (certificate, key) = certificate();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -143,9 +172,7 @@ impl Simulation {
             .unwrap();
         let quic =
             server_config(tls, &options.server_versions, (options.server_transport)()).unwrap();
-        let endpoint = Endpoint::new(server_endpoint, Some(Arc::new(quic)), true, server_seed);
-        let socket = runtime.socket(address(SERVER));
-        let server = QuinnTransport::new(Arc::new(runtime.clone()), socket, endpoint, None);
+        let server = transport(server_endpoint, Some(quic), SERVER);
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate).unwrap();
@@ -156,16 +183,11 @@ impl Simulation {
             .with_no_client_auth();
         let quic =
             client_config(tls, &options.client_versions, (options.client_transport)()).unwrap();
-        let endpoint = Endpoint::new(client_endpoint, None, true, client_seed);
-        let socket = runtime.socket(address(CLIENT));
-        let client = QuinnTransport::new(Arc::new(runtime.clone()), socket, endpoint, Some(quic));
+        let client = transport(client_endpoint, None, CLIENT);
+        client.set_client_config(quic);
 
         {
             let mut world = runtime.world();
-            for name in [NAME, "another.test"] {
-                let ip = address(SERVER).ip();
-                world.hosts.insert(name.to_owned(), vec![ip]);
-            }
             let (client, server) = (address(CLIENT), address(SERVER));
             let up = Pipe::new(start, options.up, Rng(rng.next()));
             world.pipes.insert((client, server), up);
@@ -175,8 +197,9 @@ impl Simulation {
         Self {
             options: options.clone(),
             runtime,
-            client: client.unwrap(),
-            server: Arc::new(server.unwrap()),
+            client,
+            server: Arc::new(server),
+            server_address: address(SERVER),
             server_path: Arc::default(),
         }
     }
@@ -187,7 +210,8 @@ impl Simulation {
 
     pub fn connect(&self) -> impl Future<Output = Result<MoQSession, Error>> + Send + '_ {
         let config = self.options.client.clone();
-        MoQSession::connect(self.dyn_runtime(), &self.client, self.options.uri, config)
+        let (runtime, addr) = (self.dyn_runtime(), self.server_address);
+        MoQSession::connect(runtime, &self.client, addr, self.options.uri, config)
     }
 
     /// `None`: the server is closed.

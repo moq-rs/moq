@@ -4,7 +4,9 @@
 //! things, each behind a trait:
 //!
 //! - a [`Runtime`] for tasks, timers and sockets. With the feature `runtime-tokio`, there is
-//!   `TokioRuntime`;
+//!   `TokioRuntime`, and with `runtime-smol`, there is `SmolRuntime`. Trait and
+//!   implementations are those of [`quinn`], whose sockets send and receive many packets
+//!   with one system call where the system can do that;
 //! - a [`Transport`], which makes a [`Connection`] for each session. With the feature
 //!   `transport-quinn`, there is `QuinnTransport` in `transport::quinn`, for QUIC.
 //!
@@ -15,14 +17,20 @@
 //! # A subscriber
 //!
 //! ```rust,no_run
+//! use std::net::SocketAddr;
 //! use std::sync::Arc;
 //!
 //! use moqt::proto::{FullTrackName, SubscribeRequest, TrackItem, TrackNamespace};
 //! use moqt::{Config, Error, MoQSession, Runtime, Transport};
 //!
-//! async fn watch(runtime: Arc<dyn Runtime>, transport: &dyn Transport) -> Result<(), Error> {
+//! async fn watch(
+//!     runtime: Arc<dyn Runtime>,
+//!     transport: &dyn Transport,
+//!     addr: SocketAddr,
+//! ) -> Result<(), Error> {
 //!     let uri = "moqt://relay.example.com:4433/live";
-//!     let session = MoQSession::connect(runtime, transport, uri, Config::default()).await?;
+//!     let config = Config::default();
+//!     let session = MoQSession::connect(runtime, transport, addr, uri, config).await?;
 //!     let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
 //!     let mut subscription = session.subscribe(SubscribeRequest::new(track)).await?;
 //!     while let Some(item) = subscription.next().await? {
@@ -88,10 +96,8 @@ mod error;
 mod moq_driver;
 mod moq_session;
 mod moq_uri;
-pub mod runtime;
 #[cfg(feature = "transport-quinn")]
 mod send_queue;
-mod sync;
 #[cfg(test)]
 mod testing;
 pub mod transport;
@@ -104,7 +110,12 @@ pub use moq_session::{
     TrackPublisher,
 };
 pub use moq_uri::MoQUri;
-#[cfg(feature = "runtime-tokio")]
-pub use runtime::TokioRuntime;
-pub use runtime::{AsyncTimer, AsyncUdpSocket, EcnCodepoint, Packet, Runtime, default_runtime};
 pub use transport::{Connected, Connection, Transport};
+
+// The async runtime is the one of `quinn`. For another one, implement `Runtime`. `udp` has
+// the types of its sockets.
+#[cfg(feature = "runtime-smol")]
+pub use quinn::SmolRuntime;
+#[cfg(feature = "runtime-tokio")]
+pub use quinn::TokioRuntime;
+pub use quinn::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller, default_runtime, udp};

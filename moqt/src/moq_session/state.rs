@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
@@ -13,10 +13,10 @@ use moqp::{
     Timed, TrackData, TrackItem, TransportAction, TransportInput, Version,
 };
 use sansio::Protocol;
+use tokio::sync::Notify;
 
 use super::events::Events;
-use crate::runtime::Runtime;
-use crate::sync::{Shared, Wakes, register};
+use crate::Runtime;
 use crate::{Error, TransportError};
 
 #[cfg(test)]
@@ -25,8 +25,19 @@ mod tests;
 /// The session of the core, and who waits for what.
 pub(crate) struct MoQSessionRef {
     pub(crate) runtime: Arc<dyn Runtime>,
+    pub(super) shared: Arc<Shared>,
     /// Never locked during a system call or an `await`.
-    state: Shared<State>,
+    state: Mutex<State>,
+}
+
+/// What any number of tasks may wait for. Everything else has one task, whose waker is in
+/// the `State`.
+#[derive(Debug, Default)]
+pub(super) struct Shared {
+    pub(super) request_received: Notify,
+    pub(super) event_received: Notify,
+    /// The session has begun, or has ended, or the peer has been told that.
+    pub(super) phase_changed: Notify,
 }
 
 /// Every handle prints this, and the state is long.
@@ -39,16 +50,39 @@ impl fmt::Debug for MoQSessionRef {
 impl MoQSessionRef {
     /// `max_items`: see `Config::subscription_receive`.
     pub(crate) fn new(runtime: Arc<dyn Runtime>, max_items: usize) -> Self {
-        let state = Shared::new(State::new(runtime.now(), max_items));
-        Self { runtime, state }
+        let shared = Arc::new(Shared::default());
+        let state = Mutex::new(State::new(runtime.now(), max_items, shared.clone()));
+        Self {
+            runtime,
+            shared,
+            state,
+        }
     }
 
+    /// Do not wait in `action`, and do not drop a handle there: that locks it again.
     pub(crate) fn with<T>(&self, action: impl FnOnce(&mut State) -> T) -> T {
         let now = self.runtime.now();
-        self.state.with(|state| {
-            state.now = state.now.max(now);
-            action(state)
-        })
+        // Only a panic of the application can poison it: one in `MoQSession::with`. That
+        // must not take the connection down.
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.now = state.now.max(now);
+        action(&mut state)
+    }
+
+    /// Looks again whenever `notify` says that there is news.
+    pub(super) async fn wait<T>(
+        &self,
+        notify: &Notify,
+        mut look: impl FnMut(&mut State) -> Poll<T>,
+    ) -> T {
+        loop {
+            // Before the look: it notices everything from here on.
+            let notified = notify.notified();
+            if let Poll::Ready(result) = self.with(&mut look) {
+                return result;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -92,6 +126,7 @@ impl Drop for Handle {
 
 #[derive(Debug)]
 pub(crate) struct State {
+    shared: Arc<Shared>,
     now: Instant,
     /// `None`: the handshake is not through, or the driver has seen the end.
     core: Option<moqp::MoQSession>,
@@ -123,12 +158,6 @@ pub(crate) struct State {
     /// Set when it sleeps.
     driver: Option<Waker>,
     has_beginners: bool,
-    request_readers: Vec<Waker>,
-    event_readers: Vec<Waker>,
-    /// They wait for the begin or the end of the session.
-    observers: Vec<Waker>,
-    /// Woken as soon as the state is free.
-    wakers: Vec<Waker>,
 }
 
 #[derive(Debug, Default)]
@@ -198,15 +227,16 @@ fn is_too_far_behind(error: &Error) -> bool {
     matches!(error, Error::Api(moqp::Error::MoQPublishError(error)) if *error == too_far_behind)
 }
 
-impl Wakes for State {
-    fn take_wakers(&mut self) -> Vec<Waker> {
-        std::mem::take(&mut self.wakers)
+fn wake(waker: &mut Option<Waker>) {
+    if let Some(waker) = waker.take() {
+        waker.wake();
     }
 }
 
 impl State {
-    fn new(now: Instant, max_items: usize) -> Self {
+    fn new(now: Instant, max_items: usize, shared: Arc<Shared>) -> Self {
         Self {
+            shared,
             now,
             core: None,
             setup: None,
@@ -225,10 +255,6 @@ impl State {
             is_told: false,
             driver: None,
             has_beginners: false,
-            request_readers: Vec::new(),
-            event_readers: Vec::new(),
-            observers: Vec::new(),
-            wakers: Vec::new(),
         }
     }
 
@@ -237,7 +263,7 @@ impl State {
     }
 
     fn wake_driver(&mut self) {
-        self.wakers.extend(self.driver.take());
+        wake(&mut self.driver);
     }
 
     // --- To the core
@@ -290,7 +316,7 @@ impl State {
         match event {
             Event::Setup(setup) => {
                 self.setup = Some(Arc::new(setup));
-                self.wakers.append(&mut self.observers);
+                self.shared.phase_changed.notify_waiters();
             }
             Event::Control {
                 request_id,
@@ -307,7 +333,7 @@ impl State {
                 if let Some(writer) = self.writers.get_mut(&key) {
                     writer.is_unblocked = is_unblocked;
                     if is_unblocked {
-                        self.wakers.extend(writer.waker.take());
+                        wake(&mut writer.waker);
                         self.flush(key);
                     }
                 }
@@ -321,7 +347,7 @@ impl State {
                 if let Some(writer) = self.writers.get_mut(&key) {
                     writer.cancelled = Some(code);
                     writer.pending = None;
-                    self.wakers.extend(writer.waker.take());
+                    wake(&mut writer.waker);
                     if writer.fin {
                         self.writers.remove(&key);
                     }
@@ -338,7 +364,7 @@ impl State {
     /// For `next_event`.
     fn report(&mut self, event: Event) {
         self.events.push(event);
-        self.wakers.append(&mut self.event_readers);
+        self.shared.event_received.notify_waiters();
     }
 
     fn on_control(&mut self, request_id: RequestId, message: ControlMessage) {
@@ -346,13 +372,13 @@ impl State {
             ControlMessage::Subscribe(_) | ControlMessage::Publish(_) => {
                 self.tracks.insert(request_id, Track::default());
                 self.requests.push_back((request_id, message));
-                self.wakers.append(&mut self.request_readers);
+                self.shared.request_received.notify_waiters();
                 self.refuse_if_alone();
             }
             ControlMessage::RequestUpdate(update) if has_handle(update.existing_request_id) => {
                 if let Some(track) = self.tracks.get_mut(&update.existing_request_id) {
                     track.updates.push_back((request_id, update));
-                    self.wakers.extend(track.update_reader.take());
+                    wake(&mut track.update_reader);
                 }
             }
             ControlMessage::RequestUpdate(_) => self.report(Event::Control {
@@ -365,7 +391,7 @@ impl State {
                 }
                 Some(answer) => {
                     answer.message = Some(message);
-                    self.wakers.extend(answer.waker.take());
+                    wake(&mut answer.waker);
                 }
                 None if has_handle(request_id) => {}
                 None => self.report(Event::Control {
@@ -389,7 +415,7 @@ impl State {
                 track.updates.clear(); // The core has forgotten them.
                 let waiting = [&mut track.reader, &mut track.update_reader];
                 let waiting = waiting.into_iter().chain([&mut track.beginner]);
-                self.wakers.extend(waiting.filter_map(Option::take));
+                waiting.for_each(wake);
             }
             None if has_handle(request_id) => {}
             None => self.report(Event::Cancel { request_id, code }),
@@ -407,7 +433,7 @@ impl State {
         };
         track.bytes += size(&item);
         track.items.push_back(item);
-        self.wakers.extend(track.reader.take());
+        wake(&mut track.reader);
         if !track.is_blocked && track.bytes >= self.max_items {
             track.is_blocked = true;
             let state = FlowControlState::Blocked;
@@ -449,14 +475,13 @@ impl State {
         self.wake_driver();
     }
 
+    /// See `Shared::request_received`.
     pub(super) fn poll_request(
         &mut self,
-        cx: &mut Context<'_>,
     ) -> Poll<Result<Option<(RequestId, ControlMessage)>, Error>> {
         if let Some((request_id, message)) = self.requests.pop_front() {
             return Poll::Ready(Ok(Some((request_id, message))));
         }
-        register(&mut self.request_readers, cx.waker());
         self.poll_no_more()
     }
 
@@ -480,14 +505,11 @@ impl State {
         self.command(command)
     }
 
-    pub(super) fn poll_event(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<Event>, Error>> {
+    /// See `Shared::event_received`.
+    pub(super) fn poll_event(&mut self) -> Poll<Result<Option<Event>, Error>> {
         if let Some(event) = self.events.pop() {
             return Poll::Ready(Ok(Some(event)));
         }
-        register(&mut self.event_readers, cx.waker());
         self.poll_no_more()
     }
 
@@ -655,9 +677,8 @@ impl State {
     /// There may be room now.
     fn wake_beginners(&mut self) {
         if std::mem::take(&mut self.has_beginners) {
-            let beginners = self.tracks.values_mut();
-            let beginners = beginners.filter_map(|track| track.beginner.take());
-            self.wakers.extend(beginners);
+            let tracks = self.tracks.values_mut();
+            tracks.for_each(|track| wake(&mut track.beginner));
         }
     }
 
@@ -825,32 +846,26 @@ impl State {
 
     // --- The begin and the end
 
-    pub(super) fn poll_begun(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(Arc<Setup>, Version), Error>> {
+    /// See `Shared::phase_changed`.
+    pub(super) fn poll_begun(&self) -> Poll<Result<(Arc<Setup>, Version), Error>> {
         if let Some(end) = &self.end {
             return Poll::Ready(Err(end.clone()));
         }
         if let (Some(setup), Some(core)) = (&self.setup, &self.core) {
             return Poll::Ready(Ok((setup.clone(), core.version())));
         }
-        register(&mut self.observers, cx.waker());
         Poll::Pending
     }
 
     /// Ready when the session is over and the peer has been told.
-    pub(super) fn poll_over(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+    pub(super) fn poll_over(&self) -> Poll<Result<(), Error>> {
         match &self.end {
             Some(end) if self.is_told => Poll::Ready(if end.is_no_error() {
                 Ok(())
             } else {
                 Err(end.clone())
             }),
-            _ => {
-                register(&mut self.observers, cx.waker());
-                Poll::Pending
-            }
+            _ => Poll::Pending,
         }
     }
 
@@ -867,17 +882,15 @@ impl State {
             track.updates.clear();
             let waiting = [&mut track.reader, &mut track.update_reader];
             let waiting = waiting.into_iter().chain([&mut track.beginner]);
-            self.wakers.extend(waiting.filter_map(Option::take));
+            waiting.for_each(wake);
         }
         let answers = self.answers.values_mut();
-        self.wakers
-            .extend(answers.filter_map(|answer| answer.waker.take()));
+        answers.for_each(|answer| wake(&mut answer.waker));
         let writers = self.writers.values_mut();
-        self.wakers
-            .extend(writers.filter_map(|writer| writer.waker.take()));
-        self.wakers.append(&mut self.request_readers);
-        self.wakers.append(&mut self.event_readers);
-        self.wakers.append(&mut self.observers);
+        writers.for_each(|writer| wake(&mut writer.waker));
+        self.shared.request_received.notify_waiters();
+        self.shared.event_received.notify_waiters();
+        self.shared.phase_changed.notify_waiters();
     }
 
     // --- For the driver
@@ -954,7 +967,7 @@ impl State {
         });
         self.is_told = true;
         self.core = None;
-        self.wakers.append(&mut self.observers);
+        self.shared.phase_changed.notify_waiters();
     }
 }
 
