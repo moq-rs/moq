@@ -1,6 +1,6 @@
 [package]
 name = "moqp"
-description = "Media over QUIC - Protocol"
+description = "Sans-IO implementation of the MoQ Transport protocol"
 documentation = "https://docs.rs/moqp"
 version.workspace = true
 authors.workspace = true

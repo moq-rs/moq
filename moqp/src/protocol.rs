@@ -160,6 +160,22 @@ pub struct RankInRequest {
     pub subgroup: u64,
 }
 
+impl RankInRequest {
+    pub const fn new(
+        fill_in_other_order: bool,
+        group: u64,
+        from_subscription: bool,
+        subgroup: u64,
+    ) -> Self {
+        Self {
+            fill_in_other_order,
+            group,
+            from_subscription,
+            subgroup,
+        }
+    }
+}
+
 impl PartialOrd for SendPriority {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         use SendPriority::*;
@@ -290,10 +306,12 @@ pub enum Event {
         data_stream_id: DataStreamId,
         code: ResetStreamErrorCode,
     },
-    /// Every byte of a stream that we sent was acknowledged. Optional.
+    /// Every byte of a stream that we sent was acknowledged. May also come after the
+    /// request has ended. Optional, with `EventSettings::delivery`.
     Delivered {
         request_id: RequestId,
         data_stream_id: DataStreamId,
+        /// Since the subgroup was complete, as for its delivery timeout.
         latency: Duration,
     },
     /// Optional.

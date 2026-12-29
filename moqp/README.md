@@ -23,3 +23,9 @@
  Media over QUIC - Protocol
 </p>
 
+`moqp` is the Sans-IO implementation of the MoQ Transport protocol, drafts 18 and 22:
+types, codec and session. It opens no socket, reads no clock and needs no async runtime.
+
+Applications that want a connection use [`moqt`](https://crates.io/crates/moqt), the async
+layer on top of it.
+

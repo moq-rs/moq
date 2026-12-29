@@ -20,7 +20,7 @@ use crate::timers::TimerId;
 use crate::uni_stream_queue::{StreamRank, UniStreamQueue};
 use crate::{
     DataStreamId, Error, Event, FlowControlState, MoQPublishError, MoQStatsEvent, RequestId,
-    ResetStreamErrorCode, SendPriority, StreamId, SubgroupIdFormat, TransportAction,
+    ResetStreamErrorCode, SendPriority, StreamId, SubgroupIdFormat, Timed, TransportAction,
 };
 
 /// Bytes of one stream that wait in the transport, until it reports `Written`.
@@ -432,6 +432,20 @@ impl MoQSession {
     pub(super) fn track_egress(&mut self, stream_id: StreamId, stream: Option<SentStream>) {
         if let Some((stream_id, stream)) = self.egress.on_write(stream_id, stream) {
             self.release_sent(stream_id, stream);
+        }
+    }
+
+    /// The peer has acknowledged all of a stream.
+    pub(super) fn on_finished(&mut self, stream_id: StreamId) {
+        if let Some(sent) = self.on_write_complete(stream_id)
+            && self.settings.events.delivery
+        {
+            let event = Event::Delivered {
+                request_id: sent.request_id,
+                data_stream_id: sent.data_stream_id,
+                latency: self.now.saturating_duration_since(sent.complete_at),
+            };
+            self.events.push_optional(Timed::new(self.now, event));
         }
     }
 

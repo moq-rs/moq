@@ -23,7 +23,7 @@ moqt.workspace = true
 moqr.workspace = true
 
 sansio.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 env_logger.workspace = true
 clap.workspace = true
 chrono.workspace = true
@@ -32,10 +32,21 @@ serde.workspace = true
 bytes.workspace = true
 rand.workspace = true
 ctrlc.workspace = true
+rcgen.workspace = true
 
 anyhow = "1.0.100"
 
 [[example]]
 name = "chat_client"
 path = "examples/chat/client.rs"
+bench = false
+
+[[example]]
+name = "moq_date_server"
+path = "examples/date/moq_date_server.rs"
+bench = false
+
+[[example]]
+name = "moq_text_client"
+path = "examples/text_client/moq_text_client.rs"
 bench = false
