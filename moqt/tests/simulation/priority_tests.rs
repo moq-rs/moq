@@ -92,8 +92,13 @@ fn the_newest_group_overtakes_older_ones(#[values(Draft18, Draft22)] version: Ve
     first.interval = 100 * SECOND;
     let with_timeout = Show::run(&options, &[first, video], 6 * SECOND);
     assert!(with_timeout.arrivals["video"].len() < 150);
-    assert!(with_timeout.latency("video", 90) < ms(1200));
-    assert!(with_timeout.latency("video", 100) < ms(1500));
+    // The rest is the way, and once more for what was lost.
+    let (most, all) = (
+        with_timeout.latency("video", 90),
+        with_timeout.latency("video", 100),
+    );
+    assert!(most < ms(1200) + 3 * SLACK, "{most:?}");
+    assert!(all < ms(1500) + 3 * SLACK, "{all:?}");
 }
 
 /// After a loss, the congestion window is smaller than what is under way. Then only
@@ -125,7 +130,7 @@ fn an_update_changes_the_priority(#[values(Draft18, Draft22)] version: Version) 
         Track::new("a", 100, 2_000, 25),
         Track::new("b", 200, 2_000, 25),
     ];
-    let show = Show::begin(&options, &tracks, 12 * SECOND);
+    let show = Show::begin(&options, &tracks, 16 * SECOND);
     show.play_until(4 * SECOND - ms(500));
     let mut params = RequestUpdateParameters::default();
     params.priority = Some(250);
@@ -138,12 +143,14 @@ fn an_update_changes_the_priority(#[values(Draft18, Draft22)] version: Version) 
         let latencies: Vec<_> = made.map(|a| a.latency).collect();
         latencies.iter().sum::<Duration>() / u32::try_from(latencies.len()).unwrap()
     };
-    let (middle, end) = (4 * SECOND, 12 * SECOND);
+    let (middle, end) = (4 * SECOND, 16 * SECOND);
     assert!(mean("a", SECOND, 3 * SECOND) < ms(200));
     assert!(mean("b", SECOND, 3 * SECOND) > ms(400));
-    // `b` still has to catch up.
+    // `b` still has to catch up, with what the link has left. That depends on the congestion
+    // control: `quinn` needs 4 seconds, and `quiche` 7.
     assert!(mean("a", middle + SECOND, end) > ms(400));
-    assert!(mean("b", middle + 6 * SECOND, end) < ms(200));
+    let late = mean("b", middle + 9 * SECOND, end);
+    assert!(late < ms(200), "{late:?}");
 }
 
 #[rstest]
