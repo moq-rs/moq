@@ -465,8 +465,6 @@ fn random_links_lose_nothing(
             options.client_transport = few_streams;
         }
         options.server.settings.events.delivery = true;
-        // A stream that is late must not be given up.
-        options.client.settings.publish_done_stream_count_timeout = 30 * SECOND;
         let tracks = ["a", "b", "c"].map(|name| {
             let (priority, kbps) = (u8::try_from(below(3)).unwrap(), 20 + below(1_500));
             let mut track = Track::new(name, priority, kbps, 1 + below(30));

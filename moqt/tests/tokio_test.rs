@@ -279,13 +279,20 @@ async fn late_subscribers_miss_nothing(client: Kind, server: Kind) {
                 let mut subscription = session.subscribe(request).await?;
                 let received = collect(&mut subscription).await?;
                 session.close().await;
-                Ok::<_, Error>(received.objects)
+                Ok::<_, Error>((version, received))
             });
         }
         while let Some(result) = clients.join_next().await {
-            let received = result.unwrap().unwrap();
-            assert!(received.keys().eq(stock.objects().keys()));
-            assert!(received == stock.objects());
+            let (version, received) = result.unwrap().unwrap();
+            let mut missing = stock.objects();
+            missing.retain(|location, payload| received.objects.get(location) != Some(payload));
+            let others = &received.others;
+            assert!(
+                missing.is_empty(),
+                "{version:?} {:?} {others:?}",
+                missing.keys()
+            );
+            assert_eq!(received.objects.len(), 100);
         }
         server.close();
         serve.await.unwrap();

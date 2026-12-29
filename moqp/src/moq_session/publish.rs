@@ -284,7 +284,7 @@ impl MoQSession {
         stream_count: Option<u64>,
         publish_done: PublishDone,
     ) {
-        let limits = self.settings;
+        let (now, limits) = (self.now, self.settings);
         let Some(request) = self.requests.get_mut(&request_id) else {
             return;
         };
@@ -296,6 +296,7 @@ impl MoQSession {
             return;
         };
         subscriber.publish_done = Some(publish_done);
+        subscriber.publish_done_at = Some(now);
         subscriber.stream_count = stream_count;
         // Late objects may take as long as their delivery timeout.
         let wait = timeouts
@@ -313,6 +314,13 @@ impl MoQSession {
     }
 
     pub(super) fn on_publish_done_timeout(&mut self, request_id: RequestId) {
+        if let Some(subscriber) = self.subscriber(request_id)
+            && subscriber.misses_streams()
+            && let Some(since) = subscriber.publish_done_at
+            && let Some(more) = self.more_time(since)
+        {
+            return self.arm(TimerId::PublishDoneStreamCount(request_id), more);
+        }
         if let Some(request) = self.requests.get_mut(&request_id)
             && let Track::Subscriber(subscriber) = &mut request.track
         {

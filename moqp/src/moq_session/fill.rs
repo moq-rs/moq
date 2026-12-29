@@ -154,8 +154,7 @@ impl MoQSession {
             TrackSettings::from_fetch(&fetch.params),
             Track::Fetch(FetchReceiveState {
                 fill_of: Some(subscription),
-                instead_of_joining: None,
-                data: FetchData::NotBegun,
+                ..FetchReceiveState::default()
             }),
         );
         let expected = ExpectedFetch::fill_fetch(request_id, subscription, &fetch.params);

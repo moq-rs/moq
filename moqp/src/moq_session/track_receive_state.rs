@@ -63,6 +63,8 @@ pub(super) struct SubscribeTrackReceiveState {
     /// The larger delivery timeout of the track.
     pub(super) delivery_timeout: Option<Duration>,
     pub(super) publish_done: Option<PublishDone>,
+    /// When it came.
+    pub(super) publish_done_at: Option<Instant>,
     /// From PUBLISH_DONE. `None`: the publisher does not know.
     pub(super) stream_count: Option<u64>,
     /// We have waited long enough for new streams. Only the open ones go on.
@@ -75,6 +77,12 @@ impl SubscribeTrackReceiveState {
             .object_delivery_timeout
             .max(properties.subgroup_delivery_timeout);
         self.default_group_order = properties.default_publisher_group_order;
+    }
+
+    /// Whether something has to come that has not begun.
+    pub(super) fn misses_streams(&self) -> bool {
+        let misses_some = |count| self.streams_received < count;
+        !self.fill_fetches.is_empty() || self.stream_count.is_some_and(misses_some)
     }
 
     /// Whether every stream that PUBLISH_DONE counted has come and gone. With a
