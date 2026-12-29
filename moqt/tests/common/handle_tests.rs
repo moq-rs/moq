@@ -24,8 +24,8 @@ use sansio::Protocol;
 
 use Version::{Draft18, Draft22};
 
-use crate::live::full_track_name;
-use crate::runtime::{TestRuntime, timeout};
+use super::live::full_track_name;
+use super::runtime::{TestRuntime, timeout};
 use crate::simulation::{NO_PATH, Options, SERVER, STRIDE, Simulation, address};
 
 const SECOND: Duration = Duration::from_secs(1);

@@ -50,17 +50,18 @@ smol.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [[test]]
-name = "simulation"
+name = "transport_quinn"
+path = "tests/transport_quinn/main.rs"
 required-features = ["transport-quinn"]
 
 [[test]]
-name = "quiche"
-path = "tests/quiche/main.rs"
+name = "transport_quiche"
+path = "tests/transport_quiche/main.rs"
 required-features = ["transport-quiche"]
 
 [[test]]
-name = "web_transport"
-path = "tests/web_transport/main.rs"
+name = "web_transport_quinn"
+path = "tests/web_transport_quinn/main.rs"
 required-features = ["web-transport-quinn"]
 
 [[test]]

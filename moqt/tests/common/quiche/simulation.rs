@@ -10,10 +10,10 @@ use moqt::transport::quic::quiche::QuicheTransport;
 use moqt::transport::quic::quiche::quiche::Config as TransportConfig;
 use moqt::{Config, Error, MoQSession, Runtime, Transport};
 
+use crate::common::network::{Link, Pipe, Rng};
+use crate::common::runtime::{Slot, TestRuntime};
 use crate::kind::{Kind, client_config, server_config};
 pub use crate::kind::{NO_PATH, Reason, SERVER_CHOOSES_VERSION, few_streams, reason};
-use crate::network::{Link, Pipe, Rng};
-use crate::runtime::{Slot, TestRuntime};
 
 pub const CLIENT: &str = "192.0.2.1:50000";
 pub const SERVER: &str = "192.0.2.2:4433";

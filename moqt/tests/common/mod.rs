@@ -1,0 +1,15 @@
+//! The tests that all four transports have, each in a folder with the name of its feature:
+//! whole connections between a client and a server, with TLS and a link that is slow and loses
+//! packets. What they need of the transport is in `crate::simulation` and `crate::kind`.
+
+mod fetch_tests;
+mod handle_tests;
+pub mod live;
+#[allow(dead_code)]
+pub mod network;
+pub mod priority_tests;
+#[allow(dead_code)]
+pub mod runtime;
+mod runtime_tests;
+mod session_tests;
+mod stock;

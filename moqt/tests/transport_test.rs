@@ -3,10 +3,10 @@
 //! by its traits, so this needs no feature.
 
 #[allow(dead_code)]
-#[path = "simulation/network.rs"]
+#[path = "common/network.rs"]
 mod network;
 #[allow(dead_code)]
-#[path = "simulation/runtime.rs"]
+#[path = "common/runtime.rs"]
 mod runtime;
 
 use std::collections::{BTreeMap, VecDeque};

@@ -14,9 +14,9 @@ use rstest::rstest;
 
 use Version::{Draft18, Draft22};
 
-use crate::live::{Show, Track, full_track_name};
-use crate::network::{Link, Rng};
-use crate::runtime::{Slot, timeout};
+use super::live::{Show, Track, full_track_name};
+use super::network::{Link, Rng};
+use super::runtime::{Slot, timeout};
 use crate::simulation::{
     Options, Reason, SERVER_CHOOSES_VERSION, SLACK, STRIDE, Simulation, few_streams, impatient,
     no_datagrams, reason,

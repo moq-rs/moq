@@ -14,7 +14,7 @@ use moqt::{
     Error, IncomingRequest, MoQSession, Request, Runtime, StreamPublisher, SubscriptionHandle,
 };
 
-use crate::runtime::{Either, Slot, TestRuntime, select};
+use super::runtime::{Either, Slot, TestRuntime, select};
 use crate::simulation::{Options, Simulation};
 
 #[derive(Debug, Clone)]
