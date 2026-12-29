@@ -12,7 +12,7 @@ use moqt::proto::{Setup, Version};
 use moqt::transport::quinn::rustls::pki_types::pem::PemObject;
 use moqt::transport::quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use moqt::transport::quinn::rustls::{self, RootCertStore};
-use moqt::transport::quinn::{QuinnAdapter, client_config, default_provider, transport_config};
+use moqt::transport::quinn::{QuinnAdapter, client_config, transport_config};
 use moqt::{MoQClient, Runtime, UdpHandle, default_runtime};
 
 /// A `clap` parser: "18,22".
@@ -68,10 +68,14 @@ fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     certificates.with_context(|| format!("the certificates in {}", path.display()))
 }
 
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 pub fn server_tls(cert: &Path, key: &Path) -> Result<rustls::ServerConfig> {
     let private_key = PrivateKeyDer::from_pem_file(key);
     let private_key = private_key.with_context(|| format!("the key in {}", key.display()))?;
-    let tls = rustls::ServerConfig::builder_with_provider(default_provider())
+    let tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certificates(cert)?, private_key)?;
@@ -84,7 +88,7 @@ pub fn client_tls(ca: &Path) -> Result<rustls::ClientConfig> {
     for certificate in certificates(ca)? {
         roots.add(certificate)?;
     }
-    let tls = rustls::ClientConfig::builder_with_provider(default_provider())
+    let tls = rustls::ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();

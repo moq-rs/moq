@@ -16,7 +16,7 @@ use moqt::transport::quinn::rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer,
 };
 use moqt::transport::quinn::{
-    QuinnAdapter, client_config, default_provider, rustls, server_config, transport_config,
+    QuinnAdapter, client_config, rustls, server_config, transport_config,
 };
 use moqt::{
     EcnCodepoint, MoQClient, MoQServer, Packet, Runtime, SessionId, TokioRuntime, UdpHandle,
@@ -57,7 +57,7 @@ impl Certificate {
     }
 
     fn server(&self) -> MoQServer<QuinnAdapter> {
-        let provider = default_provider();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -79,7 +79,7 @@ impl Certificate {
     fn client(&self, version: Version, remote: SocketAddr) -> MoQClient<QuinnAdapter> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.certificate.clone()).unwrap();
-        let provider = default_provider();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

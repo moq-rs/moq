@@ -11,9 +11,7 @@ use moqt::transport::quinn::quinn_proto::{
     Endpoint, EndpointConfig, HashedConnectionIdGenerator, TransportConfig,
 };
 use moqt::transport::quinn::rustls::{self, pki_types};
-use moqt::transport::quinn::{
-    QuinnAdapter, client_config, default_provider, server_config, transport_config,
-};
+use moqt::transport::quinn::{QuinnAdapter, client_config, server_config, transport_config};
 use moqt::{MoQClient, MoQServer, SessionId};
 use pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sansio::Protocol;
@@ -113,7 +111,7 @@ impl Simulation {
         let (server_endpoint, server_seed) = endpoint_config();
 
         let (certificate, key) = certificate();
-        let provider = default_provider();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let tls = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .unwrap()
