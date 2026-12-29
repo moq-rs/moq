@@ -5,7 +5,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use moqp::{ResetStreamErrorCode, SendPriority, StreamId, TransportAction, TransportInput};
 use quiche::{Connection, Error, Shutdown};
 
-use crate::transport::send_queue::SendQueue;
+use crate::transport::common::send_queue::SendQueue;
 
 /// At most this much is read or written at a time. Then it is the turn of
 /// another stream.

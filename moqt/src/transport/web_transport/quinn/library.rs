@@ -11,10 +11,10 @@ use web_transport_quinn::{
 };
 
 use crate::TransportError;
-use crate::transport::quic::quinn::library::{Sending, network};
-use crate::transport::streams::{
+use crate::transport::common::streams::{
     End, Later, Library, Network, ReadError, ReceiveStream, SendEnd, SendStream,
 };
+use crate::transport::quic::quinn::library::{Sending, network};
 use crate::transport::web_transport::{Half, Opened, closed_by_http3, to_u32};
 
 /// If the socket takes no packets, the peer will not be told.

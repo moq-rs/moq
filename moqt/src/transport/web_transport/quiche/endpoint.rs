@@ -12,8 +12,8 @@ use web_transport_quiche::Settings;
 use web_transport_quiche::ez::{ClientBuilder, DefaultMetrics, Incoming, Server, ServerBuilder};
 
 use super::connection::{Begin, QuicheWebTransportConnection};
-use crate::transport::guests::{Acceptors, Guest, MAX_CONNECTIONS, lock};
-use crate::transport::streams::Later;
+use crate::transport::common::guests::{Acceptors, Guest, MAX_CONNECTIONS, lock};
+use crate::transport::common::streams::Later;
 use crate::transport::web_transport::request;
 use crate::transport::{Connection, Transport};
 use crate::{MoQUri, Runtime, TransportError};

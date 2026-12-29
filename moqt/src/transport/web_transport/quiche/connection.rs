@@ -11,8 +11,8 @@ use web_transport_quiche::h3::Request;
 use web_transport_quiche::http::StatusCode;
 
 use super::library::WebTransport;
-use crate::transport::guests::Guest;
-use crate::transport::streams::Streams;
+use crate::transport::common::guests::Guest;
+use crate::transport::common::streams::Streams;
 use crate::transport::web_transport::{Answer, Handshake, choose, refused, uri};
 use crate::transport::{Connected, Connection};
 use crate::{Runtime, TransportError};

@@ -8,7 +8,7 @@ use moqp::SessionCloseErrorCode;
 use quinn::{ConnectionError, RecvStream, StoppedError, VarInt, WriteError};
 
 use crate::TransportError;
-use crate::transport::streams::{
+use crate::transport::common::streams::{
     End, Later, Library, Network, ReadError, ReceiveStream, SendEnd, SendStream,
 };
 

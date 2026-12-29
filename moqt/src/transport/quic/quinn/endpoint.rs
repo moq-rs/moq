@@ -8,7 +8,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use quinn::{ClientConfig, Endpoint, EndpointConfig, Incoming, Runtime, ServerConfig};
 
 use super::connection::QuinnConnection;
-use crate::transport::guests::{Acceptors, Guest, MAX_CONNECTIONS, lock};
+use crate::transport::common::guests::{Acceptors, Guest, MAX_CONNECTIONS, lock};
 use crate::transport::{Connection, Transport};
 use crate::{MoQUri, TransportError};
 

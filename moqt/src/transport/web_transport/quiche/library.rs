@@ -13,7 +13,7 @@ use web_transport_quiche::{
 use web_transport_trait::poll;
 
 use crate::TransportError;
-use crate::transport::streams::{
+use crate::transport::common::streams::{
     End, Later, Library, Network, ReadError, ReceiveStream, SendEnd, SendStream,
 };
 use crate::transport::web_transport::{Half, Opened, closed_by_http3, to_u32};
