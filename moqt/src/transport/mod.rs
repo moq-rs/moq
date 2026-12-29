@@ -6,10 +6,8 @@
 //!
 //! Only the modules in here know a transport library.
 
-#[cfg(feature = "transport-quiche")]
-pub mod quiche;
-#[cfg(feature = "transport-quinn")]
-pub mod quinn;
+#[cfg(any(feature = "transport-quiche", feature = "transport-quinn"))]
+pub mod quic;
 #[cfg(any(feature = "transport-quiche", feature = "transport-quinn"))]
 mod send_queue;
 #[cfg(feature = "transport-quinn")]

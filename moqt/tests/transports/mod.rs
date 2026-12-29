@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use moqt::proto::Version;
 #[cfg(feature = "transport-quiche")]
-use moqt::transport::quiche::{self, QuicheTransport};
-use moqt::transport::quinn::rustls::pki_types::{
+use moqt::transport::quic::quiche::{self, QuicheTransport};
+use moqt::transport::quic::quinn::rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer,
 };
-use moqt::transport::quinn::{self, QuinnTransport, rustls, transport_config};
+use moqt::transport::quic::quinn::{self, QuinnTransport, rustls, transport_config};
 use moqt::{Runtime, Transport};
 
 pub const LOCALHOST: &str = "127.0.0.1:0";

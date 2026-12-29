@@ -22,7 +22,7 @@ use moqt::proto::{
     ResetStreamErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRange, TrackNamespace, Version,
     to_subscribe_range,
 };
-use moqt::transport::quinn::{QuinnTransport, server_config, transport_config};
+use moqt::transport::quic::quinn::{QuinnTransport, server_config, transport_config};
 use moqt::{
     Config, Connection, Error, IncomingRequest, MoQSession, MoQUri, Request, StreamPublisher,
     TrackPublisher, Transport,
@@ -321,8 +321,10 @@ mod tests {
     use std::sync::Arc;
 
     use moqt::proto::{SubscribeRequest, TrackItem};
-    use moqt::transport::quinn::client_config;
-    use moqt::transport::quinn::rustls::{self, RootCertStore, pki_types::PrivatePkcs8KeyDer};
+    use moqt::transport::quic::quinn::client_config;
+    use moqt::transport::quic::quinn::rustls::{
+        self, RootCertStore, pki_types::PrivatePkcs8KeyDer,
+    };
     use moqt::{Runtime, SubscriptionHandle};
 
     use super::*;

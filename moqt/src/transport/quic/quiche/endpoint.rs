@@ -52,7 +52,7 @@ pub struct QuicheTransport {
 
 impl QuicheTransport {
     /// For clients, on this address. Port 0 is any free one. `config` comes from
-    /// `transport::quiche::client_config`.
+    /// `transport::quic::quiche::client_config`.
     pub fn client(
         runtime: Arc<dyn Runtime>,
         local: SocketAddr,
@@ -62,7 +62,7 @@ impl QuicheTransport {
         Self::new(runtime, socket, Some(config), None)
     }
 
-    /// For a server, on this address. `config` comes from `transport::quiche::server_config`,
+    /// For a server, on this address. `config` comes from `transport::quic::quiche::server_config`,
     /// and has a certificate.
     pub fn server(
         runtime: Arc<dyn Runtime>,
