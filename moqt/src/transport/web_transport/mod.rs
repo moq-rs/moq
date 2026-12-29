@@ -4,25 +4,30 @@
 //! `https` URI (6.2.1), and the version is chosen by the protocols of WebTransport, not by
 //! ALPN. For a session, nothing else is different.
 
+#[cfg(feature = "web-transport-quiche")]
+pub mod quiche;
 #[cfg(feature = "web-transport-quinn")]
 pub mod quinn;
 
+use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
-use moqp::{ResetStreamErrorCode, SessionCloseErrorCode, Version};
+use moqp::{ResetStreamErrorCode, SessionCloseErrorCode, TransportType, Version};
 use web_transport_proto::{
     ConnectRequest, Frame, StreamUni, VarInt, error_from_http3, error_to_http3,
 };
 
-use super::streams::{ReadError, ReceiveStream, SendEnd, SendStream};
-use crate::{MoQUri, TransportError};
+use super::Connected;
+use super::streams::{Later, Library, ReadError, ReceiveStream, SendEnd, SendStream, Streams};
+use crate::{AsyncTimer, MoQUri, Runtime, TransportError};
 
 /// The one of HTTP/3.
 const ALPN: &str = "h3";
 
-/// How long the peer may take for what follows the handshake of QUIC.
+/// How long the peer may take for HTTP/3 and WebTransport.
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// HTTP/3 ends a connection with it that has done its work.
@@ -33,6 +38,67 @@ const H3_NO_ERROR: u64 = 0x100;
 const SESSION_ID: VarInt = VarInt::from_u32(0);
 
 // --- The handshake
+
+/// Who begins.
+#[derive(Debug)]
+enum Side {
+    Client(Box<ConnectRequest>),
+    Server(Arc<[Version]>),
+}
+
+/// What HTTP/3 has settled.
+struct Answer<L> {
+    library: L,
+    version: Option<Version>,
+    uri: Option<MoQUri>,
+}
+
+/// SETTINGS, and CONNECT with its answer.
+struct Handshake<L> {
+    runtime: Arc<dyn Runtime>,
+    answer: Later<Result<Answer<L>, TransportError>>,
+    timer: Pin<Box<dyn AsyncTimer>>,
+}
+
+impl<L: Library> Handshake<L> {
+    fn new(
+        runtime: Arc<dyn Runtime>,
+        answer: impl Future<Output = Result<Answer<L>, TransportError>> + Send + 'static,
+    ) -> Self {
+        let answer = Box::pin(answer);
+        let timer = runtime.new_timer(runtime.now() + HANDSHAKE);
+        Self {
+            runtime,
+            answer,
+            timer,
+        }
+    }
+
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(Connected, Streams<L>), TransportError>> {
+        let answer = match self.answer.as_mut().poll(cx) {
+            Poll::Ready(answer) => answer?,
+            Poll::Pending => {
+                ready!(self.timer.as_mut().poll(cx));
+                let error = "the peer takes too long for WebTransport";
+                return Poll::Ready(Err(TransportError::new(error)));
+            }
+        };
+        let supports_datagrams = answer.library.max_datagram_size().is_some();
+        let transport_type = TransportType::WebTransport;
+        let mut connected = Connected::new(answer.version, transport_type, supports_datagrams);
+        connected.uri = answer.uri;
+        let streams = Streams::new(self.runtime.clone(), answer.library);
+        Poll::Ready(Ok((connected, streams)))
+    }
+}
+
+/// The client offers no version of ours, or no URI. There cannot be a session.
+fn refused() -> TransportError {
+    TransportError::new("the client offers no version of MOQT that we have")
+}
 
 /// Offers these versions.
 fn request(uri: &MoQUri, versions: &[Version]) -> Result<ConnectRequest, TransportError> {

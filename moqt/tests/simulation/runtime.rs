@@ -230,6 +230,15 @@ impl TestRuntime {
         assert!(result.is_some(), "a task sleeps, and nothing will wake it");
         if let Some(tokio) = &self.0.tokio {
             run_ready(tokio); // Those that were cancelled last are still there.
+            // If a session was dropped outside of `tokio`, its library may have found
+            // `smol`, which has threads of its own and the real clock.
+            for _ in 0..1000 {
+                if self.world().sockets.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                run_ready(tokio);
+            }
         }
         assert!(self.world().sockets.is_empty());
     }

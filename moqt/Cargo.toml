@@ -28,7 +28,9 @@ rand = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 web-transport-proto = { workspace = true, optional = true }
+web-transport-quiche = { workspace = true, optional = true }
 web-transport-quinn = { workspace = true, optional = true }
+web-transport-trait = { workspace = true, optional = true }
 
 [features]
 # All features only add something, so Cargo may switch on any of them together.
@@ -47,6 +49,16 @@ web-transport-quinn = [
     "dep:url",
     "dep:web-transport-proto",
     "dep:web-transport-quinn",
+]
+## WebTransport on Cloudflare's `quiche`. Its library has its own sockets and tasks, and those
+## only work on `tokio`. It builds BoringSSL as well.
+web-transport-quiche = [
+    "runtime-tokio",
+    "tokio/rt",
+    "dep:url",
+    "dep:web-transport-proto",
+    "dep:web-transport-quiche",
+    "dep:web-transport-trait",
 ]
 
 [dev-dependencies]

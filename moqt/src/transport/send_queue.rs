@@ -122,7 +122,7 @@ impl SendQueue {
     /// The priorities of the QUIC library, for the streams of one group. A higher
     /// number is sent first, and equal ones take turns. So the first streams of all
     /// requests at a level are equal, the second ones too, and so on.
-    #[cfg(any(feature = "transport-quinn", test))]
+    #[cfg(any(feature = "transport-quinn", feature = "web-transport-quiche", test))]
     pub(super) fn numbers(&self, priority: &SendPriority) -> impl Iterator<Item = (StreamId, i32)> {
         let (id, _) = split(priority);
         let streams = self.groups.get(&id).into_iter().flat_map(|g| &g.open);
