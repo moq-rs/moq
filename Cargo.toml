@@ -46,19 +46,19 @@ moqt = { version = "0.0.1", path = "moqt" }
 moqr = { version = "0.0.1", path = "moqr" }
 
 # common dependencies
-sansio = "2"
-bytes = "1.12.0"
-byteorder = "1.5.0"
-thiserror = "2.0.18"
-log = "0.4.33"
-rand = "0.10.1"
-serde = { version = "1.0.228", features = ["derive"] }
+sansio = "2.0.0"
+bytes = "1.12.2"
+byteorder = "1.5.1"
+thiserror = "2.0.27"
+log = "0.4.35"
+rand = "0.10.5"
+serde = { version = "1.0.230", features = ["derive"] }
 
 # dev dependencies
-env_logger = "0.11.8"
-chrono = "0.4.43"
-clap = { version = "4.5.54", features = ["derive"] }
-ctrlc = "3.5.1"
-criterion = "0.8.1"
-rstest = "0.26.1"
-tokio = { version = "1.49.0", features = ["full"] }
+env_logger = "0.11.13"
+chrono = "0.4.46"
+clap = { version = "4.6.10", features = ["derive"] }
+ctrlc = "3.5.4"
+criterion = "0.8.2"
+rstest = "0.29.1"
+tokio = { version = "1.55.1", features = ["full"] }
