@@ -29,11 +29,22 @@
 - **An async runtime**, like `tokio` or `smol`. The trait and both implementations are
   those of `quinn` (features `runtime-tokio` and `runtime-smol`).
 - **A transport**, like QUIC or WebTransport. Included: QUIC on `quinn` (feature
-  `transport-quinn`) and on Cloudflare's `quiche` (feature `transport-quiche`). WebTransport is
-  planned.
+  `transport-quinn`) and on Cloudflare's `quiche` (feature `transport-quiche`), and WebTransport
+  on `web-transport-quinn` and `web-transport-quiche` (features of the same names).
 
 `runtime-tokio` and `transport-quinn` are on by default. `transport-quiche` builds BoringSSL, so
 it needs `cmake` and a C++ compiler. It uses the same `Runtime` for its tasks, sockets and timers.
+
+A session is the same over WebTransport, also its URI, `moqt://host:port/path`. What differs:
+
+| | `web-transport-quinn` | `web-transport-quiche` |
+| --- | --- | --- |
+| Native QUIC on the same port | yes | no |
+| Runtimes | `tokio` and `smol` | `tokio` |
+| Host in the URI of a client | a name or an IP address | a name, unless the client knows the hash of the certificate |
+| Builds BoringSSL | no | yes |
+
+Both need Rust 1.91, everything else Rust 1.89.
 
 There is one type for a session, `MoQSession`, for clients and servers. `connect` and
 `accept` make one, and then both sides can publish and subscribe. A task in the background
