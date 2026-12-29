@@ -14,10 +14,5 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+moqp.workspace = true
 sansio.workspace = true
-bytes.workspace = true
-thiserror.workspace = true
-log.workspace = true
-
-[dev-dependencies]
-rstest.workspace = true

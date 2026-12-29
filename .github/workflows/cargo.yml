@@ -60,7 +60,7 @@ jobs:
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-      # Also fails when moqt or moqr reads a clock (their clippy.toml), or when a
+      # Also fails when moqp or moqr reads a clock (their clippy.toml), or when a
       # public type is not `#[non_exhaustive]` (the workspace lints).
       - name: Run clippy
         uses: actions-rs/cargo@v1

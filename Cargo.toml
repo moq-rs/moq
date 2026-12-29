@@ -1,8 +1,8 @@
 [workspace]
 members = [
+    "moqp", # Protocol
     "moqt", # Transport
     "moqr", # Relay
-    "moqn", # Network
     "examples", # Examples
     "reserved/moqa", # Agent
     "reserved/moqb", # Broker
@@ -13,8 +13,8 @@ members = [
     "reserved/moqg", # Geocode
     "reserved/moql", # Lite/LOC
     "reserved/moqm", # Media
-    "reserved/moqp", # Publish
-    "reserved/moqs", # Subscribe
+    "reserved/moqn", # Network
+    "reserved/moqs", # Server
     "reserved/moqw", # WebAssembly
     "reserved/moqx", # X-Async
 ]
@@ -41,9 +41,9 @@ exhaustive_structs = "deny"
 exhaustive_enums = "deny"
 
 [workspace.dependencies]
+moqp = { version = "0.0.1", path = "moqp" }
 moqt = { version = "0.0.1", path = "moqt" }
 moqr = { version = "0.0.1", path = "moqr" }
-moqn = { version = "0.0.1", path = "moqn" }
 
 # common dependencies
 sansio = "2"

@@ -1,9 +1,8 @@
-//! Media over QUIC Transport, drafts 18 and 22, without I/O.
+//! Media over QUIC Transport, drafts 18 and 22, for applications.
 //!
-//! The core of the library: types, codec, session and traits. It implements
-//! `sansio::Protocol`, reads no clock and knows no QUIC library.
+//! The network around the protocol core `moqp`: transport adapters, the UDP
+//! loop, client and server. The core is available as [`proto`].
 
 #![warn(rust_2018_idioms)]
-#![deny(clippy::disallowed_methods)] // No clock is read here: see clippy.toml.
-#![cfg_attr(test, allow(clippy::disallowed_methods))]
-#![allow(dead_code)]
+
+pub use moqp as proto;
