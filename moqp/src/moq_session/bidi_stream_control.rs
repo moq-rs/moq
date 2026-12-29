@@ -1,16 +1,17 @@
 //! Requests that are open, and the bidirectional stream of each (6.4.2).
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
 use super::request_update::{ReceivedUpdate, SentUpdate};
 use super::track_publisher::TrackPublisher;
-use super::track_receive_state::SubscribeTrackReceiveState;
+use super::track_receive_state::{PausedData, SubscribeTrackReceiveState};
 use super::{MoQSession, api_error};
 use crate::compat18::has_max_request_updates;
 use crate::moq_codec::MoQControlCodec;
+use crate::moq_delivery_timer::DeliveryTimeouts;
 use crate::moq_framer::{Frame, FrameType, StreamContext, parse_frame};
 use crate::{
     AbsoluteLocation, AuthToken, ControlMessage, Direction, Error, Event, FullTrackName,
@@ -115,8 +116,8 @@ pub(crate) struct TrackSettings {
     pub(crate) priority: u8,
     /// `None`: the order of the track.
     pub(crate) group_order: Option<GroupOrder>,
-    pub(crate) object_delivery_timeout: Option<std::time::Duration>,
-    pub(crate) subgroup_delivery_timeout: Option<std::time::Duration>,
+    pub(crate) object_delivery_timeout: Option<Duration>,
+    pub(crate) subgroup_delivery_timeout: Option<Duration>,
 }
 
 macro_rules! from_params {
@@ -140,6 +141,14 @@ impl TrackSettings {
     from_params!(from_subscribe, SubscribeParameters);
     from_params!(from_publish, PublishParameters);
     from_params!(from_publish_ok, PublishOkParameters);
+
+    /// As the subscriber sets them.
+    pub(super) fn timeouts(&self) -> DeliveryTimeouts {
+        DeliveryTimeouts {
+            object: self.object_delivery_timeout,
+            subgroup: self.subgroup_delivery_timeout,
+        }
+    }
 
     /// What is absent stays as it is.
     pub(super) fn update(
@@ -201,7 +210,10 @@ impl MoQSession {
         if !matches!(request_id, RequestId::Local(_)) {
             return Err(api_error("our own requests have a `RequestId::Local`"));
         }
-        if self.requests.contains_key(&request_id) || self.updates.contains_key(&request_id) {
+        if self.requests.contains_key(&request_id)
+            || self.updates.contains_key(&request_id)
+            || self.paused_requests.contains_key(&request_id)
+        {
             return Err(Error::IdInUse);
         }
         Ok(())
@@ -259,8 +271,11 @@ impl MoQSession {
             if ended {
                 self.remove_request(request_id, ResetStreamErrorCode::CANCELLED);
             }
+            // Data does not go before its request.
+            for data_stream_id in self.data_stream_ids(request_id) {
+                self.wait_for_credit(request_id, data_stream_id);
+            }
         }
-        // Data does not go before its request.
         self.open_waiting_streams();
         self.check_for_close_on_drain();
     }
@@ -319,7 +334,7 @@ impl MoQSession {
                 data: Bytes::new(),
                 fin: true,
             });
-            self.egress.on_write(stream_id);
+            self.track_egress(stream_id, None);
         }
     }
 
@@ -463,7 +478,7 @@ impl MoQSession {
         stream_id: StreamId,
         code: ResetStreamErrorCode,
     ) {
-        self.egress.on_write_complete(stream_id);
+        self.on_write_complete(stream_id);
         let Some(request) = self.requests.get_mut(&request_id) else {
             return;
         };
@@ -485,6 +500,13 @@ impl MoQSession {
         request_id: RequestId,
         code: Option<ResetStreamErrorCode>,
     ) -> Result<(), Error> {
+        if !self.requests.contains_key(&request_id)
+            && self.paused_requests.contains_key(&request_id)
+        {
+            // It has ended, but the application has not seen that.
+            self.discard_data(request_id);
+            return Ok(());
+        }
         let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
         let code = code.ok_or(api_error("a subscription ends with a code or PublishDone"))?;
         if request.is_publisher() && request.is_ending() {
@@ -596,6 +618,11 @@ impl MoQSession {
         };
         for update in request.received_updates {
             self.updates.remove(&update.request_id);
+        }
+        // Its end was an event, not data.
+        let paused = self.paused_requests.get(&request_id);
+        if paused.is_some_and(PausedData::is_empty) {
+            self.paused_requests.remove(&request_id);
         }
         match request.stream_id {
             Some(stream_id) => {

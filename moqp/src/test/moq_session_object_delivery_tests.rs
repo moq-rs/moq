@@ -685,6 +685,12 @@ fn stop_sending_for_one_stream(#[values(Draft18, Draft22)] version: Version) {
         request: FrameType::Subscribe,
         update: false,
     };
+    let create = |action: &TransportAction| match action {
+        TransportAction::CreateUniStream { stream_id, .. } => Some(*stream_id),
+        _ => None,
+    };
+    let stream_id = actions.iter().find_map(create).unwrap();
+    solo.input(TransportInput::Finished { stream_id });
     solo.actions = actions;
     let frames = solo.sent_frames(StreamId::Peer(1), context);
     let is_two = |frame: &Frame| {

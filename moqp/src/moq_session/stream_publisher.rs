@@ -1,0 +1,773 @@
+//! A data stream that we write: from credit to the last acknowledgement.
+//!
+//! What the application gives us waits here until the transport can take it, and
+//! only a little of it waits in the transport. So a stream that becomes more
+//! important can still overtake the others, and data that has become too old is
+//! never sent.
+
+use std::collections::VecDeque;
+use std::time::Instant;
+
+use bytes::Bytes;
+
+use super::MoQSession;
+use super::bidi_stream_control::Track;
+use crate::egress_ack_tracker::SentStream;
+use crate::moq_codec::MoQObjectStreamWriter;
+use crate::moq_delivery_timer::DeliveryTimeouts;
+use crate::moq_framer::SubgroupHeader;
+use crate::timers::TimerId;
+use crate::uni_stream_queue::{StreamRank, UniStreamQueue};
+use crate::{
+    DataStreamId, Error, Event, FlowControlState, MoQPublishError, MoQStatsEvent, RequestId,
+    ResetStreamErrorCode, SendPriority, StreamId, SubgroupIdFormat, TransportAction,
+};
+
+/// Bytes of one stream that wait in the transport, until it reports `Written`.
+pub(crate) const MAX_IN_TRANSPORT: usize = 16 << 10;
+
+/// A subgroup stream that we write.
+#[derive(Debug)]
+pub(super) struct StreamPublisher {
+    /// `None`: it waits for credit.
+    pub(super) stream_id: Option<StreamId>,
+    pub(super) group: u64,
+    /// `None`: the first object will tell.
+    pub(super) subgroup: Option<u64>,
+    /// Of this subgroup. `None`: that of the track.
+    pub(super) publisher_priority: Option<u8>,
+    pub(super) rank: StreamRank,
+    pub(super) writer: MoQObjectStreamWriter,
+    /// Not handed to the transport yet.
+    unsent: VecDeque<Unsent>,
+    unsent_bytes: usize,
+    /// Bytes that we handed to the transport,
+    handed: u64,
+    /// and those that it has accepted.
+    written: u64,
+    /// Of the object that was begun.
+    pub(super) missing_payload: u64,
+    /// When that object arrived. `None`: there was no object yet.
+    pub(super) object_at: Option<Instant>,
+    /// The first object of the stream is the first one of the subgroup.
+    pub(super) begins_with_first_object: bool,
+    /// The object that ends the group or the track is through.
+    pub(super) is_last: bool,
+    /// The application has ended it.
+    pub(super) fin: bool,
+    /// As the publisher sets them.
+    pub(super) timeouts: DeliveryTimeouts,
+    /// When all objects of the subgroup were known.
+    pub(super) complete_at: Option<Instant>,
+    flow: Flow,
+}
+
+#[derive(Debug)]
+struct Unsent {
+    data: Bytes,
+    /// When its object arrived. `None`: the header of the stream.
+    at: Option<Instant>,
+}
+
+/// Whether the application may write. All but `Unblocked` are
+/// `FlowControlState::Blocked` for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    /// In `waiting_streams`, or its request is not on the wire.
+    WaitsForCredit,
+    /// It has enough to send.
+    Blocked,
+    /// All streams together have. It is in `SendRoom::waiting`.
+    WaitsForRoom,
+    Unblocked,
+}
+
+/// Room for what all streams together have not sent yet.
+#[derive(Debug, Default)]
+pub(super) struct SendRoom {
+    level: Level,
+    pub(super) waiting: UniStreamQueue,
+    /// The one that was unblocked although there is little room.
+    granted: Option<(RequestId, DataStreamId)>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Level {
+    #[default]
+    Open,
+    /// More than half is in use. The rest is for the most important stream.
+    Reserve,
+    /// Nobody gets anything.
+    Full,
+}
+
+/// At this much, writing stops. The other half is for an application that has
+/// not seen it yet.
+fn high_water(limit: usize) -> usize {
+    (limit / 2).max(1)
+}
+
+/// At this much, it goes on.
+fn low_water(limit: usize) -> usize {
+    limit / 4
+}
+
+/// While there is room, an item of any size fits. Otherwise a large one could
+/// never be sent.
+fn fits(buffered: usize, additional: usize, limit: usize) -> bool {
+    buffered < high_water(limit) || buffered.saturating_add(additional) <= limit
+}
+
+/// `None`: the first object will tell.
+pub(super) fn subgroup_id(format: SubgroupIdFormat) -> Option<u64> {
+    match format {
+        SubgroupIdFormat::Present(id) => Some(id),
+        SubgroupIdFormat::Zero => Some(0),
+        SubgroupIdFormat::FirstObject => None,
+    }
+}
+
+impl StreamPublisher {
+    /// Waits for credit, with its header.
+    pub(super) fn new(
+        writer: MoQObjectStreamWriter,
+        header: &SubgroupHeader,
+        encoded_header: Bytes,
+        timeouts: DeliveryTimeouts,
+        rank: StreamRank,
+    ) -> Self {
+        let unsent_bytes = encoded_header.len();
+        Self {
+            stream_id: None,
+            group: header.group,
+            subgroup: subgroup_id(header.subgroup),
+            publisher_priority: header.priority,
+            rank,
+            writer,
+            unsent: VecDeque::from([Unsent {
+                data: encoded_header,
+                at: None,
+            }]),
+            unsent_bytes,
+            handed: 0,
+            written: 0,
+            missing_payload: 0,
+            object_at: None,
+            begins_with_first_object: header.options.begins_with_first_object
+                || header.subgroup == SubgroupIdFormat::FirstObject,
+            is_last: false,
+            fin: false,
+            timeouts,
+            complete_at: None,
+            flow: Flow::WaitsForCredit,
+        }
+    }
+
+    fn in_transport(&self) -> usize {
+        usize::try_from(self.handed - self.written).unwrap_or(usize::MAX)
+    }
+
+    /// Accepted from the application, but not yet by the transport.
+    pub(super) fn buffered(&self) -> usize {
+        self.unsent_bytes + self.in_transport()
+    }
+
+    /// `None`: it can wait for ever.
+    fn deadline(&self, timeouts: DeliveryTimeouts) -> Option<Instant> {
+        // The next object to go out is the oldest one.
+        let next_object = self.unsent.iter().find_map(|unsent| unsent.at);
+        let object = next_object.and_then(|at| timeouts.object_deadline(at));
+        let subgroup = self
+            .complete_at
+            .and_then(|at| timeouts.subgroup_deadline(at));
+        object.into_iter().chain(subgroup).min()
+    }
+}
+
+impl MoQSession {
+    fn stream(
+        &mut self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+    ) -> Option<&mut StreamPublisher> {
+        let publisher = self.publisher(request_id)?;
+        publisher.streams.get_mut(&data_stream_id)
+    }
+
+    fn subscriber_priority(&self, request_id: RequestId) -> u8 {
+        let request = self.requests.get(&request_id);
+        request.map_or(u8::MAX, |request| request.settings.priority)
+    }
+
+    fn emit_flow(&mut self, stream: (RequestId, DataStreamId), state: FlowControlState) {
+        self.emit(Event::FlowControl {
+            request_id: stream.0,
+            data_stream_id: stream.1,
+            state,
+        });
+    }
+
+    // --- Credit
+
+    /// Streams wait for credit only when their request is on the wire: the peer
+    /// could not do anything with them before.
+    pub(super) fn wait_for_credit(&mut self, request_id: RequestId, data_stream_id: DataStreamId) {
+        let subscriber = self.subscriber_priority(request_id);
+        let request = self.requests.get(&request_id);
+        if request.is_some_and(|request| request.stream_id.is_some())
+            && let Some(stream) = self.stream(request_id, data_stream_id)
+            && stream.stream_id.is_none()
+        {
+            let rank = stream.rank;
+            self.waiting_streams
+                .push(request_id, subscriber, rank, data_stream_id);
+        }
+    }
+
+    /// The most important ones first, as far as there is credit. The control
+    /// stream goes before all of them.
+    pub(super) fn open_waiting_streams(&mut self) {
+        while self.control_stream.is_some()
+            && self.uni_credit > 0
+            && let Some((request_id, data_stream_id)) = self.waiting_streams.pop()
+        {
+            // It may be too late already. Then it is never opened.
+            if !self.check_deadline(request_id, data_stream_id) {
+                self.open_data_stream(request_id, data_stream_id);
+            }
+        }
+    }
+
+    fn open_data_stream(&mut self, request_id: RequestId, data_stream_id: DataStreamId) {
+        let stream_id = StreamId::Local(self.next_stream_id);
+        let subscriber = self.subscriber_priority(request_id);
+        let Some(publisher) = self.publisher(request_id) else {
+            return;
+        };
+        let Some(stream) = publisher.streams.get_mut(&data_stream_id) else {
+            return;
+        };
+        stream.stream_id = Some(stream_id);
+        stream.flow = Flow::Blocked;
+        let priority = to_send_priority(request_id, subscriber, stream.rank);
+        publisher.stream_count += 1;
+        self.next_stream_id += 1;
+        self.uni_credit -= 1;
+        self.data_streams
+            .insert(stream_id, (request_id, data_stream_id));
+        self.act(TransportAction::CreateUniStream {
+            stream_id,
+            priority,
+        });
+        self.stats(
+            request_id,
+            MoQStatsEvent::SubscriptionStreamOpened { data_stream_id },
+        );
+        self.write_unsent(request_id, data_stream_id);
+    }
+
+    // --- Writing
+
+    /// Whether this many more bytes can wait. If not, nothing has changed, and
+    /// the application may try again after the next `Unblocked`.
+    pub(super) fn check_room(
+        &mut self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+        additional: usize,
+    ) -> Result<(), Error> {
+        let limits = self.settings.buffering_thresholds;
+        let Some(stream) = self.stream(request_id, data_stream_id) else {
+            return Err(Error::UnknownId);
+        };
+        let is_unblocked = stream.flow == Flow::Unblocked;
+        if !fits(stream.buffered(), additional, limits.per_stream_send) {
+            return Err(MoQPublishError::TooFarBehind.into());
+        }
+        if fits(self.unsent_bytes, additional, limits.per_session_send) {
+            return Ok(());
+        }
+        if is_unblocked {
+            self.wait_for_room(request_id, data_stream_id);
+        }
+        self.send_room.level = Level::Full;
+        Err(MoQPublishError::TooFarBehind.into())
+    }
+
+    /// Whether one more stream can wait for credit.
+    pub(super) fn has_room_for(&self, header: usize) -> bool {
+        let limit = self.settings.buffering_thresholds.per_session_send;
+        fits(self.unsent_bytes, header, limit)
+    }
+
+    /// `at`: when its object arrived. Must be followed by `write_unsent`.
+    pub(super) fn push_unsent(
+        &mut self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+        data: Bytes,
+        at: Instant,
+    ) {
+        let len = data.len();
+        if len > 0
+            && let Some(stream) = self.stream(request_id, data_stream_id)
+        {
+            stream.unsent.push_back(Unsent { data, at: Some(at) });
+            stream.unsent_bytes += len;
+            self.unsent_bytes += len;
+        }
+    }
+
+    /// As much as the transport can take. Also ends the stream, if the
+    /// application has, and takes care of timeouts and flow control.
+    pub(super) fn write_unsent(&mut self, request_id: RequestId, data_stream_id: DataStreamId) {
+        let limit = self.settings.buffering_thresholds.per_stream_send;
+        let limit = high_water(limit).min(MAX_IN_TRANSPORT);
+        loop {
+            // Each object is checked before it goes to the transport.
+            if self.check_deadline(request_id, data_stream_id) {
+                return;
+            }
+            let Some(stream) = self.stream(request_id, data_stream_id) else {
+                return;
+            };
+            let Some(stream_id) = stream.stream_id else {
+                break;
+            };
+            let room = limit.saturating_sub(stream.in_transport());
+            let Some(next) = stream.unsent.front_mut() else {
+                if stream.fin {
+                    return self.finish_data_stream(request_id, data_stream_id, stream_id);
+                }
+                break;
+            };
+            if room == 0 {
+                break;
+            }
+            let data = next.data.split_to(room.min(next.data.len()));
+            if next.data.is_empty() {
+                stream.unsent.pop_front();
+            }
+            stream.unsent_bytes -= data.len();
+            stream.handed += data.len() as u64;
+            self.act(TransportAction::WriteStreamData {
+                stream_id,
+                data,
+                fin: false,
+            });
+        }
+        self.update_flow_control(request_id, data_stream_id);
+    }
+
+    fn finish_data_stream(
+        &mut self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+        stream_id: StreamId,
+    ) {
+        self.act(TransportAction::WriteStreamData {
+            stream_id,
+            data: Bytes::new(),
+            fin: true,
+        });
+        let subscriber = self.subscriber_timeouts(request_id);
+        self.data_streams.remove(&stream_id);
+        let Some(stream) = self.take_stream(request_id, data_stream_id) else {
+            return;
+        };
+        // What the transport still holds counts on.
+        self.unsent_bytes += stream.in_transport();
+        let sent = SentStream {
+            request_id,
+            data_stream_id,
+            rank: stream.rank,
+            handed: stream.handed,
+            written: stream.written,
+            timeouts: stream.timeouts,
+            complete_at: stream.complete_at.unwrap_or(self.now),
+        };
+        self.track_egress(stream_id, Some(sent));
+        self.check_sent_deadline(stream_id, sent, subscriber);
+        self.stats(
+            request_id,
+            MoQStatsEvent::SubscriptionStreamClosed { data_stream_id },
+        );
+        self.update_room();
+        self.send_publish_done(request_id);
+    }
+
+    /// The stream leaves all books but `data_streams`.
+    pub(super) fn take_stream(
+        &mut self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+    ) -> Option<StreamPublisher> {
+        let publisher = self.publisher(request_id)?;
+        let stream = publisher.streams.remove(&data_stream_id)?;
+        self.unsent_bytes -= stream.buffered();
+        self.waiting_streams
+            .remove(request_id, stream.rank, data_stream_id);
+        self.leave_room(request_id, stream.rank, data_stream_id);
+        self.timers
+            .cancel(TimerId::DataStream(request_id, data_stream_id));
+        Some(stream)
+    }
+
+    // --- What the transport reports
+
+    pub(super) fn on_written(&mut self, stream_id: StreamId, total: u64) {
+        if let Some(&(request_id, data_stream_id)) = self.data_streams.get(&stream_id) {
+            if let Some(stream) = self.stream(request_id, data_stream_id) {
+                let written = accepted(stream.handed, &mut stream.written, total);
+                self.unsent_bytes -= written;
+                self.write_unsent(request_id, data_stream_id);
+            }
+        } else if let Some(sent) = self.egress.data_stream(stream_id) {
+            self.unsent_bytes -= accepted(sent.handed, &mut sent.written, total);
+            self.update_room();
+        }
+    }
+
+    /// A stream has a FIN, and the peer has not acknowledged it yet.
+    pub(super) fn track_egress(&mut self, stream_id: StreamId, stream: Option<SentStream>) {
+        if let Some((stream_id, stream)) = self.egress.on_write(stream_id, stream) {
+            self.release_sent(stream_id, stream);
+        }
+    }
+
+    /// Nothing of the stream is under way any more. Returns what it was, if it
+    /// was a data stream.
+    pub(super) fn on_write_complete(&mut self, stream_id: StreamId) -> Option<SentStream> {
+        let stream = self.egress.on_write_complete(stream_id);
+        self.release_sent(stream_id, stream);
+        stream
+    }
+
+    fn release_sent(&mut self, stream_id: StreamId, stream: Option<SentStream>) {
+        if let Some(stream) = stream {
+            self.timers.cancel(TimerId::Delivery(stream_id));
+            self.unsent_bytes -= accepted(stream.handed, &mut { stream.written }, u64::MAX);
+            self.update_room();
+        }
+    }
+
+    // --- Timeouts
+
+    fn subscriber_timeouts(&self, request_id: RequestId) -> DeliveryTimeouts {
+        let request = self.requests.get(&request_id);
+        request.map_or_else(DeliveryTimeouts::default, |request| {
+            request.settings.timeouts()
+        })
+    }
+
+    /// Ends a stream whose data is too old, or sets the timer for that. `true`:
+    /// the stream has ended.
+    fn check_deadline(&mut self, request_id: RequestId, data_stream_id: DataStreamId) -> bool {
+        let subscriber = self.subscriber_timeouts(request_id);
+        let now = self.now;
+        let Some(stream) = self.stream(request_id, data_stream_id) else {
+            return true;
+        };
+        let deadline = stream.deadline(stream.timeouts.effective(subscriber));
+        if deadline.is_some_and(|deadline| deadline <= now) {
+            let code = ResetStreamErrorCode::DELIVERY_TIMEOUT;
+            self.end_data_stream_early(request_id, data_stream_id, code);
+            return true;
+        }
+        let timer = TimerId::DataStream(request_id, data_stream_id);
+        self.timers.arm(timer, deadline);
+        false
+    }
+
+    pub(super) fn on_data_stream_timeout(
+        &mut self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+    ) {
+        self.check_deadline(request_id, data_stream_id);
+    }
+
+    /// After the FIN, only the timeout of the subgroup counts: until the peer has
+    /// acknowledged all of it.
+    fn check_sent_deadline(
+        &mut self,
+        stream_id: StreamId,
+        sent: SentStream,
+        subscriber: DeliveryTimeouts,
+    ) {
+        let timeouts = sent.timeouts.effective(subscriber);
+        let deadline = timeouts.subgroup_deadline(sent.complete_at);
+        if deadline.is_some_and(|deadline| deadline <= self.now) {
+            self.on_delivery_timeout(stream_id);
+        } else {
+            self.timers.arm(TimerId::Delivery(stream_id), deadline);
+        }
+    }
+
+    /// The peer has not acknowledged a whole subgroup in time. For the
+    /// application the stream has ended before.
+    pub(super) fn on_delivery_timeout(&mut self, stream_id: StreamId) {
+        let code = ResetStreamErrorCode::DELIVERY_TIMEOUT;
+        self.reset_sent_stream(stream_id, code);
+        self.check_for_close_on_drain();
+    }
+
+    /// One that has a FIN already. `false`: it is no data stream.
+    pub(super) fn reset_sent_stream(
+        &mut self,
+        stream_id: StreamId,
+        code: ResetStreamErrorCode,
+    ) -> bool {
+        let Some(sent) = self.on_write_complete(stream_id) else {
+            return false;
+        };
+        self.act(TransportAction::ResetStream { stream_id, code });
+        self.stats_after_end(
+            sent.request_id,
+            MoQStatsEvent::SubgroupReset {
+                data_stream_id: sent.data_stream_id,
+                code,
+            },
+        );
+        true
+    }
+
+    // --- Flow control
+
+    /// After anything that changes how much waits.
+    fn update_flow_control(&mut self, request_id: RequestId, data_stream_id: DataStreamId) {
+        let limit = self.settings.buffering_thresholds.per_stream_send;
+        // First, because the stream itself may be what fills the session.
+        self.update_level();
+        let (level, granted) = (self.send_room.level, self.send_room.granted);
+        let Some(stream) = self.stream(request_id, data_stream_id) else {
+            return;
+        };
+        let (buffered, rank) = (stream.buffered(), stream.rank);
+        let this = (request_id, data_stream_id);
+        if stream.fin {
+            // The application does not write any more, so it needs no room.
+            if stream.flow != Flow::WaitsForCredit {
+                stream.flow = Flow::Blocked;
+                self.leave_room(request_id, rank, data_stream_id);
+            }
+        } else if stream.flow == Flow::Unblocked && buffered >= high_water(limit) {
+            stream.flow = Flow::Blocked;
+            self.leave_room(request_id, rank, data_stream_id);
+            self.emit_flow(this, FlowControlState::Blocked);
+        } else if stream.flow == Flow::Unblocked && level != Level::Open && granted != Some(this) {
+            let subscriber = self.subscriber_priority(request_id);
+            let priority = to_send_priority(request_id, subscriber, rank);
+            if level == Level::Reserve && self.beats_granted(priority) {
+                self.send_room.granted = Some(this);
+            } else {
+                self.wait_for_room(request_id, data_stream_id);
+            }
+        } else if stream.flow == Flow::Blocked && buffered <= low_water(limit) {
+            stream.flow = Flow::WaitsForRoom;
+            let subscriber = self.subscriber_priority(request_id);
+            self.send_room
+                .waiting
+                .push(request_id, subscriber, rank, data_stream_id);
+        }
+        self.update_room();
+    }
+
+    /// An unblocked stream has to stop, because the session is full.
+    fn wait_for_room(&mut self, request_id: RequestId, data_stream_id: DataStreamId) {
+        let subscriber = self.subscriber_priority(request_id);
+        let Some(stream) = self.stream(request_id, data_stream_id) else {
+            return;
+        };
+        stream.flow = Flow::WaitsForRoom;
+        let rank = stream.rank;
+        self.leave_room(request_id, rank, data_stream_id);
+        self.send_room
+            .waiting
+            .push(request_id, subscriber, rank, data_stream_id);
+        self.emit_flow((request_id, data_stream_id), FlowControlState::Blocked);
+    }
+
+    fn leave_room(
+        &mut self,
+        request_id: RequestId,
+        rank: StreamRank,
+        data_stream_id: DataStreamId,
+    ) {
+        self.send_room
+            .waiting
+            .remove(request_id, rank, data_stream_id);
+        if self.send_room.granted == Some((request_id, data_stream_id)) {
+            self.send_room.granted = None;
+        }
+    }
+
+    /// Whether a stream is more important than the one that has the rest of the
+    /// room. If they are equal, it has to wait for its turn.
+    fn beats_granted(&mut self, priority: SendPriority) -> bool {
+        let Some((request_id, data_stream_id)) = self.send_room.granted else {
+            return true;
+        };
+        let subscriber = self.subscriber_priority(request_id);
+        let granted = self.stream(request_id, data_stream_id);
+        granted
+            .is_none_or(|granted| priority < to_send_priority(request_id, subscriber, granted.rank))
+    }
+
+    fn update_level(&mut self) {
+        let limit = self.settings.buffering_thresholds.per_session_send;
+        let bytes = self.unsent_bytes;
+        let before = self.send_room.level;
+        let level = if bytes <= low_water(limit) {
+            Level::Open
+        } else if bytes < high_water(limit) {
+            // It goes on when there is more room than this.
+            match before {
+                Level::Open => Level::Open,
+                Level::Reserve | Level::Full => Level::Reserve,
+            }
+        } else if bytes >= limit || before == Level::Full {
+            Level::Full
+        } else {
+            Level::Reserve
+        };
+        self.send_room.level = level;
+        if (before == Level::Open) != (level == Level::Open) {
+            self.emit_buffered();
+        }
+    }
+
+    /// Unblocks those that there is room for.
+    pub(super) fn update_room(&mut self) {
+        self.update_level();
+        if self.send_room.level == Level::Open {
+            self.send_room.granted = None;
+        }
+        while let Some((subscriber, rank, request_id, _)) = self.send_room.waiting.peek() {
+            let priority = to_send_priority(request_id, subscriber, rank);
+            let is_next = match self.send_room.level {
+                Level::Open => true,
+                Level::Reserve => self.beats_granted(priority),
+                Level::Full => false,
+            };
+            if !is_next {
+                break;
+            }
+            let Some(next) = self.send_room.waiting.pop() else {
+                break;
+            };
+            if self.send_room.level == Level::Reserve {
+                self.send_room.granted = Some(next);
+            }
+            if let Some(stream) = self.stream(next.0, next.1) {
+                stream.flow = Flow::Unblocked;
+                self.emit_flow(next, FlowControlState::Unblocked);
+            }
+        }
+    }
+
+    // --- Priorities
+
+    /// The subscriber has changed the subscription.
+    pub(super) fn on_settings_changed(&mut self, request_id: RequestId, old_priority: u8) {
+        let subscriber = self.subscriber_priority(request_id);
+        let has_changed = subscriber != old_priority;
+        if has_changed {
+            self.waiting_streams
+                .set_subscriber_priority(request_id, subscriber);
+            self.send_room
+                .waiting
+                .set_subscriber_priority(request_id, subscriber);
+        }
+        // Those that only wait in the transport.
+        let sent = self.egress.data_streams();
+        let sent: Vec<_> = sent
+            .filter(|(_, sent)| sent.request_id == request_id)
+            .map(|(stream_id, sent)| (stream_id, *sent))
+            .collect();
+        let timeouts = self.subscriber_timeouts(request_id);
+        for (stream_id, sent) in sent {
+            if has_changed {
+                self.set_priority(stream_id, request_id, sent.rank);
+            }
+            self.check_sent_deadline(stream_id, sent, timeouts);
+        }
+        for data_stream_id in self.data_stream_ids(request_id) {
+            self.update_rank(request_id, data_stream_id, has_changed);
+            // The timeouts may be shorter now.
+            self.write_unsent(request_id, data_stream_id);
+        }
+    }
+
+    /// `force`: the subscriber priority is another one.
+    pub(super) fn update_rank(
+        &mut self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+        force: bool,
+    ) {
+        let subscriber = self.subscriber_priority(request_id);
+        let Some(request) = self.requests.get_mut(&request_id) else {
+            return;
+        };
+        let Track::Publisher(publisher) = &mut request.track else {
+            return;
+        };
+        let Some(stream) = publisher.streams.get(&data_stream_id) else {
+            return;
+        };
+        let new = publisher.rank(
+            &request.settings,
+            stream.group,
+            stream.subgroup,
+            stream.publisher_priority,
+        );
+        let Some(stream) = publisher.streams.get_mut(&data_stream_id) else {
+            return;
+        };
+        let old = std::mem::replace(&mut stream.rank, new);
+        let (stream_id, flow) = (stream.stream_id, stream.flow);
+        if old != new {
+            let queue = match flow {
+                Flow::WaitsForCredit => Some(&mut self.waiting_streams),
+                Flow::WaitsForRoom => Some(&mut self.send_room.waiting),
+                Flow::Blocked | Flow::Unblocked => None,
+            };
+            if let Some(queue) = queue
+                && queue.remove(request_id, old, data_stream_id)
+            {
+                queue.push(request_id, subscriber, new, data_stream_id);
+            }
+        }
+        if (old != new || force)
+            && let Some(stream_id) = stream_id
+        {
+            self.set_priority(stream_id, request_id, new);
+        }
+    }
+
+    fn set_priority(&mut self, stream_id: StreamId, request_id: RequestId, rank: StreamRank) {
+        let subscriber = self.subscriber_priority(request_id);
+        self.act(TransportAction::SetPriority {
+            stream_id,
+            priority: to_send_priority(request_id, subscriber, rank),
+        });
+    }
+}
+
+fn to_send_priority(request_id: RequestId, subscriber: u8, rank: StreamRank) -> SendPriority {
+    let (publisher, rank) = rank;
+    SendPriority::Data {
+        subscriber,
+        publisher,
+        request: request_id,
+        rank,
+    }
+}
+
+/// The transport has accepted `total` bytes. Returns how many of them are new.
+fn accepted(handed: u64, written: &mut u64, total: u64) -> usize {
+    let total = total.clamp(*written, handed);
+    let new = total - std::mem::replace(written, total);
+    usize::try_from(new).unwrap_or(usize::MAX)
+}
