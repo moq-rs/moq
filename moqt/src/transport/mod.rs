@@ -12,17 +12,18 @@
     feature = "web-transport-quiche",
     feature = "web-transport-quinn"
 ))]
-// `transport-quiche` alone needs only the `SendQueue`.
+// `quiche` needs only the `SendQueue`.
 #[cfg_attr(
-    not(any(
-        feature = "transport-quinn",
-        feature = "web-transport-quiche",
-        feature = "web-transport-quinn"
-    )),
+    not(any(feature = "transport-quinn", feature = "web-transport-quinn")),
     allow(dead_code, unused_imports)
 )]
 mod common;
-#[cfg(any(feature = "transport-quiche", feature = "transport-quinn"))]
+#[cfg(any(
+    feature = "transport-quiche",
+    feature = "transport-quinn",
+    feature = "web-transport-quiche",
+    feature = "web-transport-quinn"
+))]
 pub mod quic;
 #[cfg(any(feature = "web-transport-quiche", feature = "web-transport-quinn"))]
 pub mod web_transport;

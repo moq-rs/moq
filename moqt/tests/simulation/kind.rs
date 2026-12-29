@@ -5,12 +5,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use moqt::proto::Version;
-use moqt::transport::quic::quinn::quinn::{ConnectionError, TransportConfig};
+use moqt::transport::quic::quinn::quinn::{self, ConnectionError, TransportConfig};
 use moqt::transport::quic::quinn::{QuinnConnection, QuinnTransport, transport_config};
 pub use moqt::transport::quic::quinn::{client_config, server_config};
 use moqt::{Error, Runtime};
-
-use crate::runtime::TestRuntime;
 
 pub type Kind = QuinnTransport;
 pub type Accepted = QuinnConnection;
@@ -18,16 +16,16 @@ pub type Accepted = QuinnConnection;
 /// What the server gets if the URI has no path.
 pub const NO_PATH: &str = "";
 
-pub fn runtime() -> TestRuntime {
-    TestRuntime::new()
-}
-
 pub fn kind(_: Arc<dyn Runtime>, quic: QuinnTransport, _: &[Version]) -> Kind {
     quic
 }
 
 pub fn poll_incoming(server: &Kind, cx: &mut Context<'_>) -> Poll<Option<Accepted>> {
     server.poll_incoming(cx)
+}
+
+pub fn quinn(connection: &Accepted) -> Option<&quinn::Connection> {
+    connection.quinn()
 }
 
 pub fn few_streams() -> TransportConfig {

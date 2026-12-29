@@ -21,9 +21,9 @@ doctest = false
 [features]
 ## Our side of the tests is on Cloudflare's `quiche`, not on `quinn`.
 transport-quiche = ["moqt/transport-quiche"]
-## Both sides speak WebTransport, and ours is on `web-transport-quinn`.
+## Both sides speak WebTransport, and ours is on `quinn`.
 web-transport-quinn = ["moqt/web-transport-quinn"]
-## Both sides speak WebTransport, and ours is on `web-transport-quiche`.
+## Both sides speak WebTransport, and ours is on Cloudflare's `quiche`.
 web-transport-quiche = ["moqt/web-transport-quiche"]
 
 [dependencies]

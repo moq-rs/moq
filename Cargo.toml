@@ -60,11 +60,8 @@ rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs
 # The one of `quiche`.
 boring = "5.7.2"
 quiche = "0.30.2"
+# HTTP/3 and WebTransport as bytes: it does no I/O for us.
 web-transport-proto = "0.8.1"
-web-transport-quiche = "0.10.0"
-web-transport-quinn = "0.15.1"
-# The one of `web-transport-quiche`.
-web-transport-trait = "0.6.0"
 # The one of `web-transport-proto`.
 url = "2.5.9"
 rcgen = "0.14.12"
