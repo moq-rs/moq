@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use moqt::proto::{
-    FullTrackName, PublishOk, RequestUpdateParameters, TrackItem, TrackNamespace, Version,
+    AbsoluteLocation, FullTrackName, PublishOk, RequestUpdateParameters, TrackItem, TrackNamespace,
+    Version,
 };
 use moqt::transport::quinn::rustls::{self, pki_types};
 use moqt::transport::quinn::{QuinnTransport, server_config, transport_config};
@@ -211,17 +212,13 @@ fn a_version_that_nobody_knows() {
     assert!(log.contains("the versions are 18 and 22"), "{log}");
 }
 
-/// How many objects begin until then.
-async fn count_objects(subscription: &mut SubscriptionHandle, most: u64, time: Duration) -> u64 {
-    let mut objects = 0;
-    let count = async {
-        while objects < most {
-            let item = subscription.next().await.unwrap().unwrap();
-            objects += u64::from(matches!(item, TrackItem::BeginObject { .. }));
+/// Where the next object is.
+async fn next_object(subscription: &mut SubscriptionHandle) -> AbsoluteLocation {
+    loop {
+        if let TrackItem::BeginObject { header, .. } = subscription.next().await.unwrap().unwrap() {
+            return AbsoluteLocation::new(header.group, header.id);
         }
-    };
-    let _ = tokio::time::timeout(time, count).await;
-    objects
+    }
 }
 
 /// The date server connects to a relay, which is played by this test.
@@ -238,14 +235,24 @@ async fn relay(transport: QuinnTransport, version: Version) {
     let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
     assert_eq!(publish.full_track_name, track);
     let mut subscription = publish.accept(PublishOk::default()).unwrap();
-    assert_eq!(count_objects(&mut subscription, 2, TIMEOUT).await, 2);
+    next_object(&mut subscription).await;
+    let second = next_object(&mut subscription).await;
 
     let mut params = RequestUpdateParameters::default();
     params.forward = Some(false);
-    subscription.request_update(params).await.unwrap();
-    // Two more would come. One may have been under way.
-    let late = count_objects(&mut subscription, 10, Duration::from_millis(2200)).await;
-    assert!(late <= 1, "{late}");
+    let ok = subscription.request_update(params).await.unwrap();
+    // Two more would come. What the date server had sent until then may be under way:
+    // when a minute begins, that is more than one object.
+    let largest = ok.largest.unwrap();
+    assert!(second <= largest, "{second:?}, {largest:?}");
+    let late = async {
+        loop {
+            let location = next_object(&mut subscription).await;
+            assert!(location <= largest, "{location:?}, {largest:?}");
+        }
+    };
+    let time = Duration::from_millis(2200);
+    assert!(tokio::time::timeout(time, late).await.is_err());
     session.close().await;
 }
 
