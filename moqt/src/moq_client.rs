@@ -6,7 +6,7 @@ use std::time::Instant;
 use moqp::{Command, Error, Event, MoQSession, MoQSettings, Role, Setup, Timed, TrackData};
 
 use crate::driver::{SessionConfig, SessionDriver};
-use crate::transport::{AdapterEvent, Packet, TransportAdapter};
+use crate::transport::{AdapterEvent, Packet, Transport};
 
 /// Why a client cannot even begin.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -30,13 +30,13 @@ pub enum MoQClientError<A> {
 /// The first event is `Event::Setup`; there is nothing to do before. If the
 /// connection fails, `Event::Closed` is the only event, and `connection` knows why.
 #[derive(Debug)]
-pub struct MoQClient<A: TransportAdapter> {
+pub struct MoQClient<A: Transport> {
     now: Instant,
     adapter: A,
     driver: SessionDriver<A>,
 }
 
-impl<A: TransportAdapter> MoQClient<A> {
+impl<A: Transport> MoQClient<A> {
     /// Begins to connect. `server_name` is what the certificate must be for.
     pub fn new(
         now: Instant,
@@ -76,7 +76,7 @@ impl<A: TransportAdapter> MoQClient<A> {
     }
 }
 
-impl<A: TransportAdapter> sansio::Protocol<Timed<Packet>, Timed<TrackData>, Timed<Command>>
+impl<A: Transport> sansio::Protocol<Timed<Packet>, Timed<TrackData>, Timed<Command>>
     for MoQClient<A>
 {
     type Rout = Timed<TrackData>;

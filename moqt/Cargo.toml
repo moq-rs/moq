@@ -29,7 +29,7 @@ tokio = { workspace = true, features = ["net", "rt", "time"], optional = true }
 default = ["runtime-tokio", "transport-quinn"]
 ## A `Runtime` on `tokio`. Without it, bring your own, or do the I/O yourself.
 runtime-tokio = ["dep:quinn-udp", "dep:tokio"]
-## Native QUIC on `quinn-proto`. Without it, bring your own `TransportAdapter`.
+## Native QUIC on `quinn-proto`. Without it, bring your own `Transport`.
 transport-quinn = ["dep:quinn-proto", "dep:rustls"]
 
 [dev-dependencies]

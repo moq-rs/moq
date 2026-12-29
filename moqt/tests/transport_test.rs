@@ -11,8 +11,7 @@ use moqt::proto::{
     TransportInput, TransportType, Version,
 };
 use moqt::{
-    AdapterEvent, Connection, ConnectionEvent, MoQClient, MoQServer, Packet, SessionId,
-    TransportAdapter,
+    AdapterEvent, Connection, ConnectionEvent, MoQClient, MoQServer, Packet, SessionId, Transport,
 };
 use rstest::rstest;
 use sansio::Protocol;
@@ -135,7 +134,7 @@ impl TestAdapter {
     }
 }
 
-impl TransportAdapter for TestAdapter {
+impl Transport for TestAdapter {
     type Connection = TestConnection;
     type Incoming = SocketAddr;
     type ConnectError = Infallible;

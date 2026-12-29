@@ -25,7 +25,7 @@ use moqt::proto::{
     to_subscribe_range,
 };
 use moqt::transport::quinn::{QuinnAdapter, server_config, transport_config};
-use moqt::{Connection, MoQClient, MoQServer, SessionId, TransportAdapter, UdpHandle, UdpOutput};
+use moqt::{Connection, MoQClient, MoQServer, SessionId, Transport, UdpHandle, UdpOutput};
 use sansio::Protocol;
 use tokio::time::sleep_until;
 
@@ -73,7 +73,7 @@ trait Sessions {
     fn command(&mut self, session_id: SessionId, command: Command) -> Result<(), Error>;
 }
 
-impl<A: TransportAdapter> Sessions for MoQClient<A> {
+impl<A: Transport> Sessions for MoQClient<A> {
     fn write(&mut self, _: SessionId, data: TrackData) -> Result<(), Error> {
         self.handle_write(Timed::new(Instant::now(), data))
     }
@@ -83,7 +83,7 @@ impl<A: TransportAdapter> Sessions for MoQClient<A> {
     }
 }
 
-impl<A: TransportAdapter> Sessions for MoQServer<A> {
+impl<A: Transport> Sessions for MoQServer<A> {
     fn write(&mut self, session_id: SessionId, data: TrackData) -> Result<(), Error> {
         self.handle_write(Timed::new(Instant::now(), (session_id, data)))
     }
