@@ -11,6 +11,9 @@ use crate::transport::send_queue::SendQueue;
 /// another stream.
 const CHUNK: usize = 16 << 10;
 
+/// `quiche` divides what it gets into pieces of this size.
+const BLOCK: usize = 4096;
+
 /// After so much, the packets go out before more is written. Until then, more important data
 /// can still overtake the rest.
 const BURST: usize = 64 << 10;
@@ -67,8 +70,8 @@ struct Kind {
 
 /// What we know of the data that `quiche` has not sent yet. It does not say that itself.
 ///
-/// Its congestion window only grows if it always has a little more than it can send. So one
-/// packet should wait there, and no more.
+/// Its congestion window only grows if it always has a little more than it can send. So about
+/// one packet should wait there, and not much more.
 #[derive(Debug)]
 struct Flight {
     /// Our first stream, which carries control messages: hardly any data, so its own window
@@ -76,6 +79,8 @@ struct Flight {
     gauge: Option<u64>,
     /// In the congestion window, or less.
     room: usize,
+    /// The whole congestion window.
+    window: usize,
     /// Data that waits in `quiche`. It may be less, and that is put right each time that
     /// `quiche` stops sending although there is room.
     waiting: usize,
@@ -91,13 +96,39 @@ struct Flight {
 }
 
 impl Flight {
-    /// How much of this may be written.
+    fn new() -> Self {
+        Self {
+            gauge: None,
+            room: 0,
+            window: 0,
+            waiting: 0,
+            written: 0,
+            has_written: false,
+            has_waited: false,
+            lowest: 0,
+            lost: 0,
+        }
+    }
+
+    /// How much of this may be written: all, or not just a little. `quiche` keeps each piece
+    /// until it is acknowledged, and after a loss it looks at all pieces for each of them.
     fn fit(&self, length: usize, max_packet: usize) -> usize {
+        let least = (self.window / 64).clamp(max_packet / 2, BLOCK);
         let packets = self.room / max_packet;
         let last = (self.room % max_packet).saturating_sub(OVERHEAD);
         let can_go = packets * (max_packet - OVERHEAD) + last;
-        let may_wait = can_go + max_packet;
-        length.min(may_wait.saturating_sub(self.waiting))
+        // `quiche` widens the congestion window only if a packet waits for it.
+        let may_wait = can_go + max_packet + least;
+        let fits = may_wait.saturating_sub(self.waiting);
+        if fits < length.min(least) {
+            return 0;
+        }
+        let length = length.min(fits);
+        if length > BLOCK {
+            length - length % BLOCK
+        } else {
+            length
+        }
     }
 
     fn on_written(&mut self, length: usize, urgency: u8) {
@@ -228,16 +259,7 @@ impl Streams {
             paused: BTreeSet::new(),
             resets: 0,
             writable: SendQueue::default(),
-            flight: Flight {
-                gauge: None,
-                room: 0,
-                waiting: 0,
-                written: 0,
-                has_written: false,
-                has_waited: false,
-                lowest: 0,
-                lost: 0,
-            },
+            flight: Flight::new(),
             unacknowledged: BTreeSet::new(),
             max_datagram_size: None,
         };
@@ -256,6 +278,8 @@ impl Streams {
     pub(super) fn on_packets(&mut self, quiche: &mut Connection) {
         self.update(quiche);
         self.flight.room = self.capacity(quiche);
+        let path = quiche.path_stats().find(|path| path.active);
+        self.flight.window = path.map_or(0, |path| path.cwnd);
     }
 
     /// Bytes that `quiche` would take, of any stream.
@@ -756,5 +780,40 @@ impl Streams {
 fn set_urgency(quiche: &mut Connection, id: u64, priority: &SendPriority) {
     if let Err(error) = quiche.stream_priority(id, urgency(priority), false) {
         log::debug!("stream {id} takes no priority: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PACKET: usize = 1200;
+
+    /// Thousands of small pieces would make `quiche` slow after a loss.
+    #[test]
+    fn no_small_pieces() {
+        let mut flight = Flight::new();
+        for window in [14_520, 100_000, 400_000, 10_000_000] {
+            flight.window = window;
+            let least = (window / 64).clamp(PACKET / 2, BLOCK);
+            for room in (0..3 * PACKET).step_by(7) {
+                flight.room = room;
+                flight.waiting = 0;
+                // Until nothing fits: then about a packet waits.
+                loop {
+                    let length = flight.fit(CHUNK, PACKET);
+                    if length == 0 {
+                        break;
+                    }
+                    assert!(length >= least, "{length} of {least}");
+                    flight.on_written(length, 2);
+                }
+                assert!(flight.waiting >= PACKET, "{}", flight.waiting);
+                assert!(flight.waiting <= room + PACKET + least);
+            }
+        }
+        // The end of an object may be small.
+        flight.waiting = 0;
+        assert_eq!(flight.fit(5, PACKET), 5);
     }
 }
