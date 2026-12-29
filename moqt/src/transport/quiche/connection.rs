@@ -32,6 +32,9 @@ pub struct QuicheConnection {
     _guest: Option<Guest>,
 }
 
+/// How often `poll_read` tries again before it lets other tasks run.
+const ROUNDS: usize = 16;
+
 /// NO_APPLICATION_PROTOCOL of TLS, in RFC 9001, 8.1.
 const NO_APPLICATION_PROTOCOL: u64 = 0x178;
 
@@ -171,7 +174,7 @@ impl Connection for QuicheConnection {
         if self.is_over {
             return Poll::Pending; // Nothing comes any more.
         }
-        loop {
+        for _ in 0..ROUNDS {
             let (Some(carrier), Some(streams)) = (&mut self.carrier, &mut self.streams) else {
                 return Poll::Pending;
             };
@@ -205,6 +208,9 @@ impl Connection for QuicheConnection {
                 return Poll::Pending;
             }
         }
+        // Now it is the turn of the other tasks.
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
     fn handle_write(&mut self, action: Timed<TransportAction>) {
