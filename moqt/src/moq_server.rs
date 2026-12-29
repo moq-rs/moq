@@ -6,7 +6,7 @@ use std::time::Instant;
 use moqp::{Command, Error, Event, MoQSession, MoQSettings, Role, Setup, Timed, TrackData};
 
 use crate::driver::{SessionConfig, SessionDriver};
-use crate::transport::{AdapterEvent, Packet, SessionId, TransportAdapter};
+use crate::transport::{AdapterEvent, Packet, SessionId, Transport};
 
 /// Connections at the same time. More are refused.
 const MAX_CONNECTIONS: usize = 1024;
@@ -21,7 +21,7 @@ const MAX_CONNECTIONS: usize = 1024;
 /// A new session begins with its `Event::Setup` and ends with its
 /// `Event::Closed`. All get the same `Setup` and `MoQSettings`.
 #[derive(Debug)]
-pub struct MoQServer<A: TransportAdapter> {
+pub struct MoQServer<A: Transport> {
     now: Instant,
     adapter: A,
     config: SessionConfig,
@@ -37,7 +37,7 @@ pub struct MoQServer<A: TransportAdapter> {
     armed: HashMap<SessionId, Instant>,
 }
 
-impl<A: TransportAdapter> MoQServer<A> {
+impl<A: Transport> MoQServer<A> {
     pub fn new(
         now: Instant,
         adapter: A,
@@ -161,7 +161,7 @@ impl<A: TransportAdapter> MoQServer<A> {
     }
 }
 
-impl<A: TransportAdapter>
+impl<A: Transport>
     sansio::Protocol<Timed<Packet>, Timed<(SessionId, TrackData)>, Timed<(SessionId, Command)>>
     for MoQServer<A>
 {

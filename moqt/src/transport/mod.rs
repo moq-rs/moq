@@ -1,6 +1,6 @@
 //! What the rest of the crate knows about a transport: one connection
 //! (`Connection`), the library behind it with all its connections
-//! (`TransportAdapter`), and the loop between a connection and its session
+//! (`Transport`), and the loop between a connection and its session
 //! (`exchange`).
 //!
 //! Only the modules in here know a QUIC library.
@@ -68,13 +68,13 @@ pub enum ConnectionEvent<T> {
     /// The handshake is through. Now `Connection::version` is known, and a
     /// session can begin.
     Connected,
-    /// For `TransportAdapter::handle_event`.
+    /// For `Transport::handle_event`.
     Adapter(T),
 }
 
 /// One connection of a transport, as a Sans-IO `Protocol`. Its upper side is the
 /// boundary of the core, reversed. Below it are the packets: they come sorted, from
-/// its `TransportAdapter`, and go straight to the network.
+/// its `Transport`, and go straight to the network.
 ///
 /// It has to
 ///
@@ -123,7 +123,7 @@ pub trait Connection:
 /// What the adapter makes of a packet.
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum AdapterEvent<A: TransportAdapter + ?Sized> {
+pub enum AdapterEvent<A: Transport + ?Sized> {
     /// For the `handle_read` of this connection.
     Input(SessionId, <A::Connection as Connection>::Input),
     /// Somebody wants to connect. `accept` or `refuse` it.
@@ -133,7 +133,7 @@ pub enum AdapterEvent<A: TransportAdapter + ?Sized> {
 /// Connects a transport library to the rest: all the connections that share a socket.
 /// It opens and accepts them, and it knows which one a packet belongs to. Each
 /// `Connection` belongs to whoever got it.
-pub trait TransportAdapter: Debug {
+pub trait Transport: Debug {
     type Connection: Connection;
     /// A connection that is not accepted yet.
     type Incoming: Debug;

@@ -22,7 +22,7 @@ use quinn_proto::{
 };
 
 use super::{
-    AdapterEvent, Connection, ConnectionEvent, EcnCodepoint, Packet, SessionId, TransportAdapter,
+    AdapterEvent, Connection, ConnectionEvent, EcnCodepoint, Packet, SessionId, Transport,
 };
 use crate::send_queue::SendQueue;
 
@@ -91,7 +91,7 @@ impl QuinnAdapter {
     }
 }
 
-impl TransportAdapter for QuinnAdapter {
+impl Transport for QuinnAdapter {
     type Connection = QuinnConnection;
     type Incoming = Incoming;
     type ConnectError = ConnectError;

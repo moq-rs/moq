@@ -36,6 +36,6 @@ pub use runtime::TokioRuntime;
 pub use runtime::{AsyncTimer, AsyncUdpSocket, Runtime, default_runtime};
 pub use transport::{
     AdapterEvent, Connection, ConnectionEvent, EcnCodepoint, ExchangeError, Packet, SessionId,
-    TransportAdapter, exchange,
+    Transport, exchange,
 };
 pub use udp::{UdpHandle, UdpOutput};

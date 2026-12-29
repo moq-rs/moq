@@ -9,10 +9,10 @@ use moqp::{
 use sansio::Protocol;
 
 use crate::transport::{
-    Connection, ConnectionEvent, ExchangeError, Packet, SessionId, TransportAdapter, exchange,
+    Connection, ConnectionEvent, ExchangeError, Packet, SessionId, Transport, exchange,
 };
 
-type Input<A> = <<A as TransportAdapter>::Connection as Connection>::Input;
+type Input<A> = <<A as Transport>::Connection as Connection>::Input;
 
 /// What a session begins with.
 #[derive(Debug, Clone)]
@@ -41,7 +41,7 @@ impl SessionConfig {
 }
 
 #[derive(Debug)]
-pub(crate) struct SessionDriver<A: TransportAdapter> {
+pub(crate) struct SessionDriver<A: Transport> {
     now: Instant,
     session_id: SessionId,
     config: SessionConfig,
@@ -56,7 +56,7 @@ pub(crate) struct SessionDriver<A: TransportAdapter> {
     has_actions: bool,
 }
 
-impl<A: TransportAdapter> SessionDriver<A> {
+impl<A: Transport> SessionDriver<A> {
     pub(crate) fn new(
         now: Instant,
         session_id: SessionId,
