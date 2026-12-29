@@ -19,6 +19,9 @@ use crate::runtime::Runtime;
 use crate::sync::{Shared, Wakes, register};
 use crate::{Error, TransportError};
 
+#[cfg(test)]
+mod tests;
+
 /// The session of the core, and who waits for what.
 pub(crate) struct MoQSessionRef {
     pub(crate) runtime: Arc<dyn Runtime>,
@@ -35,7 +38,7 @@ impl fmt::Debug for MoQSessionRef {
 
 impl MoQSessionRef {
     /// `max_items`: see `Config::subscription_receive`.
-    pub(super) fn new(runtime: Arc<dyn Runtime>, max_items: usize) -> Self {
+    pub(crate) fn new(runtime: Arc<dyn Runtime>, max_items: usize) -> Self {
         let state = Shared::new(State::new(runtime.now(), max_items));
         Self { runtime, state }
     }
@@ -54,7 +57,7 @@ impl MoQSessionRef {
 pub(crate) struct Handle(Arc<MoQSessionRef>);
 
 impl Handle {
-    pub(super) fn new(inner: Arc<MoQSessionRef>) -> Self {
+    pub(crate) fn new(inner: Arc<MoQSessionRef>) -> Self {
         inner.with(|state| state.handles += 1);
         Self(inner)
     }
