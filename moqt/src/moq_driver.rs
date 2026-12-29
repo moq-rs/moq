@@ -13,6 +13,9 @@ use crate::moq_session::state::MoQSessionRef;
 use crate::runtime::Alarm;
 use crate::transport::{Connected, Connection};
 
+#[cfg(test)]
+mod tests;
+
 /// So many inputs of the connection come before the timer has its turn.
 const INPUTS: usize = 64;
 

@@ -22,6 +22,9 @@ use crate::sync::{Shared, Wakes, register};
 use crate::transport::{Connection, Transport};
 use crate::{MoQUri, TransportError};
 
+#[cfg(test)]
+mod tests;
+
 /// Of clients that connect to us.
 const MAX_CONNECTIONS: usize = 1024;
 

@@ -2,8 +2,11 @@
 //! trouble.
 
 use std::error::Error as _;
+use std::future::poll_fn;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -12,11 +15,14 @@ use moqt::proto::{
     SubscribeOk, SubscribeRequest, TrackItem, Version,
 };
 use moqt::transport::quinn::transport_config;
-use moqt::{AsyncUdpSocket, Error, MoQSession, Packet, Request, Runtime, SubscriptionHandle};
+use moqt::{
+    AsyncUdpSocket, Connection, Error, MoQSession, Packet, Request, Runtime, SubscriptionHandle,
+};
 use rstest::rstest;
 
 use crate::live::full_track_name;
-use crate::simulation::{Options, SERVER, Simulation, address};
+use crate::runtime::{Slot, timeout};
+use crate::simulation::{NAME, Options, SERVER, Simulation, address};
 
 const SIZE: usize = 200_000;
 const SECOND: Duration = Duration::from_secs(1);
@@ -255,4 +261,67 @@ fn the_transport_goes_on_until_its_last_connection_has_ended() {
     });
     drop(client);
     runtime.finish();
+}
+
+/// Also those that nobody has accepted yet count, and none that has ended.
+#[test]
+fn a_limit_on_the_number_of_clients() {
+    let simulation = Simulation::new(&Options::new(Version::Draft22));
+    let runtime = simulation.runtime.clone();
+    simulation.server.set_max_connections(1);
+    for _ in 0..3 {
+        runtime.block_on(async {
+            let mut first = pin!(simulation.connect());
+            assert!(timeout(&runtime, ms(100), first.as_mut()).await.is_none());
+            let start = runtime.now();
+            let second = simulation.connect().await;
+            assert!(matches!(second, Err(Error::Transport(_))));
+            assert!(runtime.now() - start < SECOND);
+
+            let accept = simulation.accept();
+            let accepted = Arc::new(Slot::default());
+            let same = accepted.clone();
+            runtime.spawn(Box::pin(async move { same.set(accept.await) }));
+            let client = first.await.unwrap();
+            let server = accepted.get().await.unwrap().unwrap();
+            // Now it counts as one that is accepted.
+            assert!(simulation.connect().await.is_err());
+            client.close().await;
+            drop(server);
+            runtime.sleep(10 * SECOND).await;
+        });
+    }
+    simulation.finish();
+}
+
+#[test]
+fn a_connection_that_is_dropped_tells_its_peer() {
+    let simulation = Simulation::new(&Options::new(Version::Draft22));
+    let (server, runtime) = (simulation.server.clone(), simulation.runtime.clone());
+    runtime.spawn(Box::pin(async move { drop(server.accept().await) }));
+    let start = runtime.now();
+    assert!(runtime.block_on(simulation.connect()).is_err());
+    assert!(runtime.now() - start < SECOND);
+    simulation.finish();
+}
+
+/// QUIC gives its number to the next connection.
+#[test]
+fn a_connection_that_is_dropped_long_after_its_end() {
+    let simulation = Simulation::new(&Options::new(Version::Draft22));
+    let runtime = simulation.runtime.clone();
+    let nowhere = address("192.0.2.99:4433");
+    let mut lost = simulation.client.open(nowhere, NAME).unwrap();
+    let result = runtime.block_on(poll_fn(|cx| lost.poll_connected(cx)));
+    assert!(result.is_err());
+
+    let (client, server) = simulation.sessions();
+    runtime.spawn(Box::pin(publish(server)));
+    drop(lost);
+    runtime.block_on(async {
+        receive(client.subscribe(wants_one()).await.unwrap()).await;
+        client.close().await;
+    });
+    drop(client);
+    simulation.finish();
 }

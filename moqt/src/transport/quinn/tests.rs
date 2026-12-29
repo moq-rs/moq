@@ -9,7 +9,7 @@ use moqp::{
     ResetStreamErrorCode, SendPriority, SessionCloseErrorCode, StreamId, Timed, TransportAction,
     TransportInput, Version,
 };
-use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint};
+use quinn_proto::{ClientConfig, ConnectionHandle, DatagramEvent, Endpoint, ServerConfig};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 
 use super::sans_io::SansIoConnection;
@@ -97,8 +97,8 @@ fn run(now: Instant, sides: &mut [Side; 2]) {
     }
 }
 
-/// The client is the first one.
-fn connected(now: Instant) -> [Side; 2] {
+/// For a client and a server that know each other.
+pub(super) fn configs() -> (ClientConfig, ServerConfig) {
     let made = rcgen::generate_simple_self_signed(["relay.test".to_owned()]).unwrap();
     let certificate = made.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
@@ -111,14 +111,7 @@ fn connected(now: Instant) -> [Side; 2] {
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let quic = client_config(tls, Version::ALL, transport_config()).unwrap();
-    let endpoint = Endpoint::new(Arc::default(), None, false, None);
-    let mut client = Side::new(endpoint, address(1));
-    let (handle, connection) = client
-        .endpoint
-        .connect(now, quic, address(2), "relay.test")
-        .unwrap();
-    client.connection = Some((handle, SansIoConnection::new(now, connection)));
+    let client = client_config(tls, Version::ALL, transport_config()).unwrap();
 
     let tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -126,8 +119,22 @@ fn connected(now: Instant) -> [Side; 2] {
         .with_no_client_auth()
         .with_single_cert(vec![certificate], key.into())
         .unwrap();
-    let quic = server_config(tls, Version::ALL, transport_config()).unwrap();
-    let endpoint = Endpoint::new(Arc::default(), Some(Arc::new(quic)), false, None);
+    let server = server_config(tls, Version::ALL, transport_config()).unwrap();
+    (client, server)
+}
+
+/// The client is the first one.
+fn connected(now: Instant) -> [Side; 2] {
+    let (client_quic, server_quic) = configs();
+    let endpoint = Endpoint::new(Arc::default(), None, false, None);
+    let mut client = Side::new(endpoint, address(1));
+    let (handle, connection) = client
+        .endpoint
+        .connect(now, client_quic, address(2), "relay.test")
+        .unwrap();
+    client.connection = Some((handle, SansIoConnection::new(now, connection)));
+
+    let endpoint = Endpoint::new(Arc::default(), Some(Arc::new(server_quic)), false, None);
     let mut sides = [client, Side::new(endpoint, address(2))];
     run(now, &mut sides);
     sides

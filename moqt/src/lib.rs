@@ -92,6 +92,8 @@ pub mod runtime;
 #[cfg(feature = "transport-quinn")]
 mod send_queue;
 mod sync;
+#[cfg(test)]
+mod testing;
 pub mod transport;
 
 pub use moqp as proto;
