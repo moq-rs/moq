@@ -20,8 +20,10 @@ use super::events::Events;
 use crate::{Error, TransportError};
 use crate::{MoQUri, Runtime};
 
+/// Next to the other tests that run a session without a transport.
 #[cfg(test)]
-mod state_test;
+#[path = "../driver/session_state_test.rs"]
+mod session_state_test;
 
 /// The session of the core, and who waits for what.
 pub(crate) struct MoQSessionRef {
