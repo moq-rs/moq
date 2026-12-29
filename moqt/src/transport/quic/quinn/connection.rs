@@ -6,9 +6,9 @@ use moqp::{Timed, TransportAction, TransportInput, TransportType, Version};
 use quinn::crypto::rustls::HandshakeData;
 use quinn::{Connecting, Runtime};
 
-use super::endpoint::Guest;
 use super::library::Native;
 use crate::TransportError;
+use crate::transport::guests::Guest;
 use crate::transport::streams::{Library, Streams};
 use crate::transport::{Connected, Connection};
 
