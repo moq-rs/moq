@@ -7,11 +7,10 @@ use std::time::{Duration, Instant};
 
 use moqp::{Role, SessionCloseErrorCode, Timed, TransportAction, TransportInput};
 
-use crate::Error;
 use crate::moq_session::Config;
-use crate::moq_session::state::MoQSessionRef;
-use crate::runtime::Alarm;
+use crate::moq_session::state::{MoQSessionRef, State};
 use crate::transport::{Connected, Connection};
+use crate::{AsyncTimer, Error};
 
 #[cfg(test)]
 mod tests;
@@ -29,7 +28,10 @@ const LINGER: Duration = Duration::from_secs(10);
 pub(crate) struct MoQDriver {
     inner: Arc<MoQSessionRef>,
     connection: Box<dyn Connection>,
-    alarm: Alarm,
+    /// Made when it is needed first.
+    timer: Option<Pin<Box<dyn AsyncTimer>>>,
+    /// What the timer is set to.
+    timer_deadline: Option<Instant>,
     /// When the session closes, whatever is open.
     linger: Option<Instant>,
     phase: Phase,
@@ -60,7 +62,8 @@ impl MoQDriver {
         Self {
             inner,
             connection,
-            alarm: Alarm::default(),
+            timer: None,
+            timer_deadline: None,
             linger: None,
             phase: Phase::Connecting(Box::new((role, config))),
         }
@@ -192,19 +195,9 @@ impl MoQDriver {
             self.carry(actions);
         }
 
-        let runtime = &*self.inner.runtime;
-        let (actions, has_ended) = self.inner.with(|state| {
-            if state.is_abandoned() {
-                self.linger.get_or_insert_with(|| runtime.now() + LINGER);
-            }
-            let deadline = state.poll_timeout().into_iter().chain(self.linger).min();
-            if let Some(now) = self.alarm.poll(runtime, deadline, cx) {
-                has_worked = true;
-                state.handle_timeout(now);
-                if self.linger.is_some_and(|linger| linger <= now) {
-                    state.close();
-                }
-            }
+        let inner = self.inner.clone();
+        let (actions, has_ended) = inner.with(|state| {
+            has_worked |= self.drive_timer(state, cx);
             let actions = state.take_actions();
             if !has_worked && actions.is_empty() {
                 state.set_driver(cx.waker());
@@ -222,5 +215,42 @@ impl MoQDriver {
         } else {
             Round::Waits
         }
+    }
+
+    /// Returns whether the time of something has come.
+    fn drive_timer(&mut self, state: &mut State, cx: &mut Context<'_>) -> bool {
+        let runtime = &*self.inner.runtime;
+        // The clock says what is due, not the timer: the one of `tokio` may still sleep
+        // when a task has done much.
+        let now = runtime.now();
+        if state.is_abandoned() {
+            self.linger.get_or_insert(now + LINGER);
+        }
+        let deadline = state.poll_timeout().into_iter().chain(self.linger).min();
+        let Some(deadline) = deadline else {
+            self.timer_deadline = None;
+            return false;
+        };
+        if deadline > now {
+            let timer = self
+                .timer
+                .get_or_insert_with(|| runtime.new_timer(deadline));
+            // Nearly every packet asks for the time, but few change it.
+            if self.timer_deadline != Some(deadline) {
+                timer.as_mut().reset(deadline);
+                self.timer_deadline = Some(deadline);
+            }
+            if timer.as_mut().poll(cx).is_pending() {
+                return false;
+            }
+        }
+        self.timer_deadline = None;
+        // The timer may be a little early.
+        let now = now.max(deadline);
+        state.handle_timeout(now);
+        if self.linger.is_some_and(|linger| linger <= now) {
+            state.close();
+        }
+        true
     }
 }

@@ -26,6 +26,8 @@ jobs:
         run: cargo build --verbose
       - name: Run tests
         run: cargo test --verbose
+      - name: Run a session on smol
+        run: cargo test -p moqt --features runtime-smol --test smol_test
 
   msrv:
     name: MSRV
@@ -77,14 +79,15 @@ jobs:
         run: |
           ! grep -rnE 'Draft(18|22)' moqp/src --include='*.rs' \
             | grep -vE '^moqp/src/(moq_versions|moq_framer|moq_codec|compat18)\.rs:|^moqp/src/test/'
-      # The rest of `moqt` knows a transport and a runtime by their traits.
-      - name: Check that only their modules know quinn-proto and tokio
+      # The rest of `moqt` knows a transport and a runtime by their traits. Those of the
+      # runtime come from `quinn`, by way of `lib.rs`. `tokio::sync` works on any runtime.
+      - name: Check that only their modules know quinn and tokio
         run: |
           leaks=$(
-            grep -rnE 'quinn_proto|rustls' moqt/src --include='*.rs' \
-              | grep -v '^moqt/src/transport/quinn/'
-            grep -rnE '(tokio|quinn_udp)::' moqt/src --include='*.rs' \
-              | grep -vE '^moqt/src/runtime/tokio\.rs:|self::tokio::'
+            grep -rnE '(quinn|quinn_proto|rustls)::' moqt/src --include='*.rs' \
+              | grep -vE '^moqt/src/transport/quinn/|^moqt/src/lib\.rs:[0-9]+:pub use quinn::'
+            grep -rnE '(tokio|smol|async_io)::' moqt/src --include='*.rs' \
+              | grep -v 'tokio::sync::'
           ) || true
           echo "$leaks"
           test -z "$leaks"
@@ -92,4 +95,5 @@ jobs:
         run: |
           cargo check -p moqt --no-default-features
           cargo check -p moqt --no-default-features --features runtime-tokio
+          cargo check -p moqt --no-default-features --features runtime-smol
           cargo check -p moqt --no-default-features --features transport-quinn

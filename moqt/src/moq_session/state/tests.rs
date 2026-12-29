@@ -73,7 +73,7 @@ impl Pair {
         }
         pair.run();
         let [client, server] = [client_handle, server_handle].map(|handle| {
-            let begun = std::future::poll_fn(|cx| handle.with(|state| state.poll_begun(cx)));
+            let begun = std::future::poll_fn(|_| handle.with(|state| state.poll_begun()));
             let (setup, version) = now_or_never(begun).unwrap();
             MoQSession {
                 handle,

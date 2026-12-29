@@ -4,22 +4,26 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::io::{self, IoSliceMut};
+use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
-use moqt::runtime::ResolveHost;
-use moqt::{AsyncTimer, AsyncUdpSocket, Packet, Runtime};
+use moqt::udp::{RecvMeta, Transmit};
+use moqt::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller};
 
-use crate::network::{Link, Pipe, Rng};
+use crate::network::{Link, Packet, Pipe, Rng};
 
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Nothing here takes longer.
 const LIMIT: Duration = Duration::from_secs(1000);
+
+/// Datagrams that a socket takes at once, and that it joins into one message, as Linux
+/// does.
+const SEGMENTS: usize = 8;
 
 /// Of the future that `block_on` gets.
 const MAIN: u64 = 0;
@@ -31,9 +35,11 @@ pub struct World {
     /// Every so many times, the socket takes no packet for a millisecond.
     pub block_every: Option<u64>,
     pub times_blocked: u64,
+    /// More than one datagram at once.
+    pub batches_sent: u64,
+    pub batches_received: u64,
     /// From one address to another. Without an entry, it is a `Link::default()`.
     pub pipes: BTreeMap<(SocketAddr, SocketAddr), Pipe>,
-    pub hosts: BTreeMap<String, Vec<IpAddr>>,
 
     /// Who waits for a packet at each socket.
     sockets: BTreeMap<SocketAddr, Option<Waker>>,
@@ -136,8 +142,9 @@ impl TestRuntime {
             error: None,
             block_every: None,
             times_blocked: 0,
+            batches_sent: 0,
+            batches_received: 0,
             pipes: BTreeMap::new(),
-            hosts: BTreeMap::new(),
             sockets: BTreeMap::new(),
             attempts: 0,
             alarms: BTreeSet::new(),
@@ -247,10 +254,10 @@ impl TestRuntime {
         }
     }
 
-    pub fn socket(&self, local: SocketAddr) -> Box<TestSocket> {
+    pub fn socket(&self, local: SocketAddr) -> Arc<TestSocket> {
         self.world().sockets.insert(local, None);
         let runtime = self.clone();
-        Box::new(TestSocket { runtime, local })
+        Arc::new(TestSocket { runtime, local })
     }
 
     pub fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static {
@@ -259,7 +266,7 @@ impl TestRuntime {
 
     pub fn sleep_until(&self, at: Instant) -> impl Future<Output = ()> + Send + 'static {
         let mut timer = self.new_timer(at);
-        std::future::poll_fn(move |cx| timer.poll(cx))
+        std::future::poll_fn(move |cx| timer.as_mut().poll(cx))
     }
 }
 
@@ -269,24 +276,15 @@ impl Runtime for TestRuntime {
         self.wake(MAIN);
     }
 
-    fn wrap_udp_socket(&self, _: std::net::UdpSocket) -> io::Result<Box<dyn AsyncUdpSocket>> {
+    fn wrap_udp_socket(&self, _: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    fn new_timer(&self, deadline: Instant) -> Box<dyn AsyncTimer> {
-        Box::new(TestTimer {
+    fn new_timer(&self, deadline: Instant) -> Pin<Box<dyn AsyncTimer>> {
+        Box::pin(TestTimer {
             runtime: self.clone(),
             deadline,
             alarm: None,
-        })
-    }
-
-    fn resolve_host(&self, host: &str, port: u16) -> ResolveHost {
-        let addresses = self.world().hosts.get(host).cloned();
-        Box::pin(async move {
-            let addresses = addresses.ok_or(io::ErrorKind::NotFound)?;
-            let addresses = addresses.into_iter();
-            Ok(addresses.map(|ip| SocketAddr::new(ip, port)).collect())
         })
     }
 
@@ -301,6 +299,32 @@ pub struct TestSocket {
     local: SocketAddr,
 }
 
+impl TestSocket {
+    /// One message.
+    pub async fn receive(&self) -> Vec<u8> {
+        let mut buffer = vec![0; 65_536];
+        let mut metas = [RecvMeta::default()];
+        std::future::poll_fn(|cx| {
+            self.poll_recv(cx, &mut [IoSliceMut::new(&mut buffer)], &mut metas)
+        })
+        .await
+        .unwrap();
+        buffer.truncate(metas[0].len);
+        buffer
+    }
+
+    pub fn send(&self, destination: SocketAddr, contents: &[u8]) {
+        let transmit = Transmit {
+            destination,
+            ecn: None,
+            contents,
+            segment_size: None,
+            src_ip: None,
+        };
+        self.try_send(&transmit).unwrap();
+    }
+}
+
 impl Drop for TestSocket {
     fn drop(&mut self) {
         self.runtime.world().sockets.remove(&self.local);
@@ -308,51 +332,115 @@ impl Drop for TestSocket {
 }
 
 impl AsyncUdpSocket for TestSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(TestPoller {
+            runtime: self.runtime.clone(),
+        })
+    }
+
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        let mut world = self.runtime.world();
+        let now = world.now;
+        if !world.sockets.contains_key(&transmit.destination) {
+            return Ok(()); // Lost, as with the real runtimes.
+        }
+        let size = transmit.segment_size.unwrap_or(transmit.contents.len());
+        let datagrams = transmit.contents.chunks(size);
+        assert!(datagrams.len() <= SEGMENTS);
+        world.batches_sent += u64::from(datagrams.len() > 1);
+        let path = (self.local, transmit.destination);
+        let pipe = world.pipes.entry(path);
+        let pipe = pipe.or_insert_with(|| Pipe::new(now, Link::default(), Rng(1)));
+        for contents in datagrams {
+            let packet = Packet {
+                from: self.local,
+                ecn: transmit.ecn,
+                contents: contents.to_vec(),
+            };
+            pipe.send(now, packet);
+        }
+        Ok(())
+    }
+
     fn poll_recv(
-        &mut self,
+        &self,
         cx: &mut Context<'_>,
-        packets: &mut Vec<Packet>,
-    ) -> Poll<io::Result<()>> {
+        buffers: &mut [IoSliceMut<'_>],
+        metas: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
         let mut world = self.runtime.world();
         if let Some(error) = world.error.take() {
+            if error != io::ErrorKind::ConnectionReset {
+                world.sockets.remove(&self.local); // Nobody will read it any more.
+            }
             return Poll::Ready(Err(error.into()));
         }
         let now = world.now;
         let mut pipes = world.pipes_to(self.local);
-        if let Some(packet) = pipes.find_map(|pipe| pipe.receive(now)) {
-            packets.push(packet);
-            return Poll::Ready(Ok(()));
+        let Some(pipe) = pipes.find(|pipe| pipe.peek(now).is_some()) else {
+            drop(pipes);
+            world.sockets.insert(self.local, Some(cx.waker().clone()));
+            return Poll::Pending;
+        };
+        let first = pipe.receive(now).unwrap();
+        let stride = first.contents.len();
+        let (from, ecn) = (first.from, first.ecn);
+        let mut message = first.contents;
+        // Others follow in the same message if they have the same size. The last one may
+        // be shorter.
+        while message.len() % stride == 0
+            && message.len() < SEGMENTS * stride
+            && let Some(next) = pipe.peek(now)
+            && next.contents.len() <= stride
+            && next.ecn == ecn
+        {
+            message.extend(pipe.receive(now).unwrap().contents);
         }
         drop(pipes);
-        world.sockets.insert(self.local, Some(cx.waker().clone()));
-        Poll::Pending
+        world.batches_received += u64::from(message.len() > stride);
+        buffers[0][..message.len()].copy_from_slice(&message);
+        let mut meta = RecvMeta::default();
+        (meta.addr, meta.len) = (from, message.len());
+        (meta.stride, meta.ecn) = (stride, ecn);
+        metas[0] = meta;
+        Poll::Ready(Ok(1))
     }
 
-    fn poll_send(&mut self, cx: &mut Context<'_>, packet: &Packet) -> Poll<io::Result<()>> {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.local)
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        SEGMENTS
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        SEGMENTS
+    }
+
+    fn may_fragment(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Debug)]
+struct TestPoller {
+    runtime: TestRuntime,
+}
+
+impl UdpPoller for TestPoller {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut world = self.runtime.world();
-        let now = world.now;
         world.attempts += 1;
         if let Some(every) = world.block_every
             && world.attempts.is_multiple_of(every)
         {
             world.times_blocked += 1;
-            world.set_alarm(now + Duration::from_millis(1), cx.waker().clone());
+            let at = world.now + Duration::from_millis(1);
+            world.set_alarm(at, cx.waker().clone());
             return Poll::Pending;
         }
-        if !world.sockets.contains_key(&packet.remote) {
-            return Poll::Ready(Err(io::ErrorKind::HostUnreachable.into()));
-        }
-        let path = (self.local, packet.remote);
-        let pipe = world.pipes.entry(path);
-        let pipe = pipe.or_insert_with(|| Pipe::new(now, Link::default(), Rng(1)));
-        let mut packet = packet.clone();
-        packet.remote = self.local;
-        pipe.send(now, packet);
         Poll::Ready(Ok(()))
-    }
-
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        Ok(self.local)
     }
 }
 
@@ -375,13 +463,13 @@ impl TestTimer {
 }
 
 impl AsyncTimer for TestTimer {
-    fn reset(&mut self, deadline: Instant) {
+    fn reset(mut self: Pin<&mut Self>, deadline: Instant) {
         let runtime = self.runtime.clone();
         self.unset(&mut runtime.world());
         self.deadline = deadline;
     }
 
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let runtime = self.runtime.clone();
         let mut world = runtime.world();
         self.unset(&mut world);

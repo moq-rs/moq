@@ -26,8 +26,9 @@
 `moqt` is the async layer of MoQ Transport. It connects the Sans-IO protocol in
 [`moqp`](https://crates.io/crates/moqp) with two things, each behind a trait:
 
-- **An async runtime**, like `tokio` or `smol`. Included: `tokio` (feature `runtime-tokio`).
-- **A transport**, like QUIC or WebTransport. Included: QUIC on `quinn-proto` (feature
+- **An async runtime**, like `tokio` or `smol`. The trait and both implementations are
+  those of `quinn` (features `runtime-tokio` and `runtime-smol`).
+- **A transport**, like QUIC or WebTransport. Included: QUIC on `quinn` (feature
   `transport-quinn`). WebTransport is planned.
 
 There is one type for a session, `MoQSession`, for clients and servers. `connect` and
@@ -35,14 +36,20 @@ There is one type for a session, `MoQSession`, for clients and servers. `connect
 does the work, so an application only awaits what it wants, in as many tasks as it likes:
 
 ```rust,no_run
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use moqt::proto::{FullTrackName, SubscribeRequest, TrackItem, TrackNamespace};
 use moqt::{Config, Error, MoQSession, Runtime, Transport};
 
-async fn watch(runtime: Arc<dyn Runtime>, transport: &dyn Transport) -> Result<(), Error> {
+async fn watch(
+    runtime: Arc<dyn Runtime>,
+    transport: &dyn Transport,
+    addr: SocketAddr,
+) -> Result<(), Error> {
     let uri = "moqt://relay.example.com:4433/live";
-    let session = MoQSession::connect(runtime, transport, uri, Config::default()).await?;
+    let config = Config::default();
+    let session = MoQSession::connect(runtime, transport, addr, uri, config).await?;
     let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
     let mut subscription = session.subscribe(SubscribeRequest::new(track)).await?;
     while let Some(item) = subscription.next().await? {
