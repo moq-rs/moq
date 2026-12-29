@@ -77,13 +77,17 @@ jobs:
         run: |
           ! grep -rnE 'Draft(18|22)' moqp/src --include='*.rs' \
             | grep -vE '^moqp/src/(moq_versions|moq_framer|moq_codec|compat18)\.rs:|^moqp/src/test/'
-      # The rest of `moqt` knows a transport by its traits.
-      - name: Check that only its adapter knows quinn-proto
+      # The rest of `moqt` knows a transport and a runtime by their traits.
+      - name: Check that only their modules know quinn-proto and tokio
         run: |
           ! grep -rnE 'quinn_proto|rustls' moqt/src --include='*.rs' \
             | grep -v '^moqt/src/transport/quinn\.rs:'
-      - name: Build without the optional features
+          ! grep -rnE '(tokio|quinn_udp)::' moqt/src --include='*.rs' \
+            | grep -v '^moqt/src/runtime/tokio\.rs:'
+      - name: Build with other sets of features
         run: |
           cargo check -p moqt --no-default-features
-          cargo check -p moqt --no-default-features --features quinn
-          cargo check -p moqt --no-default-features --features tokio
+          cargo check -p moqt --no-default-features --features runtime-tokio
+          cargo check -p moqt --no-default-features --features transport-quinn,crypto-aws-lc-rs
+          cargo test -p moqt --no-default-features --features transport-quinn,runtime-tokio,crypto-ring
+          cargo test -p moqt --all-features --test crypto_test

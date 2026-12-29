@@ -16,7 +16,7 @@ const MAX_CONNECTIONS: usize = 1024;
 ///
 /// It is a `sansio::Protocol` with the data and control planes of `MoQSession`, and
 /// each message says which session it belongs to. Whoever runs it brings the
-/// socket and the clock, for example `UdpDriver`.
+/// socket and the clock, for example `UdpHandle`.
 ///
 /// A new session begins with its `Event::Setup` and ends with its
 /// `Event::Closed`. All get the same `Setup` and `MoQSettings`.

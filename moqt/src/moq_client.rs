@@ -25,7 +25,7 @@ pub enum MoQClientError<A> {
 ///
 /// It is a `sansio::Protocol` with the same data and control planes as
 /// `MoQSession`. Only its lower side is another one: UDP datagrams. Whoever runs it
-/// brings the socket and the clock, for example `UdpDriver`.
+/// brings the socket and the clock, for example `UdpHandle`.
 ///
 /// The first event is `Event::Setup`; there is nothing to do before. If the
 /// connection fails, `Event::Closed` is the only event, and `connection` knows why.

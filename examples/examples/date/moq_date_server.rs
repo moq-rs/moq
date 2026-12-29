@@ -25,9 +25,8 @@ use moqt::proto::{
     to_subscribe_range,
 };
 use moqt::transport::quinn::{QuinnAdapter, server_config, transport_config};
-use moqt::{Connection, MoQClient, MoQServer, SessionId, TransportAdapter, UdpDriver, UdpOutput};
+use moqt::{Connection, MoQClient, MoQServer, SessionId, TransportAdapter, UdpHandle, UdpOutput};
 use sansio::Protocol;
-use tokio::net::UdpSocket;
 use tokio::time::sleep_until;
 
 const SECONDS: u64 = 60;
@@ -345,17 +344,17 @@ fn send_object(
 
 async fn publish_to_relay(args: &Args, url: &util::Url) -> Result<()> {
     let ca = args.ca.as_ref().context("--ca is missing")?;
-    let mut driver = util::connect(url, ca, &args.versions).await?;
+    let mut handle = util::connect(url, ca, &args.versions).await?;
     let mut publisher = DatePublisher::new(&args.ns, args.mode);
     let session_id = SessionId::new(0);
     loop {
         tokio::select! {
-            output = driver.next() => {
+            output = handle.next() => {
                 let UdpOutput::Event(Timed { message: event, .. }) = output? else {
                     continue; // We subscribe to nothing.
                 };
                 if let Event::Setup(setup) = &event {
-                    let version = driver.protocol().connection().version();
+                    let version = handle.with(|client, _| client.connection().version());
                     log::info!("connected with {version:?}: {setup:?}");
                     let mut publish = PublishRequest::new(publisher.track.clone());
                     publish.largest = Some(publisher.largest);
@@ -363,22 +362,20 @@ async fn publish_to_relay(args: &Args, url: &util::Url) -> Result<()> {
                         request_id: RequestId::Local(0),
                         message: ControlMessage::Publish(publish),
                     };
-                    driver.protocol_mut().command(session_id, command)?;
+                    handle.with(|client, _| client.command(session_id, command))?;
                 }
                 let is_closed = matches!(event, Event::Closed { .. });
-                publisher.on_event(driver.protocol_mut(), session_id, event)?;
+                handle.with(|client, _| publisher.on_event(client, session_id, event))?;
                 if is_closed {
-                    let error = driver.protocol().connection().error();
+                    let error = handle.with(|client, _| client.connection().error().cloned());
                     bail!("the session has ended: {error:?}");
                 }
             }
             () = sleep_until(next_second().into()) => {
-                publisher.on_second(driver.protocol_mut());
+                handle.with(|sessions, _| publisher.on_second(sessions));
             }
             _ = tokio::signal::ctrl_c() => {
-                driver.protocol_mut().close(Instant::now())?;
-                driver.flush().await?;
-                return Ok(());
+                return Ok(handle.close().await?);
             }
         }
     }
@@ -400,24 +397,22 @@ async fn serve(args: &Args) -> Result<()> {
         Setup::default(),
         settings,
     )?;
-    let mut driver = UdpDriver::new(UdpSocket::bind(args.listen).await?, server);
-    log::info!("listening on {}", driver.socket().local_addr()?);
+    let mut handle = UdpHandle::bind(util::runtime()?, args.listen, server)?;
+    log::info!("listening on {}", handle.local_addr());
     let mut publisher = DatePublisher::new(&args.ns, args.mode);
     loop {
         tokio::select! {
-            output = driver.next() => {
+            output = handle.next() => {
                 let UdpOutput::Event(Timed { message: (session_id, event), .. }) = output? else {
                     continue;
                 };
-                publisher.on_event(driver.protocol_mut(), session_id, event)?;
+                handle.with(|server, _| publisher.on_event(server, session_id, event))?;
             }
             () = sleep_until(next_second().into()) => {
-                publisher.on_second(driver.protocol_mut());
+                handle.with(|sessions, _| publisher.on_second(sessions));
             }
             _ = tokio::signal::ctrl_c() => {
-                driver.protocol_mut().close(Instant::now())?;
-                driver.flush().await?;
-                return Ok(());
+                return Ok(handle.close().await?);
             }
         }
     }

@@ -6,7 +6,7 @@ mod util;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use clap::Parser;
@@ -128,31 +128,30 @@ impl TextReceiver {
 async fn main() -> Result<()> {
     env_logger::init();
     let args = Args::parse();
-    let mut driver = util::connect(&args.connect_url, &args.ca, &args.versions).await?;
+    let mut handle = util::connect(&args.connect_url, &args.ca, &args.versions).await?;
     let mut receiver = TextReceiver::default();
     loop {
         let output = tokio::select! {
-            output = driver.next() => output?,
+            output = handle.next() => output?,
             _ = tokio::signal::ctrl_c() => break,
         };
         match output {
             UdpOutput::Event(Timed { message: event, .. }) => match event {
                 Event::Setup(setup) => {
-                    let version = driver.protocol().connection().version();
+                    let version = handle.with(|client, _| client.connection().version());
                     log::info!("connected with {version:?}: {setup:?}");
                     let command = Command::Control {
                         request_id: RequestId::Local(0),
                         message: ControlMessage::Subscribe(args.subscribe()),
                     };
-                    let command = Timed::new(Instant::now(), command);
-                    driver.protocol_mut().handle_event(command)?;
+                    handle.with(|client, now| client.handle_event(Timed::new(now, command)))?;
                 }
                 Event::Control { message, .. } => match message {
                     ControlMessage::RequestError(error) => bail!("refused: {error:?}"),
                     message => log::info!("{message:?}"),
                 },
                 Event::Closed { code, by_peer } => {
-                    let error = driver.protocol().connection().error();
+                    let error = handle.with(|client, _| client.connection().error().cloned());
                     bail!("the session has ended: {code:?}, by the peer: {by_peer}, {error:?}");
                 }
                 other => log::info!("{other:?}"),
@@ -173,7 +172,5 @@ async fn main() -> Result<()> {
             break;
         }
     }
-    driver.protocol_mut().close(Instant::now())?;
-    driver.flush().await?;
-    Ok(())
+    Ok(handle.close().await?)
 }
