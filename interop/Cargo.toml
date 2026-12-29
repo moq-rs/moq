@@ -18,6 +18,10 @@ workspace = true
 path = "util/lib.rs"
 doctest = false
 
+[features]
+## Our side of the tests is on Cloudflare's `quiche`, not on `quinn`.
+transport-quiche = ["moqt/transport-quiche"]
+
 [dependencies]
 moqt.workspace = true
 
