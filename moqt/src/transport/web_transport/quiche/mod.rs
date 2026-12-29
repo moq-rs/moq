@@ -5,6 +5,10 @@
 //! the other transports.
 //!
 //! It has only WebTransport, not native QUIC on the same port.
+//!
+//! What a session writes to a stream right after a datagram can arrive before it, for example
+//! that the track has ended: `quiche` takes turns, and the library does not say when a
+//! datagram has left. QUIC does not promise that order, but the other transports keep it.
 
 mod connection;
 mod endpoint;
