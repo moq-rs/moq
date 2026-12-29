@@ -7,6 +7,7 @@ mod moq_consumers_test;
 mod moq_delivery_timer_test;
 mod moq_framer_test;
 mod moq_session_delivery_timeout_tests;
+mod moq_session_fetch_tests;
 mod moq_session_flow_control_tests;
 mod moq_session_object_delivery_tests;
 mod moq_session_publish_tests;
