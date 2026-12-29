@@ -378,12 +378,15 @@ async fn the_socket_knows_ecn_and_our_own_address() {
     let mut receiver = socket("0.0.0.0:0");
     let mut sender = socket(LOCALHOST);
     let remote = (Ipv4Addr::LOCALHOST, receiver.local_addr().unwrap().port()).into();
+    // Windows leaves the last one to routers.
+    let codepoints = [EcnCodepoint::Ect0, EcnCodepoint::Ect1, EcnCodepoint::Ce];
+    let codepoint = |index| codepoints[index % if cfg!(windows) { 2 } else { 3 }];
     // Not all of the same size, or the system could join them.
     let sizes: Vec<usize> = (0..50).map(|index| 100 + index % 7 * 200).collect();
     let mut received = Vec::new();
     for (index, size) in sizes.iter().enumerate() {
         let mut packet = Packet::new(remote, vec![index as u8; *size]);
-        packet.ecn = Some(EcnCodepoint::Ect0);
+        packet.ecn = Some(codepoint(index));
         poll_fn(|cx| sender.poll_send(cx, &packet)).await.unwrap();
     }
     while received.len() < sizes.len() {
@@ -395,6 +398,6 @@ async fn the_socket_knows_ecn_and_our_own_address() {
         assert_eq!(packet.contents, vec![index as u8; size]);
         assert_eq!(packet.remote, sender.local_addr().unwrap());
         assert_eq!(packet.local_ip, Some(Ipv4Addr::LOCALHOST.into()));
-        assert_eq!(packet.ecn, Some(EcnCodepoint::Ect0));
+        assert_eq!(packet.ecn, Some(codepoint(index)));
     }
 }

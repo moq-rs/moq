@@ -3,14 +3,15 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use moqt::Connection;
 use moqt::proto::{
-    Command, ControlMessage, Event, FlowControlState, ObjectHeader, PublishDone,
-    PublishDoneStatusCode, PublishOk, PublishRequest, RequestId, SessionCloseErrorCode, TrackData,
-    TrackItem, Version,
+    BeginSubgroupOptions, Command, ControlMessage, DataStreamId, Event, FlowControlState,
+    ObjectHeader, PublishDone, PublishDoneStatusCode, PublishOk, PublishRequest, RequestId,
+    ResetStreamErrorCode, SessionCloseErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRequest,
+    TrackData, TrackItem, Version,
 };
 use moqt::transport::quinn::quinn_proto::{ConnectionError, TransportConfig, VarInt};
 use moqt::transport::quinn::transport_config;
+use moqt::{Connection, SessionId};
 use rstest::rstest;
 use sansio::Protocol;
 
@@ -176,7 +177,95 @@ fn an_application_that_reads_late(#[values(Draft18, Draft22)] version: Version) 
     assert!(last.made_at + last.latency < 10 * SECOND, "{last:?}");
 }
 
-/// The same in the other direction, with datagrams.
+/// The queue says that it gets full, before it has to drop anything.
+#[rstest]
+fn a_marked_packet_slows_the_sender_down(#[values(Draft18, Draft22)] version: Version) {
+    let mut options = Options::new(version);
+    options.down.bits_per_second = 3_000_000;
+    options.down.marks = true;
+    let track = Track::new("video", 128, 20_000, 25);
+    let mut show = Show::begin(&options, &[track], 5 * SECOND);
+    show.play_until(5 * SECOND);
+    let connection = show.simulation.server.connection(SessionId::new(0));
+    let path = connection.unwrap().quinn().stats().path;
+    assert!(show.simulation.down.marked > 0);
+    assert!(path.congestion_events > 0);
+    assert_eq!((path.lost_packets, show.simulation.down.lost), (0, 0));
+}
+
+/// The subscriber has enough of it in the middle of a large object.
+#[rstest]
+fn a_cancelled_subscription_sends_no_more_data(#[values(Draft18, Draft22)] version: Version) {
+    const SIZE: usize = 500_000; // It would take 400 ms.
+    let mut simulation = Simulation::new(&Options::new(version));
+    let session_id = simulation.connect();
+    let id = RequestId::Local(0);
+    let subscribe = SubscribeRequest::new(full_track_name("video"));
+    let control = |request_id, message| Command::Control {
+        request_id,
+        message,
+    };
+    let command = control(id, ControlMessage::Subscribe(subscribe));
+    simulation.client_command(command).unwrap();
+
+    let code = ResetStreamErrorCode::CANCELLED;
+    let (mut is_cancelled, mut has_ended) = (false, false);
+    while let Some(output) = simulation.next(simulation.start + 10 * SECOND) {
+        match output {
+            Output::Server(_, Event::Control { request_id, .. }) => {
+                let ok = ControlMessage::SubscribeOk(SubscribeOk::default());
+                let command = control(request_id, ok);
+                simulation.server_command(session_id, command).unwrap();
+                let data_stream_id = DataStreamId::new(0);
+                let mut header = ObjectHeader::new(0, 0);
+                header.subgroup = Some(0);
+                for item in [
+                    TrackItem::BeginSubgroup {
+                        data_stream_id,
+                        group: 0,
+                        subgroup: SubgroupIdFormat::Zero,
+                        priority: None,
+                        options: BeginSubgroupOptions::default(),
+                    },
+                    TrackItem::BeginObject {
+                        data_stream_id,
+                        header,
+                        length: SIZE as u64,
+                        at: simulation.now,
+                    },
+                    TrackItem::ObjectPayload {
+                        data_stream_id,
+                        payload: Bytes::from(vec![7; SIZE]),
+                    },
+                ] {
+                    let data = TrackData::new(request_id, item);
+                    simulation.server_write(session_id, data).unwrap();
+                }
+            }
+            Output::Server(_, Event::Cancel { code: reason, .. }) => {
+                assert_eq!(reason, Some(code));
+                has_ended = true;
+            }
+            Output::ClientData(data) => {
+                assert!(!is_cancelled, "{data:?}");
+                if matches!(data.item, TrackItem::ObjectPayload { .. }) {
+                    is_cancelled = true;
+                    let command = Command::Cancel {
+                        request_id: id,
+                        code: Some(code),
+                    };
+                    simulation.client_command(command).unwrap();
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(has_ended);
+    let bytes = simulation.down.delivered_bytes;
+    assert!(bytes < SIZE as u64 / 2, "{bytes}");
+}
+
+/// A track in the other direction, with datagrams.
 #[rstest]
 fn a_client_publishes(#[values(Draft18, Draft22)] version: Version) {
     let mut simulation = Simulation::new(&Options::new(version));
@@ -447,6 +536,7 @@ fn random_links_lose_nothing(
                 delay: ms(below(150)),
                 queue: 10_000 + usize::try_from(below(100_000)).unwrap(),
                 lost_per_mille: below(80),
+                ..Link::default()
             };
         }
         if below(3) == 0 {

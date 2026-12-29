@@ -1107,4 +1107,129 @@ mod tests {
         assert_eq!(answer.contents[1..5], [0; 4], "version negotiation");
         assert!(server.poll_write().is_none());
     }
+
+    struct Side {
+        adapter: QuinnAdapter,
+        address: SocketAddr,
+        connection: Option<(SessionId, QuinnConnection)>,
+        inputs: Vec<TransportInput>,
+    }
+
+    impl Side {
+        fn new(adapter: QuinnAdapter, address: SocketAddr) -> Self {
+            Self {
+                adapter,
+                address,
+                connection: None,
+                inputs: Vec::new(),
+            }
+        }
+
+        fn action(&mut self, now: Instant, action: TransportAction) {
+            let (_, connection) = self.connection.as_mut().unwrap();
+            let Ok(()) = connection.handle_write(Timed::new(now, action));
+        }
+
+        fn receive(&mut self, now: Instant, packet: Packet) {
+            match self.adapter.handle_read(Timed::new(now, packet)) {
+                Some(AdapterEvent::Incoming(incoming)) => {
+                    self.connection = self.adapter.accept(now, incoming);
+                }
+                Some(AdapterEvent::Input(_, input)) => {
+                    let (_, connection) = self.connection.as_mut().unwrap();
+                    let Ok(()) = connection.handle_read(Timed::new(now, input));
+                }
+                None => {}
+            }
+        }
+
+        /// What it sends now.
+        fn send(&mut self) -> Vec<Packet> {
+            let Some((session_id, connection)) = &mut self.connection else {
+                return Vec::new();
+            };
+            settle(&mut self.adapter, *session_id, connection);
+            let inputs = std::iter::from_fn(|| connection.poll_read());
+            self.inputs.extend(inputs.map(|input| input.message));
+            let packets = std::iter::from_fn(|| connection.poll_write());
+            let packets = packets.map(|packet| Packet {
+                remote: self.address,
+                ..packet.message
+            });
+            packets.collect()
+        }
+    }
+
+    /// Until neither has anything to say.
+    fn run(now: Instant, sides: &mut [Side; 2]) {
+        loop {
+            let packets = sides.each_mut().map(Side::send);
+            if packets.iter().all(Vec::is_empty) {
+                return;
+            }
+            let [a, b] = packets;
+            let [first, second] = &mut *sides;
+            a.into_iter().for_each(|packet| second.receive(now, packet));
+            b.into_iter().for_each(|packet| first.receive(now, packet));
+        }
+    }
+
+    /// In both directions of one stream, with the code.
+    #[test]
+    fn stop_sending_and_reset_reach_the_peer() {
+        let now = Instant::now();
+        let (client, server) = adapters(now);
+        let mut client = Side::new(client, address(1));
+        client.connection = client.adapter.connect(now, address(2), "relay.test").ok();
+        let mut sides = [client, Side::new(server, address(2))];
+        run(now, &mut sides);
+
+        let ours = StreamId::Local(0);
+        let priority = SendPriority::Request;
+        let create = TransportAction::CreateBidiStream {
+            stream_id: ours,
+            priority,
+        };
+        sides[0].action(now, create);
+        let write = TransportAction::WriteStreamData {
+            stream_id: ours,
+            data: Bytes::from_static(b"hello"),
+            fin: false,
+        };
+        sides[0].action(now, write);
+        run(now, &mut sides);
+        let inputs = std::mem::take(&mut sides[1].inputs);
+        let new = inputs.iter().find_map(|input| match input {
+            TransportInput::NewBidiStream { stream_id } => Some(*stream_id),
+            _ => None,
+        });
+        let theirs = new.unwrap();
+
+        sides[0].inputs.clear();
+        let stop = |stream_id, code| TransportAction::StopSending {
+            stream_id,
+            code: ResetStreamErrorCode::new(code),
+        };
+        sides[1].action(now, stop(theirs, 0x42));
+        run(now, &mut sides);
+        let stopped = TransportInput::StopSending {
+            stream_id: ours,
+            code: ResetStreamErrorCode::new(0x42),
+        };
+        assert_eq!(sides[0].inputs, [stopped]);
+
+        sides[1].inputs.clear();
+        let reset = TransportAction::ResetStream {
+            stream_id: theirs,
+            code: ResetStreamErrorCode::new(0x43),
+        };
+        sides[0].inputs.clear();
+        sides[1].action(now, reset);
+        run(now, &mut sides);
+        let reset = TransportInput::ResetStream {
+            stream_id: ours,
+            code: ResetStreamErrorCode::new(0x43),
+        };
+        assert_eq!(sides[0].inputs, [reset]);
+    }
 }
