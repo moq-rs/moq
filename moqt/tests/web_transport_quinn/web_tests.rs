@@ -17,7 +17,7 @@ use rstest::rstest;
 
 use Version::{Draft18, Draft22};
 
-use crate::runtime::{Slot, timeout};
+use crate::common::runtime::{Slot, timeout};
 use crate::simulation::{
     NAME, Options, Reason, SERVER, Simulation, address, client_tls, reason, server_tls,
 };

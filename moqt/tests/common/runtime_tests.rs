@@ -17,9 +17,9 @@ use moqt::proto::{
 use moqt::{Config, Error, MoQSession, Request, Runtime, SubscriptionHandle, Transport};
 use rstest::rstest;
 
-use crate::handle_tests::join;
-use crate::live::full_track_name;
-use crate::runtime::{Either, Slot, select, timeout};
+use super::handle_tests::join;
+use super::live::full_track_name;
+use super::runtime::{Either, Slot, select, timeout};
 use crate::simulation::{
     CLIENT, LONG, Options, Reason, SERVER, SLACK, Simulation, URI, address, impatient, reason,
     small_windows,

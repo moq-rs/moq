@@ -46,9 +46,9 @@ jobs:
         run: |
           cargo test --workspace --no-fail-fast --features moqt/runtime-smol
           cargo test -p moqt --no-fail-fast --all-features \
-            --lib --test quiche --test web_transport_quiche --test tokio_test --test smol_test \
+            --lib --test transport_quiche --test web_transport_quiche --test tokio_test --test smol_test \
             -- --skip priority_tests
-          cargo test -p moqt --no-fail-fast --all-features --test web_transport
+          cargo test -p moqt --no-fail-fast --all-features --test web_transport_quinn
         env:
           CARGO_INCREMENTAL: "0"
           RUSTFLAGS: "-Cinstrument-coverage"

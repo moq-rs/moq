@@ -40,7 +40,7 @@ jobs:
       - name: Run tests
         run: |
           cargo test -p moqt --features transport-quiche,runtime-smol \
-            --lib --test quiche --test tokio_test --test smol_test -- --skip priority_tests
+            --lib --test transport_quiche --test tokio_test --test smol_test -- --skip priority_tests
 
   web_transport:
     name: Test over WebTransport
@@ -51,7 +51,7 @@ jobs:
       - name: Run tests
         run: |
           cargo test -p moqt --features web-transport-quinn,web-transport-quiche,runtime-smol \
-            --lib --test web_transport --test tokio_test --test smol_test
+            --lib --test web_transport_quinn --test tokio_test --test smol_test
       # It takes real time as well.
       - name: Run tests on `quiche`
         run: |

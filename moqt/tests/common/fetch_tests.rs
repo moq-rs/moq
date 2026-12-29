@@ -19,12 +19,12 @@ use rstest::rstest;
 
 use Version::{Draft18, Draft22};
 
-use crate::handle_tests::{code, give_up_after, join};
-use crate::live::full_track_name;
-use crate::network::Link;
-use crate::runtime::timeout;
+use super::handle_tests::{code, give_up_after, join};
+use super::live::full_track_name;
+use super::network::Link;
+use super::runtime::timeout;
+use super::stock::{Collector, Stock, collect, from_the_past};
 use crate::simulation::{Options, STRIDE, Simulation};
-use crate::stock::{Collector, Stock, collect, from_the_past};
 
 const SECOND: Duration = Duration::from_secs(1);
 const CANCELLED: ResetStreamErrorCode = ResetStreamErrorCode::CANCELLED;

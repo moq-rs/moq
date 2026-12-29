@@ -1,8 +1,9 @@
 //! Sessions on `tokio`, with real sockets and the real clock.
 
-#[path = "simulation/stock.rs"]
+#[path = "common/sockets.rs"]
+mod sockets;
+#[path = "common/stock.rs"]
 mod stock;
-mod transports;
 
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
@@ -25,8 +26,8 @@ use moqt::{
 use tokio::net::UdpSocket;
 use tokio::time::{sleep_until, timeout};
 
+use sockets::{Certificate, Kind, LOCALHOST};
 use stock::{Collector, Stock, collect, from_the_past};
-use transports::{Certificate, Kind, LOCALHOST};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -179,7 +180,7 @@ macro_rules! on_all_transports {
     };
     (@ $module:ident ($client:ident, $server:ident) $($(#[$meta:meta])* $test:ident,)*) => {
         mod $module {
-            use super::transports::Kind;
+            use super::sockets::Kind;
             $(
                 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
                 $(#[$meta])*
