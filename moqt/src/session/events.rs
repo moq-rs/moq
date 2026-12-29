@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use moqp::Event;
+use moqp::{ControlMessage, Event};
 
 /// So many wait. The core has the same limits for optional events.
 const MAX_EVENTS: usize = 1024;
@@ -24,6 +24,11 @@ fn is_optional(event: &Event) -> bool {
             | Event::PublisherStats { .. }
             | Event::SubscriberStats { .. }
             | Event::Buffered { .. }
+            | Event::Control {
+                // The peer can send any number of them, and a later one says more.
+                message: ControlMessage::PublishStateNotify(_),
+                ..
+            }
     )
 }
 
