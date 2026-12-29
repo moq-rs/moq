@@ -3,6 +3,7 @@
 
 #[path = "../simulation/handle_tests.rs"]
 mod handle_tests;
+mod kind;
 #[path = "../simulation/live.rs"]
 mod live;
 #[allow(dead_code)]
@@ -10,7 +11,6 @@ mod live;
 mod network;
 #[path = "../simulation/priority_tests.rs"]
 mod priority_tests;
-#[allow(dead_code)]
 #[path = "../simulation/runtime.rs"]
 mod runtime;
 #[path = "../simulation/runtime_tests.rs"]

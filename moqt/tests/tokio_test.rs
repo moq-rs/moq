@@ -160,6 +160,10 @@ macro_rules! on_all_transports {
         }
         #[cfg(feature = "web-transport-quiche")]
         on_all_transports! {
+            @ web_quiche_with_a_native_client (Quiche, QuicheWeb) $($(#[$meta])* $test,)*
+        }
+        #[cfg(feature = "web-transport-quiche")]
+        on_all_transports! {
             @ web_quiche (QuicheWeb, QuicheWeb) $($(#[$meta])* $test,)*
         }
         #[cfg(all(feature = "web-transport-quinn", feature = "web-transport-quiche"))]
@@ -463,7 +467,6 @@ async fn the_name_of_a_host(client: Kind, server: Kind) {
 }
 
 async fn a_certificate_of_another_host(client: Kind, server: Kind) {
-    let kind = client;
     for (is_for, host) in [("localhost", "127.0.0.1"), ("127.0.0.1", "localhost")] {
         let certificate = Certificate::of(&[is_for]);
         let server = certificate.server(server, runtime());
@@ -483,7 +486,6 @@ async fn a_certificate_of_another_host(client: Kind, server: Kind) {
             let session = MoQSession::connect(runtime(), &*client, addr, &uri, Config::default());
             let session = timeout(LIMIT, session).await.expect("too slow");
             println!("{host} with one for {is_for}: {session:?}");
-            let is_right = is_right && kind.can_check(host);
             assert_eq!(session.is_ok(), is_right);
             // It is us who refuses, not the server.
             assert!(is_right || matches!(session, Err(Error::Transport(_))));

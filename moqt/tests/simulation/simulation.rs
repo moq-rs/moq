@@ -161,7 +161,7 @@ impl Connection for Watched {
     }
 
     fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Timed<TransportInput>> {
-        if let Some(quinn) = self.connection.quinn() {
+        if let Some(quinn) = crate::kind::quinn(&self.connection) {
             *self.path.lock().unwrap() = quinn.stats().path;
         }
         self.connection.poll_read(cx)
@@ -200,7 +200,7 @@ impl ConnectionIdGenerator for ConnectionIds {
 impl Simulation {
     pub fn new(options: &Options) -> Self {
         let mut rng = Rng(options.seed);
-        let runtime = crate::kind::runtime();
+        let runtime = TestRuntime::new();
         let start = runtime.now();
         let mut endpoint_config = || {
             let mut config = EndpointConfig::default();
