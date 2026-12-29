@@ -1,8 +1,9 @@
 # Interop with Google's QUICHE
 
-QUICHE's own tools speak MoQT only over WebTransport. So `raw_moqt_bin.cc` puts its `MoqtSession`
-on `QuicGenericSession`, which is plain QUIC. It is a server or a client, and each can publish and
-subscribe: `raw_moqt --help`.
+QUICHE's own programs need namespaces, which `moqt` does not have yet, and they speak MoQT only over
+WebTransport. So `raw_moqt_bin.cc` is a small program around its `MoqtSession`. Over plain QUIC it
+uses `QuicGenericSession`, and with `--web_transport` QUICHE's `MoqtServer` and `MoqtClient`. It is a
+server or a client, and each can publish and subscribe: `raw_moqt --help`.
 
 | File | What it is |
 | --- | --- |
@@ -16,5 +17,11 @@ subscribe: `raw_moqt --help`.
 On Linux it also needs `libicu-dev`.
 
 **Drafts.** QUICHE accepts the names of drafts 18 and 22, but writes one format: that of draft 22,
-with some of FETCH as in draft 18. A Location Filter looks different at draft 18. So we refuse a
-SUBSCRIBE of QUICHE that has one there, which is a test, and the other tests at draft 18 do without.
+with FETCH as in draft 18. So these messages do not work between us, and each has a test which says
+that the session is closed:
+
+| Message | At | What differs |
+| --- | --- | --- |
+| SUBSCRIBE with a Location Filter | 18 | the types of the filters. The other tests at 18 do without |
+| GOAWAY | 18 | QUICHE leaves out the Request ID, and does not expect one |
+| FETCH | 22 | QUICHE writes a Fetch Type and the locations, which are parameters at 22 |

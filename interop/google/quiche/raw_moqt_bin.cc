@@ -1,9 +1,11 @@
-// MoQT over plain QUIC, for interop tests. Not a part of QUICHE.
+// MoQT over plain QUIC or over WebTransport, for interop tests. Not a part of
+// QUICHE.
 //
-// raw_moqt --role=server|client --action=serve|subscribe|publish ...
+// raw_moqt --role=server|client --action=subscribe|publish|others ...
 //
 // A server always serves the track, accepts a PUBLISH and prints its objects.
-// A client either subscribes and prints, or publishes.
+// A client either subscribes and prints, or publishes, or makes the requests
+// that moqt does not know, one after the other.
 
 #include <cstdint>
 #include <cstdio>
@@ -44,6 +46,8 @@
 #include "quiche/quic/moqt/moqt_session_callbacks.h"
 #include "quiche/quic/moqt/moqt_session_interface.h"
 #include "quiche/quic/moqt/moqt_types.h"
+#include "quiche/quic/moqt/tools/moqt_client.h"
+#include "quiche/quic/moqt/tools/moqt_server.h"
 #include "quiche/quic/tools/fake_proof_verifier.h"
 #include "quiche/quic/tools/quic_client_base.h"
 #include "quiche/quic/tools/quic_client_default_network_helper.h"
@@ -55,7 +59,9 @@
 
 DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, role, "server", "server|client");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, action, "subscribe",
-                                "Of a client: subscribe|publish");
+                                "Of a client: subscribe|publish|others");
+DEFINE_QUICHE_COMMAND_LINE_FLAG(bool, web_transport, false,
+                                "WebTransport instead of plain QUIC");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(int32_t, port, 9700, "UDP port on 127.0.0.1");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, versions, "moqt-22,moqt-18",
                                 "ALPNs, the best one first");
@@ -63,8 +69,20 @@ DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, mode, "spg", "spg|spo|datagram");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, path, "/live", "Path in SETUP");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, ns, "moq-date", "Namespace");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, name, "date", "Track");
-DEFINE_QUICHE_COMMAND_LINE_FLAG(bool, filter, true,
-                                "Subscriber: send the filter Next Object");
+DEFINE_QUICHE_COMMAND_LINE_FLAG(
+    std::string, filter, "next",
+    "Subscriber: none|next|relative|start|group_end|range. They begin at 2/3, "
+    "or 2 groups back, and end with group 4 or at 5/1");
+DEFINE_QUICHE_COMMAND_LINE_FLAG(
+    bool, parameters, false,
+    "Subscriber: send priority 7, newest group first, timeouts of 700 and 900 "
+    "ms, and a token");
+DEFINE_QUICHE_COMMAND_LINE_FLAG(
+    bool, properties, false,
+    "Publisher: the track has priority 200, odd groups have 201, and each "
+    "object has the properties 0x100 and 0x101");
+DEFINE_QUICHE_COMMAND_LINE_FLAG(int32_t, goaway_after, 0,
+                                "Send GOAWAY after so many objects");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(int32_t, groups, 3, "Groups to publish");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(int32_t, big, 0, "Bytes of every object 2");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(int32_t, seconds, 20, "Stop after that");
@@ -90,6 +108,85 @@ std::vector<std::string> Versions() {
   return absl::StrSplit(GetQuicheCommandLineFlag(FLAGS_versions), ',');
 }
 
+constexpr uint64_t kIntegerProperty = 0x100;
+constexpr uint64_t kBytesProperty = 0x101;
+
+std::string Text(const LocationFilter& filter) {
+  if (filter.is_next_object()) return "next object";
+  if (filter.relative_start_offset().has_value()) {
+    return absl::StrCat("relative start ", *filter.relative_start_offset());
+  }
+  return absl::StrCat("from ", filter.start(), " to ", filter.end().group, "/",
+                      filter.end().object == kMaxObjectId
+                          ? "end"
+                          : absl::StrCat(filter.end().object));
+}
+
+// What a subscriber wants, without the filter.
+std::string Text(const MessageParameters& p) {
+  std::string text = absl::StrCat("forward ", p.forward());
+  if (p.subscriber_priority.has_value()) {
+    absl::StrAppend(&text, " priority ",
+                    static_cast<int>(*p.subscriber_priority));
+  }
+  if (p.group_order.has_value()) {
+    absl::StrAppend(&text, " order ", static_cast<int>(*p.group_order));
+  }
+  if (p.object_delivery_timeout.has_value()) {
+    absl::StrAppend(&text, " object timeout ",
+                    p.object_delivery_timeout->ToMilliseconds());
+  }
+  if (p.subgroup_delivery_timeout.has_value()) {
+    absl::StrAppend(&text, " subgroup timeout ",
+                    p.subgroup_delivery_timeout->ToMilliseconds());
+  }
+  for (const AuthToken& token : p.authorization_tokens) {
+    absl::StrAppend(&text, " token ", token.value.value_or("none"));
+  }
+  return text;
+}
+
+std::string Text(const MoqtProperties& properties) {
+  std::string text;
+  properties.ForEach(
+      [&](uint64_t key, std::variant<uint64_t, absl::string_view> value) {
+        absl::StrAppend(&text, " ", absl::Hex(key), "=");
+        if (std::holds_alternative<uint64_t>(value)) {
+          absl::StrAppend(&text, std::get<uint64_t>(value));
+        } else {
+          absl::StrAppend(&text, std::get<absl::string_view>(value));
+        }
+        return true;
+      });
+  return text;
+}
+
+MessageParameters SubscribeParameters() {
+  MessageParameters p;
+  const std::string filter = GetQuicheCommandLineFlag(FLAGS_filter);
+  const Location start(2, 3);
+  if (filter == "next") {
+    p.location_filter = LocationFilter::NextObjectFilter();
+  } else if (filter == "relative") {
+    p.location_filter = LocationFilter::RelativeStartFilter(2);
+  } else if (filter == "start") {
+    p.location_filter = LocationFilter::AbsoluteStartFilter(start);
+  } else if (filter == "group_end") {
+    p.location_filter = LocationFilter::AbsoluteStartGroupEndFilter(start, 4);
+  } else if (filter == "range") {
+    p.location_filter =
+        LocationFilter::AbsoluteRangeFilter(start, Location(5, 1));
+  }
+  if (GetQuicheCommandLineFlag(FLAGS_parameters)) {
+    p.subscriber_priority = 7;
+    p.group_order = MoqtGroupOrder::kDescending;
+    p.object_delivery_timeout = quic::QuicTimeDelta::FromMilliseconds(700);
+    p.subgroup_delivery_timeout = quic::QuicTimeDelta::FromMilliseconds(900);
+    p.authorization_tokens.emplace_back(AuthTokenType::kOutOfBand, "secret");
+  }
+  return p;
+}
+
 FullTrackName TrackName() {
   return FullTrackName({GetQuicheCommandLineFlag(FLAGS_ns)},
                        GetQuicheCommandLineFlag(FLAGS_name));
@@ -99,7 +196,13 @@ FullTrackName TrackName() {
 class TestTrack : public MoqtTrackPublisher {
  public:
   explicit TestTrack(std::string mode)
-      : name_(TrackName()), mode_(std::move(mode)) {}
+      : name_(TrackName()), mode_(std::move(mode)) {
+    if (GetQuicheCommandLineFlag(FLAGS_properties)) {
+      properties_ = TrackProperties({KeyValuePair(
+          static_cast<uint64_t>(PropertyType::kDefaultPublisherPriority),
+          uint64_t{200})});
+    }
+  }
 
   const FullTrackName& GetTrackName() const override { return name_; }
   std::optional<PublishedObject> GetCachedObject(
@@ -117,12 +220,8 @@ class TestTrack : public MoqtTrackPublisher {
                          const MessageParameters& p) override {
     listeners_.insert(listener);
     Print("track: a subscriber, filter ",
-          !p.location_filter.has_value() ? "none"
-          : p.location_filter->is_next_object() ? "next object"
-          : p.location_filter->relative_start_offset().has_value()
-              ? absl::StrCat("relative start ",
-                             *p.location_filter->relative_start_offset())
-              : absl::StrCat("from ", p.location_filter->start()));
+          p.location_filter.has_value() ? Text(*p.location_filter) : "none",
+          ", ", Text(p));
     listener->OnSubscribeAccepted();
   }
   void RemoveObjectListener(MoqtObjectListener* listener) override {
@@ -150,6 +249,7 @@ class TestTrack : public MoqtTrackPublisher {
   }
 
   bool has_listeners() const { return !listeners_.empty(); }
+  int32_t published() const { return static_cast<int32_t>(objects_.size()); }
 
   // The next object, or the end of the track.
   void Tick() {
@@ -184,6 +284,14 @@ class TestTrack : public MoqtTrackPublisher {
     metadata.status =
         is_end ? MoqtObjectStatus::kEndOfGroup : MoqtObjectStatus::kNormal;
     metadata.publisher_priority = properties_.default_publisher_priority();
+    if (GetQuicheCommandLineFlag(FLAGS_properties)) {
+      metadata.publisher_priority += next_.group % 2;
+      if (!is_end) {
+        metadata.properties = ObjectProperties(
+            {KeyValuePair(kIntegerProperty, 1000 + next_.object),
+             KeyValuePair(kBytesProperty, absl::StrCat("p", next_.object))});
+      }
+    }
     metadata.first_object_in_subgroup = next_.object == 0 || mode_ == "spo";
     metadata.payload_length = payload.size();
     metadata.arrival_time = quic::QuicDefaultClock::Get()->ApproximateNow();
@@ -228,7 +336,8 @@ class Printer : public SubscribeVisitor {
     Print("sub: accepted ", name, ", largest ",
           ok.parameters.largest_object.has_value()
               ? absl::StrCat(*ok.parameters.largest_object)
-              : "none");
+              : "none",
+          ", properties", Text(ok.properties));
   }
   void OnCanAckObjects(MoqtObjectAckFunction) override {}
   void OnObjectFragment(const FullTrackName&,
@@ -241,7 +350,9 @@ class Printer : public SubscribeVisitor {
                                         : "datagram",
           " status ", static_cast<uint64_t>(metadata.status), " length ",
           metadata.payload_length, " [",
-          offset == 0 ? object.substr(0, 40) : "in pieces", "]");
+          offset == 0 ? object.substr(0, 40) : "in pieces", "] priority ",
+          static_cast<int>(metadata.publisher_priority), " properties",
+          Text(metadata.properties));
   }
   void OnPublishDone(FullTrackName) override {
     Print("sub: publish done");
@@ -263,8 +374,10 @@ class Printer : public SubscribeVisitor {
 };
 
 struct App {
-  std::unique_ptr<quic::QuicEventLoop> event_loop =
+  std::unique_ptr<quic::QuicEventLoop> own_event_loop =
       quic::GetDefaultEventLoop()->Create(quic::QuicDefaultClock::Get());
+  // The server for WebTransport brings another one.
+  quic::QuicEventLoop* event_loop = own_event_loop.get();
   std::shared_ptr<TestTrack> track =
       std::make_shared<TestTrack>(GetQuicheCommandLineFlag(FLAGS_mode));
   MoqtKnownTrackPublisher tracks;
@@ -284,6 +397,11 @@ struct App {
       closed = true;
     };
     callbacks.session_deleted_callback = [this] { session = nullptr; };
+    callbacks.goaway_received_callback = [this](absl::string_view uri,
+                                                quic::QuicTimeDelta timeout) {
+      Print("session: GOAWAY [", uri, "] timeout ", timeout.ToMilliseconds());
+      going_away = true;
+    };
     callbacks.incoming_publish_callback =
         [this](const FullTrackName& name, const MessageParameters& parameters,
                const TrackProperties&,
@@ -334,6 +452,13 @@ struct App {
           });
       Print("sub: update sent ", sent);
     }
+    const int32_t goaway = GetQuicheCommandLineFlag(FLAGS_goaway_after);
+    if (session != nullptr && goaway > 0 && !sent_goaway &&
+        printer.received + track->published() >= goaway) {
+      sent_goaway = true;
+      Print("session: sends GOAWAY");
+      session->GoAway("");
+    }
     const int32_t most = GetQuicheCommandLineFlag(FLAGS_objects);
     if (session != nullptr && most > 0 && printer.received >= most &&
         !printer.done) {
@@ -345,6 +470,8 @@ struct App {
 
   quic::QuicTime last_tick = quic::QuicTime::Zero();
   bool paused = false;
+  bool going_away = false;
+  bool sent_goaway = false;
 };
 
 class Dispatcher : public quic::QuicDispatcher {
@@ -393,7 +520,7 @@ class Client : public quic::QuicClientBase {
                        new quic::QuicDefaultConnectionHelper(),
                        app->event_loop->CreateAlarmFactory().release(),
                        std::make_unique<quic::QuicClientDefaultNetworkHelper>(
-                           app->event_loop.get(), this),
+                           app->event_loop, this),
                        std::make_unique<quic::FakeProofVerifier>(), nullptr),
         app_(app),
         alpn_(std::move(alpn)) {
@@ -439,6 +566,37 @@ quic::QuicTime Deadline() {
              GetQuicheCommandLineFlag(FLAGS_seconds));
 }
 
+int Serve(App& app) {
+  Print("server: listening");
+  const quic::QuicTime deadline = Deadline();
+  while (!app.closed && quic::QuicDefaultClock::Get()->Now() < deadline) {
+    app.Step();
+  }
+  Print("server: ", app.closed ? "finished" : "TIMEOUT", ", received ",
+        app.printer.received);
+  return app.closed ? 0 : 3;
+}
+
+int RunWebTransportServer(App& app) {
+  MoqtSessionParameters parameters(quic::Perspective::IS_SERVER);
+  parameters.versions = Versions();
+  MoqtServer server(
+      quiche::CreateDefaultProofSource(),
+      [&app](absl::string_view path)
+          -> absl::StatusOr<MoqtConfigureSessionCallback> {
+        Print("server: a client for ", path);
+        return [&app](MoqtSession* session) {
+          session->callbacks() = app.Callbacks();
+          session->set_publisher(&app.tracks);
+          app.session = session;
+        };
+      },
+      parameters);
+  app.event_loop = server.event_loop();
+  QUICHE_CHECK_OK(server.CreateUDPSocketAndListen(Address()));
+  return Serve(app);
+}
+
 int RunServer(App& app) {
   quic::QuicConfig config = GenerateQuicConfig();
   quic::QuicCryptoServerConfig crypto(
@@ -457,27 +615,89 @@ int RunServer(App& app) {
   absl::StatusOr<quic::OwnedSocketFd> fd =
       quic::CreateAndBindServerSocket(Address());
   QUICHE_CHECK_OK(fd.status());
-  auto io = quic::QuicServerIoHarness::Create(app.event_loop.get(),
-                                              &dispatcher, **fd);
+  auto io = quic::QuicServerIoHarness::Create(app.event_loop, &dispatcher,
+                                              **fd);
   QUICHE_CHECK_OK(io.status());
   (*io)->InitializeWriter();
-  Print("server: listening");
-  const quic::QuicTime deadline = Deadline();
-  while (!app.closed && quic::QuicDefaultClock::Get()->Now() < deadline) {
-    app.Step();
-  }
-  Print("server: ", app.closed ? "finished" : "TIMEOUT", ", received ",
-        app.printer.received);
+  const int result = Serve(app);
   dispatcher.Shutdown();
-  return app.closed ? 0 : 3;
+  return result;
+}
+
+// Sends the next request when the one before has its answer.
+void AskForOthers(App& app, int& step, int& answers) {
+  if (step > answers || app.session == nullptr) return;
+  auto print = [&answers](absl::string_view what, uint64_t code) {
+    ++answers;
+    Print("others: ", what, " refused, code ", code);
+  };
+  auto on_answer = [print](absl::string_view what) {
+    return [=](std::variant<MessageParameters, MoqtRequestErrorInfo> answer) {
+      print(what, answer.index() == 0 ? 999
+                                      : static_cast<uint64_t>(
+                                            std::get<1>(answer).error_code));
+    };
+  };
+  static std::unique_ptr<MoqtFetchTask> fetch;
+  static std::unique_ptr<MoqtNamespaceTask> namespaces;
+  static TrackNamespace prefix({GetQuicheCommandLineFlag(FLAGS_ns)});
+  MoqtSession& session = *app.session;
+  switch (step++) {
+    case 0:
+      session.TrackStatus(
+          TrackName(), MessageParameters(),
+          [print](std::variant<TrackStatusOkData, MoqtRequestErrorInfo> a) {
+            print("TRACK_STATUS",
+                  a.index() == 0
+                      ? 999
+                      : static_cast<uint64_t>(std::get<1>(a).error_code));
+          });
+      break;
+    case 1:
+      session.PublishNamespace(prefix, MessageParameters(),
+                               on_answer("PUBLISH_NAMESPACE"), [] {});
+      break;
+    case 2:
+      namespaces = session.SubscribeNamespace(prefix, MessageParameters(),
+                                              on_answer("SUBSCRIBE_NAMESPACE"));
+      break;
+    case 3:  // Last, because it has the format of draft 18 at draft 22, too.
+      fetch = session.Fetch(
+          TrackName(),
+          [print](std::variant<FetchOkData, MoqtRequestErrorInfo> a) {
+            print("FETCH",
+                  a.index() == 0
+                      ? 999
+                      : static_cast<uint64_t>(std::get<1>(a).error_code));
+          },
+          Location(0, 0), 1, std::nullopt, MessageParameters());
+      break;
+    default:
+      fetch = nullptr;
+      namespaces = nullptr;
+      break;
+  }
 }
 
 int RunClient(App& app) {
-  Client client(&app, Address(),
-                quic::QuicServerId("localhost",
-                                   GetQuicheCommandLineFlag(FLAGS_port)),
-                Versions()[0]);
-  if (!client.Initialize() || !client.Connect()) {
+  const quic::QuicServerId server("localhost",
+                                  GetQuicheCommandLineFlag(FLAGS_port));
+  std::unique_ptr<Client> client;
+  std::unique_ptr<MoqtClient> web_client;
+  if (GetQuicheCommandLineFlag(FLAGS_web_transport)) {
+    MoqtSessionParameters parameters(quic::Perspective::IS_CLIENT);
+    parameters.versions = Versions();
+    web_client = std::make_unique<MoqtClient>(
+        Address(), server, std::make_unique<quic::FakeProofVerifier>(),
+        app.event_loop, parameters);
+    web_client->Connect(GetQuicheCommandLineFlag(FLAGS_path), app.Callbacks());
+    app.session = web_client->session();
+    if (app.session != nullptr) app.session->set_publisher(&app.tracks);
+  } else {
+    client = std::make_unique<Client>(&app, Address(), server, Versions()[0]);
+    if (!client->Initialize() || !client->Connect()) app.session = nullptr;
+  }
+  if (app.session == nullptr) {
     Print("client: no connection");
     return 2;
   }
@@ -490,10 +710,16 @@ int RunClient(App& app) {
     Print("client: no SETUP");
     return 2;
   }
-  const bool publishes =
-      GetQuicheCommandLineFlag(FLAGS_action) == "publish";
+  const std::string action = GetQuicheCommandLineFlag(FLAGS_action);
   bool answered = false;
-  if (publishes) {
+  if (action == "others") {
+    int step = 0;
+    int answers = 0;
+    while (in_time() && step < 5) {
+      AskForOthers(app, step, answers);
+      app.Step();
+    }
+  } else if (action == "publish") {
     const bool sent = app.session->Publish(
         app.track, MessageParameters(), app.track->properties(),
         [&](std::variant<MessageParameters, MoqtRequestErrorInfo> answer) {
@@ -506,18 +732,15 @@ int RunClient(App& app) {
     Print("pub: PUBLISH sent ", sent);
     while (in_time() && !(answered && !app.track->has_listeners())) app.Step();
   } else {
-    MessageParameters parameters;
-    if (GetQuicheCommandLineFlag(FLAGS_filter)) {
-      parameters.location_filter = LocationFilter::NextObjectFilter();
-    }
     Print("sub: SUBSCRIBE sent ",
-          app.session->Subscribe(TrackName(), &app.printer, parameters));
+          app.session->Subscribe(TrackName(), &app.printer,
+                                 SubscribeParameters()));
     while (in_time() && !app.printer.done) app.Step();
   }
-  // Let the last packets out.
+  // Let the last packets out, also those that say why the session is closed.
   const quic::QuicTime end = quic::QuicDefaultClock::Get()->Now() +
                              quic::QuicTimeDelta::FromMilliseconds(400);
-  while (!app.closed && quic::QuicDefaultClock::Get()->Now() < end) app.Step();
+  while (quic::QuicDefaultClock::Get()->Now() < end) app.Step();
   const bool lost = app.closed;
   if (!lost) app.session->Close();
   Print("client: ", lost ? "THE PEER CLOSED" : "finished", ", received ",
@@ -531,6 +754,8 @@ int main(int argc, char* argv[]) {
   quiche::QuicheParseCommandLineFlags("raw_moqt [options]", argc, argv);
   App app;
   app.tracks.Add(app.track);
-  return GetQuicheCommandLineFlag(FLAGS_role) == "server" ? RunServer(app)
-                                                          : RunClient(app);
+  if (GetQuicheCommandLineFlag(FLAGS_role) != "server") return RunClient(app);
+  return GetQuicheCommandLineFlag(FLAGS_web_transport)
+             ? RunWebTransportServer(app)
+             : RunServer(app);
 }
