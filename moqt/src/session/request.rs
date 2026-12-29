@@ -166,6 +166,8 @@ impl IncomingRequest<Fetch> {
     }
 
     /// The objects can go out before the answer, which is `FetchPublisher::fetch_ok` then.
+    /// Until it is there, each of them needs a priority in its header, because the answer says
+    /// what the one of the track is.
     pub fn accept_later(mut self) -> FetchPublisher {
         self.refusal = None;
         FetchPublisher::new(self.handle.clone(), self.request_id, false)
