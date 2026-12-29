@@ -21,11 +21,17 @@ pub(super) struct Native {
     quinn: quinn::Connection,
     /// Packets that were sent before we have closed it.
     sent: u64,
+    /// It had ended before that, so nothing will be sent.
+    had_ended: bool,
 }
 
 impl Native {
     pub(super) fn new(quinn: quinn::Connection) -> Self {
-        Self { quinn, sent: 0 }
+        Self {
+            quinn,
+            sent: 0,
+            had_ended: false,
+        }
     }
 
     pub(super) fn quinn(&self) -> &quinn::Connection {
@@ -101,12 +107,13 @@ impl Library for Native {
     }
 
     fn close(&mut self, code: SessionCloseErrorCode, reason: &str) {
+        self.had_ended = self.quinn.close_reason().is_some();
         self.sent = self.quinn.stats().udp_tx.datagrams;
         self.quinn.close(to_var_int(code.0), reason.as_bytes());
     }
 
     fn has_told(&self) -> bool {
-        self.quinn.stats().udp_tx.datagrams > self.sent
+        self.had_ended || self.quinn.stats().udp_tx.datagrams > self.sent
     }
 
     fn patience(&self) -> Duration {
