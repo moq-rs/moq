@@ -2,17 +2,15 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
 use quinn::{ClientConfig, Endpoint, EndpointConfig, Incoming, Runtime, ServerConfig};
 
 use super::connection::QuinnConnection;
+use crate::transport::guests::{Acceptors, Guest, MAX_CONNECTIONS, lock};
 use crate::transport::{Connection, Transport};
 use crate::{MoQUri, TransportError};
-
-/// Of clients that connect to us.
-const MAX_CONNECTIONS: usize = 1024;
 
 /// QUIC on one UDP socket. A client and a server can share it, and any number of
 /// connections.
@@ -194,10 +192,6 @@ impl Drop for QuinnTransport {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 type NextIncoming = Pin<Box<dyn Future<Output = Option<Incoming>> + Send>>;
 
 /// `quinn` wakes only as long as the future of its `accept` is there, so there has to be
@@ -230,47 +224,5 @@ impl Accept {
             self.next = Self::next(&self.endpoint);
         }
         next
-    }
-}
-
-/// All tasks that wait for a client. Any of them may poll the future that they share.
-#[derive(Debug, Default)]
-struct Acceptors(Mutex<Vec<Waker>>);
-
-impl Acceptors {
-    fn register(&self, waker: &Waker) {
-        let mut wakers = lock(&self.0);
-        if !wakers.iter().any(|known| known.will_wake(waker)) {
-            wakers.push(waker.clone());
-        }
-    }
-}
-
-impl Wake for Acceptors {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        let wakers = std::mem::take(&mut *lock(&self.0));
-        wakers.into_iter().for_each(Waker::wake);
-    }
-}
-
-/// The place of a client below the limit.
-#[derive(Debug)]
-pub(super) struct Guest(Arc<AtomicUsize>);
-
-impl Guest {
-    fn new(connections: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
-        let count = connections.fetch_add(1, Ordering::Relaxed);
-        let guest = Self(connections.clone()); // Gives the place back if there is none.
-        (count < max).then_some(guest)
-    }
-}
-
-impl Drop for Guest {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
