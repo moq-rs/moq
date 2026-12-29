@@ -33,6 +33,8 @@ pub const FIRST_TRY: usize = 60;
 pub const NEARLY_ALL: usize = 95;
 /// Tests that try very many things try only each so many of them.
 pub const STRIDE: usize = 13;
+/// What the server gets if the URI has no path.
+pub const NO_PATH: &str = "";
 /// If both sides know several versions, `quiche` takes the first one of the client.
 pub const SERVER_CHOOSES_VERSION: bool = false;
 
