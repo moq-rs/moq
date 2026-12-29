@@ -49,7 +49,9 @@ jobs:
           path: target/interop/quiche
           key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Test
-        run: cargo test -p moq-interop --test quiche -- --ignored
+        run: |
+          cargo test -p moq-interop --test quiche -- --ignored
+          cargo test -p moq-interop --features transport-quiche --test quiche -- --ignored
 
   moxygen:
     name: facebookexperimental/moxygen
@@ -79,4 +81,6 @@ jobs:
           path: target/interop/moxygen
           key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Test
-        run: cargo test -p moq-interop --test moxygen -- --ignored
+        run: |
+          cargo test -p moq-interop --test moxygen -- --ignored
+          cargo test -p moq-interop --features transport-quiche --test moxygen -- --ignored

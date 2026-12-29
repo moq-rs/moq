@@ -1,6 +1,7 @@
 //! A client and a server on two ends of a simulated link. Everything between the
 //! handles of the applications and the wire is the code that production uses.
 
+use std::error::Error as _;
 use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -9,7 +10,8 @@ use std::time::Duration;
 
 use moqt::proto::{Timed, TransportAction, TransportInput, Version};
 use moqt::transport::quinn::quinn::{
-    ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, PathStats, TransportConfig,
+    ConnectionError, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, PathStats,
+    TransportConfig, VarInt,
 };
 use moqt::transport::quinn::rustls::{self, pki_types};
 use moqt::transport::quinn::{
@@ -25,6 +27,80 @@ pub const CLIENT: &str = "192.0.2.1:50000";
 pub const SERVER: &str = "192.0.2.2:4433";
 pub const NAME: &str = "relay.test";
 pub const URI: &str = "moqt://relay.test:4433";
+
+/// How long something takes that takes much longer than a connection without traffic.
+pub const LONG: Duration = Duration::from_secs(100);
+/// What the computer may add to a latency.
+pub const SLACK: Duration = Duration::ZERO;
+/// The percentage of objects that a full link does not lose at first.
+pub const FIRST_TRY: usize = 90;
+/// The percentage of objects for which this is also true if they are small and rare.
+pub const NEARLY_ALL: usize = 100;
+/// Tests that try very many things try only each so many of them.
+pub const STRIDE: usize = 1;
+/// If both sides know several versions, the server takes the first one of its own.
+pub const SERVER_CHOOSES_VERSION: bool = true;
+
+pub fn few_streams() -> TransportConfig {
+    let mut config = transport_config();
+    // One is the control stream.
+    config.max_concurrent_uni_streams(3_u8.into());
+    config
+}
+
+pub fn no_datagrams() -> TransportConfig {
+    let mut config = transport_config();
+    config.datagram_receive_buffer_size(None);
+    config
+}
+
+/// A connection without traffic is lost after 5 seconds.
+pub fn impatient() -> TransportConfig {
+    let mut config = transport_config();
+    config
+        .keep_alive_interval(Some(Duration::from_secs(1)))
+        .max_idle_timeout(Some(VarInt::from_u32(5_000).into()));
+    config
+}
+
+/// 30,000 bytes for each stream.
+pub fn small_windows() -> TransportConfig {
+    let mut config = transport_config();
+    config.stream_receive_window(30_000u32.into());
+    config
+}
+
+/// Why QUIC has given up.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reason {
+    NoCommonVersion,
+    Refused,
+    WrongCertificate,
+    TimedOut,
+    SocketFailed,
+    Other,
+}
+
+pub fn reason(error: &Error) -> Reason {
+    let Error::Transport(error) = error else {
+        panic!("{error:?}");
+    };
+    let error: &ConnectionError = error.source().unwrap().downcast_ref().unwrap();
+    match error {
+        ConnectionError::ConnectionClosed(close) => match u64::from(close.error_code) {
+            2 => Reason::Refused,
+            0x178 => Reason::NoCommonVersion,
+            _ => Reason::Other,
+        },
+        ConnectionError::TransportError(error) if u64::from(error.code) >= 0x100 => {
+            Reason::WrongCertificate
+        }
+        // `quinn` only logs what the socket says.
+        ConnectionError::TransportError(_) => Reason::SocketFailed,
+        ConnectionError::TimedOut => Reason::TimedOut,
+        _ => Reason::Other,
+    }
+}
 
 pub fn address(text: &str) -> SocketAddr {
     text.parse().unwrap()

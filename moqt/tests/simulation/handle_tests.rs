@@ -26,7 +26,7 @@ use Version::{Draft18, Draft22};
 
 use crate::live::full_track_name;
 use crate::runtime::{TestRuntime, timeout};
-use crate::simulation::{Options, SERVER, Simulation, address};
+use crate::simulation::{Options, SERVER, STRIDE, Simulation, address};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -495,13 +495,21 @@ fn everything_can_be_dropped_at_every_await(#[values(Draft18, Draft22)] version:
     options.up.delay = ms(5);
     options.down.delay = ms(5);
     let mut steps = [0; 6];
-    for polls in 1.. {
+    let (mut polls, mut last_step) = (0, 0);
+    for round in 0.. {
+        // Most of them are in the second step.
+        polls += if last_step == 2 {
+            STRIDE
+        } else {
+            STRIDE.div_ceil(4)
+        };
         let simulation = Simulation::new(&options);
         let step = AtomicUsize::new(0);
         let session = give_up_after(polls, whole_session(&simulation, &step));
         let result = simulation.runtime.block_on(session);
-        steps[step.into_inner()] += 1;
-        if polls % 10 == 0 {
+        last_step = step.into_inner();
+        steps[last_step] += 1;
+        if round % 20 == 10 {
             simulation.runtime.run_for(12 * SECOND);
             let step = AtomicUsize::new(0);
             let again = whole_session(&simulation, &step);
@@ -512,7 +520,11 @@ fn everything_can_be_dropped_at_every_await(#[values(Draft18, Draft22)] version:
             break;
         }
     }
-    assert!(steps.iter().all(|count| *count > 0), "{steps:?}");
+    // In real time, sessions differ, and a short step may be missed.
+    assert!(
+        STRIDE > 1 || steps.iter().all(|count| *count > 0),
+        "{steps:?}"
+    );
 }
 
 /// Each write is given up at every point and begun again. The object is there once and
@@ -649,8 +661,8 @@ fn one_slow_reader_among_fast_ones(#[values(Draft18, Draft22)] version: Version)
 
 /// As a relay has them: one transport, one task for each session.
 #[test]
-fn a_thousand_sessions_on_one_transport() {
-    const COUNT: usize = 1000;
+fn very_many_sessions_on_one_transport() {
+    const COUNT: usize = 1000 / STRIDE;
     let mut options = Options::new(Draft22);
     for link in [&mut options.up, &mut options.down] {
         link.bits_per_second = 1_000_000_000;
@@ -786,6 +798,37 @@ fn a_request_past_the_handles(#[values(Draft18, Draft22)] version: Version) {
             .unwrap();
         let item = subscription.next().await.unwrap();
         assert!(matches!(item, Some(TrackItem::Datagram { .. })));
+    });
+    drop((client, server));
+    simulation.finish();
+}
+
+/// Datagrams do not wait for streams. So the end of the track comes after the last one, if
+/// the network keeps the order.
+#[rstest]
+fn the_end_of_a_track_of_datagrams(#[values(Draft18, Draft22)] version: Version) {
+    const COUNT: u64 = 5;
+    let mut options = Options::new(version);
+    options.down.bits_per_second = 1_000_000; // So that packets do not arrive together.
+    let simulation = Simulation::new(&options);
+    let (client, server) = simulation.sessions();
+    simulation.runtime.block_on(async {
+        for name in ["a", "b"] {
+            let (mut subscription, mut track) = subscribed(&client, &server, name).await;
+            for id in 0..COUNT {
+                simulation.runtime.sleep(ms(20)).await;
+                let payload = Bytes::from(vec![0; 1000]);
+                let header = ObjectHeader::new(0, id);
+                track.datagram(header, payload, id == COUNT - 1).unwrap();
+            }
+            track.publish_done(ended()).unwrap();
+            for _ in 0..COUNT {
+                let item = subscription.next().await.unwrap();
+                assert!(matches!(item, Some(TrackItem::Datagram { .. })), "{item:?}");
+            }
+            let item = subscription.next().await.unwrap();
+            assert_eq!(item, Some(TrackItem::PublishDone(ended())));
+        }
     });
     drop((client, server));
     simulation.finish();

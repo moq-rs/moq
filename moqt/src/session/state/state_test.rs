@@ -12,11 +12,11 @@ use moqp::{
 use rstest::rstest;
 
 use super::*;
-use crate::moq_session::{
+use crate::mock::{MockRuntime, Wakes, now_or_never};
+use crate::session::{
     Config, IncomingRequest, MoQSession, Request, StreamPublisher, SubscriptionHandle,
     TrackPublisher,
 };
-use crate::testing::{StillRuntime, Wakes, now_or_never};
 
 const CLIENT: usize = 0;
 const SERVER: usize = 1;
@@ -46,7 +46,7 @@ fn other(stream_id: StreamId) -> StreamId {
 
 impl Pair {
     fn new(version: Version, config: &Config) -> (Self, MoQSession, MoQSession) {
-        let runtime = StillRuntime::new();
+        let runtime = MockRuntime::new();
         let sides = [Role::Client, Role::Server].map(|role| {
             let quic = TransportType::Quic;
             let core = config.begin(runtime.now(), version, role, quic).unwrap();
@@ -280,7 +280,7 @@ fn the_last_handle_closes_the_session_at_once(
 /// All handles were dropped while the handshake was going on.
 #[test]
 fn a_session_that_nobody_wants_closes_at_once() {
-    let runtime = StillRuntime::new();
+    let runtime = MockRuntime::new();
     let inner = Arc::new(MoQSessionRef::new(runtime.clone(), 1000));
     drop(Handle::new(inner.clone()));
     let config = Config::default();

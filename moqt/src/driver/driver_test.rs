@@ -8,8 +8,8 @@ use moqp::{StreamId, TransportType, Version};
 
 use super::*;
 use crate::TransportError;
-use crate::moq_session::state::Handle;
-use crate::testing::{StillRuntime, Wakes};
+use crate::mock::{MockRuntime, Wakes};
+use crate::session::state::Handle;
 
 #[derive(Debug, Default)]
 struct Script {
@@ -66,7 +66,7 @@ impl Connection for ScriptedConnection {
 
 fn start(script: Script) -> (Arc<Mutex<Script>>, MoQDriver, Handle) {
     let script = Arc::new(Mutex::new(script));
-    let inner = Arc::new(MoQSessionRef::new(StillRuntime::new(), 1000));
+    let inner = Arc::new(MoQSessionRef::new(MockRuntime::new(), 1000));
     let handle = Handle::new(inner.clone());
     let connection = Box::new(ScriptedConnection(script.clone()));
     let driver = MoQDriver::new(inner, connection, Role::Client, Config::default());

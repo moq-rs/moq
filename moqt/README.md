@@ -29,7 +29,11 @@
 - **An async runtime**, like `tokio` or `smol`. The trait and both implementations are
   those of `quinn` (features `runtime-tokio` and `runtime-smol`).
 - **A transport**, like QUIC or WebTransport. Included: QUIC on `quinn` (feature
-  `transport-quinn`). WebTransport is planned.
+  `transport-quinn`) and on Cloudflare's `quiche` (feature `transport-quiche`). WebTransport is
+  planned.
+
+`runtime-tokio` and `transport-quinn` are on by default. `transport-quiche` builds BoringSSL, so
+it needs `cmake` and a C++ compiler. It uses the same `Runtime` for its tasks, sockets and timers.
 
 There is one type for a session, `MoQSession`, for clients and servers. `connect` and
 `accept` make one, and then both sides can publish and subscribe. A task in the background

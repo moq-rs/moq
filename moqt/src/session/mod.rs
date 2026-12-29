@@ -21,7 +21,7 @@ use moqp::{
 
 use self::state::{Handle, MoQSessionRef, State};
 use crate::Runtime;
-use crate::moq_driver::MoQDriver;
+use crate::driver::MoQDriver;
 use crate::transport::{Connection, Transport};
 use crate::{Error, MoQUri};
 
