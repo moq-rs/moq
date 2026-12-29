@@ -7,8 +7,8 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use moqt::proto::{
-    Event, MoQSettings, SessionCloseErrorCode, Setup, Timed, TransportAction, TransportInput,
-    TransportType, Version,
+    Command, Error, Event, MoQSettings, SessionCloseErrorCode, Setup, Timed, TransportAction,
+    TransportInput, TransportType, Version,
 };
 use moqt::{
     AdapterEvent, Connection, ConnectionEvent, MoQClient, MoQServer, Packet, SessionId,
@@ -266,6 +266,11 @@ fn a_server_keeps_its_connections_apart() {
     assert!(matches!(event, Event::Closed { .. }));
     assert!(server.poll_event().is_none());
     assert!(server.connection(SessionId::new(1)).is_some());
+    assert_eq!(
+        server.session_ids().collect::<Vec<_>>(),
+        [SessionId::new(1)]
+    );
+    assert!(server.session(SessionId::new(1)).is_some());
 
     // It is forgotten when the transport needs it no more either.
     server.handle_read(packet(1, DRAINED)).unwrap();
@@ -282,4 +287,38 @@ fn a_closed_server_takes_nobody_new() {
     server.handle_read(packet(2, "hello")).unwrap();
     assert!(server.connection(SessionId::new(0)).is_some());
     assert!(server.connection(SessionId::new(1)).is_none());
+}
+
+#[test]
+fn a_full_server_refuses_the_next_one() {
+    let mut server = server();
+    server.set_max_connections(1);
+    server.handle_read(packet(1, "hello")).unwrap();
+    server.handle_read(packet(2, "hello")).unwrap();
+    assert!(server.connection(SessionId::new(1)).is_none());
+    let packet = server.poll_write().unwrap().message;
+    assert_eq!(
+        (packet.remote, &packet.contents[..]),
+        (address(2), &b"refused"[..])
+    );
+}
+
+/// A client is no server.
+#[test]
+fn a_client_refuses_connections() {
+    let mut client = client();
+    client.handle_read(packet(2, "hello")).unwrap();
+    let packet = client.poll_write().unwrap().message;
+    assert_eq!(
+        (packet.remote, &packet.contents[..]),
+        (address(2), &b"refused"[..])
+    );
+}
+
+#[test]
+fn a_command_for_a_session_that_is_not_there() {
+    let mut server = server();
+    let command = (SessionId::new(7), Command::Drain);
+    let result = server.handle_event(Timed::new(Instant::now(), command));
+    assert!(matches!(result, Err(Error::Closed)));
 }

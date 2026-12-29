@@ -3,8 +3,8 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use moqt::Packet;
 use moqt::proto::Timed;
+use moqt::{EcnCodepoint, Packet};
 
 /// Small and always the same, unlike the generators of a library.
 #[derive(Debug, Clone)]
@@ -40,6 +40,9 @@ pub struct Link {
     pub queue: usize,
     /// Of 1000 packets, this many get lost on the wire.
     pub lost_per_mille: u64,
+    /// ECN: the queue marks packets when it is a quarter full. In slow start the
+    /// sender needs the rest until it knows.
+    pub marks: bool,
 }
 
 impl Default for Link {
@@ -49,6 +52,7 @@ impl Default for Link {
             delay: Duration::from_millis(20),
             queue: 64 << 10,
             lost_per_mille: 0,
+            marks: false,
         }
     }
 }
@@ -62,6 +66,7 @@ pub struct Pipe {
     /// With the time when each arrives. They stay in order.
     under_way: VecDeque<Timed<Packet>>,
     pub lost: u64,
+    pub marked: u64,
     pub delivered_bytes: u64,
 }
 
@@ -73,11 +78,12 @@ impl Pipe {
             free_at: now,
             under_way: VecDeque::new(),
             lost: 0,
+            marked: 0,
             delivered_bytes: 0,
         }
     }
 
-    pub fn send(&mut self, now: Instant, packet: Packet) {
+    pub fn send(&mut self, now: Instant, mut packet: Packet) {
         let time_of = |bytes: usize| {
             let nanos = bytes as u64 * 8 * 1_000_000_000 / self.link.bits_per_second;
             Duration::from_nanos(nanos)
@@ -88,6 +94,11 @@ impl Pipe {
         if waiting + time_of(size) > time_of(self.link.queue) {
             self.lost += 1;
             return;
+        }
+        let is_filling = 4 * waiting > time_of(self.link.queue);
+        if self.link.marks && is_filling && packet.ecn.is_some() {
+            packet.ecn = Some(EcnCodepoint::Ce);
+            self.marked += 1;
         }
         self.free_at = self.free_at.max(now) + time_of(size);
         if self.rng.next() % 1000 < self.link.lost_per_mille {

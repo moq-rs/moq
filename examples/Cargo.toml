@@ -32,6 +32,7 @@ serde.workspace = true
 bytes.workspace = true
 rand.workspace = true
 ctrlc.workspace = true
+rcgen.workspace = true
 
 anyhow = "1.0.100"
 

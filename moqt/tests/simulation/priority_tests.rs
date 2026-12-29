@@ -26,6 +26,7 @@ fn options(version: Version, kbps: u64, delay: Duration, queue_ms: u64) -> Optio
         delay,
         queue: usize::try_from(kbps * queue_ms / 8).unwrap(),
         lost_per_mille: 0,
+        ..Link::default()
     };
     let mut options = Options::new(version);
     (options.up, options.down) = (link, link);
