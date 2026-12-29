@@ -1,9 +1,8 @@
-//! `UdpDriver` with real sockets and the real clock.
-
-#![cfg(all(feature = "quinn", feature = "tokio"))]
+//! `UdpHandle` with real sockets and the real clock.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::future::poll_fn;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,9 +16,12 @@ use moqt::transport::quinn::rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer,
 };
 use moqt::transport::quinn::{
-    QuinnAdapter, client_config, rustls, server_config, transport_config,
+    QuinnAdapter, client_config, default_provider, rustls, server_config, transport_config,
 };
-use moqt::{MoQClient, MoQServer, SessionId, UdpDriver, UdpOutput};
+use moqt::{
+    EcnCodepoint, MoQClient, MoQServer, Packet, Runtime, SessionId, TokioRuntime, UdpHandle,
+    UdpOutput,
+};
 use sansio::Protocol;
 use tokio::net::UdpSocket;
 
@@ -55,7 +57,7 @@ impl Certificate {
     }
 
     fn server(&self) -> MoQServer<QuinnAdapter> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = default_provider();
         let tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -77,7 +79,7 @@ impl Certificate {
     fn client(&self, version: Version, remote: SocketAddr) -> MoQClient<QuinnAdapter> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.certificate.clone()).unwrap();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = default_provider();
         let tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -101,39 +103,39 @@ struct Publisher {
 
 /// Serves every subscription from its beginning, until `clients` sessions have
 /// ended. Each object is a group.
-async fn serve(mut driver: UdpDriver<MoQServer<QuinnAdapter>>, tracks: &[Track], clients: usize) {
+async fn serve(mut handle: UdpHandle<MoQServer<QuinnAdapter>>, tracks: &[Track], clients: usize) {
     let mut publishers: BTreeMap<(SessionId, RequestId), Publisher> = BTreeMap::new();
     let mut ended = 0;
     let mut tick = tokio::time::interval(Duration::from_millis(5));
     while ended < clients {
         tokio::select! {
-            output = driver.next() => {
-                let UdpOutput::Event(event) = output.unwrap() else { panic!("data") };
-                let (session_id, event) = event.message;
-                match event {
-                    Event::Control { request_id, message: ControlMessage::Subscribe(subscribe) } => {
-                        let track = tracks.iter().find(|t| track(t.name) == subscribe.full_track_name);
-                        let publisher = Publisher {
-                            track: *track.unwrap(),
-                            next: 0,
-                            next_at: Instant::now(),
-                            items: VecDeque::new(),
-                        };
-                        publishers.insert((session_id, request_id), publisher);
-                        let message = ControlMessage::SubscribeOk(SubscribeOk::default());
-                        let command = Command::Control { request_id, message };
-                        let command = Timed::new(Instant::now(), (session_id, command));
-                        driver.protocol_mut().handle_event(command).unwrap();
-                    }
-                    Event::Closed { .. } => {
-                        ended += 1;
-                        publishers.retain(|(id, _), _| *id != session_id);
-                    }
-                    _ => {}
-                }
-            }
-            _ = tick.tick() => {}
-        }
+                   output = handle.next() => {
+                       let UdpOutput::Event(event) = output.unwrap() else { panic!("data") };
+                       let (session_id, event) = event.message;
+                       match event {
+                           Event::Control { request_id, message: ControlMessage::Subscribe(subscribe) } => {
+                               let track = tracks.iter().find(|t| track(t.name) == subscribe.full_track_name);
+                               let publisher = Publisher {
+                                   track: *track.unwrap(),
+                                   next: 0,
+                                   next_at: Instant::now(),
+                                   items: VecDeque::new(),
+                               };
+                               publishers.insert((session_id, request_id), publisher);
+                               let message = ControlMessage::SubscribeOk(SubscribeOk::default());
+                               let command = Command::Control { request_id, message };
+                               let command = (session_id, command);
+        handle.with(|server, now| server.handle_event(Timed::new(now, command))).unwrap();
+                           }
+                           Event::Closed { .. } => {
+                               ended += 1;
+                               publishers.retain(|(id, _), _| *id != session_id);
+                           }
+                           _ => {}
+                       }
+                   }
+                   _ = tick.tick() => {}
+               }
         let now = Instant::now();
         for (&(session_id, request_id), publisher) in &mut publishers {
             while publisher.next < publisher.track.count && publisher.next_at <= now {
@@ -167,21 +169,23 @@ async fn serve(mut driver: UdpDriver<MoQServer<QuinnAdapter>>, tracks: &[Track],
             }
             while let Some(item) = publisher.items.front() {
                 let data = TrackData::new(request_id, item.clone());
-                let data = Timed::new(now, (session_id, data));
-                if driver.protocol_mut().handle_write(data).is_err() {
+                let data = (session_id, data);
+                if handle
+                    .with(|server, now| server.handle_write(Timed::new(now, data)))
+                    .is_err()
+                {
                     break; // Too much waits. It comes again with the next tick.
                 }
                 publisher.items.pop_front();
             }
         }
     }
-    driver.protocol_mut().close(Instant::now()).unwrap();
-    driver.flush().await.unwrap();
+    handle.close().await.unwrap();
 }
 
 /// How long after the first object of its track each object has arrived, by track.
 async fn subscribe(
-    mut driver: UdpDriver<MoQClient<QuinnAdapter>>,
+    mut handle: UdpHandle<MoQClient<QuinnAdapter>>,
     tracks: &[Track],
 ) -> HashMap<&'static str, Vec<Duration>> {
     let mut arrivals: HashMap<_, Vec<_>> = HashMap::new();
@@ -189,7 +193,7 @@ async fn subscribe(
     let expected: u64 = tracks.iter().map(|track| track.count).sum();
     let start = Instant::now();
     while (arrivals.values().map(Vec::len).sum::<usize>() as u64) < expected {
-        match driver.next().await.unwrap() {
+        match handle.next().await.unwrap() {
             UdpOutput::Event(event) => match event.message {
                 Event::Setup(_) => {
                     for (id, wanted) in (0..).zip(tracks) {
@@ -199,8 +203,9 @@ async fn subscribe(
                             request_id: RequestId::Local(id),
                             message: ControlMessage::Subscribe(subscribe),
                         };
-                        let command = Timed::new(Instant::now(), command);
-                        driver.protocol_mut().handle_event(command).unwrap();
+                        handle
+                            .with(|client, now| client.handle_event(Timed::new(now, command)))
+                            .unwrap();
                     }
                 }
                 Event::Control { message, .. } => {
@@ -235,17 +240,17 @@ async fn subscribe(
             _ => {}
         }
     }
-    driver.protocol_mut().close(Instant::now()).unwrap();
-    driver.flush().await.unwrap();
+    handle.close().await.unwrap();
     arrivals
 }
 
 #[tokio::test]
 async fn several_clients_on_one_server() {
     let certificate = Certificate::new();
-    let socket = UdpSocket::bind(LOCALHOST).await.unwrap();
-    let remote = socket.local_addr().unwrap();
-    let server = UdpDriver::new(socket, certificate.server());
+    let runtime = Arc::new(TokioRuntime::new());
+    let local = LOCALHOST.parse().unwrap();
+    let server = UdpHandle::bind(runtime, local, certificate.server()).unwrap();
+    let remote = server.local_addr();
     let tracks = [Track {
         name: "large",
         priority: 128,
@@ -253,11 +258,14 @@ async fn several_clients_on_one_server() {
         size: 300_000,
         count: 10,
     }];
-    let connect = |version| UdpDriver::connect_to(remote, certificate.client(version, remote));
+    let connect = |version| {
+        let client = certificate.client(version, remote);
+        UdpHandle::connect_to(Arc::new(TokioRuntime::new()), remote, client)
+    };
     let clients = async {
-        let a = connect(Version::Draft18).await.unwrap();
-        let b = connect(Version::Draft22).await.unwrap();
-        let c = connect(Version::Draft22).await.unwrap();
+        let a = connect(Version::Draft18).unwrap();
+        let b = connect(Version::Draft22).unwrap();
+        let c = connect(Version::Draft22).unwrap();
         let received = tokio::join!(
             subscribe(a, &tracks),
             subscribe(b, &tracks),
@@ -315,9 +323,10 @@ async fn slow_line(socket: UdpSocket, server: SocketAddr, bytes_per_second: u32,
 #[tokio::test]
 async fn important_data_overtakes_the_rest_on_a_slow_line() {
     let certificate = Certificate::new();
-    let socket = UdpSocket::bind(LOCALHOST).await.unwrap();
-    let address = socket.local_addr().unwrap();
-    let server = UdpDriver::new(socket, certificate.server());
+    let runtime = Arc::new(TokioRuntime::new());
+    let local = LOCALHOST.parse().unwrap();
+    let server = UdpHandle::bind(runtime, local, certificate.server()).unwrap();
+    let address = server.local_addr();
     let line = UdpSocket::bind(LOCALHOST).await.unwrap();
     let remote = line.local_addr().unwrap();
     // 4 Mbit/s, and the video alone has 6.
@@ -338,7 +347,7 @@ async fn important_data_overtakes_the_rest_on_a_slow_line() {
     };
     let tracks = [video, audio];
     let client = certificate.client(Version::Draft22, remote);
-    let client = UdpDriver::connect_to(remote, client).await.unwrap();
+    let client = UdpHandle::connect_to(Arc::new(TokioRuntime::new()), remote, client).unwrap();
     let test = async { tokio::join!(serve(server, &tracks, 1), subscribe(client, &tracks)).1 };
     let arrivals = tokio::select! {
         arrivals = tokio::time::timeout(Duration::from_secs(20), test) => arrivals.expect("too slow"),
@@ -356,4 +365,36 @@ async fn important_data_overtakes_the_rest_on_a_slow_line() {
     // Wide limits: the machine may be busy.
     assert!(percentile("audio", 50) < Duration::from_millis(400));
     assert!(percentile("video", 50) > 2 * percentile("audio", 50));
+}
+
+/// What `tokio` alone does not do.
+#[tokio::test]
+async fn the_socket_knows_ecn_and_our_own_address() {
+    let runtime = TokioRuntime::new();
+    let socket = |address: &str| {
+        let socket = std::net::UdpSocket::bind(address).unwrap();
+        runtime.wrap_udp_socket(socket).unwrap()
+    };
+    let mut receiver = socket("0.0.0.0:0");
+    let mut sender = socket(LOCALHOST);
+    let remote = (Ipv4Addr::LOCALHOST, receiver.local_addr().unwrap().port()).into();
+    // Not all of the same size, or the system could join them.
+    let sizes: Vec<usize> = (0..50).map(|index| 100 + index % 7 * 200).collect();
+    let mut received = Vec::new();
+    for (index, size) in sizes.iter().enumerate() {
+        let mut packet = Packet::new(remote, vec![index as u8; *size]);
+        packet.ecn = Some(EcnCodepoint::Ect0);
+        poll_fn(|cx| sender.poll_send(cx, &packet)).await.unwrap();
+    }
+    while received.len() < sizes.len() {
+        let receive = poll_fn(|cx| receiver.poll_recv(cx, &mut received));
+        let receive = tokio::time::timeout(Duration::from_secs(5), receive);
+        receive.await.expect("a packet is missing").unwrap();
+    }
+    for (index, (packet, size)) in received.iter().zip(sizes).enumerate() {
+        assert_eq!(packet.contents, vec![index as u8; size]);
+        assert_eq!(packet.remote, sender.local_addr().unwrap());
+        assert_eq!(packet.local_ip, Some(Ipv4Addr::LOCALHOST.into()));
+        assert_eq!(packet.ecn, Some(EcnCodepoint::Ect0));
+    }
 }

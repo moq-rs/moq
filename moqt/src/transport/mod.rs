@@ -5,7 +5,7 @@
 //!
 //! Only the modules in here know a QUIC library.
 
-#[cfg(feature = "quinn")]
+#[cfg(feature = "transport-quinn")]
 pub mod quinn;
 
 use std::error::Error as StdError;

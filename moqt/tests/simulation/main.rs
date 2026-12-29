@@ -4,5 +4,6 @@
 mod live;
 mod network;
 mod priority_tests;
+mod runtime_tests;
 mod session_tests;
 mod simulation;

@@ -11,15 +11,17 @@ use moqt::transport::quinn::quinn_proto::{
     Endpoint, EndpointConfig, HashedConnectionIdGenerator, TransportConfig,
 };
 use moqt::transport::quinn::rustls::{self, pki_types};
-use moqt::transport::quinn::{QuinnAdapter, client_config, server_config, transport_config};
+use moqt::transport::quinn::{
+    QuinnAdapter, client_config, default_provider, server_config, transport_config,
+};
 use moqt::{MoQClient, MoQServer, SessionId};
 use pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sansio::Protocol;
 
 use crate::network::{Link, Pipe, Rng};
 
-const CLIENT: &str = "192.0.2.1:50000";
-const SERVER: &str = "192.0.2.2:4433";
+pub const CLIENT: &str = "192.0.2.1:50000";
+pub const SERVER: &str = "192.0.2.2:4433";
 pub const NAME: &str = "relay.test";
 
 /// Always the same one, so that the handshake has always the same size.
@@ -111,7 +113,7 @@ impl Simulation {
         let (server_endpoint, server_seed) = endpoint_config();
 
         let (certificate, key) = certificate();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = default_provider();
         let tls = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .unwrap()

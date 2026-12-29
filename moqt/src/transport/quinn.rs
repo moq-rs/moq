@@ -986,6 +986,18 @@ pub fn transport_config() -> TransportConfig {
     config
 }
 
+/// The cryptography that the features have added: `aws-lc-rs` if it is there, or else
+/// `ring`. Any other `CryptoProvider` of `rustls` that has the cipher suite
+/// `TLS_AES_128_GCM_SHA256` will do as well.
+pub fn default_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    #[cfg(not(feature = "crypto-aws-lc-rs"))]
+    #[allow(deprecated)] // It has no post-quantum key exchange. The feature says so.
+    let provider = rustls::crypto::ring::default_provider();
+    Arc::new(provider)
+}
+
 fn alpn(versions: &[Version]) -> Vec<Vec<u8>> {
     let names = versions.iter().map(|version| version.alpn());
     names.map(|name| name.as_bytes().to_vec()).collect()
@@ -1029,7 +1041,7 @@ mod tests {
         let made = rcgen::generate_simple_self_signed(["relay.test".to_string()]).unwrap();
         let certificate = made.cert.der().clone();
         let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = default_provider();
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate.clone()).unwrap();
