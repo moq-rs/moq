@@ -1,0 +1,18 @@
+[package]
+name = "moqn"
+description = "Media over QUIC - Network"
+documentation = "https://docs.rs/moqn"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+moqt.workspace = true
+sansio.workspace = true
