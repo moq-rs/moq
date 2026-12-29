@@ -9,7 +9,6 @@
 #[path = "../util/mod.rs"]
 mod util;
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -18,15 +17,18 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
 use moqt::proto::{
-    AbsoluteLocation, BeginSubgroupOptions, Command, ControlMessage, DataStreamId, Error, Event,
-    FullTrackName, LocationFilter, MoQSettings, ObjectHeader, ObjectStatus, PublishRequest,
-    RequestError, RequestErrorCode, RequestId, RequestUpdateOk, Setup, SubgroupIdFormat,
-    SubscribeOk, SubscribeRange, Timed, TrackData, TrackItem, TrackNamespace, Version,
+    AbsoluteLocation, BeginSubgroupOptions, FullTrackName, LocationFilter, ObjectHeader,
+    ObjectStatus, PublishRequest, RequestError, RequestErrorCode, RequestUpdate, RequestUpdateOk,
+    ResetStreamErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRange, TrackNamespace, Version,
     to_subscribe_range,
 };
 use moqt::transport::quinn::{QuinnTransport, server_config, transport_config};
-use moqt::{Connection, MoQClient, MoQServer, SessionId, Transport, UdpHandle, UdpOutput};
-use sansio::Protocol;
+use moqt::{
+    Config, Connection, Error, IncomingRequest, MoQSession, MoQUri, Request, StreamPublisher,
+    TrackPublisher, Transport,
+};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tokio::time::sleep_until;
 
 const SECONDS: u64 = 60;
@@ -35,7 +37,7 @@ const SECONDS: u64 = 60;
 struct Args {
     /// Publish to this relay: moqt://host:port/path
     #[arg(long)]
-    relay_url: Option<util::Url>,
+    relay_url: Option<MoQUri>,
     /// Trust the certificates in this PEM file (with --relay-url)
     #[arg(long)]
     ca: Option<PathBuf>,
@@ -67,48 +69,6 @@ enum Mode {
     Datagram,
 }
 
-/// What `MoQClient` and `MoQServer` have in common for a publisher.
-trait Sessions {
-    fn write(&mut self, session_id: SessionId, data: TrackData) -> Result<(), Error>;
-    fn command(&mut self, session_id: SessionId, command: Command) -> Result<(), Error>;
-}
-
-impl<A: Transport> Sessions for MoQClient<A> {
-    fn write(&mut self, _: SessionId, data: TrackData) -> Result<(), Error> {
-        self.handle_write(Timed::new(Instant::now(), data))
-    }
-
-    fn command(&mut self, _: SessionId, command: Command) -> Result<(), Error> {
-        self.handle_event(Timed::new(Instant::now(), command))
-    }
-}
-
-impl<A: Transport> Sessions for MoQServer<A> {
-    fn write(&mut self, session_id: SessionId, data: TrackData) -> Result<(), Error> {
-        self.handle_write(Timed::new(Instant::now(), (session_id, data)))
-    }
-
-    fn command(&mut self, session_id: SessionId, command: Command) -> Result<(), Error> {
-        self.handle_event(Timed::new(Instant::now(), (session_id, command)))
-    }
-}
-
-struct Subscriber {
-    range: SubscribeRange,
-    forward: bool,
-    /// The stream of this group is open.
-    stream: Option<(u64, DataStreamId)>,
-}
-
-struct DatePublisher {
-    track: FullTrackName,
-    mode: Mode,
-    subscribers: BTreeMap<(SessionId, RequestId), Subscriber>,
-    /// The last object.
-    largest: AbsoluteLocation,
-    next_stream: u64,
-}
-
 /// The minute since 1970, and the object of this second. Object 0 is the minute
 /// itself.
 fn now_location() -> AbsoluteLocation {
@@ -135,109 +95,68 @@ fn payload(location: AbsoluteLocation) -> Bytes {
     Bytes::from(minute.format("%Y-%m-%d %H:%M:").to_string())
 }
 
-impl DatePublisher {
-    fn new(ns: &str, mode: Mode) -> Self {
-        Self {
-            track: FullTrackName::new(TrackNamespace::new([ns.to_owned()]), "date"),
-            mode,
-            subscribers: BTreeMap::new(),
-            largest: now_location(),
-            next_stream: 0,
-        }
-    }
+fn track_name(ns: &str) -> FullTrackName {
+    FullTrackName::new(TrackNamespace::new([ns.to_owned()]), "date")
+}
 
-    fn add(&mut self, key: (SessionId, RequestId), filter: Option<LocationFilter>, forward: bool) {
+/// The track for one subscriber.
+struct DatePublisher {
+    track: TrackPublisher,
+    mode: Mode,
+    range: SubscribeRange,
+    forward: bool,
+    /// The last object.
+    largest: AbsoluteLocation,
+    /// Of this group.
+    stream: Option<(u64, StreamPublisher)>,
+}
+
+impl DatePublisher {
+    fn new(
+        track: TrackPublisher,
+        mode: Mode,
+        largest: AbsoluteLocation,
+        filter: Option<LocationFilter>,
+        forward: Option<bool>,
+    ) -> Self {
         // Without a filter, it begins with the next object.
         let filter = filter.unwrap_or(LocationFilter::NextObject);
-        let subscriber = Subscriber {
-            range: to_subscribe_range(filter, Some(self.largest)),
-            forward,
+        Self {
+            track,
+            mode,
+            range: to_subscribe_range(filter, Some(largest)),
+            forward: forward.unwrap_or(true),
+            largest,
             stream: None,
-        };
-        self.subscribers.insert(key, subscriber);
-        log::info!("{key:?} subscribes, forward: {forward}");
+        }
     }
 
-    fn on_event(
-        &mut self,
-        sessions: &mut impl Sessions,
-        session_id: SessionId,
-        event: Event,
-    ) -> Result<()> {
-        match event {
-            Event::Control {
-                request_id,
-                message,
-            } => {
-                let key = (session_id, request_id);
-                let answer = match message {
-                    ControlMessage::Subscribe(subscribe) => {
-                        if subscribe.full_track_name == self.track {
-                            let params = subscribe.params;
-                            self.add(key, params.filter, params.forward.unwrap_or(true));
-                            let mut ok = SubscribeOk::default();
-                            ok.largest = Some(self.largest);
-                            ControlMessage::SubscribeOk(ok)
-                        } else {
-                            let code = RequestErrorCode::DOES_NOT_EXIST;
-                            ControlMessage::RequestError(RequestError::new(code, "no such track"))
-                        }
-                    }
-                    // Our PUBLISH was accepted.
-                    ControlMessage::PublishOk(ok) => {
-                        self.add(key, ok.params.filter, ok.params.forward.unwrap_or(true));
-                        return Ok(());
-                    }
-                    ControlMessage::RequestUpdate(update) => {
-                        let key = (session_id, update.existing_request_id);
-                        if let Some(subscriber) = self.subscribers.get_mut(&key) {
-                            let params = update.params;
-                            if let Some(filter) = params.filter {
-                                subscriber.range = to_subscribe_range(filter, Some(self.largest));
-                            }
-                            subscriber.forward = params.forward.unwrap_or(subscriber.forward);
-                            log::info!("{key:?} is updated, forward: {}", subscriber.forward);
-                        }
-                        let mut ok = RequestUpdateOk::default();
-                        ok.largest = Some(self.largest);
-                        ControlMessage::RequestUpdateOk(ok)
-                    }
-                    ControlMessage::RequestError(error) => bail!("refused: {error:?}"),
-                    other => {
-                        log::warn!("not expected: {other:?}");
-                        return Ok(());
-                    }
-                };
-                let command = Command::Control {
-                    request_id,
-                    message: answer,
-                };
-                sessions.command(session_id, command)?;
+    /// Until the subscriber has enough.
+    async fn run(mut self) -> Result<(), Error> {
+        loop {
+            tokio::select! {
+                update = self.track.next_update() => match update? {
+                    Some(update) => self.on_update(update)?,
+                    None => return Ok(()),
+                },
+                () = sleep_until(next_second().into()) => self.on_second(now_location()).await?,
             }
-            Event::Cancel { request_id, code } => {
-                log::info!("{:?} ends: {code:?}", (session_id, request_id));
-                self.subscribers.remove(&(session_id, request_id));
-            }
-            Event::DeliveryCancelled {
-                request_id,
-                data_stream_id,
-                ..
-            } => {
-                if let Some(subscriber) = self.subscribers.get_mut(&(session_id, request_id)) {
-                    subscriber.stream.take_if(|(_, id)| *id == data_stream_id);
-                }
-            }
-            Event::Closed { code, by_peer } => {
-                log::info!("{session_id:?} is closed: {code:?}, by the peer: {by_peer}");
-                self.subscribers.retain(|(id, _), _| *id != session_id);
-            }
-            other => log::debug!("{session_id:?}: {other:?}"),
         }
-        Ok(())
+    }
+
+    fn on_update(&mut self, update: IncomingRequest<RequestUpdate>) -> Result<(), Error> {
+        if let Some(filter) = update.params.filter {
+            self.range = to_subscribe_range(filter, Some(self.largest));
+        }
+        self.forward = update.params.forward.unwrap_or(self.forward);
+        log::info!("a subscription is updated, forward: {}", self.forward);
+        let mut ok = RequestUpdateOk::default();
+        ok.largest = Some(self.largest);
+        update.accept(ok)
     }
 
     /// Publishes the seconds that have passed until now.
-    fn on_second(&mut self, sessions: &mut impl Sessions, now: AbsoluteLocation) {
+    async fn on_second(&mut self, now: AbsoluteLocation) -> Result<(), Error> {
         while self.largest < now {
             // The last object of a group only says that it has ended.
             self.largest = if self.largest.object > SECONDS {
@@ -245,137 +164,117 @@ impl DatePublisher {
             } else {
                 AbsoluteLocation::new(self.largest.group, self.largest.object + 1)
             };
-            self.publish(sessions, self.largest);
-        }
-    }
-
-    fn publish(&mut self, sessions: &mut impl Sessions, location: AbsoluteLocation) {
-        for (&(session_id, request_id), subscriber) in &mut self.subscribers {
-            let write = |item| sessions.write(session_id, TrackData::new(request_id, item));
-            let next_stream = &mut self.next_stream;
-            let result = if subscriber.forward && subscriber.range.contains(location) {
-                send_object(self.mode, subscriber, location, next_stream, write)
-            } else if let Some((_, data_stream_id)) = subscriber.stream.take() {
-                // It does not want the rest.
-                let code = moqt::proto::ResetStreamErrorCode::CANCELLED;
-                let mut write = write;
-                write(TrackItem::Reset {
-                    data_stream_id,
-                    code,
-                })
-            } else {
-                Ok(())
-            };
-            if let Err(error) = result {
-                log::warn!("{location:?} does not go to {session_id:?}: {error}");
+            if self.forward && self.range.contains(self.largest) {
+                match self.send_object(self.largest).await {
+                    // Only this stream has ended early.
+                    Err(Error::DeliveryCancelled(code)) => {
+                        log::warn!("{:?} was not sent: {code:?}", self.largest);
+                        self.stream = None;
+                    }
+                    result => result?,
+                }
+            } else if let Some((_, stream)) = self.stream.take() {
+                // The subscriber does not want the rest.
+                let _ = stream.reset(ResetStreamErrorCode::CANCELLED);
             }
         }
-    }
-}
-
-fn send_object(
-    mode: Mode,
-    subscriber: &mut Subscriber,
-    location: AbsoluteLocation,
-    next_stream: &mut u64,
-    mut write: impl FnMut(TrackItem) -> Result<(), Error>,
-) -> Result<(), Error> {
-    let at = Instant::now();
-    let is_last = location.object > SECONDS;
-    let mut header = ObjectHeader::new(location.group, location.object);
-    let payload = if is_last {
-        header.status = ObjectStatus::EndOfGroup;
-        Bytes::new()
-    } else {
-        payload(location)
-    };
-    if mode == Mode::Datagram {
-        return write(TrackItem::Datagram {
-            header,
-            payload,
-            last_in_group: is_last,
-            at,
-        });
+        Ok(())
     }
 
-    let subgroup = match mode {
-        Mode::Spo => location.object,
-        _ => 0,
-    };
-    header.subgroup = Some(subgroup);
-    let open = subscriber.stream;
-    let data_stream_id = match open.filter(|(group, _)| *group == location.group) {
-        Some((_, data_stream_id)) => data_stream_id,
-        None => {
-            let data_stream_id = DataStreamId::new(*next_stream);
-            *next_stream += 1;
-            let mut options = BeginSubgroupOptions::default();
-            options.begins_with_first_object = location.object == subgroup;
-            write(TrackItem::BeginSubgroup {
-                data_stream_id,
-                group: location.group,
-                subgroup: SubgroupIdFormat::Present(subgroup),
-                priority: None,
-                options,
-            })?;
-            subscriber.stream = Some((location.group, data_stream_id));
-            data_stream_id
+    async fn send_object(&mut self, location: AbsoluteLocation) -> Result<(), Error> {
+        let is_last = location.object > SECONDS;
+        let mut header = ObjectHeader::new(location.group, location.object);
+        let payload = if is_last {
+            header.status = ObjectStatus::EndOfGroup;
+            Bytes::new()
+        } else {
+            payload(location)
+        };
+        let subgroup = match self.mode {
+            Mode::Spg => 0,
+            Mode::Spo => location.object,
+            Mode::Datagram => return self.track.datagram(header, payload, is_last),
+        };
+        header.subgroup = Some(subgroup);
+        let open = self.stream.take();
+        let mut stream = match open.filter(|(group, _)| *group == location.group) {
+            Some((_, stream)) => stream,
+            None => {
+                let mut options = BeginSubgroupOptions::default();
+                options.begins_with_first_object = location.object == subgroup;
+                let subgroup = SubgroupIdFormat::Present(subgroup);
+                let begin = self
+                    .track
+                    .begin_subgroup(location.group, subgroup, None, options);
+                begin.await?
+            }
+        };
+        stream.object(header, payload).await?;
+        if is_last || self.mode == Mode::Spo {
+            return stream.end_of_subgroup();
         }
-    };
-    write(TrackItem::BeginObject {
-        data_stream_id,
-        header,
-        length: payload.len() as u64,
-        at,
-    })?;
-    if !payload.is_empty() {
-        write(TrackItem::ObjectPayload {
-            data_stream_id,
-            payload,
-        })?;
+        self.stream = Some((location.group, stream));
+        Ok(())
     }
-    if is_last || mode == Mode::Spo {
-        subscriber.stream = None;
-        write(TrackItem::EndOfSubgroup { data_stream_id })?;
-    }
-    Ok(())
 }
 
-async fn publish_to_relay(args: &Args, url: &util::Url) -> Result<()> {
+async fn publish_to_relay(args: &Args, uri: &MoQUri) -> Result<()> {
     let ca = args.ca.as_ref().context("--ca is missing")?;
-    let mut handle = util::connect(url, ca, &args.versions).await?;
-    let mut publisher = DatePublisher::new(&args.ns, args.mode);
-    let session_id = SessionId::new(0);
+    let session = util::connect(uri, ca, &args.versions).await?;
+    let largest = now_location();
+    let mut publish = PublishRequest::new(track_name(&args.ns));
+    publish.largest = Some(largest);
+    let track = session.publish(publish).await?;
+    let params = track.publish_ok().map(|ok| ok.params.clone());
+    let params = params.unwrap_or_default();
+    let publisher = DatePublisher::new(track, args.mode, largest, params.filter, params.forward);
+    tokio::select! {
+        result = publisher.run() => {
+            result.context("the session has ended")?;
+            bail!("the relay wants no more of the track, or the session has ended");
+        }
+        _ = tokio::signal::ctrl_c() => {
+            session.close().await;
+            Ok(())
+        }
+    }
+}
+
+/// One client. Each subscription has a task of its own.
+async fn serve_session(
+    connection: Box<dyn Connection>,
+    ns: String,
+    mode: Mode,
+    mut stop: watch::Receiver<()>,
+) -> Result<()> {
+    let session = MoQSession::accept(util::runtime()?, connection, Config::default()).await?;
+    log::info!("a client with {:?}", session.version());
     loop {
-        tokio::select! {
-            output = handle.next() => {
-                let UdpOutput::Event(Timed { message: event, .. }) = output? else {
-                    continue; // We subscribe to nothing.
-                };
-                if let Event::Setup(setup) = &event {
-                    let version = handle.with(|client, _| client.connection().version());
-                    log::info!("connected with {version:?}: {setup:?}");
-                    let mut publish = PublishRequest::new(publisher.track.clone());
-                    publish.largest = Some(publisher.largest);
-                    let command = Command::Control {
-                        request_id: RequestId::Local(0),
-                        message: ControlMessage::Publish(publish),
-                    };
-                    handle.with(|client, _| client.command(session_id, command))?;
-                }
-                let is_closed = matches!(event, Event::Closed { .. });
-                handle.with(|client, _| publisher.on_event(client, session_id, event))?;
-                if is_closed {
-                    let error = handle.with(|client, _| client.connection().error().cloned());
-                    bail!("the session has ended: {error:?}");
-                }
+        let request = tokio::select! {
+            request = session.next_request() => request?,
+            _ = stop.changed() => {
+                session.close().await;
+                return Ok(());
             }
-            () = sleep_until(next_second().into()) => {
-                handle.with(|sessions, _| publisher.on_second(sessions, now_location()));
+        };
+        match request {
+            Some(Request::Subscribe(request)) if request.full_track_name == track_name(&ns) => {
+                let largest = now_location();
+                let (filter, forward) = (request.params.filter, request.params.forward);
+                let mut ok = SubscribeOk::default();
+                ok.largest = Some(largest);
+                let track = request.accept(ok)?;
+                let publisher = DatePublisher::new(track, mode, largest, filter, forward);
+                tokio::spawn(async move {
+                    let result = publisher.run().await;
+                    log::info!("a subscription has ended: {result:?}");
+                });
             }
-            _ = tokio::signal::ctrl_c() => {
-                return Ok(handle.close().await?);
+            Some(request) => {
+                let code = RequestErrorCode::DOES_NOT_EXIST;
+                request.reject(RequestError::new(code, "no such track"))?;
             }
+            None => return Ok(()),
         }
     }
 }
@@ -383,38 +282,28 @@ async fn publish_to_relay(args: &Args, url: &util::Url) -> Result<()> {
 async fn serve(args: &Args) -> Result<()> {
     let cert = args.cert.as_ref().context("--cert is missing")?;
     let key = args.key.as_ref().context("--key is missing")?;
-    let quic = server_config(
-        util::server_tls(cert, key)?,
-        &args.versions,
-        transport_config(),
-    )?;
-    let settings = MoQSettings::default();
-    let now = Instant::now();
-    let server = MoQServer::new(
-        now,
-        QuinnTransport::server(now, quic),
-        Setup::default(),
-        settings,
-    )?;
-    let mut handle = UdpHandle::bind(util::runtime()?, args.listen, server)?;
-    log::info!("listening on {}", handle.local_addr());
-    let mut publisher = DatePublisher::new(&args.ns, args.mode);
+    let tls = util::server_tls(cert, key)?;
+    let quic = server_config(tls, &args.versions, transport_config())?;
+    let transport = QuinnTransport::server(util::runtime()?, args.listen, quic)?;
+    log::info!("listening on {}", transport.local_addr()?);
+    let (stop, stopped) = watch::channel(());
+    let mut sessions = JoinSet::new();
     loop {
         tokio::select! {
-            output = handle.next() => {
-                let UdpOutput::Event(Timed { message: (session_id, event), .. }) = output? else {
-                    continue;
-                };
-                handle.with(|server, _| publisher.on_event(server, session_id, event))?;
+            connection = transport.accept() => {
+                let connection = connection.context("the socket has failed")?;
+                let session = serve_session(connection, args.ns.clone(), args.mode, stopped.clone());
+                sessions.spawn(session);
             }
-            () = sleep_until(next_second().into()) => {
-                handle.with(|sessions, _| publisher.on_second(sessions, now_location()));
-            }
-            _ = tokio::signal::ctrl_c() => {
-                return Ok(handle.close().await?);
-            }
+            Some(result) = sessions.join_next() => log::info!("a session has ended: {result:?}"),
+            _ = tokio::signal::ctrl_c() => break,
         }
     }
+    transport.close();
+    stop.send_replace(());
+    // Every client learns of the end.
+    while sessions.join_next().await.is_some() {}
+    Ok(())
 }
 
 #[tokio::main]
@@ -422,68 +311,114 @@ async fn main() -> Result<()> {
     env_logger::init();
     let args = Args::parse();
     match &args.relay_url {
-        Some(url) => publish_to_relay(&args, url).await,
+        Some(uri) => publish_to_relay(&args, uri).await,
         None => serve(&args).await,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use moqt::proto::{SubscribeRequest, TrackItem};
+    use moqt::transport::quinn::client_config;
+    use moqt::transport::quinn::rustls::{self, RootCertStore, pki_types::PrivatePkcs8KeyDer};
+    use moqt::{Runtime, SubscriptionHandle};
+
     use super::*;
 
-    #[derive(Default)]
-    struct Recorder(Vec<TrackItem>);
+    /// Both sides of a subscription, over a real socket.
+    async fn subscribed() -> (SubscriptionHandle, TrackPublisher) {
+        let made = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
+        let certificate = made.cert.der().clone();
+        let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], key.into())
+            .unwrap();
+        let runtime: Arc<dyn Runtime> = util::runtime().unwrap();
+        let local = "127.0.0.1:0".parse().unwrap();
+        let quic = server_config(tls, Version::ALL, transport_config()).unwrap();
+        let server = QuinnTransport::server(runtime.clone(), local, quic).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let quic = client_config(tls, Version::ALL, transport_config()).unwrap();
+        let client = QuinnTransport::client(runtime.clone(), local, quic).unwrap();
+        let uri = format!("moqt://{}", server.local_addr().unwrap());
 
-    impl Sessions for Recorder {
-        fn write(&mut self, _: SessionId, data: TrackData) -> Result<(), Error> {
-            self.0.push(data.item);
-            Ok(())
-        }
-
-        fn command(&mut self, _: SessionId, _: Command) -> Result<(), Error> {
-            Ok(())
-        }
+        let accept = async {
+            let connection = server.accept().await.unwrap();
+            let session = MoQSession::accept(runtime.clone(), connection, Config::default());
+            let session = session.await.unwrap();
+            let Some(Request::Subscribe(request)) = session.next_request().await.unwrap() else {
+                panic!("not the subscription");
+            };
+            request.accept(SubscribeOk::default()).unwrap()
+        };
+        let subscribe = async {
+            let session = MoQSession::connect(runtime.clone(), &client, &uri, Config::default());
+            let request = SubscribeRequest::new(track_name("test"));
+            session.await.unwrap().subscribe(request).await.unwrap()
+        };
+        tokio::join!(subscribe, accept)
     }
 
     /// What one subscriber gets from the last second of a minute to the first one of
-    /// the next: objects with their text, and `|` at the end of a stream.
-    fn around_a_minute(mode: Mode, filter: LocationFilter) -> Vec<String> {
-        let mut publisher = DatePublisher::new("test", mode);
-        publisher.largest = AbsoluteLocation::new(10, 59);
-        let key = (SessionId::new(0), RequestId::Peer(0));
-        publisher.add(key, Some(filter), true);
-        let mut sessions = Recorder::default();
-        publisher.on_second(&mut sessions, AbsoluteLocation::new(11, 1));
-        assert_eq!(publisher.largest, AbsoluteLocation::new(11, 1));
+    /// the next, in the order of the objects. `|` is the end of a stream.
+    async fn around_a_minute(mode: Mode, filter: LocationFilter) -> Vec<String> {
+        let (mut subscription, track) = subscribed().await;
+        let largest = AbsoluteLocation::new(10, 59);
+        let mut publisher = DatePublisher::new(track, mode, largest, Some(filter), None);
+        let end = AbsoluteLocation::new(11, 1);
+        publisher.on_second(end).await.unwrap();
+        assert_eq!(publisher.largest, end);
+        if let Some((_, stream)) = publisher.stream.take() {
+            stream.end_of_subgroup().unwrap();
+        }
+        let ended = moqt::proto::PublishDoneStatusCode::TRACK_ENDED;
+        let done = moqt::proto::PublishDone::new(ended, "");
+        publisher.track.publish_done(done).unwrap();
 
-        let mut seen = Vec::new();
-        for item in sessions.0 {
+        let mut seen = std::collections::BTreeMap::new();
+        let mut streams = std::collections::HashMap::new();
+        while let Some(item) = subscription.next().await.unwrap() {
+            let stream = item.data_stream_id();
             match item {
-                TrackItem::BeginObject { header, .. } if header.status != ObjectStatus::Normal => {
-                    seen.push(format!("{}/{} end", header.group, header.id));
-                }
                 TrackItem::BeginObject { header, .. } => {
-                    seen.push(format!("{}/{} ", header.group, header.id));
+                    let is_end = header.status != ObjectStatus::Normal;
+                    let text = format!("{}/{} ", header.group, header.id);
+                    let key = (header.group, header.id);
+                    streams.insert(stream, key);
+                    seen.insert(key, text + if is_end { "end" } else { "" });
                 }
                 TrackItem::ObjectPayload { payload, .. } => {
-                    let text = String::from_utf8(payload.to_vec()).unwrap();
-                    seen.last_mut().unwrap().push_str(&text);
+                    let text = std::str::from_utf8(&payload).unwrap();
+                    seen.get_mut(&streams[&stream]).unwrap().push_str(text);
                 }
-                TrackItem::EndOfSubgroup { .. } => seen.push("|".to_owned()),
+                TrackItem::EndOfSubgroup { .. } => {
+                    seen.get_mut(&streams[&stream]).unwrap().push('|');
+                }
                 TrackItem::Datagram {
-                    header,
-                    payload,
-                    last_in_group,
-                    ..
+                    header, payload, ..
                 } => {
-                    let text = String::from_utf8(payload.to_vec()).unwrap();
-                    let end = if last_in_group { "end" } else { "" };
-                    seen.push(format!("{}/{} {text}{end}", header.group, header.id));
+                    let text = std::str::from_utf8(&payload).unwrap();
+                    let is_end = header.status != ObjectStatus::Normal;
+                    let end = if is_end { "end" } else { "" };
+                    let text = format!("{}/{} {text}{end}", header.group, header.id);
+                    seen.insert((header.group, header.id), text);
                 }
                 _ => {}
             }
         }
-        seen
+        seen.into_values().collect()
     }
 
     fn minute() -> String {
@@ -494,32 +429,23 @@ mod tests {
         format!("11/0 {text}")
     }
 
-    #[test]
-    fn a_minute_is_a_group() {
+    #[tokio::test]
+    async fn a_minute_is_a_group() {
         let next = LocationFilter::NextObject;
         let minute = minute();
-        let minute = minute.as_str();
-        let spg = ["10/60 59", "10/61 end", "|", minute, "11/1 0"];
-        assert_eq!(around_a_minute(Mode::Spg, next), spg);
-        let spo = [
-            "10/60 59",
-            "|",
-            "10/61 end",
-            "|",
-            minute,
-            "|",
-            "11/1 0",
-            "|",
-        ];
-        assert_eq!(around_a_minute(Mode::Spo, next), spo);
-        let datagrams = ["10/60 59", "10/61 end", minute, "11/1 0"];
-        assert_eq!(around_a_minute(Mode::Datagram, next), datagrams);
+        let spg = ["10/60 59", "10/61 end|", &minute, "11/1 0|"];
+        assert_eq!(around_a_minute(Mode::Spg, next).await, spg);
+        let ended = format!("{minute}|");
+        let spo = ["10/60 59|", "10/61 end|", &ended, "11/1 0|"];
+        assert_eq!(around_a_minute(Mode::Spo, next).await, spo);
+        let datagrams = ["10/60 59", "10/61 end", &minute, "11/1 0"];
+        assert_eq!(around_a_minute(Mode::Datagram, next).await, datagrams);
     }
 
-    #[test]
-    fn a_subscriber_gets_only_what_it_wants() {
+    #[tokio::test]
+    async fn a_subscriber_gets_only_what_it_wants() {
         let start = LocationFilter::AbsoluteStart(AbsoluteLocation::new(11, 0));
-        let wanted = [minute(), "11/1 0".to_owned()];
-        assert_eq!(around_a_minute(Mode::Spg, start), wanted);
+        let wanted = [minute(), "11/1 0|".to_owned()];
+        assert_eq!(around_a_minute(Mode::Spg, start).await, wanted);
     }
 }
