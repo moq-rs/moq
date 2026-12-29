@@ -29,8 +29,8 @@
 
 | Crate | What it is |
 | --- | --- |
-| [`moqp`](moqp) | The Sans-IO implementation of the MoQ Transport protocol |
-| [`moqt`](moqt) | The async layer of MoQ Transport: an async runtime, like `tokio` or `smol`, and a transport, like QUIC or WebTransport |
+| [`moqp`](moqp) | The Sans-IO implementation of the MoQ protocol |
+| [`moqt`](moqt) | The async layer of MoQ: an async runtime, like `tokio` or `smol`, and a transport, like `QUIC` or `WebTransport` |
 | [`moqr`](moqr) | The relay |
 
-So far, `moqt` comes with `tokio` and with QUIC.
+So far, `moqt` comes with `tokio` runtime and with `QUIC` transport.
