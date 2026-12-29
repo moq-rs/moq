@@ -90,9 +90,11 @@
 //! | --- | --- |
 //! | [`MoQSession`] | The session goes on as long as another handle is there |
 //! | [`Request`], [`IncomingRequest`] | The request is refused |
-//! | [`SubscriptionHandle`] | The subscription is cancelled |
+//! | [`SubscriptionHandle`], [`FetchHandle`] | The request is cancelled |
 //! | [`TrackPublisher`] | The track ends with an error. `publish_done` ends it in good order |
 //! | [`StreamPublisher`] | The stream is reset. `end_of_subgroup` ends it in good order |
+//! | [`FetchPublisher`] | The FETCH ends with an error, unless its answer and its stream have begun |
+//! | [`FetchStreamPublisher`] | The stream is reset. `end_of_fetch` ends it in good order |
 
 #![warn(rust_2018_idioms)]
 
@@ -108,8 +110,8 @@ pub use moqp as proto;
 
 pub use error::{Error, TransportError};
 pub use session::{
-    Config, IncomingRequest, MoQSession, Request, StreamPublisher, SubscriptionHandle,
-    TrackPublisher,
+    Config, FetchHandle, FetchPublisher, FetchStreamPublisher, IncomingRequest, MoQSession,
+    Request, StreamPublisher, SubscriptionHandle, TrackPublisher,
 };
 pub use transport::{Connected, Connection, Transport};
 pub use uri::MoQUri;
