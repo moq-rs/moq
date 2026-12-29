@@ -1,7 +1,7 @@
 # Conformance table
 
 Which rules of [draft 18](rfc/draft-ietf-moq-transport-18.txt) and [draft 22](rfc/draft-ietf-moq-transport-22.txt) the library follows,
-and which test shows it. Each phase of the work adds the rules of its own area. So far: setup and framing.
+and which test shows it. Each phase of the work adds the rules of its own area. So far: setup, framing, and the encoding of messages, streams and datagrams.
 
 - **Rule** is a summary in our own words. The text of the draft decides.
 - **Level**: `MUST` and `SHOULD` stand also for their negative forms. Where a draft states a format or an action without such a word, it is `MUST`. A `MAY` is listed only if we have to cope with a peer that uses it.
@@ -14,7 +14,7 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
 | --- | --- | --- | --- | --- | --- | --- |
 | EST-1 | Over QUIC, the DATAGRAM extension is negotiated | MUST | 3.1 | 6.2 | 5 | |
-| EST-2 | The version is chosen by ALPN: `moqt-18`, `moqt-22` | MUST | 3.1 | 6.2 | 1, 5 | |
+| EST-2 | The version is chosen by ALPN: `moqt-18`, `moqt-22` | MUST | 3.1 | 6.2 | 1, 5 | versions_have_their_alpn (the names; the rest in phase 5) |
 | EST-3 | Over WebTransport, the version is offered in `WT-Available-Protocols` | MUST | 3.1.3 | 6.2.1 | 9 | |
 | EST-4 | Over WebTransport, the `moqt` URI becomes an `https` URI for the CONNECT request | MUST | 3.1.3 | 6.2.1 | 9 | |
 
@@ -33,56 +33,56 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| TYP-1 | A unidirectional stream starts with its type: SETUP `0x2F00`, FETCH_HEADER `0x05`, SUBGROUP_HEADER `0b0XX1XXXX`, PADDING `0x132B3E28` | MUST | 3.4 | 6.4.1 | 1 | |
+| TYP-1 | A unidirectional stream starts with its type: SETUP `0x2F00`, FETCH_HEADER `0x05`, SUBGROUP_HEADER `0b0XX1XXXX`, PADDING `0x132B3E28` | MUST | 3.4 | 6.4.1 | 1 | stream_types |
 | TYP-2 | An unknown stream type closes the session. No code is named; we use PROTOCOL_VIOLATION | MUST | 3.4 | 6.4.1 | 2 | |
 | TYP-3 | A bidirectional stream starts with one of the seven request messages. Anything else: close PROTOCOL_VIOLATION | MUST | 3.3 | 6.3 | 2 | |
 | TYP-4 | A datagram starts with its type. An unknown one closes the session. No code is named; we use PROTOCOL_VIOLATION | MUST | 11 | 11 | 3 | |
 | TYP-5 | Everything received on a padding stream or in a padding datagram (`0x132B3E29`) is discarded | MUST | 11.5 | 11.5 | 2 | |
-| TYP-6 | Padding that we send is all zeros | MUST | 11.5 | 11.5 | 1 | |
+| TYP-6 | Padding that we send is all zeros | MUST | 11.5 | 11.5 | 1 | padding |
 | TYP-7 | Either side may cancel a padding stream at any time, with no effect on the session | MAY | 11.5.1 | 11.5.1 | 2 | |
 
 ## Integers and common structures
 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| INT-1 | The leading one bits of the first byte give the length, 1 to 9 bytes. All 64-bit values can be encoded | MUST | 1.4.1 | 8.1 | 1 | |
-| INT-2 | An encoding longer than needed is valid | MUST | 1.4.1 | 8.1 | 1 | |
-| KVP-1 | A Key-Value-Pair holds its type as the difference to the previous type, or to 0 for the first | MUST | 1.4.3 | 8.3 | 1 | |
-| KVP-2 | A type that would pass 2^64 - 1 is not sent. If received: close PROTOCOL_VIOLATION | MUST | 1.4.3 | 8.3 | 1 | |
-| KVP-3 | An even type has one integer as its value, an odd type a length and that many bytes | MUST | 1.4.3 | 8.3 | 1 | |
-| KVP-4 | A value longer than 2^16 - 1 bytes: close PROTOCOL_VIOLATION | MUST | 1.4.3 | 8.3 | 1 | |
-| KVP-5 | A known type with a value of the wrong form: close KEY_VALUE_FORMATTING_ERROR | MUST | 1.4.3 | 8.3 | 1 | |
-| RSN-1 | A reason phrase longer than 1024 bytes: close PROTOCOL_VIOLATION | MUST | 1.4.4 | 8.5 | 1 | |
-| RSN-2 | A reason phrase is UTF-8. No reaction to other bytes is named; we keep the session | MUST | 1.4.4 | 8.5 | 1 | |
-| NAM-1 | An empty field in a track namespace: close PROTOCOL_VIOLATION | MUST | 2.4.1 | 8.7 | 1 | |
-| NAM-2 | More than 32 fields in a track namespace: close PROTOCOL_VIOLATION | MUST | 2.4.1 | 8.7 | 1 | |
-| NAM-3 | A track namespace or full track name longer than 4,096 bytes: close PROTOCOL_VIOLATION | MUST | 2.4.1 | 8.7 | 1 | |
+| INT-1 | The leading one bits of the first byte give the length, 1 to 9 bytes. All 64-bit values can be encoded | MUST | 1.4.1 | 8.1 | 1 | varint_examples_of_the_draft, varint_round_trip_at_every_length |
+| INT-2 | An encoding longer than needed is valid | MUST | 1.4.1 | 8.1 | 1 | varint_longer_than_needed |
+| KVP-1 | A Key-Value-Pair holds its type as the difference to the previous type, or to 0 for the first | MUST | 1.4.3 | 8.3 | 1 | key_values_are_delta_coded_and_sorted |
+| KVP-2 | A type that would pass 2^64 - 1 is not sent. If received: close PROTOCOL_VIOLATION | MUST | 1.4.3 | 8.3 | 1 | key_value_type_overflow |
+| KVP-3 | An even type has one integer as its value, an odd type a length and that many bytes | MUST | 1.4.3 | 8.3 | 1 | key_values_are_delta_coded_and_sorted |
+| KVP-4 | A value longer than 2^16 - 1 bytes: close PROTOCOL_VIOLATION | MUST | 1.4.3 | 8.3 | 1 | key_value_length_limit |
+| KVP-5 | A known type with a value of the wrong form: close KEY_VALUE_FORMATTING_ERROR | MUST | 1.4.3 | 8.3 | 1 | setup_options |
+| RSN-1 | A reason phrase longer than 1024 bytes: close PROTOCOL_VIOLATION | MUST | 1.4.4 | 8.5 | 1 | reasons_and_uris_have_limits |
+| RSN-2 | A reason phrase is UTF-8. No reaction to other bytes is named; we keep the session | MUST | 1.4.4 | 8.5 | 1 | reasons_and_uris_have_limits |
+| NAM-1 | An empty field in a track namespace: close PROTOCOL_VIOLATION | MUST | 2.4.1 | 8.7 | 1 | names_have_limits |
+| NAM-2 | More than 32 fields in a track namespace: close PROTOCOL_VIOLATION | MUST | 2.4.1 | 8.7 | 1 | names_have_limits |
+| NAM-3 | A track namespace or full track name longer than 4,096 bytes: close PROTOCOL_VIOLATION | MUST | 2.4.1 | 8.7 | 1 | names_have_limits |
 
 ## Control messages
 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| MSG-1 | A message is a type (integer), a length (16 bits) and a body | MUST | 10 | 9 | 1 | |
-| MSG-2 | The length does not match the body: close PROTOCOL_VIOLATION | MUST | 10 | 9 | 1 | |
-| MSG-3 | An unknown message type closes the session. No code is named; we use PROTOCOL_VIOLATION | MUST | 10 | 9 | 1 | |
+| MSG-1 | A message is a type (integer), a length (16 bits) and a body | MUST | 10 | 9 | 1 | message_framing |
+| MSG-2 | The length does not match the body: close PROTOCOL_VIOLATION | MUST | 10 | 9 | 1 | length_that_does_not_match |
+| MSG-3 | An unknown message type closes the session. No code is named; we use PROTOCOL_VIOLATION | MUST | 10 | 9 | 1 | every_message_has_a_vector |
 | MSG-4 | Requests are the first message on a request stream; the table in the draft says which stream each message belongs to | MUST | 10 | 9 | 2 | |
-| MSG-5 | PUBLISH_STATE_NOTIFY `0x22` exists only at 22; at 18 it is an unknown type | MUST | - | 9 | 1 | |
-| MSG-6 | PUBLISH_OK is a REQUEST_OK (`0x7`), never `0x1E` (see note 1) | MUST | 10.5 | 9.3 | 1 | |
-| PAR-1 | Parameters are sent in ascending order of type, each type as the difference to the previous one | MUST | 10.2 | 9.20 | 1 | |
-| PAR-2 | A type that would pass 2^64 - 1: close PROTOCOL_VIOLATION | MUST | 10.2 | 9.20 | 1 | |
-| PAR-3 | An unknown parameter: close PROTOCOL_VIOLATION | MUST | 10.2 | 9.20 | 1 | |
-| PAR-4 | A parameter in a message that does not allow it: close PROTOCOL_VIOLATION | MUST | 10.2.1 | 9.20.1 | 1 | |
-| PAR-5 | We never repeat a parameter, unless its definition allows it | MUST | 10.2 | 9.20 | 1 | |
-| PAR-6 | A parameter repeated by the peer against its definition: close PROTOCOL_VIOLATION | SHOULD | 10.2 | 9.20 | 1 | |
-| PAR-7 | A control message is at most 2^16 - 1 bytes long. A longer one is refused before it is sent | MUST | 10.2 | 9.20 | 1 | |
+| MSG-5 | PUBLISH_STATE_NOTIFY `0x22` exists only at 22; at 18 it is an unknown type | MUST | - | 9 | 1 | every_message_has_a_vector |
+| MSG-6 | PUBLISH_OK is a REQUEST_OK (`0x7`), never `0x1E` (see note 1) | MUST | 10.5 | 9.3 | 1 | messages_match_the_drafts, every_message_has_a_vector |
+| PAR-1 | Parameters are sent in ascending order of type, each type as the difference to the previous one | MUST | 10.2 | 9.20 | 1 | messages_match_the_drafts |
+| PAR-2 | A type that would pass 2^64 - 1: close PROTOCOL_VIOLATION | MUST | 10.2 | 9.20 | 1 | bad_parameters |
+| PAR-3 | An unknown parameter: close PROTOCOL_VIOLATION | MUST | 10.2 | 9.20 | 1 | bad_parameters |
+| PAR-4 | A parameter in a message that does not allow it: close PROTOCOL_VIOLATION | MUST | 10.2.1 | 9.20.1 | 1 | allowed_parameters_match_the_drafts, bad_parameters |
+| PAR-5 | We never repeat a parameter, unless its definition allows it | MUST | 10.2 | 9.20 | 1 | None: our types hold each parameter only once |
+| PAR-6 | A parameter repeated by the peer against its definition: close PROTOCOL_VIOLATION | SHOULD | 10.2 | 9.20 | 1 | bad_parameters, parameters_that_may_repeat |
+| PAR-7 | A control message is at most 2^16 - 1 bytes long. A longer one is refused before it is sent | MUST | 10.2 | 9.20 | 1 | what_a_version_cannot_say_is_refused |
 
 ## SETUP
 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| SET-1 | Setup options are Key-Value-Pairs that fill the whole message | MUST | 10.3 | 9.1 | 1 | |
-| SET-2 | An unknown option is ignored, also when it is repeated | MUST | 10.3 | 9.1 | 1 | |
-| SET-3 | We never repeat an option, unless its definition allows it | MUST | 10.3 | 9.1 | 1 | |
+| SET-1 | Setup options are Key-Value-Pairs that fill the whole message | MUST | 10.3 | 9.1 | 1 | messages_match_the_drafts |
+| SET-2 | An unknown option is ignored, also when it is repeated | MUST | 10.3 | 9.1 | 1 | setup_options |
+| SET-3 | We never repeat an option, unless its definition allows it | MUST | 10.3 | 9.1 | 1 | None: our type holds each option only once |
 | SET-4 | SETUP contains every option that the version requires | MUST | 3.2 | 6.3.2 | 2 | |
 | SET-5 | AUTHORITY is sent only by a client and only over QUIC, with the authority of the URI | MUST | 10.3.1.1 | 9.1.1 | 2, 5 | |
 | SET-6 | AUTHORITY from a server, over WebTransport, or not supported by us: close INVALID_AUTHORITY | MUST | 10.3.1.1 | 9.1.1 | 2 | |
@@ -93,12 +93,38 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | SET-11 | No MAX_AUTH_TOKEN_CACHE_SIZE means 0: the peer may not use token aliases. We do not send it | MUST | 10.3.1.3 | 9.1.3 | 2 | |
 | SET-12 | A token in SETUP that wants to register but does not fit the cache is used by value; the session goes on | MUST | 10.3.1.4 | 9.1.4 | 2 | |
 | SET-13 | A server that gets a token with DELETE or USE_ALIAS in SETUP: close PROTOCOL_VIOLATION | MUST | 10.2.2 | 9.1.4 | 2 | |
-| SET-14 | A token that cannot be decoded: close KEY_VALUE_FORMATTING_ERROR | MUST | 10.2.2 | 8.9 | 1 | |
+| SET-14 | A token that cannot be decoded: close KEY_VALUE_FORMATTING_ERROR | MUST | 10.2.2 | 8.9 | 1 | auth_tokens, bad_parameters |
 | SET-15 | MOQT_IMPLEMENTATION is sent with name and version, unless it is turned off | SHOULD | 10.3.1.5 | 9.1.5 | 2 | |
 | SET-16 | No MAX_FILTER_RANGES means 0: the peer may not send range filters, and a request with one gets REQUEST_ERROR with INVALID_FILTER. We do not send it until phase 11 | MUST | - | 9.1.6 | 3 | |
 | SET-17 | MAX_REQUEST_UPDATES: missing and 0 both mean no limit. We send a value above 0 (see note 2) | MUST | - | 9.1.7 | 2 | |
 | SET-18 | We keep to the peer's MAX_REQUEST_UPDATES on each request stream | MUST | - | 9.1.7 | 3 | |
 | SET-19 | More updates than we allow on one stream: close TOO_MANY_REQUEST_UPDATES | MUST | - | 9.1.7 | 3 | |
+
+## Message contents
+
+| ID | Rule | Level | 18 | 22 | Phase | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| CNT-1 | A parameter of one byte with a value that is not defined (FORWARD, GROUP_ORDER, INCLUDE_PROPERTIES): close PROTOCOL_VIOLATION | MUST | 10.2.8, 10.2.12 | 9.20 | 1 | bad_parameters |
+| CNT-2 | A location filter with an unknown type, or an end after group 2^64 - 1: close PROTOCOL_VIOLATION | MUST | 5.1.2 | 9.20.9 | 1 | bad_parameters |
+| CNT-3 | REQUEST_OK has track properties only as the answer to TRACK_STATUS; elsewhere: close PROTOCOL_VIOLATION | MUST | 10.5 | 9.3 | 1 | request_ok_has_properties_only_for_track_status |
+| CNT-4 | DEFAULT_PUBLISHER_GROUP_ORDER other than 1 or 2, or DYNAMIC_GROUPS above 1: close PROTOCOL_VIOLATION. We do the same for a DEFAULT_PUBLISHER_PRIORITY above 255, which the drafts only call invalid | MUST | 12.4, 12.5, 12.6 | 10.4, 10.5, 10.6 | 1 | bad_track_properties |
+| CNT-5 | IMMUTABLE_PROPERTIES that hold themselves or cannot be parsed make the track malformed, but do not end the session | MUST | 12.7 | 10.7 | 1 | bad_track_properties |
+| CNT-6 | The end of a FETCH range is one past the last object at 18 (see note 4), and the last object at 22 | MUST | 10.12 | 9.11 | 1 | end_of_a_fetch_at_draft_18, messages_match_the_drafts |
+
+## Data streams and datagrams
+
+| ID | Rule | Level | 18 | 22 | Phase | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| DAT-1 | A subgroup header with SUBGROUP_ID_MODE 3, or without bit 4: close PROTOCOL_VIOLATION | MUST | 11.4.2 | 11.3.1 | 1 | stream_types |
+| DAT-2 | An Object ID above 2^64 - 1 after adding a delta: close PROTOCOL_VIOLATION | MUST | 11.4.2, 11.4.4.1 | 11.3.1, 11.4.1.1 | 1 | bad_subgroup_objects, bad_fetch_objects |
+| DAT-3 | A stream that ends inside an object: close PROTOCOL_VIOLATION | SHOULD | 11.4 | 11.3 | 1 | bad_subgroup_objects |
+| DAT-4 | An unknown object status, or properties on an object that is not normal: close PROTOCOL_VIOLATION | MUST | 11.2.1.1, 11.2.1.2 | 11.1.1, 11.1.2 | 1 | bad_subgroup_objects, bad_datagrams |
+| DAT-5 | The first object of a FETCH response has a group and an object ID, and refers to nothing before it. Otherwise: close PROTOCOL_VIOLATION | MUST | 11.4.4.1 | 11.4.1.1 | 1 | bad_fetch_objects |
+| DAT-6 | A Group ID out of range after adding or, in descending order, subtracting a delta: close PROTOCOL_VIOLATION | MUST | 11.4.4.1 | 11.4.1.1 | 1 | bad_fetch_objects, fetch_response_in_descending_order |
+| DAT-7 | Serialization Flags of 128 or more that are no End of Range: close PROTOCOL_VIOLATION. End of Timed-Out Range `0x20C` exists only at 22 | MUST | 11.4.4 | 11.4.1 | 1 | bad_fetch_objects, fetch_response_with_ranges |
+| DAT-8 | After an End of Range, the next object takes group and ID from it, but subgroup and priority from the last object (see note 5) | MUST | 11.4.4.2 | 11.4.1.2 | 1 | fetch_response_with_ranges, bad_fetch_objects |
+| DAT-9 | A datagram type with an unknown bit, with bit 4, or with both a status and End of Group: close PROTOCOL_VIOLATION | MUST | 11.3.1 | 11.2.1 | 1 | bad_datagrams |
+| DAT-10 | A datagram that announces properties of length 0: close PROTOCOL_VIOLATION | MUST | 11.3.1 | 11.2.1 | 1 | bad_datagrams |
 
 ## Request ID
 
@@ -112,12 +138,12 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
 | --- | --- | --- | --- | --- | --- | --- |
 | GOA-1 | A client sends GOAWAY only with an empty URI. A server that gets one with a URI: close PROTOCOL_VIOLATION | MUST | 10.4 | 9.2 | 2 | |
-| GOA-2 | A URI longer than 8,192 bytes: close PROTOCOL_VIOLATION | MUST | 10.4 | 9.2 | 1 | |
+| GOA-2 | A URI longer than 8,192 bytes: close PROTOCOL_VIOLATION | MUST | 10.4 | 9.2 | 1 | reasons_and_uris_have_limits |
 | GOA-3 | A second GOAWAY on the same stream: close PROTOCOL_VIOLATION | MUST | 10.4 | 9.2 | 2, 6 | |
 | GOA-4 | After a GOAWAY on the control stream, the receiver starts no new requests | SHOULD | 10.4 | 9.2 | 2 | |
 | GOA-5 | The sender closes with GOAWAY_TIMEOUT if requests are still open after its timeout | MUST | 10.4 | 9.2 | 2 | |
 | GOA-6 | On a request stream, the sender resets the stream with GOING_AWAY after its timeout | SHOULD | 10.4 | 9.2 | 6 | |
-| GOA-7 | On the control stream, GOAWAY holds a Request ID at 18, and none at 22 | MUST | 10.4 | 9.2 | 1 | |
+| GOA-7 | On the control stream, GOAWAY holds a Request ID at 18, and none at 22 | MUST | 10.4 | 9.2 | 1 | messages_match_the_drafts |
 | GOA-8 | That Request ID has the wrong parity: close INVALID_REQUEST_ID | MUST | 10.4 | - | 2 | |
 | GOA-9 | Requests at or above that Request ID, and later ones, get REQUEST_ERROR with GOING_AWAY | MUST | 10.4 | - | 3 | |
 | END-1 | The session is closed with a code that fits the reason | SHOULD | 3.5 | 12.2 | 2 | |
@@ -126,9 +152,9 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| UNK-1 | An unknown error code, in any place, counts as INTERNAL_ERROR | MUST | 14 | 13 | 1 | |
+| UNK-1 | An unknown error code, in any place, counts as INTERNAL_ERROR | MUST | 14 | 13 | 1 | unknown_codes_count_as_internal_error |
 | UNK-2 | An unknown code in REQUEST_ERROR or PUBLISH_DONE never closes the session | MUST | 14 | 13 | 3 | |
-| UNK-3 | A reserved value `0x7F * N + 0x9D` is treated like any unknown value of its kind | MUST | 14 | 13 | 1 | |
+| UNK-3 | A reserved value `0x7F * N + 0x9D` is treated like any unknown value of its kind | MUST | 14 | 13 | 1 | setup_options, bad_parameters, every_message_has_a_vector, bad_subgroup_objects, unknown_codes_count_as_internal_error |
 
 ## Notes
 
@@ -136,3 +162,11 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
    PUBLISH is answered by REQUEST_OK, and that PUBLISH_OK is only a short name for it. We follow those, as moxygen does.
 2. **MAX_REQUEST_UPDATES.** A value of 0 is not "none allowed" but "no limit", so it protects nothing.
 3. **Not covered yet:** the rules for `.session` and other reserved namespaces, 0-RTT, session migration, and the token cache.
+4. **End of a FETCH at draft 18.** The draft contradicts itself on whether it is inclusive. We follow the definition of the field, as
+   moxygen does.
+5. **IDs of an End of Range.** The drafts do not say clearly whether they are absolute or deltas. We take them as absolute, as moxygen
+   does. QUICHE uses deltas. This has to be settled by tests with other implementations.
+6. **TRACK_NAMESPACE_PREFIX at draft 18.** Section 10.2.14 puts no length before the namespace, and neither do we. moxygen writes one at
+   18, so the two do not understand each other here.
+7. **Properties of an object.** The drafts set no limit for their length, but they must be in memory before the object can be used. We
+   take 64 KiB; above that we close with INTERNAL_ERROR. Test: `properties_of_an_object_have_a_limit`.

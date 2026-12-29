@@ -72,3 +72,8 @@ jobs:
         with:
           command: fmt
           args: --all -- --check
+      # The rest of the core only passes the version on.
+      - name: Check that only the codec looks at the version
+        run: |
+          ! grep -rnE 'Draft(18|22)' moqp/src --include='*.rs' \
+            | grep -vE '^moqp/src/(moq_versions|moq_framer|moq_codec|compat18)\.rs:|^moqp/src/test/'
