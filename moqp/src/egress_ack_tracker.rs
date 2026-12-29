@@ -21,6 +21,8 @@ pub(crate) struct EgressAckTracker {
 pub(crate) struct SentStream {
     pub(crate) request_id: RequestId,
     pub(crate) data_stream_id: DataStreamId,
+    /// Of the subscriber, if it is another one than that of the request.
+    pub(crate) priority: Option<u8>,
     pub(crate) rank: StreamRank,
     /// Bytes that we handed to the transport.
     pub(crate) handed: u64,

@@ -12,21 +12,38 @@ use bytes::Bytes;
 
 use super::MoQSession;
 use super::bidi_stream_control::Track;
+use super::track_publisher::DEFAULT_PUBLISHER_PRIORITY;
 use crate::egress_ack_tracker::SentStream;
 use crate::moq_codec::MoQObjectStreamWriter;
 use crate::moq_delivery_timer::DeliveryTimeouts;
 use crate::moq_framer::SubgroupHeader;
 use crate::timers::TimerId;
-use crate::uni_stream_queue::{StreamRank, UniStreamQueue};
+use crate::uni_stream_queue::{Lane, StreamRank, UniStreamQueue};
 use crate::{
-    DataStreamId, Error, Event, FlowControlState, MoQPublishError, MoQStatsEvent, RequestId,
-    ResetStreamErrorCode, SendPriority, StreamId, SubgroupIdFormat, Timed, TransportAction,
+    DataStreamId, Error, Event, FlowControlState, GroupOrder, MoQPublishError, MoQStatsEvent,
+    RankInRequest, RequestId, ResetStreamErrorCode, SendPriority, StreamId, SubgroupIdFormat,
+    SubscribeRange, Timed, TransportAction,
 };
 
 /// Bytes of one stream that wait in the transport, until it reports `Written`.
 pub(crate) const MAX_IN_TRANSPORT: usize = 16 << 10;
 
-/// A subgroup stream that we write.
+/// What a stream with a FETCH_HEADER has more than a subgroup.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FetchStream {
+    pub(super) is_fill: bool,
+    /// Than the subscription that it fills.
+    pub(super) in_other_order: bool,
+    /// Its objects. `None`: what is published decides.
+    pub(super) range: Option<SubscribeRange>,
+    pub(super) group_order: GroupOrder,
+    /// Of the subscriber. `None`: that of the request.
+    pub(super) priority: Option<u8>,
+    /// The fill has failed, but the subscriber has to see that there was one (3.4.1).
+    pub(super) reset: Option<ResetStreamErrorCode>,
+}
+
+/// A stream that we write.
 #[derive(Debug)]
 pub(super) struct StreamPublisher {
     /// `None`: it waits for credit.
@@ -59,6 +76,8 @@ pub(super) struct StreamPublisher {
     pub(super) timeouts: DeliveryTimeouts,
     /// When all objects of the subgroup were known.
     pub(super) complete_at: Option<Instant>,
+    /// `None`: a subgroup.
+    pub(super) fetch: Option<FetchStream>,
     flow: Flow,
 }
 
@@ -159,8 +178,76 @@ impl StreamPublisher {
             fin: false,
             timeouts,
             complete_at: None,
+            fetch: None,
             flow: Flow::WaitsForCredit,
         }
+    }
+
+    /// The same for a FETCH or a fill.
+    pub(super) fn for_fetch(
+        writer: MoQObjectStreamWriter,
+        encoded_header: Bytes,
+        fetch: FetchStream,
+    ) -> Self {
+        let first = fetch.range.map(|range| match fetch.group_order {
+            GroupOrder::NewestFirst => range.end.group,
+            _ => range.start.group,
+        });
+        let unsent_bytes = encoded_header.len();
+        let header = Unsent {
+            data: encoded_header,
+            at: None,
+        };
+        Self {
+            stream_id: None,
+            group: first.unwrap_or(0),
+            subgroup: None,
+            publisher_priority: None,
+            rank: (
+                DEFAULT_PUBLISHER_PRIORITY,
+                RankInRequest::new(false, 0, false, 0),
+            ),
+            writer,
+            unsent: VecDeque::from([header]),
+            unsent_bytes,
+            handed: 0,
+            written: 0,
+            missing_payload: 0,
+            object_at: None,
+            begins_with_first_object: false,
+            is_last: false,
+            fin: false,
+            timeouts: DeliveryTimeouts::default(),
+            complete_at: None,
+            fetch: Some(fetch),
+            flow: Flow::WaitsForCredit,
+        }
+    }
+
+    pub(super) fn is_fill(&self) -> bool {
+        self.fetch.is_some_and(|fetch| fetch.is_fill)
+    }
+
+    /// Of the subscriber, if it is another one than that of the request.
+    fn own_priority(&self) -> Option<u8> {
+        self.fetch.and_then(|fetch| fetch.priority)
+    }
+
+    fn lane(&self, request_id: RequestId, data_stream_id: DataStreamId) -> Lane {
+        (request_id, self.own_priority().map(|_| data_stream_id))
+    }
+
+    /// A fill that failed before it had credit. Only its header is left.
+    fn fail_later(&mut self, code: ResetStreamErrorCode) -> usize {
+        let before = self.unsent_bytes;
+        self.unsent.truncate(1);
+        self.unsent_bytes = self.unsent.iter().map(|unsent| unsent.data.len()).sum();
+        self.missing_payload = 0;
+        self.fin = true;
+        if let Some(fetch) = &mut self.fetch {
+            fetch.reset = Some(code);
+        }
+        before - self.unsent_bytes
     }
 
     fn in_transport(&self) -> usize {
@@ -199,6 +286,18 @@ impl MoQSession {
         request.map_or(u8::MAX, |request| request.settings.priority)
     }
 
+    /// The lane of the stream in the queues, and its subscriber priority.
+    fn lane_of(&mut self, request_id: RequestId, data_stream_id: DataStreamId) -> (Lane, u8) {
+        let of_request = self.subscriber_priority(request_id);
+        match self.stream(request_id, data_stream_id) {
+            Some(stream) => (
+                stream.lane(request_id, data_stream_id),
+                stream.own_priority().unwrap_or(of_request),
+            ),
+            None => ((request_id, None), of_request),
+        }
+    }
+
     fn emit_flow(&mut self, stream: (RequestId, DataStreamId), state: FlowControlState) {
         self.emit(Event::FlowControl {
             request_id: stream.0,
@@ -212,7 +311,7 @@ impl MoQSession {
     /// Streams wait for credit only when their request is on the wire: the peer
     /// could not do anything with them before.
     pub(super) fn wait_for_credit(&mut self, request_id: RequestId, data_stream_id: DataStreamId) {
-        let subscriber = self.subscriber_priority(request_id);
+        let (lane, subscriber) = self.lane_of(request_id, data_stream_id);
         let request = self.requests.get(&request_id);
         if request.is_some_and(|request| request.stream_id.is_some())
             && let Some(stream) = self.stream(request_id, data_stream_id)
@@ -220,7 +319,7 @@ impl MoQSession {
         {
             let rank = stream.rank;
             self.waiting_streams
-                .push(request_id, subscriber, rank, data_stream_id);
+                .push(lane, subscriber, rank, data_stream_id);
         }
     }
 
@@ -240,7 +339,7 @@ impl MoQSession {
 
     fn open_data_stream(&mut self, request_id: RequestId, data_stream_id: DataStreamId) {
         let stream_id = StreamId::Local(self.next_stream_id);
-        let subscriber = self.subscriber_priority(request_id);
+        let (_, subscriber) = self.lane_of(request_id, data_stream_id);
         let Some(publisher) = self.publisher(request_id) else {
             return;
         };
@@ -250,6 +349,7 @@ impl MoQSession {
         stream.stream_id = Some(stream_id);
         stream.flow = Flow::Blocked;
         let priority = to_send_priority(request_id, subscriber, stream.rank);
+        let fetch = stream.fetch;
         publisher.stream_count += 1;
         self.next_stream_id += 1;
         self.uni_credit -= 1;
@@ -261,9 +361,17 @@ impl MoQSession {
         });
         self.stats(
             request_id,
-            MoQStatsEvent::SubscriptionStreamOpened { data_stream_id },
+            match fetch {
+                Some(_) => MoQStatsEvent::FetchBegin,
+                None => MoQStatsEvent::SubscriptionStreamOpened { data_stream_id },
+            },
         );
         self.write_unsent(request_id, data_stream_id);
+        if let Some(code) = fetch.and_then(|fetch| fetch.reset) {
+            self.reset_data_stream(request_id, data_stream_id, code);
+            self.update_room();
+            self.on_data_stream_sent(request_id);
+        }
     }
 
     // --- Writing
@@ -336,7 +444,7 @@ impl MoQSession {
             };
             let room = limit.saturating_sub(stream.in_transport());
             let Some(next) = stream.unsent.front_mut() else {
-                if stream.fin {
+                if stream.fin && stream.fetch.is_none_or(|fetch| fetch.reset.is_none()) {
                     return self.finish_data_stream(request_id, data_stream_id, stream_id);
                 }
                 break;
@@ -380,6 +488,7 @@ impl MoQSession {
         let sent = SentStream {
             request_id,
             data_stream_id,
+            priority: stream.own_priority(),
             rank: stream.rank,
             handed: stream.handed,
             written: stream.written,
@@ -390,10 +499,38 @@ impl MoQSession {
         self.check_sent_deadline(stream_id, sent, subscriber);
         self.stats(
             request_id,
-            MoQStatsEvent::SubscriptionStreamClosed { data_stream_id },
+            match stream.fetch {
+                Some(_) => MoQStatsEvent::FetchEnd,
+                None => MoQStatsEvent::SubscriptionStreamClosed { data_stream_id },
+            },
         );
         self.update_room();
+        self.on_data_stream_sent(request_id);
+    }
+
+    /// The end of the request may have waited for it.
+    pub(super) fn on_data_stream_sent(&mut self, request_id: RequestId) {
         self.send_publish_done(request_id);
+        self.check_fetch_sent(request_id);
+    }
+
+    /// Keeps a fill that waits for credit, because the subscriber has to see that it failed.
+    /// `false`: it can go.
+    pub(super) fn fail_waiting_fill(
+        &mut self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+        code: ResetStreamErrorCode,
+    ) -> bool {
+        let Some(stream) = self.stream(request_id, data_stream_id) else {
+            return false;
+        };
+        if !stream.is_fill() || stream.stream_id.is_some() {
+            return false;
+        }
+        let bytes = stream.fail_later(code);
+        self.unsent_bytes -= bytes;
+        true
     }
 
     /// The stream leaves all books but `data_streams`.
@@ -405,9 +542,10 @@ impl MoQSession {
         let publisher = self.publisher(request_id)?;
         let stream = publisher.streams.remove(&data_stream_id)?;
         self.unsent_bytes -= stream.buffered();
+        let lane = stream.lane(request_id, data_stream_id);
         self.waiting_streams
-            .remove(request_id, stream.rank, data_stream_id);
-        self.leave_room(request_id, stream.rank, data_stream_id);
+            .remove(lane, stream.rank, data_stream_id);
+        self.leave_room(lane, stream.rank, data_stream_id);
         self.timers
             .cancel(TimerId::DataStream(request_id, data_stream_id));
         Some(stream)
@@ -482,6 +620,9 @@ impl MoQSession {
         let Some(stream) = self.stream(request_id, data_stream_id) else {
             return true;
         };
+        if stream.fetch.is_some() {
+            return false; // Delivery timeouts are not for a FETCH.
+        }
         let deadline = stream.deadline(stream.timeouts.effective(subscriber));
         if deadline.is_some_and(|deadline| deadline <= now) {
             let code = ResetStreamErrorCode::DELIVERY_TIMEOUT;
@@ -558,19 +699,20 @@ impl MoQSession {
             return;
         };
         let (buffered, rank) = (stream.buffered(), stream.rank);
+        let lane = stream.lane(request_id, data_stream_id);
         let this = (request_id, data_stream_id);
         if stream.fin {
             // The application does not write any more, so it needs no room.
             if stream.flow != Flow::WaitsForCredit {
                 stream.flow = Flow::Blocked;
-                self.leave_room(request_id, rank, data_stream_id);
+                self.leave_room(lane, rank, data_stream_id);
             }
         } else if stream.flow == Flow::Unblocked && buffered >= high_water(limit) {
             stream.flow = Flow::Blocked;
-            self.leave_room(request_id, rank, data_stream_id);
+            self.leave_room(lane, rank, data_stream_id);
             self.emit_flow(this, FlowControlState::Blocked);
         } else if stream.flow == Flow::Unblocked && level != Level::Open && granted != Some(this) {
-            let subscriber = self.subscriber_priority(request_id);
+            let (_, subscriber) = self.lane_of(request_id, data_stream_id);
             let priority = to_send_priority(request_id, subscriber, rank);
             if level == Level::Reserve && self.beats_granted(priority) {
                 self.send_room.granted = Some(this);
@@ -579,39 +721,32 @@ impl MoQSession {
             }
         } else if stream.flow == Flow::Blocked && buffered <= low_water(limit) {
             stream.flow = Flow::WaitsForRoom;
-            let subscriber = self.subscriber_priority(request_id);
+            let (lane, subscriber) = self.lane_of(request_id, data_stream_id);
             self.send_room
                 .waiting
-                .push(request_id, subscriber, rank, data_stream_id);
+                .push(lane, subscriber, rank, data_stream_id);
         }
         self.update_room();
     }
 
     /// An unblocked stream has to stop, because the session is full.
     fn wait_for_room(&mut self, request_id: RequestId, data_stream_id: DataStreamId) {
-        let subscriber = self.subscriber_priority(request_id);
+        let (lane, subscriber) = self.lane_of(request_id, data_stream_id);
         let Some(stream) = self.stream(request_id, data_stream_id) else {
             return;
         };
         stream.flow = Flow::WaitsForRoom;
         let rank = stream.rank;
-        self.leave_room(request_id, rank, data_stream_id);
+        self.leave_room(lane, rank, data_stream_id);
         self.send_room
             .waiting
-            .push(request_id, subscriber, rank, data_stream_id);
+            .push(lane, subscriber, rank, data_stream_id);
         self.emit_flow((request_id, data_stream_id), FlowControlState::Blocked);
     }
 
-    fn leave_room(
-        &mut self,
-        request_id: RequestId,
-        rank: StreamRank,
-        data_stream_id: DataStreamId,
-    ) {
-        self.send_room
-            .waiting
-            .remove(request_id, rank, data_stream_id);
-        if self.send_room.granted == Some((request_id, data_stream_id)) {
+    fn leave_room(&mut self, lane: Lane, rank: StreamRank, data_stream_id: DataStreamId) {
+        self.send_room.waiting.remove(lane, rank, data_stream_id);
+        if self.send_room.granted == Some((lane.0, data_stream_id)) {
             self.send_room.granted = None;
         }
     }
@@ -622,7 +757,7 @@ impl MoQSession {
         let Some((request_id, data_stream_id)) = self.send_room.granted else {
             return true;
         };
-        let subscriber = self.subscriber_priority(request_id);
+        let (_, subscriber) = self.lane_of(request_id, data_stream_id);
         let granted = self.stream(request_id, data_stream_id);
         granted
             .is_none_or(|granted| priority < to_send_priority(request_id, subscriber, granted.rank))
@@ -687,11 +822,12 @@ impl MoQSession {
         let subscriber = self.subscriber_priority(request_id);
         let has_changed = subscriber != old_priority;
         if has_changed {
+            let lane = (request_id, None);
             self.waiting_streams
-                .set_subscriber_priority(request_id, subscriber);
+                .set_subscriber_priority(lane, subscriber);
             self.send_room
                 .waiting
-                .set_subscriber_priority(request_id, subscriber);
+                .set_subscriber_priority(lane, subscriber);
         }
         // Those that only wait in the transport.
         let sent = self.egress.data_streams();
@@ -701,8 +837,8 @@ impl MoQSession {
             .collect();
         let timeouts = self.subscriber_timeouts(request_id);
         for (stream_id, sent) in sent {
-            if has_changed {
-                self.set_priority(stream_id, request_id, sent.rank);
+            if has_changed && sent.priority.is_none() {
+                self.set_priority(stream_id, request_id, subscriber, sent.rank);
             }
             self.check_sent_deadline(stream_id, sent, timeouts);
         }
@@ -720,7 +856,7 @@ impl MoQSession {
         data_stream_id: DataStreamId,
         force: bool,
     ) {
-        let subscriber = self.subscriber_priority(request_id);
+        let (lane, subscriber) = self.lane_of(request_id, data_stream_id);
         let Some(request) = self.requests.get_mut(&request_id) else {
             return;
         };
@@ -730,12 +866,15 @@ impl MoQSession {
         let Some(stream) = publisher.streams.get(&data_stream_id) else {
             return;
         };
-        let new = publisher.rank(
-            &request.settings,
-            stream.group,
-            stream.subgroup,
-            stream.publisher_priority,
-        );
+        let new = match &stream.fetch {
+            Some(fetch) => publisher.rank_of_fetch(fetch, stream.group, stream.publisher_priority),
+            None => publisher.rank(
+                &request.settings,
+                stream.group,
+                stream.subgroup,
+                stream.publisher_priority,
+            ),
+        };
         let Some(stream) = publisher.streams.get_mut(&data_stream_id) else {
             return;
         };
@@ -748,20 +887,25 @@ impl MoQSession {
                 Flow::Blocked | Flow::Unblocked => None,
             };
             if let Some(queue) = queue
-                && queue.remove(request_id, old, data_stream_id)
+                && queue.remove(lane, old, data_stream_id)
             {
-                queue.push(request_id, subscriber, new, data_stream_id);
+                queue.push(lane, subscriber, new, data_stream_id);
             }
         }
         if (old != new || force)
             && let Some(stream_id) = stream_id
         {
-            self.set_priority(stream_id, request_id, new);
+            self.set_priority(stream_id, request_id, subscriber, new);
         }
     }
 
-    fn set_priority(&mut self, stream_id: StreamId, request_id: RequestId, rank: StreamRank) {
-        let subscriber = self.subscriber_priority(request_id);
+    fn set_priority(
+        &mut self,
+        stream_id: StreamId,
+        request_id: RequestId,
+        subscriber: u8,
+        rank: StreamRank,
+    ) {
         self.act(TransportAction::SetPriority {
             stream_id,
             priority: to_send_priority(request_id, subscriber, rank),

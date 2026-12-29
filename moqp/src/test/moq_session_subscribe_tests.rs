@@ -324,9 +324,12 @@ fn mistakes_of_the_application(#[values(Draft18, Draft22)] version: Version) {
         let result = pair.control(Client, Local(1), Message::Subscribe(subscribe));
         assert!(matches!(result, Err(Error::NotSupported(_))), "{result:?}");
     };
-    not_supported(&mut pair, &|params| {
-        params.fill = Some(FillParameters::default());
-    });
+    if version == Draft18 {
+        not_supported(&mut pair, &|params| {
+            params.fill = Some(FillParameters::default());
+            params.forward = Some(false);
+        });
+    }
     not_supported(&mut pair, &|params| {
         params.range_filters = vec![RangeFilter::new(RangeFilterType::Priority, hex("00"))];
     });
@@ -358,12 +361,9 @@ fn mistakes_of_the_application(#[values(Draft18, Draft22)] version: Version) {
     assert!(is_api_error(&result.unwrap_err()));
     let result = pair.write(Client, Local(0), begin(A, 0));
     assert!(is_api_error(&result.unwrap_err()));
-    // What is not built yet says so.
     let notify = Message::PublishStateNotify(PublishStateNotify::default());
-    for message in [notify, Message::Goaway(Goaway::default())] {
-        let result = pair.control(Server, Peer(0), message);
-        assert!(matches!(result, Err(Error::NotSupported(_))), "{result:?}");
-    }
+    let result = pair.control(Client, Local(0), notify);
+    assert!(is_api_error(&result.unwrap_err()));
     // Only the subscriber has data that it could pause.
     let state = FlowControlState::Blocked;
     let request_id = Peer(0);
@@ -586,9 +586,10 @@ fn requests_that_are_refused(#[values(Draft18, Draft22)] version: Version) {
         };
         let code = refused(subscribe.clone());
         assert_eq!(code, RequestErrorCode::INVALID_FILTER);
-        subscribe.params.range_filters.clear();
-        subscribe.params.fill = Some(FillParameters::default());
-        assert_eq!(refused(subscribe), RequestErrorCode::NOT_SUPPORTED);
+        let mut fill = FillParameters::default();
+        fill.range_filters = std::mem::take(&mut subscribe.params.range_filters);
+        subscribe.params.fill = Some(fill);
+        assert_eq!(refused(subscribe), RequestErrorCode::INVALID_FILTER);
     }
 
     // GOA-9: a session that is ending takes no more.
@@ -598,13 +599,13 @@ fn requests_that_are_refused(#[values(Draft18, Draft22)] version: Version) {
     for (id, request) in [
         (2, FrameType::Subscribe),
         (3, FrameType::Publish),
-        (4, FrameType::TrackStatus),
+        (4, FrameType::SubscribeNamespace),
     ] {
         let request_id = 2 * (id - 1);
         let data = match request {
             FrameType::Subscribe => raw_subscribe(version, request_id),
             FrameType::Publish => raw_publish(version, request_id, 7),
-            _ => track_status(version, request_id),
+            _ => unbuilt_request(version, request_id),
         };
         solo.bidi(StreamId::Peer(id), &data, false);
         let code = solo.refused_with(StreamId::Peer(id), request);
@@ -625,14 +626,18 @@ fn request_ids_of_the_peer(
     // In any order, and some may be missing.
     let mut solo = Solo::connected(version, role);
     for (stream, id) in (1..).zip([4, 0, 10, 2]) {
-        let data = track_status(version, first + id);
+        let data = unbuilt_request(version, first + id);
         solo.bidi(StreamId::Peer(stream), &data, true);
     }
     solo.assert_open();
     // Twice, or with the wrong parity.
     for id in [first + 4, 1 - first] {
         let mut solo = Solo::connected(version, role);
-        solo.bidi(StreamId::Peer(1), &track_status(version, first + 4), true);
+        solo.bidi(
+            StreamId::Peer(1),
+            &unbuilt_request(version, first + 4),
+            true,
+        );
         solo.assert_open();
         let data = raw_subscribe(version, id);
         solo.bidi(StreamId::Peer(2), &data, true);

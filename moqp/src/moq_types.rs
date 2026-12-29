@@ -64,10 +64,11 @@ pub enum LocationFilter {
 }
 
 /// GROUP_ORDER (9.20.8).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum GroupOrder {
     /// Ascending Group IDs.
+    #[default]
     OldestFirst,
     NewestFirst,
 }

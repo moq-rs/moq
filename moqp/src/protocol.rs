@@ -358,6 +358,7 @@ pub enum Direction {
 /// It has no catch-all arm, so a new event does not compile until somebody has
 /// decided what a relay does with it. That keeps the two directions symmetric.
 /// Data needs no such function: both directions use `TrackData`.
+#[cfg(test)] // Until there is a relay.
 pub(crate) fn matching_command(event: Event) -> Option<Command> {
     match event {
         Event::Control {

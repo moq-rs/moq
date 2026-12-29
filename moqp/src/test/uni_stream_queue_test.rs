@@ -28,7 +28,7 @@ fn queue(streams: &[(u64, u8, StreamRank)]) -> UniStreamQueue {
     let mut queue = UniStreamQueue::default();
     for (stream, (request, subscriber, rank)) in (0..).zip(streams) {
         queue.push(
-            Local(*request),
+            (Local(*request), None),
             *subscriber,
             *rank,
             DataStreamId::new(stream),
@@ -73,8 +73,8 @@ fn a_new_subscriber_priority() {
         (1, 6, rank(5, 0, 0)),
         (1, 6, rank(5, 1, 0)),
     ]);
-    queue.set_subscriber_priority(Local(1), 4);
-    queue.set_subscriber_priority(Local(7), 0); // It has nothing here.
+    queue.set_subscriber_priority((Local(1), None), 4);
+    queue.set_subscriber_priority((Local(7), None), 0); // It has nothing here.
     let next = queue.peek().map(|(subscriber, _, id, _)| (subscriber, id));
     assert_eq!(next, Some((4, Local(1))));
     assert_eq!(all(&mut queue), [(1, 1), (1, 2), (0, 0)]);
@@ -94,20 +94,25 @@ fn the_queue_matches_a_simple_one() {
             0 | 1 if list.len() < 50 => {
                 let rank = rank(choices.next(3) as u8, choices.next(3) as u64, stream);
                 list.push((*subscriber, rank, request, stream));
-                queue.push(Local(request), *subscriber, rank, DataStreamId::new(stream));
+                queue.push(
+                    (Local(request), None),
+                    *subscriber,
+                    rank,
+                    DataStreamId::new(stream),
+                );
             }
             2 => {
                 *subscriber = choices.next(3) as u8;
                 for entry in list.iter_mut().filter(|entry| entry.2 == request) {
                     entry.0 = *subscriber;
                 }
-                queue.set_subscriber_priority(Local(request), *subscriber);
+                queue.set_subscriber_priority((Local(request), None), *subscriber);
             }
             3 if !list.is_empty() => {
                 let (_, rank, request, stream) = list.remove(choices.next(list.len()));
                 let stream = DataStreamId::new(stream);
-                assert!(queue.remove(Local(request), rank, stream));
-                assert!(!queue.remove(Local(request), rank, stream));
+                assert!(queue.remove((Local(request), None), rank, stream));
+                assert!(!queue.remove((Local(request), None), rank, stream));
             }
             _ => {
                 let popped = queue.pop();

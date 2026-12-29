@@ -750,8 +750,9 @@ fn mistakes_in_track_data(#[values(Draft18, Draft22)] version: Version) {
         data_stream_id: B,
         update: None,
     };
-    let result = pair.write(Server, Peer(0), fill);
-    assert!(matches!(result, Err(Error::NotSupported(_))));
+    fails(&mut pair, fill); // Nobody has asked.
+    let end_of_fetch = TrackItem::EndOfFetch { data_stream_id: A };
+    fails(&mut pair, end_of_fetch);
     // None of the mistakes has done any harm.
     pair.write(Server, Peer(0), end_of_subgroup(A)).unwrap();
     pair.write(Server, Peer(0), track_ended()).unwrap();
