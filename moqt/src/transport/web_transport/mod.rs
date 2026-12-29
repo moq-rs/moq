@@ -21,7 +21,9 @@ use web_transport_proto::{
 };
 
 use super::Connected;
-use super::streams::{Later, Library, ReadError, ReceiveStream, SendEnd, SendStream, Streams};
+use super::common::streams::{
+    Later, Library, ReadError, ReceiveStream, SendEnd, SendStream, Streams,
+};
 use crate::{AsyncTimer, MoQUri, Runtime, TransportError};
 
 /// How long the peer may take for HTTP/3 and WebTransport.

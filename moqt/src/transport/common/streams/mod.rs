@@ -19,7 +19,7 @@ use moqp::{
 use super::send_queue::SendQueue;
 use crate::{AsyncTimer, Runtime, TransportError};
 
-pub(super) use library::{
+pub(in crate::transport) use library::{
     End, Later, Library, Network, ReadError, ReceiveStream, SendEnd, SendStream,
 };
 use signals::{Signal, Signals, Wait};
@@ -49,7 +49,7 @@ type BothHalves<L> = (<L as Library>::Send, <L as Library>::Receive);
 /// only a little more than the network can take now. The rest waits here, where the most
 /// important data can overtake it.
 #[derive(Debug)]
-pub(super) struct Streams<L: Library> {
+pub(in crate::transport) struct Streams<L: Library> {
     runtime: Arc<dyn Runtime>,
     library: L,
     /// We have closed it, or the session knows that it has ended.
@@ -130,7 +130,7 @@ impl<S> SendHalf<S> {
 }
 
 impl<L: Library> Streams<L> {
-    pub(super) fn new(runtime: Arc<dyn Runtime>, library: L) -> Self {
+    pub(in crate::transport) fn new(runtime: Arc<dyn Runtime>, library: L) -> Self {
         let signals = Signals::default();
         let mut lost = Wait::new(signals.waker(Signal::Lost));
         lost.set(library.closed());
@@ -181,16 +181,16 @@ impl<L: Library> Streams<L> {
     }
 
     /// Why the connection was lost.
-    pub(super) fn error(&self) -> Option<&TransportError> {
+    pub(in crate::transport) fn error(&self) -> Option<&TransportError> {
         self.error.as_ref()
     }
 
-    pub(super) fn library(&self) -> &L {
+    pub(in crate::transport) fn library(&self) -> &L {
         &self.library
     }
 
     /// After `CloseSession`: ready when the peer has been told, or when it is too late.
-    pub(super) fn poll_told(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    pub(in crate::transport) fn poll_told(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if self.error.is_some() {
             return Poll::Ready(());
         }
@@ -694,7 +694,10 @@ impl<L: Library> Streams<L> {
 
     // --- To and from the session
 
-    pub(super) fn poll_input(&mut self, cx: &mut Context<'_>) -> Poll<Timed<TransportInput>> {
+    pub(in crate::transport) fn poll_input(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Timed<TransportInput>> {
         if self.is_over {
             return Poll::Pending; // Nothing comes any more.
         }
@@ -723,7 +726,7 @@ impl<L: Library> Streams<L> {
         Poll::Ready(Timed::new(self.runtime.now(), end))
     }
 
-    pub(super) fn handle_action(&mut self, action: TransportAction) {
+    pub(in crate::transport) fn handle_action(&mut self, action: TransportAction) {
         if self.is_over {
             return;
         }

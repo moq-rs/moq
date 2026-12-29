@@ -8,8 +8,8 @@ use quinn::{Connecting, Runtime};
 
 use super::library::Native;
 use crate::TransportError;
-use crate::transport::guests::Guest;
-use crate::transport::streams::{Library, Streams};
+use crate::transport::common::guests::Guest;
+use crate::transport::common::streams::{Library, Streams};
 use crate::transport::{Connected, Connection};
 
 /// A connection of a `QuinnTransport`. `quinn` moves its packets and keeps its time.
