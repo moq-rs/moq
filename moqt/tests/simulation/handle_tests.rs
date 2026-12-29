@@ -791,6 +791,37 @@ fn a_request_past_the_handles(#[values(Draft18, Draft22)] version: Version) {
     simulation.finish();
 }
 
+/// Datagrams do not wait for streams. So the end of the track comes after the last one, if
+/// the network keeps the order.
+#[rstest]
+fn the_end_of_a_track_of_datagrams(#[values(Draft18, Draft22)] version: Version) {
+    const COUNT: u64 = 5;
+    let mut options = Options::new(version);
+    options.down.bits_per_second = 1_000_000; // So that packets do not arrive together.
+    let simulation = Simulation::new(&options);
+    let (client, server) = simulation.sessions();
+    simulation.runtime.block_on(async {
+        for name in ["a", "b"] {
+            let (mut subscription, mut track) = subscribed(&client, &server, name).await;
+            for id in 0..COUNT {
+                simulation.runtime.sleep(ms(20)).await;
+                let payload = Bytes::from(vec![0; 1000]);
+                let header = ObjectHeader::new(0, id);
+                track.datagram(header, payload, id == COUNT - 1).unwrap();
+            }
+            track.publish_done(ended()).unwrap();
+            for _ in 0..COUNT {
+                let item = subscription.next().await.unwrap();
+                assert!(matches!(item, Some(TrackItem::Datagram { .. })), "{item:?}");
+            }
+            let item = subscription.next().await.unwrap();
+            assert_eq!(item, Some(TrackItem::PublishDone(ended())));
+        }
+    });
+    drop((client, server));
+    simulation.finish();
+}
+
 /// Its data has nowhere to go, so the subscription ends.
 #[rstest]
 fn data_that_nobody_can_take(#[values(Draft18, Draft22)] version: Version) {

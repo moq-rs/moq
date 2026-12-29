@@ -82,6 +82,8 @@ struct Flight {
     /// Written since the last packets went out.
     written: usize,
     has_written: bool,
+    /// Streams have waited for datagrams since the last packets.
+    has_waited: bool,
     /// The least important that was written so far.
     lowest: u8,
     /// Bytes, as `quiche` counts them.
@@ -232,6 +234,7 @@ impl Streams {
                 waiting: 0,
                 written: 0,
                 has_written: false,
+                has_waited: false,
                 lowest: 0,
                 lost: 0,
             },
@@ -553,6 +556,12 @@ impl Streams {
 
     /// As much as the network can take, the most important first.
     pub(super) fn write(&mut self, quiche: &mut Connection) {
+        // `quiche` takes turns. But what the session writes after a datagram, for example that
+        // the track has ended, must not arrive before it.
+        self.flight.has_waited = quiche.dgram_send_queue_len() > 0;
+        if self.flight.has_waited {
+            return;
+        }
         while self.flight.written < BURST
             && let Some(stream_id) = self.writable.first()
         {
@@ -649,6 +658,7 @@ impl Streams {
         flight.waiting = flight.waiting.saturating_sub(data);
         flight.written = 0;
         let mut goes_on = std::mem::take(&mut flight.has_written);
+        goes_on |= std::mem::take(&mut flight.has_waited) && sent.packets > 0;
         if flight.room >= ROOM_FOR_ANY && flight.waiting > 0 {
             flight.waiting = 0;
             goes_on = true;
