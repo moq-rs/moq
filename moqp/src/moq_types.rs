@@ -82,6 +82,22 @@ impl TrackNamespace {
     pub fn new(fields: impl IntoIterator<Item = impl Into<Bytes>>) -> Self {
         Self(fields.into_iter().map(Into::into).collect())
     }
+
+    /// Whether it matches the prefix, field by field (2.4.2).
+    pub fn starts_with(&self, prefix: &Self) -> bool {
+        self.0.starts_with(&prefix.0)
+    }
+
+    /// What follows the prefix, as in NAMESPACE. `None`: it does not match.
+    pub fn strip_prefix(&self, prefix: &Self) -> Option<Self> {
+        let suffix = self.0.strip_prefix(&prefix.0[..])?;
+        Some(Self(suffix.to_vec()))
+    }
+
+    /// The whole namespace, from a prefix and what follows it.
+    pub fn join(&self, suffix: &Self) -> Self {
+        Self(self.0.iter().chain(&suffix.0).cloned().collect())
+    }
 }
 
 /// 2.4.1. At most 4,096 bytes in all.
@@ -317,22 +333,6 @@ pub enum ControlMessage {
 
     /// For this request only.
     Goaway(Goaway),
-}
-
-impl ControlMessage {
-    /// Whether it opens a request, with a stream of its own.
-    pub(crate) fn is_request(&self) -> bool {
-        matches!(
-            self,
-            Self::Subscribe(_)
-                | Self::Publish(_)
-                | Self::Fetch(_)
-                | Self::TrackStatus(_)
-                | Self::PublishNamespace(_)
-                | Self::SubscribeNamespace(_)
-                | Self::SubscribeTracks(_)
-        )
-    }
 }
 
 /// The peer's SETUP, or ours (9.1).

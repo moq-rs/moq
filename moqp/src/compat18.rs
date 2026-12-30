@@ -1,5 +1,6 @@
 //! What only draft 18 has. Section numbers are those of draft 18.
 
+use crate::moq_framer::FrameType;
 use crate::moq_session::TrackSettings;
 use crate::{
     AbsoluteLocation, Error, LocationFilter, PublishDoneStatusCode, PublishOkParameters,
@@ -167,6 +168,16 @@ pub(crate) fn allows_one_subscription_per_track(version: Version) -> bool {
 /// more than we want is no mistake of the peer.
 pub(crate) fn has_max_request_updates(version: Version) -> bool {
     version != Version::Draft18
+}
+
+/// At draft 18, a FIN of whoever has made such a request cancels it (6.1). Everywhere else
+/// it only says that no updates will come.
+pub(crate) fn fin_cancels(version: Version, request: FrameType) -> bool {
+    version == Version::Draft18
+        && matches!(
+            request,
+            FrameType::SubscribeNamespace | FrameType::SubscribeTracks
+        )
 }
 
 /// Whether the peer sends more than the filter selects. See

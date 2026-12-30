@@ -1,6 +1,7 @@
 //! SUBSCRIBE and SUBSCRIBE_OK (9.6, 9.7), from both sides.
 
 use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
+use super::namespaces::names_a_track;
 use super::request_update::{check_fill, check_range_filters};
 use super::track_publisher::TrackPublisher;
 use super::track_receive_state::SubscribeTrackReceiveState;
@@ -234,6 +235,9 @@ impl MoQSession {
         let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
         let kind = request.request;
         self.check_answer(request_id, kind)?;
+        if names_a_track(kind, &error) {
+            return Err(api_error("a REDIRECT of a namespace names no track"));
+        }
         let code = error.error_code;
         let message = self.encode_on_request(request_id, Frame::RequestError(error))?;
         self.queue_on_request(request_id, message, true);

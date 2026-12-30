@@ -416,7 +416,7 @@ fn updates_that_are_refused(#[values(Draft18, Draft22)] version: Version) {
 fn the_ids_of_updates(#[values(Draft18, Draft22)] version: Version) {
     let mut solo = serving(version, Setup::default());
     send_update(&mut solo, 2);
-    solo.bidi(StreamId::Peer(2), &unbuilt_request(version, 4), true);
+    solo.bidi(StreamId::Peer(2), &refused_request(version, 4), true);
     solo.assert_open();
     send_update(&mut solo, 4);
     assert_eq!(solo.closed_with(), Code::INVALID_REQUEST_ID);

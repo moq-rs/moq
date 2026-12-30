@@ -605,7 +605,7 @@ fn requests_that_are_refused(#[values(Draft18, Draft22)] version: Version) {
         let data = match request {
             FrameType::Subscribe => raw_subscribe(version, request_id),
             FrameType::Publish => raw_publish(version, request_id, 7),
-            _ => unbuilt_request(version, request_id),
+            _ => refused_request(version, request_id),
         };
         solo.bidi(StreamId::Peer(id), &data, false);
         let code = solo.refused_with(StreamId::Peer(id), request);
@@ -626,7 +626,7 @@ fn request_ids_of_the_peer(
     // In any order, and some may be missing.
     let mut solo = Solo::connected(version, role);
     for (stream, id) in (1..).zip([4, 0, 10, 2]) {
-        let data = unbuilt_request(version, first + id);
+        let data = refused_request(version, first + id);
         solo.bidi(StreamId::Peer(stream), &data, true);
     }
     solo.assert_open();
@@ -635,7 +635,7 @@ fn request_ids_of_the_peer(
         let mut solo = Solo::connected(version, role);
         solo.bidi(
             StreamId::Peer(1),
-            &unbuilt_request(version, first + 4),
+            &refused_request(version, first + 4),
             true,
         );
         solo.assert_open();

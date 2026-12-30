@@ -346,14 +346,14 @@ impl Request {
     pub(super) fn subscriber(&self) -> Option<&SubscribeTrackReceiveState> {
         match &self.track {
             Track::Subscriber(subscriber) => Some(subscriber),
-            Track::Publisher(_) | Track::Fetch(_) | Track::Status => None,
+            Track::Publisher(_) | Track::Fetch(_) | Track::Status | Track::Namespaces(_) => None,
         }
     }
 
     fn subscriber_mut(&mut self) -> Option<&mut SubscribeTrackReceiveState> {
         match &mut self.track {
             Track::Subscriber(subscriber) => Some(subscriber),
-            Track::Publisher(_) | Track::Fetch(_) | Track::Status => None,
+            Track::Publisher(_) | Track::Fetch(_) | Track::Status | Track::Namespaces(_) => None,
         }
     }
 
@@ -499,7 +499,7 @@ impl MoQSession {
                 FetchData::Open(stream_id) => vec![stream_id],
                 FetchData::NotBegun | FetchData::Ended => Vec::new(),
             },
-            Some(Track::Publisher(_) | Track::Status) | None => Vec::new(),
+            Some(Track::Publisher(_) | Track::Status | Track::Namespaces(_)) | None => Vec::new(),
         }
     }
 
@@ -1066,6 +1066,9 @@ impl MoQSession {
         match self.requests.get(&request_id) {
             Some(request) if request.is_publisher() => {
                 return Err(api_error("we publish this track, so no data comes in"));
+            }
+            Some(request) if matches!(request.track, Track::Namespaces(_)) => {
+                return Err(api_error("a request about namespaces has no data"));
             }
             None if !is_paused => {
                 self.check_open(request_id)?;
