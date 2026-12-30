@@ -32,6 +32,7 @@ web-transport-quinn = ["moqt/web-transport-quinn"]
 web-transport-quiche = ["moqt/web-transport-quiche"]
 
 [dependencies]
+moqr.workspace = true
 moqt.workspace = true
 
 anyhow.workspace = true

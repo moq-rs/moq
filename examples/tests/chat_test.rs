@@ -127,10 +127,7 @@ struct Participant {
 }
 
 fn person(user: &str) -> Person {
-    Person {
-        user: user.to_owned(),
-        device: "laptop".to_owned(),
-    }
+    Person::new(user, "laptop")
 }
 
 fn joined(user: &str) -> ChatEvent {

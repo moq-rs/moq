@@ -37,12 +37,21 @@ const SOURCE: RequestId = RequestId::Local(0);
 
 /// Somebody else.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub struct Person {
     pub user: String,
     pub device: String,
 }
 
+impl Person {
+    pub fn new(user: impl Into<String>, device: impl Into<String>) -> Self {
+        let (user, device) = (user.into(), device.into());
+        Self { user, device }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ChatEvent {
     /// We hear them now.
     Joined(Person),
@@ -203,8 +212,7 @@ impl Chat {
             return None;
         };
         let since = std::str::from_utf8(since).ok()?.parse().ok()?;
-        let (user, device) = (printable(user), printable(device));
-        Some((Person { user, device }, since))
+        Some((Person::new(printable(user), printable(device)), since))
     }
 
     /// Chats with whoever is at the other end, until that ends or we leave.
