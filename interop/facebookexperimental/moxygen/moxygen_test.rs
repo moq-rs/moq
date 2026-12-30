@@ -615,6 +615,15 @@ async fn test_client(
 }
 
 fn test_publisher(track: &TestTrack, version: Version, port: u16) -> Result<Peer> {
+    test_publisher_with(track, version, port, &[])
+}
+
+fn test_publisher_with(
+    track: &TestTrack,
+    version: Version,
+    port: u16,
+    more: &[&str],
+) -> Result<Peer> {
     let name = track.name();
     let fields = name.track_namespace.0.iter();
     let fields: Vec<_> = fields.map(|field| String::from_utf8_lossy(field)).collect();
@@ -624,7 +633,11 @@ fn test_publisher(track: &TestTrack, version: Version, port: u16) -> Result<Peer
         format!("--track={}", fields.join("/")),
         "--connect_timeout=10000".to_owned(),
     ];
-    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let args: Vec<_> = args
+        .iter()
+        .map(String::as_str)
+        .chain(more.iter().copied())
+        .collect();
     start("moqtest_publisher", &[version], &args)
 }
 
@@ -2422,7 +2435,8 @@ async fn our_relay_filters_what_it_fetches_from_them(
     .await
 }
 
-/// Track filters look at the properties in moxygen's PUBLISH.
+/// Track filters look at the properties in moxygen's PUBLISH. With timestamps, it has one: how many of
+/// them make a second.
 #[rstest]
 #[tokio::test]
 #[ignore = "needs moxygen"]
@@ -2430,30 +2444,27 @@ async fn our_relay_offers_their_track_if_it_passes(
     #[values(Version::Draft18, Version::Draft22)] from: Version,
     #[values(false, true)] passes: bool,
 ) -> Result<()> {
+    const TIMESCALE: u64 = 0x2C7A_51E0;
+    const MICROSECONDS: u64 = 1_000_000;
     in_time(async {
         let relay = RelayServer::new(BOTH)?;
         let track = SMALL_STREAM_PER_GROUP;
         let subscriber = relay.connect_with(&[Version::Draft22]).await?;
-        let priorities = if passes {
-            once(TRACK_PRIORITY.into()..=u64::MAX)
-        } else {
-            once(0..=u64::from(TRACK_PRIORITY) - 1)
-        };
-        let key = property::DEFAULT_PUBLISHER_PRIORITY;
+        let wanted = if passes { MICROSECONDS } else { 1000 };
         let mut request = SubscribeTracks::new(TrackNamespace::default());
         request.params.range_filters = vec![
-            RangeFilter::track_property(0, key, priorities)?,
+            RangeFilter::track_property(0, TIMESCALE, once(wanted..=wanted))?,
             RangeFilter::object_id(0, once(4..=4))?,
         ];
         let _tracks = subscriber.subscribe_tracks(request).await?;
-        let mut publisher = test_publisher(&track, from, relay.port()?)?;
+        let port = relay.port()?;
+        let args = ["--include_timestamp_extension"];
+        let mut publisher = test_publisher_with(&track, from, port, &args)?;
         relay.wait_until(|relay| relay.num_tracks() == 1).await;
         // It comes later than the one of moxygen, and it always passes.
         let ours = relay.connect().await?;
         let mut request = PublishRequest::new(track_name());
-        let priority = if passes { u8::MAX } else { 0 };
-        let priority = PropertyValue::Integer(priority.into());
-        request.extensions = encode_properties([(key, priority)])?;
+        request.extensions = encode_properties([(TIMESCALE, PropertyValue::Integer(wanted))])?;
         let _ours = ours.publish(request).await?;
         let Some(Request::Publish(request)) = subscriber.next_request().await? else {
             anyhow::bail!("not a PUBLISH");

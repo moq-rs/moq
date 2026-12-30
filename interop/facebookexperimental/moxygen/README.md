@@ -20,7 +20,8 @@
 
 moxygen has no range filters, but its test tracks have all that these look at: two streams per group, gaps,
 priorities and properties. Our relay takes such a track from `moqtest_publisher` or from `moqtest_server`, and
-gives subscribers of ours only what passes their filters.
+gives subscribers of ours only what passes their filters. With `--include_timestamp_extension`, the track also has a
+property of its own, which decides whether the relay offers it.
 
 moxygen itself has all these programs, over QUIC and over WebTransport. So there is none of ours here, unlike
 for QUICHE.
