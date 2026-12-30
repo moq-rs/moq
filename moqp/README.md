@@ -4,16 +4,16 @@
 </h1>
 <p align="center">
  <a href="https://github.com/moq-rs/moq/actions">
-  <img src="https://github.com/moq-rs/moq/workflows/cargo/badge.svg">
+  <img src="https://github.com/moq-rs/moq/workflows/cargo/badge.svg" alt="Build status">
  </a>
  <a href="https://deps.rs/repo/github/moq-rs/moq">
-  <img src="https://deps.rs/repo/github/moq-rs/moq/status.svg">
+  <img src="https://deps.rs/repo/github/moq-rs/moq/status.svg" alt="Dependency status">
  </a>
  <a href="https://crates.io/crates/moqp">
-  <img src="https://img.shields.io/crates/v/moqp.svg">
+  <img src="https://img.shields.io/crates/v/moqp.svg" alt="crates.io">
  </a>
  <a href="https://docs.rs/moqp">
-  <img src="https://docs.rs/moqp/badge.svg">
+  <img src="https://docs.rs/moqp/badge.svg" alt="Documentation">
  </a>
  <a href="https://doc.rust-lang.org/1.6.0/complement-project-faq.html#why-dual-mitasl2-license">
   <img src="https://img.shields.io/badge/license-MIT%2FApache--2.0-blue" alt="License: MIT/Apache 2.0">
@@ -23,16 +23,40 @@
  Media over QUIC - Protocol
 </p>
 
-`moqp` is the Sans-IO implementation of the MoQ Transport protocol, drafts 18 and 22:
-types, codec and session. It opens no socket, reads no clock and needs no async runtime.
+`moqp` is the protocol of [Media over QUIC Transport][draft] (MOQT) as a Sans-IO library: the types, the
+codec and the state machine of a session, for drafts 18 and 22. It opens no socket, reads no clock, spawns
+no task and knows no QUIC library. Bytes go in, bytes and events come out.
 
-Applications that want a connection use [`moqt`](https://crates.io/crates/moqt), the async
-layer on top of it. This crate is for those who write such a layer, a relay or a test.
+- **Complete.** SUBSCRIBE, PUBLISH, FETCH, namespaces, priorities, delivery timeouts, datagrams and range
+  filters, for publishers and subscribers.
+- **Two drafts, one interface.** Applications see the same types for both.
+- **Repeatable.** Time is an argument. A test can let hours pass at once, and repeat exactly what has
+  happened before.
+- **Robust.** Nothing that a peer sends causes a panic, and every buffer has a limit.
+
+## Which crate do I need?
+
+| Crate | For |
+| --- | --- |
+| [`moqt`](https://crates.io/crates/moqt) | applications: an async API over QUIC and WebTransport |
+| [`moqr`](https://crates.io/crates/moqr) | relays |
+| `moqp` | whoever builds such a layer: another runtime, another transport, a simulation, a test |
+
+`moqt` has this crate as `moqt::proto`, so an application need not depend on it.
+
+## Installation
+
+```toml
+[dependencies]
+moqp = "0.0.1"
+sansio = "2"
+```
+
+[`sansio`](https://crates.io/crates/sansio) has the trait `Protocol`, whose methods a session is driven with.
 
 ## A session
 
-`MoQSession` implements `Protocol` of the crate [`sansio`](https://crates.io/crates/sansio). Data and
-control messages go separate ways, so that they can have separate limits:
+`MoQSession` is one session with one peer. It has one pair of methods for each neighbor:
 
 | | In | Out |
 | --- | --- | --- |
@@ -41,8 +65,7 @@ control messages go separate ways, so that they can have separate limits:
 | The application, requests and answers | `handle_event` | `poll_event` |
 | The time | `handle_timeout` | `poll_timeout` |
 
-All that goes in says when it happened. So a test can let hours pass in no time, and what happened once
-can be repeated exactly.
+A program calls them in a loop. This is one turn of it:
 
 ```rust
 use std::iter::from_fn;
@@ -92,8 +115,9 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-Whoever does not want this loop with their own hands can take the `Publisher` and `Subscriber` traits
-with `dispatch`, or `moqt`.
+The [documentation](https://docs.rs/moqp) has an example with two sessions in memory, from the SUBSCRIBE
+to the object. With the traits `Publisher` and `Subscriber`, an application gets a method for each request
+instead of messages.
 
 ## Range filters
 
@@ -101,9 +125,8 @@ At draft 22, a subscriber can say which objects it wants: by Subgroup ID, Object
 property. Filters with the same set ID must all pass, and it is enough if one set does. For
 SUBSCRIBE_TRACKS, there are also filters on the properties of a track.
 
-The session applies the filters of its requests, on the side of the publisher and on that of the
-subscriber: an application writes all objects, and only those that pass go out. The filters also work
-on their own:
+The session applies the filters of its requests on both sides: a publisher writes all objects, and only
+those that pass go out. The filters also work on their own:
 
 ```rust
 use std::iter::once;
@@ -131,8 +154,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-How many ranges the peer may use is up to `Setup::max_filter_ranges`. Without a value we allow 64 in one
-request. If the peer has not said that it takes any, a request with filters is an
+A peer says in its SETUP how many ranges it takes. If it takes none, a request with filters fails with
 `Error::NotSupported`, and nothing goes out.
 
 ## What to rely on
@@ -146,7 +168,25 @@ request. If the peer has not said that it takes any, a request with filters is a
 - **Equal requests get equal shares,** by the number of bytes, whether they have one long stream or many
   short ones.
 - **Each request and each stream ends exactly once,** also if the session closes.
-- **The drafts differ only in the codec.** Applications see the same types for both.
 
-[docs/conformance.md](https://github.com/moq-rs/moq/blob/master/docs/conformance.md) lists the rules of
-both drafts with the tests that show them.
+The [conformance table][conformance] lists the rules of both drafts, and for each one the test that shows
+it. Authorization tokens arrive as they are, because the token cache is not there yet.
+
+## Documentation
+
+- [API documentation](https://docs.rs/moqp), with a guide
+- [Draft 18](https://www.ietf.org/archive/id/draft-ietf-moq-transport-18.txt) and
+  [draft 22][draft] of the protocol
+- [The repository](https://github.com/moq-rs/moq)
+
+## Minimum supported Rust version
+
+Rust 1.89.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](https://github.com/moq-rs/moq/blob/master/LICENSE-APACHE)
+or [MIT license](https://github.com/moq-rs/moq/blob/master/LICENSE-MIT) at your option.
+
+[draft]: https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.txt
+[conformance]: https://github.com/moq-rs/moq/blob/master/docs/conformance.md

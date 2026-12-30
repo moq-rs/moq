@@ -4,13 +4,13 @@
 </h1>
 <p align="center">
  <a href="https://github.com/moq-rs/moq/actions">
-  <img src="https://github.com/moq-rs/moq/workflows/cargo/badge.svg">
+  <img src="https://github.com/moq-rs/moq/workflows/cargo/badge.svg" alt="Build status">
  </a>
  <a href="https://codecov.io/gh/moq-rs/moq">
-  <img src="https://codecov.io/gh/moq-rs/moq/graph/badge.svg?token=C8PHISLUZF">
+  <img src="https://codecov.io/gh/moq-rs/moq/graph/badge.svg?token=C8PHISLUZF" alt="Code coverage">
  </a>
  <a href="https://deps.rs/repo/github/moq-rs/moq">
-  <img src="https://deps.rs/repo/github/moq-rs/moq/status.svg">
+  <img src="https://deps.rs/repo/github/moq-rs/moq/status.svg" alt="Dependency status">
  </a>
  <a href="https://doc.rust-lang.org/1.6.0/complement-project-faq.html#why-dual-mitasl2-license">
   <img src="https://img.shields.io/badge/license-MIT%2FApache--2.0-blue" alt="License: MIT/Apache 2.0">
@@ -27,25 +27,30 @@
     <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/uncheck.png">MoQ-Protocol &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqp"><img src="https://img.shields.io/crates/v/moqp.svg"></a>
 </p>
 
-This is Media over QUIC Transport (MOQT) in Rust: a protocol core without I/O, an async layer for
-applications, and a relay. It speaks drafts
-[18](docs/rfc/draft-ietf-moq-transport-18.txt) and [22](docs/rfc/draft-ietf-moq-transport-22.txt) of
-`draft-ietf-moq-transport`, over QUIC and over WebTransport.
+A Rust implementation of [Media over QUIC Transport][draft] (MOQT), the protocol of the IETF to publish and to
+subscribe to live media over QUIC and WebTransport. It has a protocol core without I/O, an async library for
+applications, and a relay.
 
-It is young, and its version says so: 0.0.1. The interfaces may still change.
+- **Drafts [18](docs/rfc/draft-ietf-moq-transport-18.txt) and
+  [22](docs/rfc/draft-ietf-moq-transport-22.txt)** of `draft-ietf-moq-transport`, with one interface for both
+- **QUIC and WebTransport,** each on `quinn` or on Cloudflare's `quiche`
+- **`tokio`, `smol`,** or a runtime of yours
+- **A relay with a cache,** for peers at different drafts and on different transports
+- **Interop tests** against Google's QUICHE and Meta's moxygen, for every pull request
+
+> [!NOTE]
+> This is version 0.0.1. The interfaces may still change, and so may the drafts.
 
 ## Crates
 
-| Crate | What it is |
-| --- | --- |
-| [`moqp`](moqp) | The protocol itself, as a Sans-IO library: types, codec and session. No sockets, no clock, no runtime |
-| [`moqt`](moqt) | The async layer for applications: sessions on an async runtime and a transport |
-| [`moqr`](moqr) | The relay: routing, forwarder and cache, without I/O as well |
-| [`examples`](examples) | A date server, a text client, a chat and a relay, ready to run |
-| [`interop`](interop) | Tests against Google's QUICHE and Meta's moxygen |
+| Crate | What it is | |
+| --- | --- | --- |
+| [`moqt`](moqt) | **For applications.** Async sessions over QUIC and WebTransport | [docs](https://docs.rs/moqt) |
+| [`moqr`](moqr) | **For relays.** Routing, forwarder and cache, without I/O | [docs](https://docs.rs/moqr) |
+| [`moqp`](moqp) | **The protocol.** Types, codec and session, as a Sans-IO library | [docs](https://docs.rs/moqp) |
 
-An application needs only `moqt`, which has `moqp` as `moqt::proto`. The names in `reserved` are for
-later, and those crates are empty.
+[`examples`](examples) has a date server, a text client, a chat and a relay, ready to run.
+[`interop`](interop) has the tests against other implementations. The names in `reserved` are for later.
 
 ```text
         your application          your relay
@@ -57,6 +62,31 @@ later, and those crates are empty.
    runtime: tokio, smol
    transport: QUIC or WebTransport, on quinn or on Cloudflare's quiche
 ```
+
+## Quick start
+
+An application needs only `moqt`:
+
+```toml
+[dependencies]
+moqt = "0.0.1"
+```
+
+To subscribe to a track, and to print the size of each object:
+
+```rust
+let session = MoQSession::connect(runtime, &transport, addr, uri, Config::default()).await?;
+
+let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
+let mut subscription = session.subscribe(SubscribeRequest::new(track)).await?;
+while let Some(item) = subscription.next_object().await? {
+    if let ReceivedItem::Object(object) = item {
+        println!("group {}: {} bytes", object.header.group, object.payload.len());
+    }
+}
+```
+
+The README of [`moqt`](moqt#a-client) has the whole program, and a server.
 
 ## Try it
 
@@ -99,8 +129,9 @@ It prints one number each second. [`examples`](examples) has more, among them a 
 | Range filters, for objects and for tracks | not in the draft | yes |
 | Relay with a cache | yes | yes |
 
-Not there yet: the token cache, 0-RTT, and session migration. [docs/conformance.md](docs/conformance.md)
-lists the rules of both drafts, and for each one the test that shows it.
+Not there yet: the token cache, 0-RTT, and session migration. The
+[conformance table](docs/conformance.md) lists the rules of both drafts, and for each one the test that shows
+it.
 
 ## Runtimes and transports
 
@@ -118,21 +149,21 @@ All are features of `moqt`. Those marked with * are on by default.
 Every runtime works with every transport, and both sides of a connection may have different ones.
 Another runtime or transport needs only the traits `Runtime` and `Transport`.
 
-## Tests
+## Development
 
 ```bash
 cargo test
 ```
 
 This runs the core with thousands of random orders of events, and sessions of `moqt` over real sockets
-and over a simulated network. Two features need a C++ compiler and `cmake`, for BoringSSL:
+and over a simulated network. The transports on `quiche` need a C++ compiler and `cmake`, for BoringSSL:
 
 ```bash
 cargo test -p moqt --features transport-quiche,web-transport-quiche,runtime-smol
 ```
 
-The [interop tests](interop) run against other implementations, on all four transports. CI does all of
-this for every pull request.
+The [interop tests](interop) need the programs of the others, which their scripts build. CI does all of this for
+every pull request.
 
 Two benchmarks show what it costs: the core by itself, and all transports over loopback next to plain
 `quinn`. Both take a filter, for example `quinn/4` for four clients.
@@ -145,8 +176,19 @@ cargo bench -p moqp --bench session
 cargo bench -p moqt --all-features --bench throughput
 ```
 
-The oldest Rust that works is 1.89.
+To read the documentation of all crates on your computer:
+
+```bash
+cargo doc --workspace --no-deps --open
+```
+
+## Minimum supported Rust version
+
+Rust 1.89.
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), as you like.
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE)
+or [MIT license](LICENSE-MIT) at your option.
+
+[draft]: https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.txt
