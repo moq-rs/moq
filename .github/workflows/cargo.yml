@@ -69,6 +69,12 @@ jobs:
         run: |
           cargo test -p moqt --features web-transport-quiche \
             --test web_transport_quiche -- --skip priority_tests
+      # Here, because all features need BoringSSL. A broken link or a public item without
+      # documentation fails.
+      - name: Build the documentation
+        run: cargo doc --workspace --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   msrv:
     name: MSRV
