@@ -1,8 +1,22 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use moqp::Version::{self, Draft18, Draft22};
+use moqp::{
+    ResetStreamErrorCode, SendPriority, SessionCloseErrorCode, StreamId, Timed, TransportAction,
+    TransportInput, TransportType,
+};
 use rstest::rstest;
+use sansio::Protocol;
 
-use super::*;
-
-use Version::{Draft18, Draft22};
+use crate::transport::Connected;
+use crate::transport::web_transport::WebTransportError;
+use crate::transport::web_transport::http3::{
+    self, CONTROL, FAREWELL, HANDSHAKE, Http3, NO_ERROR, REQUEST, SHORT_FAREWELL, Side, State,
+    close_capsule, code, request, to_http3,
+};
+use crate::transport::web_transport::messages::{self, PeerSettings, Request, Response};
 
 const URI: &str = "moqt://relay.test:4433/x?y";
 
@@ -932,7 +946,7 @@ fn the_uri_becomes_an_https_uri_and_comes_back() {
         let ours = format!("https://{}{}", request.authority, request.path);
         assert_eq!(ours, url);
         assert_eq!(
-            super::uri(&request).unwrap().to_string(),
+            http3::uri(&request).unwrap().to_string(),
             back.unwrap_or(uri)
         );
     }

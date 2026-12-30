@@ -29,7 +29,7 @@ pub(super) const CLOSE_SESSION: u64 = 0x2843;
 
 /// Types that mean nothing. Some peers send them, so that everybody learns to skip what they
 /// do not know (RFC 9114, 7.2.8).
-pub(super) fn is_reserved(kind: u64) -> bool {
+pub(crate) fn is_reserved(kind: u64) -> bool {
     kind >= 0x21 && (kind - 0x21) % 0x1f == 0
 }
 
@@ -59,7 +59,7 @@ mod setting {
 }
 
 /// The begin of our control stream.
-pub(super) fn control_stream() -> Vec<u8> {
+pub(crate) fn control_stream() -> Vec<u8> {
     let settings = [
         (setting::MAX_FIELD_SECTION_SIZE, qpack::MAX_SECTION as u64),
         (setting::ENABLE_CONNECT_PROTOCOL, 1),
@@ -85,16 +85,16 @@ pub(super) fn control_stream() -> Vec<u8> {
 
 /// What we want to know of those of the peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PeerSettings {
+pub(crate) struct PeerSettings {
     /// We can have a session.
-    pub(super) has_web_transport: bool,
+    pub(crate) has_web_transport: bool,
     /// Draft 15 or later. It has another name in the request.
-    pub(super) is_new: bool,
+    pub(crate) is_new: bool,
 }
 
 impl PeerSettings {
     /// `bytes`: what is in the frame.
-    pub(super) fn decode(mut bytes: &[u8]) -> Result<Self, &'static str> {
+    pub(crate) fn decode(mut bytes: &[u8]) -> Result<Self, &'static str> {
         let mut settings: Vec<(u64, u64)> = Vec::new();
         while !bytes.is_empty() {
             let id = varint::read(&mut bytes);
@@ -144,7 +144,7 @@ impl PeerSettings {
 
 /// Why headers cannot be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HeaderError {
+pub(crate) enum HeaderError {
     /// Nobody can say what they are.
     Compression(qpack::Error),
     /// They are not what they should be.
@@ -206,23 +206,23 @@ fn is_name(name: &[u8]) -> bool {
     !name.is_empty() && name.iter().all(is_letter) && !of_connection.contains(&name)
 }
 
-const PROTOCOLS: &str = "wt-available-protocols";
-const PROTOCOL: &str = "wt-protocol";
+pub(crate) const PROTOCOLS: &str = "wt-available-protocols";
+pub(crate) const PROTOCOL: &str = "wt-protocol";
 
 /// Asks for a session: an extended CONNECT (RFC 9220).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Request {
+pub(crate) struct Request {
     /// The host and the port, as in the URI.
-    pub(super) authority: String,
+    pub(crate) authority: String,
     /// It begins with `/`, and has the query too.
-    pub(super) path: String,
+    pub(crate) path: String,
     /// What it offers to speak in the session.
-    pub(super) protocols: Vec<String>,
+    pub(crate) protocols: Vec<String>,
 }
 
 impl Request {
     /// The frame.
-    pub(super) fn encode(&self, peer: PeerSettings) -> Vec<u8> {
+    pub(crate) fn encode(&self, peer: PeerSettings) -> Vec<u8> {
         let protocol = if peer.is_new {
             "webtransport-h3"
         } else {
@@ -244,7 +244,7 @@ impl Request {
     }
 
     /// `bytes`: what is in the frame.
-    pub(super) fn decode(bytes: &[u8]) -> Result<Self, HeaderError> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, HeaderError> {
         let pseudo = [":method", ":scheme", ":authority", ":path", ":protocol"];
         let headers = Headers::decode(bytes, &pseudo)?;
         let protocol = headers.get(":protocol");
@@ -285,16 +285,16 @@ pub(super) fn is_uri(authority: &str, path: &str) -> bool {
 
 /// The answer of the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Response {
+pub(crate) struct Response {
     /// The one of HTTP. 200 is a session.
-    pub(super) status: u16,
+    pub(crate) status: u16,
     /// What it wants to speak.
-    pub(super) protocol: Option<String>,
+    pub(crate) protocol: Option<String>,
 }
 
 impl Response {
     /// The frame.
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let status = self.status.to_string();
         let protocol = self.protocol.as_deref().map(quoted);
         // The second one is for old clients: they want to see it.
@@ -309,7 +309,7 @@ impl Response {
     }
 
     /// `bytes`: what is in the frame.
-    pub(super) fn decode(bytes: &[u8]) -> Result<Self, HeaderError> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, HeaderError> {
         let headers = Headers::decode(bytes, &[":status"])?;
         let status = headers
             .get(":status")
@@ -402,7 +402,7 @@ fn skip_parameters(mut text: &str) -> Option<&str> {
 // --- The end
 
 /// A DATA frame with the capsule. The reason may have 1024 bytes.
-pub(super) fn close_session(code: u32, reason: &str) -> Vec<u8> {
+pub(crate) fn close_session(code: u32, reason: &str) -> Vec<u8> {
     let mut content = Vec::with_capacity(4 + reason.len());
     content.put_u32(code);
     content.extend_from_slice(reason.as_bytes());
@@ -414,7 +414,7 @@ pub(super) fn close_session(code: u32, reason: &str) -> Vec<u8> {
 }
 
 /// The code and the reason. `None`: they are not there. `bytes`: what is in the capsule.
-pub(super) fn read_close_session(mut bytes: &[u8]) -> Option<(u32, &str)> {
+pub(crate) fn read_close_session(mut bytes: &[u8]) -> Option<(u32, &str)> {
     let code = bytes.try_get_u32().ok()?;
     Some((code, std::str::from_utf8(bytes).ok()?))
 }
@@ -425,18 +425,14 @@ pub(super) fn read_close_session(mut bytes: &[u8]) -> Option<(u32, &str)> {
 const FIRST_CODE: u64 = 0x52e4_a40f_a8db;
 
 /// One of 31 is reserved, and left out.
-pub(super) fn to_http3(code: u32) -> u64 {
+pub(crate) fn to_http3(code: u32) -> u64 {
     let code = u64::from(code);
     FIRST_CODE + code + code / 0x1e
 }
 
 /// `None`: it is one of HTTP/3 itself.
-pub(super) fn from_http3(code: u64) -> Option<u32> {
+pub(crate) fn from_http3(code: u64) -> Option<u32> {
     let number = code.checked_sub(FIRST_CODE)?;
     let is_ours = !is_reserved(code);
     is_ours.then(|| u32::try_from(number - number / 0x1f).ok())?
 }
-
-#[cfg(test)]
-#[path = "messages_test.rs"]
-mod tests;

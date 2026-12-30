@@ -1,7 +1,11 @@
 //! The bytes here come from the RFCs, or were written by the crate `web-transport-proto` 0.8.1.
 //! So they show a mistake that our two directions have in common.
 
-use super::*;
+use crate::transport::web_transport::messages::{
+    HeaderError, PROTOCOL, PROTOCOLS, PeerSettings, Request, Response, close_session,
+    control_stream, from_http3, is_reserved, read_close_session, to_http3,
+};
+use crate::transport::web_transport::{qpack, varint};
 
 const NEW: PeerSettings = PeerSettings {
     has_web_transport: true,

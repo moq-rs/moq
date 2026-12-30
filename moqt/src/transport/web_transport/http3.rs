@@ -16,13 +16,13 @@ use crate::MoQUri;
 use crate::transport::Connected;
 
 /// How long the peer may take for HTTP/3 and WebTransport.
-const HANDSHAKE: Duration = Duration::from_secs(10);
+pub(crate) const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// How long the peer may take to see why the session has ended.
-const FAREWELL: Duration = Duration::from_secs(1);
+pub(crate) const FAREWELL: Duration = Duration::from_secs(1);
 
 /// The same if its QUIC has the reason already.
-const SHORT_FAREWELL: Duration = Duration::from_millis(100);
+pub(crate) const SHORT_FAREWELL: Duration = Duration::from_millis(100);
 
 /// Streams and datagrams of the peer can overtake the handshake. So many of each wait for it.
 const MAX_EARLY: usize = 16;
@@ -44,24 +44,24 @@ const HEADER_LENGTH: usize = 3;
 const DATAGRAM_HEADER: u8 = 0;
 
 // The core counts its own streams from 0. These two are ours.
-const CONTROL: StreamId = StreamId::Local(u64::MAX);
-const REQUEST: StreamId = StreamId::Local(u64::MAX - 1);
+pub(crate) const CONTROL: StreamId = StreamId::Local(u64::MAX);
+pub(crate) const REQUEST: StreamId = StreamId::Local(u64::MAX - 1);
 
 /// HTTP/3 ends a connection with it that has done its work.
-pub(super) const NO_ERROR: u64 = 0x100;
+pub(crate) const NO_ERROR: u64 = 0x100;
 
 /// Other codes of RFC 9114, 8.1, and of WebTransport.
-mod code {
-    pub(super) const STREAM_CREATION_ERROR: u64 = 0x103;
-    pub(super) const CLOSED_CRITICAL_STREAM: u64 = 0x104;
-    pub(super) const FRAME_UNEXPECTED: u64 = 0x105;
-    pub(super) const EXCESSIVE_LOAD: u64 = 0x107;
-    pub(super) const SETTINGS_ERROR: u64 = 0x109;
-    pub(super) const REQUEST_REJECTED: u64 = 0x10b;
-    pub(super) const REQUEST_INCOMPLETE: u64 = 0x10d;
-    pub(super) const MESSAGE_ERROR: u64 = 0x10e;
-    pub(super) const QPACK_DECOMPRESSION_FAILED: u64 = 0x200;
-    pub(super) const BUFFERED_STREAM_REJECTED: u64 = 0x3994_bd84;
+pub(crate) mod code {
+    pub(crate) const STREAM_CREATION_ERROR: u64 = 0x103;
+    pub(crate) const CLOSED_CRITICAL_STREAM: u64 = 0x104;
+    pub(crate) const FRAME_UNEXPECTED: u64 = 0x105;
+    pub(crate) const EXCESSIVE_LOAD: u64 = 0x107;
+    pub(crate) const SETTINGS_ERROR: u64 = 0x109;
+    pub(crate) const REQUEST_REJECTED: u64 = 0x10b;
+    pub(crate) const REQUEST_INCOMPLETE: u64 = 0x10d;
+    pub(crate) const MESSAGE_ERROR: u64 = 0x10e;
+    pub(crate) const QPACK_DECOMPRESSION_FAILED: u64 = 0x200;
+    pub(crate) const BUFFERED_STREAM_REJECTED: u64 = 0x3994_bd84;
 }
 
 /// HTTP/3 and WebTransport between a connection of QUIC and one session. No I/O here.
@@ -71,10 +71,10 @@ mod code {
 /// into `handle_write`, and come out of `poll_write` for QUIC. `poll_event` says once what the
 /// handshake has settled.
 #[derive(Debug)]
-pub(super) struct Http3 {
+pub(crate) struct Http3 {
     now: Instant,
     side: Side,
-    state: State,
+    pub(crate) state: State,
     deadline: Option<Instant>,
     supports_datagrams: bool,
     has_control: bool,
@@ -83,7 +83,7 @@ pub(super) struct Http3 {
     /// The peer has sent them.
     settings: Option<PeerSettings>,
     /// The stream of the session itself, as soon as there is one.
-    session: Option<StreamId>,
+    pub(crate) session: Option<StreamId>,
     /// The peer has sent its request or its answer.
     has_headers: bool,
     /// The peer has ended the session.
@@ -98,14 +98,14 @@ pub(super) struct Http3 {
     capsules: Parts,
 
     /// Streams that the session does not know. All others are its own.
-    others: HashMap<StreamId, Other>,
+    pub(crate) others: HashMap<StreamId, Other>,
     /// Streams of the session on which nothing was sent yet, and the header is missing. The
     /// value says whether it has only one direction.
     ///
     /// The header has to wait for the first data. A transport may open streams before the
     /// session needs them, and some peers read their streams one after the other: such a peer
     /// would wait for the data of that one.
-    unsent: HashMap<StreamId, bool>,
+    pub(crate) unsent: HashMap<StreamId, bool>,
     /// Streams of the peer that came before the handshake was through.
     early: Vec<StreamId>,
     early_datagrams: usize,
@@ -123,14 +123,14 @@ pub(super) struct Http3 {
 
 /// Who begins.
 #[derive(Debug)]
-pub(super) enum Side {
+pub(crate) enum Side {
     /// It offers these versions.
     Client(Request, Vec<Version>),
     Server(Vec<Version>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
+pub(crate) enum State {
     Handshake,
     Open,
     /// The peer has ended the session. The session gets what is here before it learns that.
@@ -145,7 +145,7 @@ enum State {
 
 /// A stream that the session does not know.
 #[derive(Debug)]
-enum Other {
+pub(crate) enum Other {
     /// The peer has opened it. We do not know yet what for.
     New {
         header: Bytes,
@@ -218,7 +218,7 @@ fn header(is_uni: bool) -> BytesMut {
 // --- The request
 
 /// Offers these versions.
-pub(super) fn request(uri: &MoQUri, versions: &[Version]) -> Result<Request, WebTransportError> {
+pub(crate) fn request(uri: &MoQUri, versions: &[Version]) -> Result<Request, WebTransportError> {
     let (authority, mut path) = (uri.authority().to_owned(), uri.path().to_owned());
     if !path.starts_with('/') {
         path.insert(0, '/'); // HTTP always has one.
@@ -242,7 +242,7 @@ fn choose(request: &Request, versions: &[Version]) -> Option<Version> {
 }
 
 /// What the client wants to have.
-fn uri(request: &Request) -> Option<MoQUri> {
+pub(crate) fn uri(request: &Request) -> Option<MoQUri> {
     let uri = format!("moqt://{}{}", request.authority, request.path);
     uri.parse().ok()
 }
@@ -254,7 +254,7 @@ fn to_u32(code: u64) -> u32 {
     u32::try_from(code).unwrap_or(u32::MAX)
 }
 
-fn to_http3(code: ResetStreamErrorCode) -> ResetStreamErrorCode {
+pub(crate) fn to_http3(code: ResetStreamErrorCode) -> ResetStreamErrorCode {
     ResetStreamErrorCode::new(messages::to_http3(to_u32(code.0)))
 }
 
@@ -276,7 +276,7 @@ fn closed_by_http3(code: u64) -> Option<SessionCloseErrorCode> {
 }
 
 /// A DATA frame with the capsule.
-fn close_capsule(code: SessionCloseErrorCode, reason: &str) -> Bytes {
+pub(crate) fn close_capsule(code: SessionCloseErrorCode, reason: &str) -> Bytes {
     let mut length = reason.len().min(MAX_REASON);
     while !reason.is_char_boundary(length) {
         length -= 1;
@@ -286,7 +286,7 @@ fn close_capsule(code: SessionCloseErrorCode, reason: &str) -> Bytes {
 
 impl Http3 {
     /// After the handshake of QUIC, on a connection that is for HTTP/3.
-    pub(super) fn new(now: Instant, side: Side, supports_datagrams: bool) -> Self {
+    pub(crate) fn new(now: Instant, side: Side, supports_datagrams: bool) -> Self {
         Self {
             now,
             side,
@@ -319,17 +319,17 @@ impl Http3 {
     }
 
     /// Also QUIC, as soon as it has the last actions.
-    pub(super) fn is_over(&self) -> bool {
+    pub(crate) fn is_over(&self) -> bool {
         self.state == State::Over
     }
 
     /// Why the session was lost, if QUIC does not know it.
-    pub(super) fn error(&self) -> Option<&WebTransportError> {
+    pub(crate) fn error(&self) -> Option<&WebTransportError> {
         self.error.as_ref()
     }
 
     /// QUIC has no more input now. Returns whether that changes something.
-    pub(super) fn handle_quiet(&mut self) -> bool {
+    pub(crate) fn handle_quiet(&mut self) -> bool {
         let State::Ending(code) = self.state else {
             return false;
         };
@@ -1024,7 +1024,3 @@ impl Protocol<Timed<TransportInput>, Timed<TransportAction>, Infallible> for Htt
         self.deadline
     }
 }
-
-#[cfg(test)]
-#[path = "http3_test.rs"]
-mod tests;
