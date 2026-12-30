@@ -85,15 +85,24 @@ fn or_root(path: &str) -> &str {
     if path.is_empty() { "/" } else { path }
 }
 
+/// Who it is, for the log. A client with IPv4 gets its usual address.
+fn peer(connection: &dyn Connection) -> String {
+    match connection.remote_addr() {
+        Some(addr) => SocketAddr::new(addr.ip().to_canonical(), addr.port()).to_string(),
+        None => "somebody".to_owned(),
+    }
+}
+
 async fn serve_session(
     relay: Relay,
     endpoint: String,
+    peer: String,
     connection: Box<dyn Connection>,
 ) -> Result<()> {
     let config = Config::default();
     let session = MoQRelaySession::accept(util::runtime()?, connection, config).await?;
     let (version, setup) = (session.version(), session.peer_setup());
-    log::info!("a client with {version:?}: {setup:?}");
+    log::info!("{peer}: a client with {version:?}: {setup:?}");
     let path = setup.path.clone();
     if or_root(path.as_deref().unwrap_or_default()) != or_root(&endpoint) {
         let code = SessionCloseErrorCode::INVALID_PATH;
@@ -140,10 +149,14 @@ async fn main() -> Result<()> {
         tokio::select! {
             connection = transport.accept() => {
                 let connection = connection.context("the socket has failed")?;
-                let session = serve_session(relay.clone(), args.endpoint.clone(), connection);
-                sessions.spawn(session);
+                let (relay, endpoint) = (relay.clone(), args.endpoint.clone());
+                let peer = peer(&*connection);
+                sessions.spawn(async move {
+                    let result = serve_session(relay, endpoint, peer.clone(), connection).await;
+                    log::info!("{peer}: a session has ended: {result:?}");
+                });
             }
-            Some(result) = sessions.join_next() => log::info!("a session has ended: {result:?}"),
+            Some(_) = sessions.join_next() => {}
             () = goaway.recv() => {
                 log::info!("GOAWAY to {} sessions", sessions.len());
                 relay.goaway(&Goaway::default());

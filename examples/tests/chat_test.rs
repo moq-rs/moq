@@ -705,7 +705,7 @@ fn three_programs_chat_through_the_relay() {
     bob.say("/leave");
     bob.succeed();
     for _ in 0..3 {
-        relay.wait_for("a session has ended: Ok(Ok(()))");
+        relay.wait_for("a session has ended: Ok(())");
     }
 }
 
@@ -741,7 +741,9 @@ fn the_relay_has_only_one_endpoint() {
     let (mut relay, uri) = relay(&pem, &["--endpoint", "/chat"]);
     let args = ["--ca", pem.0.to_str().unwrap(), "--connect-url"];
     let mut lost = Program::start("alice", &[&args[..], &[&uri]].concat());
-    relay.wait_for("nothing is at Some(\"/moq-relay\")");
+    // Whoever runs the relay can tell who that was.
+    let line = relay.wait_for("nothing is at Some(\"/moq-relay\")");
+    assert!(line.contains(" 127.0.0.1:"), "{line}");
     assert!(!lost.end().success());
     let uri = uri.replace("/moq-relay", "/chat");
     let mut alice = Program::start("alice", &[&args[..], &[&uri]].concat());
