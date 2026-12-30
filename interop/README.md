@@ -5,8 +5,8 @@ WebTransport.
 
 | Peer | Test | What runs |
 | --- | --- | --- |
-| [google/quiche](google/quiche) | `quiche` | its `MoqtSession`, in a small program of ours |
-| [facebookexperimental/moxygen](facebookexperimental/moxygen) | `moxygen` | its relay, text client, date server, and its test server, client and publisher |
+| [google/quiche](google/quiche) | `quiche` | its `MoqtSession`, in a small program of ours, and over WebTransport its relay and its chat |
+| [facebookexperimental/moxygen](facebookexperimental/moxygen) | `moxygen` | its relay, text client, date server, its test server, client and publisher, and its own interop tests |
 
 Our side is a session of `moqt` in the test itself. The peer is a program that the test starts on
 a free port of 127.0.0.1. So a test sees each object, and compares it with what was sent.
@@ -39,5 +39,4 @@ CI does the same for every pull request (`.github/workflows/interop.yml`). Each 
 `REVISION` with the commit that we test. A change there makes CI build it again, else the programs
 come from the cache.
 
-Not covered yet, because `moqt` does not have them: namespaces. The tests only see that they are
-refused, and that the session goes on.
+Not covered: SUBSCRIBE_TRACKS with QUICHE, which does not have it yet.
