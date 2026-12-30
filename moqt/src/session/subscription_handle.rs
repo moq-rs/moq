@@ -13,9 +13,10 @@ use crate::Error;
 /// A track that we receive. If it is dropped, the subscription is cancelled.
 ///
 /// Who does not read slows down the publisher of this track, and the others go on. But the
-/// streams that wait count for all tracks: when the peer may not open any more, the others
-/// have to wait, too. If a track has a stream for each group or object, ask for a delivery
-/// timeout, or cancel what nobody reads.
+/// streams that wait count for all tracks, because the peer may only open so many. If there are
+/// more than `MoQSettings::max_unread_streams`, those that have waited for longer than
+/// `MoQSettings::unread_stream_timeout` are given up, the oldest one first. Then groups are
+/// missing here, as if the publisher had left them out.
 #[derive(Debug)]
 #[must_use = "a subscription that is dropped is cancelled"]
 pub struct SubscriptionHandle {

@@ -87,6 +87,10 @@ fn bad_track_properties() {
         let error = TrackProperties::parse(&hex(extensions)).unwrap_err();
         assert_eq!(code(error), VIOLATION, "{extensions}");
     }
+    // The bytes behind the second IMMUTABLE_PROPERTIES are cut off, or have a bad value.
+    for extensions in ["0B 00 00 00 01", "0B 00 00 00 03 8100"] {
+        assert!(TrackProperties::parse(&hex(extensions)).is_err());
+    }
     // Only the track is bad: nested twice, cut off, and there twice.
     for extensions in ["0B 02 0B 00", "0B 01 02", "0B 00 00 00"] {
         let result = TrackProperties::parse(&hex(extensions)).unwrap();

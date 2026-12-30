@@ -20,6 +20,7 @@ use std::future::poll_fn;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -33,8 +34,8 @@ pub use namespaces::Namespaces;
 pub use peer::Peer;
 pub use relay_server::RelayServer;
 pub use track::{
-    Mode, Object, Published, Receiver, fetch_all, fetchable, forward, publish, publish_and_pause,
-    publish_some, publish_to, serve_fetch, test_track, track_name, write_range,
+    Mode, Object, Published, Receiver, fetch_all, fetchable, forward, many_streams, publish,
+    publish_and_pause, publish_some, publish_to, serve_fetch, test_track, track_name, write_range,
 };
 pub use transport::IS_WEB_TRANSPORT;
 
@@ -78,22 +79,40 @@ pub fn drafts(prefix: &str, versions: &[Version]) -> String {
     names.collect::<Vec<_>>().join(",")
 }
 
+/// The ports of this test program. Others may run at the same time.
+struct Ports {
+    /// One for each block of ports that we have. Nobody else can bind it.
+    guards: Vec<UdpSocket>,
+    next: u16,
+    end: u16,
+}
+
 /// A port for a peer that cannot say which one it has got. The system gives none of these to
-/// whoever asks for any port, so nobody takes it before the peer does.
+/// whoever asks for any port, and other test programs have other blocks, so nobody takes it before
+/// the peer does.
 pub fn free_port() -> Result<u16> {
-    const FIRST: u32 = 20_000;
-    const COUNT: u32 = 10_000;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    // Test programs that run at once begin at different places.
-    let begin = std::process::id().wrapping_mul(101) % COUNT;
-    for _ in 0..COUNT {
-        let next = u32::try_from(NEXT.fetch_add(1, Ordering::Relaxed))?;
-        let port = u16::try_from(FIRST + (begin + next) % COUNT)?;
-        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-            return Ok(port);
+    const BLOCK: u16 = 100;
+    static PORTS: Mutex<Ports> = Mutex::new(Ports {
+        guards: Vec::new(),
+        next: 0,
+        end: 0,
+    });
+    let bind = |port: u16| UdpSocket::bind(("127.0.0.1", port));
+    let mut ports = PORTS.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        while ports.next < ports.end {
+            let port = ports.next;
+            ports.next += 1;
+            if bind(port).is_ok() {
+                return Ok(port);
+            }
         }
+        let mut blocks = (20_000..30_000).step_by(usize::from(BLOCK));
+        let block = blocks.find_map(|first| Some((first, bind(first).ok()?)));
+        let (first, guard) = block.context("no free port")?;
+        ports.guards.push(guard);
+        (ports.next, ports.end) = (first + 1, first + BLOCK);
     }
-    anyhow::bail!("no port is free")
 }
 
 /// A certificate and its key, as PEM files. They go when this is dropped.
@@ -169,6 +188,14 @@ pub async fn serve_next(forwarder: &Forwarder, session: MoQSession) -> Result<()
     Ok(())
 }
 
+/// For a session that has a track which nobody reads: soon there is no room for it.
+pub fn little_room() -> Config {
+    let mut config = Config::default();
+    config.settings.buffering_thresholds.per_session_receive = 256 << 10;
+    config.subscription_receive = 64 << 10;
+    config
+}
+
 /// Our side, when the peer is the server. It may still be starting: QUIC tries again.
 pub async fn connect(
     port: u16,
@@ -176,9 +203,19 @@ pub async fn connect(
     certificate: &Certificate,
     versions: &[Version],
 ) -> Result<MoQSession> {
+    connect_with(port, path, certificate, versions, Config::default()).await
+}
+
+pub async fn connect_with(
+    port: u16,
+    path: &str,
+    certificate: &Certificate,
+    versions: &[Version],
+    config: Config,
+) -> Result<MoQSession> {
     let transport = transport::client(certificate, versions)?;
     let (runtime, addr) = (sessions::runtime()?, ([127, 0, 0, 1], port).into());
     let uri = format!("moqt://localhost:{port}{path}");
-    let session = MoQSession::connect(runtime, &*transport, addr, &uri, Config::default());
+    let session = MoQSession::connect(runtime, &*transport, addr, &uri, config);
     Ok(session.await?)
 }

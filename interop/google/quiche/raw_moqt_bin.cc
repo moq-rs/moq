@@ -118,6 +118,8 @@ DEFINE_QUICHE_COMMAND_LINE_FLAG(int32_t, goaway_after, 0,
                                 "Send GOAWAY after so many objects");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(int32_t, groups, 3, "Groups to publish");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(int32_t, big, 0, "Bytes of every object 2");
+DEFINE_QUICHE_COMMAND_LINE_FLAG(int32_t, interval, 60,
+                                "Publisher: milliseconds between two objects");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(int32_t, seconds, 20, "Stop after that");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(int32_t, pause_after, 0,
                                 "Subscriber: forward=0 after so many objects");
@@ -651,7 +653,8 @@ struct App {
     event_loop->RunEventLoopOnce(quic::QuicTimeDelta::FromMilliseconds(5));
     const quic::QuicTime now = quic::QuicDefaultClock::Get()->Now();
     if (track->has_listeners() &&
-        now - last_tick >= quic::QuicTimeDelta::FromMilliseconds(60)) {
+        now - last_tick >= quic::QuicTimeDelta::FromMilliseconds(
+                               GetQuicheCommandLineFlag(FLAGS_interval))) {
       last_tick = now;
       track->Tick();
     }

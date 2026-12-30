@@ -146,8 +146,6 @@ on_all_transports! {
     a_certificate_of_another_host,
     both_sides_hear_how_it_begins_and_ends,
     a_server_without_the_version,
-    #[ignore = "it only measures"]
-    throughput,
 }
 
 async fn several_clients_on_one_server(client: Kind, server: Kind) {
@@ -620,43 +618,5 @@ async fn the_socket_knows_ecn_and_batches() {
             received.extend(datagrams.map(<[u8]>::to_vec));
         }
         assert_eq!(received, sent);
-    }
-}
-
-/// `cargo test --release -p moqt --test tokio_test -- --ignored --nocapture
-/// --test-threads 1 throughput`
-async fn throughput(client: Kind, server: Kind) {
-    let certificate = Certificate::new();
-    println!("{client:?} to {server:?}");
-    let server = certificate.server(server, runtime());
-    let track = Track {
-        name: "bulk",
-        priority: 128,
-        interval: Duration::ZERO,
-        size: 1 << 20,
-        count: 300,
-    };
-    tokio::spawn(serve(server.clone(), vec![track]));
-    let remote = server.local_addr().unwrap();
-    for clients in [1, 4] {
-        for _ in 0..3 {
-            let mut tasks = tokio::task::JoinSet::new();
-            let start = Instant::now();
-            for _ in 0..clients {
-                let client = certificate.client(client, runtime(), Version::Draft22);
-                tasks.spawn(async move {
-                    let session = connect(&*client, remote).await?;
-                    let arrivals = subscribe(session.clone(), track).await?;
-                    session.close().await;
-                    Ok::<_, Error>(arrivals.len() * track.size)
-                });
-            }
-            let mut bytes = 0;
-            while let Some(result) = tasks.join_next().await {
-                bytes += result.unwrap().unwrap();
-            }
-            let speed = bytes as f64 * 8.0 / start.elapsed().as_secs_f64() / 1e9;
-            println!("{clients} clients: {speed:.2} Gbit/s");
-        }
     }
 }

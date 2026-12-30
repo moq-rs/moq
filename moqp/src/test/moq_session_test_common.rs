@@ -1567,3 +1567,69 @@ impl Pair {
         while self.step(choices) {}
     }
 }
+
+// ---------------------------------------------------------------------------
+// Data for one session, as the peer writes it
+
+/// Objects 0.. of Subgroup 0, each with one byte of payload: `a`, `b`, ...
+pub(super) fn subgroup_of(alias: u8, group: u8, count: u8) -> Vec<u8> {
+    let mut data = vec![0x14, alias, group, 0, 0x80];
+    for id in 0..count {
+        // The ID counts from the object before.
+        data.extend([0, 1, b'a' + id]);
+    }
+    data
+}
+
+pub(super) fn raw_datagram(alias: u8, group: u8, id: u8, payload: &str) -> TransportInput {
+    let mut data = vec![0, alias, group, id, 0x80];
+    data.extend(payload.as_bytes());
+    TransportInput::Datagram(data.into())
+}
+
+/// The session subscribes to `name`, and the peer answers with this alias.
+pub(super) fn subscribe_solo(
+    solo: &mut Solo,
+    id: u64,
+    name: &str,
+    filter: Option<LocationFilter>,
+) -> StreamId {
+    let mut request = SubscribeRequest::new(track(name));
+    request.params.filter = filter;
+    solo.take_actions();
+    solo.control(RequestId::Local(id), ControlMessage::Subscribe(request))
+        .unwrap();
+    created(&solo.take_actions())
+}
+
+pub(super) fn accept(solo: &mut Solo, stream_id: StreamId, track_alias: u64) {
+    let frame = Frame::SubscribeOk {
+        track_alias,
+        subscribe_ok: SubscribeOk::default(),
+    };
+    let data = encoded_on(solo.version, FrameType::Subscribe, false, frame);
+    solo.data(stream_id, &data, false);
+}
+
+pub(super) fn finish(solo: &mut Solo, stream_id: StreamId, stream_count: u64) {
+    let frame = Frame::PublishDone {
+        stream_count: Some(stream_count),
+        publish_done: PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, ""),
+    };
+    let data = encoded_on(solo.version, FrameType::Subscribe, false, frame);
+    solo.data(stream_id, &data, true);
+}
+
+pub(super) fn stop(id: u64) -> TransportAction {
+    TransportAction::StopSending {
+        stream_id: StreamId::Peer(id),
+        code: CANCELLED,
+    }
+}
+
+pub(super) fn readable(id: u64, enabled: bool) -> TransportAction {
+    TransportAction::SetReadable {
+        stream_id: StreamId::Peer(id),
+        enabled,
+    }
+}

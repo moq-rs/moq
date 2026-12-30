@@ -323,6 +323,61 @@ fn the_error_of_the_publisher_comes_back(#[values(Draft18, Draft22)] version: Ve
     net.finish();
 }
 
+/// The subscription is for others too (5.1.3, 9.20.3).
+#[rstest]
+fn settings_of_one_subscriber_are_not_for_the_publisher(
+    #[values(Draft18, Draft22)] version: Version,
+) {
+    let mut net = Net::new();
+    let publisher = net.publisher(version, "a");
+    let subscriber = net.connect(version);
+    let mut request = subscribe("a/t");
+    request.params.priority = Some(3);
+    request.params.group_order = Some(GroupOrder::NewestFirst);
+    request.params.object_delivery_timeout = Some(ms(100));
+    request.params.subgroup_delivery_timeout = Some(ms(200));
+    net.request(subscriber, M::Subscribe(request));
+    let (_, request) = net.incoming_subscribe(publisher);
+    let mut expected = SubscribeParameters::default();
+    expected.filter = Some(LocationFilter::NextObject);
+    assert_eq!(request.params, expected);
+    net.finish();
+}
+
+/// Our session refuses the track, and the others learn why (3.7).
+#[rstest]
+fn a_mandatory_property_that_the_relay_does_not_know(#[values(Draft18, Draft22)] version: Version) {
+    let mut net = Net::new();
+    let publisher = net.publisher(version, "a");
+    let subscriber = net.connect(version);
+    net.request(subscriber, M::Subscribe(subscribe("a/t")));
+    let (track, _) = net.incoming_subscribe(publisher);
+    let mut ok = SubscribeOk::default();
+    ok.extensions = properties(0x4000, 1);
+    net.send(publisher, track, M::SubscribeOk(ok));
+    let expected = RequestErrorCode::UNSUPPORTED_EXTENSION;
+    assert_eq!(net.error(subscriber), expected);
+    assert!(net.is_cancelled(publisher, track));
+
+    net.request(
+        subscriber,
+        fetch("a/t", LocationFilter::AbsoluteStart(at(0, 0))),
+    );
+    let (id, _) = net.incoming_fetch(publisher);
+    let mut ok = FetchOk::new(at(0, 1), false);
+    ok.extensions = properties(0x4000, 1);
+    net.send(publisher, id, M::FetchOk(ok));
+    assert_eq!(net.error(subscriber), expected);
+    assert!(net.is_cancelled(publisher, id));
+
+    let mut publish = PublishRequest::new(name("a/u"));
+    publish.extensions = properties(0x4000, 1);
+    net.request(publisher, M::Publish(publish));
+    assert_eq!(net.error(publisher), expected);
+    assert_eq!(net.relay.num_tracks(), 0);
+    net.finish();
+}
+
 /// The longest namespace counts, and the last publisher of it. The others are there for later.
 #[test]
 fn the_best_publisher_is_asked_and_the_next_one_takes_over() {

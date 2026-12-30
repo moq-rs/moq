@@ -11,9 +11,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use moqt::proto::{
     BeginSubgroupOptions, Command, ControlMessage, Event, Goaway, ObjectHeader, PublishDone,
-    PublishDoneStatusCode, PublishOk, PublishRequest, RequestError, RequestErrorCode, RequestId,
-    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode,
-    SubgroupIdFormat, SubscribeOk, SubscribeRequest, Timed, TrackItem, TrackStatus, Version,
+    PublishDoneStatusCode, PublishOk, PublishRequest, ReceivedItem, RequestError, RequestErrorCode,
+    RequestId, RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode,
+    SessionCloseErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRequest, Timed, TrackItem,
+    TrackStatus, Version,
 };
 use moqt::{
     Error, IncomingRequest, MoQSession, Request, Runtime, StreamPublisher, SubscriptionHandle,
@@ -38,7 +39,7 @@ fn wants(name: &'static str) -> SubscribeRequest {
     SubscribeRequest::new(full_track_name(name))
 }
 
-fn header(group: u64, object: u64) -> ObjectHeader {
+pub fn header(group: u64, object: u64) -> ObjectHeader {
     let mut header = ObjectHeader::new(group, object);
     header.subgroup = Some(0);
     header
@@ -55,7 +56,7 @@ async fn next_subscribe(session: &MoQSession) -> IncomingRequest<SubscribeReques
     }
 }
 
-async fn begin(track: &mut TrackPublisher, group: u64) -> Result<StreamPublisher, Error> {
+pub async fn begin(track: &mut TrackPublisher, group: u64) -> Result<StreamPublisher, Error> {
     let options = BeginSubgroupOptions::default();
     track
         .begin_subgroup(group, SubgroupIdFormat::Zero, None, options)
@@ -63,7 +64,7 @@ async fn begin(track: &mut TrackPublisher, group: u64) -> Result<StreamPublisher
 }
 
 /// Both sides of a subscription.
-async fn subscribed(
+pub async fn subscribed(
     client: &MoQSession,
     server: &MoQSession,
     name: &'static str,
@@ -617,8 +618,7 @@ fn one_slow_reader_among_fast_ones(#[values(Draft18, Draft22)] version: Version)
         for name in ["slow", "a", "b", "c"] {
             let (subscription, track) = subscribed(&client, &server, name).await;
             let sent = Arc::new(AtomicUsize::new(0));
-            // Streams that nobody reads count for all tracks together, so the slow one
-            // has long ones.
+            // Streams that nobody reads are given up, unless there are only a few.
             let per_group = if name == "slow" { 1000 } else { 1 };
             let publish = publish_for_ever(track, per_group, sent.clone());
             runtime.spawn(Box::pin(publish));
@@ -654,6 +654,71 @@ fn one_slow_reader_among_fast_ones(#[values(Draft18, Draft22)] version: Version)
         }
         drop(slow);
         runtime.sleep(5 * SECOND).await;
+    });
+    drop((client, server));
+    simulation.finish();
+}
+
+/// In order. Streams may overtake each other.
+async fn groups_of(subscription: &mut SubscriptionHandle) -> Vec<u64> {
+    let mut groups = Vec::new();
+    while let Some(item) = subscription.next_object().await.unwrap() {
+        if let ReceivedItem::Object(object) = item {
+            groups.push(object.header.group);
+        }
+    }
+    groups.sort_unstable();
+    groups
+}
+
+/// Nobody reads one track, and it has a stream for each object. The peer may only open so many, but
+/// the other track goes on.
+#[rstest]
+fn streams_that_nobody_reads(#[values(Draft18, Draft22)] version: Version) {
+    const COUNT: u64 = 1500;
+    let simulation = Simulation::new(&Options::new(version));
+    let (client, server) = simulation.sessions();
+    let runtime = simulation.runtime.clone();
+    runtime.block_on(async {
+        let mut subscriptions = Vec::new();
+        let done_at = Arc::new(Mutex::new(None));
+        for name in ["unread", "read"] {
+            let (subscription, mut track) = subscribed(&client, &server, name).await;
+            subscriptions.push(subscription);
+            let (inner, done_at) = (runtime.clone(), done_at.clone());
+            runtime.spawn(Box::pin(async move {
+                for group in 0..COUNT {
+                    let mut stream = begin(&mut track, group).await.unwrap();
+                    let payload = Bytes::from(vec![7; 3000]);
+                    // The peer may have given it up.
+                    if stream.object(header(group, 0), payload).await.is_ok() {
+                        let _ = stream.end_of_subgroup();
+                    }
+                    inner.sleep(ms(5)).await;
+                }
+                track.publish_done(ended()).unwrap();
+                if name == "read" {
+                    *done_at.lock().unwrap() = Some(inner.now());
+                }
+            }));
+        }
+        let mut read = subscriptions.pop().unwrap();
+        let mut unread = subscriptions.pop().unwrap();
+        let groups = groups_of(&mut read).await;
+        assert!(groups.into_iter().eq(0..COUNT));
+        // It has not waited for the other one.
+        let late = runtime.now() - done_at.lock().unwrap().unwrap();
+        assert!(late < SECOND, "{late:?}");
+
+        // The first ones are in the handle, and the last ones in the core.
+        let groups = groups_of(&mut unread).await;
+        assert_eq!((groups[0], *groups.last().unwrap()), (0, COUNT - 1));
+        // How many are given up depends on the time that they wait. On `quiche` that is real time.
+        assert!(
+            (256..COUNT as usize).contains(&groups.len()),
+            "{}",
+            groups.len()
+        );
     });
     drop((client, server));
     simulation.finish();

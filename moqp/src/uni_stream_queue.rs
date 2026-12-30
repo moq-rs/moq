@@ -78,13 +78,37 @@ impl UniStreamQueue {
     }
 
     pub(crate) fn pop(&mut self) -> Option<(RequestId, DataStreamId)> {
-        let lane = self.order.first()?.3;
+        self.pop_if(|_| true)
+    }
+
+    /// The next stream of a lane that may have it.
+    pub(crate) fn pop_if(
+        &mut self,
+        may_have: impl Fn(Lane) -> bool,
+    ) -> Option<(RequestId, DataStreamId)> {
+        let mut lanes = self.order.iter().map(|entry| entry.3);
+        let lane = lanes.find(|lane| may_have(*lane))?;
         let turn = self.next_turn();
         let (_, data_stream_id) = self.change(lane, |waiting| {
             waiting.turn = turn;
             waiting.streams.pop_first()
         })??;
         Some((lane.0, data_stream_id))
+    }
+
+    /// The first stream of one lane.
+    pub(crate) fn first_of(&self, lane: Lane) -> Option<(StreamRank, DataStreamId)> {
+        self.lanes.get(&lane)?.streams.first().copied()
+    }
+
+    /// The lane keeps its turn: it has more than it would get by that.
+    pub(crate) fn pop_first_of(&mut self, lane: Lane) -> bool {
+        let popped = self.change(lane, |waiting| waiting.streams.pop_first());
+        popped.flatten().is_some()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.order.is_empty()
     }
 
     #[cfg(test)]

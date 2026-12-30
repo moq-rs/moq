@@ -189,18 +189,21 @@ impl TrackProperties {
     ) -> Result<Result<Self, MoQPublishError>, ParseError> {
         let mut found = Self::default();
         let mut immutable = None;
+        let mut has_two = false;
         let mut properties = Properties::new(extensions.clone());
         while let Some((key, value)) = properties.parse_next()? {
             match value {
                 PropertyValue::Bytes(value) if key == property::IMMUTABLE_PROPERTIES => {
-                    if immutable.replace(value).is_some() {
-                        return Ok(Err(MoQPublishError::MalformedTrack(
-                            "two IMMUTABLE_PROPERTIES",
-                        )));
-                    }
+                    // What follows may still be an error of the session.
+                    has_two |= immutable.replace(value).is_some();
                 }
                 value => found.add(key, &value)?,
             }
+        }
+        if has_two {
+            return Ok(Err(MoQPublishError::MalformedTrack(
+                "two IMMUTABLE_PROPERTIES",
+            )));
         }
         let mut properties = Properties::new(immutable.unwrap_or_default());
         loop {

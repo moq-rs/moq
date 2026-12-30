@@ -23,3 +23,7 @@ log.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
+
+[[bench]]
+name = "session"
+harness = false

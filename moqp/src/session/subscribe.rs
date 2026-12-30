@@ -1,7 +1,7 @@
 //! SUBSCRIBE and SUBSCRIBE_OK (9.6, 9.7), from both sides.
 
 use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
-use super::namespaces::names_a_track;
+use super::namespaces::{has_uri, names_a_track};
 use super::track_publisher::TrackPublisher;
 use super::track_receive_state::SubscribeTrackReceiveState;
 use super::{MoQSession, api_error};
@@ -10,7 +10,7 @@ use crate::compat18::allows_one_subscription_per_track;
 use crate::framer::{Frame, FrameType, StreamContext};
 use crate::{
     ControlMessage, Error, Event, Extensions, FullTrackName, MoQStatsEvent, RangeFilters,
-    RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, StreamId, SubscribeOk,
+    RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, Role, StreamId, SubscribeOk,
     SubscribeRequest, TrackProperties, to_subscribe_range,
 };
 
@@ -255,6 +255,9 @@ impl MoQSession {
         request_id: RequestId,
         error: RequestError,
     ) -> Result<(), Error> {
+        if self.role == Role::Client && has_uri(&error) {
+            return Err(api_error("a client sends no URI in a REDIRECT"));
+        }
         if self.updates.contains_key(&request_id) {
             return self.answer_request_update(request_id, Err(error));
         }

@@ -21,55 +21,6 @@ use Version::{Draft18, Draft22};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Objects 0.. of Subgroup 0, each with one byte of payload: `a`, `b`, ...
-fn subgroup_of(alias: u8, group: u8, count: u8) -> Vec<u8> {
-    let mut data = vec![0x14, alias, group, 0, 0x80];
-    for id in 0..count {
-        // The ID counts from the object before.
-        data.extend([0, 1, b'a' + id]);
-    }
-    data
-}
-
-fn raw_datagram(alias: u8, group: u8, id: u8, payload: &str) -> TransportInput {
-    let mut data = vec![0, alias, group, id, 0x80];
-    data.extend(payload.as_bytes());
-    TransportInput::Datagram(data.into())
-}
-
-/// The session subscribes to `name`, and the peer answers with this alias.
-fn subscribe_solo(
-    solo: &mut Solo,
-    id: u64,
-    name: &str,
-    filter: Option<LocationFilter>,
-) -> StreamId {
-    let mut request = SubscribeRequest::new(track(name));
-    request.params.filter = filter;
-    solo.take_actions();
-    solo.control(Local(id), Message::Subscribe(request))
-        .unwrap();
-    created(&solo.take_actions())
-}
-
-fn accept(solo: &mut Solo, stream_id: StreamId, track_alias: u64) {
-    let frame = Frame::SubscribeOk {
-        track_alias,
-        subscribe_ok: SubscribeOk::default(),
-    };
-    let data = encoded_on(solo.version, FrameType::Subscribe, false, frame);
-    solo.data(stream_id, &data, false);
-}
-
-fn finish(solo: &mut Solo, stream_id: StreamId, stream_count: u64) {
-    let frame = Frame::PublishDone {
-        stream_count: Some(stream_count),
-        publish_done: PublishDone::new(Done::TRACK_ENDED, ""),
-    };
-    let data = encoded_on(solo.version, FrameType::Subscribe, false, frame);
-    solo.data(stream_id, &data, true);
-}
-
 fn connected(version: Version) -> Solo {
     let mut solo = Solo::connected(version, Client);
     solo.give_credit();
@@ -87,20 +38,6 @@ fn range(from: (u64, u64), to: (u64, u64)) -> Option<LocationFilter> {
 
 fn received(solo: &Solo, id: u64) -> Received {
     Received::of(&solo.end.data, Local(id))
-}
-
-fn stop(id: u64) -> TransportAction {
-    TransportAction::StopSending {
-        stream_id: StreamId::Peer(id),
-        code: CANCELLED,
-    }
-}
-
-fn readable(id: u64, enabled: bool) -> TransportAction {
-    TransportAction::SetReadable {
-        stream_id: StreamId::Peer(id),
-        enabled,
-    }
 }
 
 // ---------------------------------------------------------------------------

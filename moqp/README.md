@@ -141,6 +141,10 @@ request. If the peer has not said that it takes any, a request with filters is a
   answers with an error, or closes with the code that the draft names.
 - **Every buffer has a limit,** in `MoQSettings`. When one is full, the peer has to wait, or the request
   ends.
+- **One slow subscription does not hold up the others.** The peer may only open so many streams. When
+  too many of them wait for a subscription that nobody reads, the oldest ones are given up.
+- **Equal requests get equal shares,** by the number of bytes, whether they have one long stream or many
+  short ones.
 - **Each request and each stream ends exactly once,** also if the session closes.
 - **The drafts differ only in the codec.** Applications see the same types for both.
 

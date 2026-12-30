@@ -44,6 +44,19 @@ fn with_status(mut header: ObjectHeader, status: ObjectStatus) -> ObjectHeader {
     header
 }
 
+/// The same one, which would be fine if it were alone.
+fn with_two_gaps(mut header: ObjectHeader, nests: bool) -> ObjectHeader {
+    let gap = (property::PRIOR_OBJECT_ID_GAP, PropertyValue::Integer(1));
+    let mut second = gap.clone();
+    if nests {
+        let nested = encode_properties([gap.clone()]).unwrap();
+        let nested = PropertyValue::Bytes(nested);
+        second = (property::IMMUTABLE_PROPERTIES, nested);
+    }
+    header.extensions = encode_properties([gap, second]).unwrap();
+    header
+}
+
 fn with_gap(mut header: ObjectHeader, property: u64, gap: u64) -> ObjectHeader {
     header.extensions = encode_properties([(property, PropertyValue::Integer(gap))]).unwrap();
     header
@@ -354,6 +367,8 @@ fn is_malformed(result: Result<Verdict, MoQPublishError>) -> bool {
 #[case::gap_too_large(with_gap(header(1, 3), property::PRIOR_OBJECT_ID_GAP, 4), "x", true)]
 #[case::gap_over_a_group(with_gap(header(2, 0), property::PRIOR_GROUP_ID_GAP, 1), "x", true)]
 #[case::group_gap_too_large(with_gap(header(2, 0), property::PRIOR_GROUP_ID_GAP, 3), "x", true)]
+#[case::two_gaps(with_two_gaps(header(1, 3), false), "x", true)]
+#[case::two_gaps_one_of_them_nested(with_two_gaps(header(1, 3), true), "x", true)]
 fn a_malformed_track_is_noticed(
     #[case] object: ObjectHeader,
     #[case] text: &str,

@@ -83,3 +83,8 @@ required-features = ["runtime-smol", "transport-quinn"]
 [[test]]
 name = "relay_test"
 required-features = ["runtime-tokio", "transport-quinn"]
+
+[[bench]]
+name = "throughput"
+harness = false
+required-features = ["runtime-tokio", "transport-quinn"]

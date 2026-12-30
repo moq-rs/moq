@@ -50,6 +50,7 @@ come from the cache.
 | --- | --- | --- |
 | Setup, and the choice of the draft | 18, 22 | 18, 22 |
 | Subscriptions, either side as the publisher | streams per group and per object, two streams per group, datagrams | streams per group and per object, datagrams |
+| A track of theirs with more than 1,000 streams that we do not read | their relay, next to a track that goes on | yes |
 | FETCH | 18, 22 | 18 |
 | Fills, joining FETCH | both | our live track beside a fill |
 | TRACK_STATUS, namespaces, GOAWAY | yes | yes, GOAWAY only at 22 |
@@ -80,4 +81,4 @@ it is all QUICHE's.
 | `util/track.rs` | the objects of a test track, how to publish them, and how to receive them |
 | `util/filters.rs` | our subscribers with range filters |
 | `util/relay_server.rs` | our relay, on a free port |
-| `util/transport/` | the four transports |
+| `util/transport.rs` | the four transports |

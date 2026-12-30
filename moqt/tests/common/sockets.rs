@@ -88,7 +88,7 @@ impl Certificate {
         }
     }
 
-    fn server_tls(&self) -> rustls::ServerConfig {
+    pub fn server_tls(&self) -> rustls::ServerConfig {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -98,7 +98,7 @@ impl Certificate {
             .unwrap()
     }
 
-    fn client_tls(&self) -> rustls::ClientConfig {
+    pub fn client_tls(&self) -> rustls::ClientConfig {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.certificate.clone()).unwrap();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());

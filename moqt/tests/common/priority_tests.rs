@@ -1,15 +1,20 @@
 //! Whether what is more important arrives first when the link is too slow.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use moqt::proto::{GroupOrder, RequestUpdateParameters, Version};
+use bytes::Bytes;
+use moqt::Runtime;
+use moqt::proto::{GroupOrder, RequestUpdateParameters, TrackItem, Version};
 use rstest::rstest;
 
 use Version::{Draft18, Draft22};
 
+use super::handle_tests::{begin, header, subscribed};
 use super::live::{Report, Show, Track};
 use super::network::Link;
-use crate::simulation::{FIRST_TRY, NEARLY_ALL, Options, SLACK};
+use crate::simulation::{FIRST_TRY, NEARLY_ALL, Options, SLACK, Simulation};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -161,6 +166,72 @@ fn equal_requests_share_the_link(#[values(Draft18, Draft22)] version: Version) {
     let latencies = ["a", "b", "c"].map(|name| report.latency(name, 50));
     let (min, max) = (latencies.iter().min(), latencies.iter().max());
     assert!(*max.unwrap() < *min.unwrap() * 11 / 10, "{latencies:?}");
+}
+
+/// Of equal requests, each gets as much of the link as the others, whether it has one long stream
+/// or many short ones.
+#[rstest]
+fn a_long_stream_gets_its_share(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(1, 10)] others: usize,
+    #[values(2_000, 20_000)] size: usize,
+) {
+    let mut options = Options::new(version);
+    options.down.bits_per_second = 6_000_000;
+    options.down.queue = 64 << 10;
+    let simulation = Simulation::new(&options);
+    let (client, server) = simulation.sessions();
+    let runtime = simulation.runtime.clone();
+    runtime.block_on(async {
+        let names = ["long", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+        let mut received = Vec::new();
+        for name in &names[..=others] {
+            let (mut subscription, mut track) = subscribed(&client, &server, name).await;
+            let per_group = if *name == "long" { u64::MAX } else { 1 };
+            runtime.spawn(Box::pin(async move {
+                for group in 0.. {
+                    let Ok(mut stream) = begin(&mut track, group).await else {
+                        return;
+                    };
+                    for id in 0..per_group {
+                        let payload = Bytes::from(vec![7; size]);
+                        if stream.object(header(group, id), payload).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = stream.end_of_subgroup();
+                }
+            }));
+            let count = Arc::new(AtomicUsize::new(0));
+            received.push(count.clone());
+            let inner = runtime.clone();
+            runtime.spawn(Box::pin(async move {
+                let until = inner.now() + 6 * SECOND;
+                while inner.now() < until {
+                    let item = subscription.next().await.unwrap().unwrap();
+                    if let TrackItem::ObjectPayload { payload, .. } = item {
+                        count.fetch_add(payload.len(), Ordering::Relaxed);
+                    }
+                }
+            }));
+        }
+        let counts = || {
+            let counts = received.iter().map(|count| count.load(Ordering::Relaxed));
+            counts.collect::<Vec<_>>()
+        };
+        runtime.sleep(2 * SECOND).await;
+        let before = counts();
+        runtime.sleep(3 * SECOND).await;
+        let counts = std::iter::zip(before, counts()).map(|(before, after)| after - before);
+        let counts: Vec<_> = counts.collect();
+        log::debug!("{counts:?}");
+        let (min, max) = (counts.iter().min().unwrap(), counts.iter().max().unwrap());
+        // `quiche` varies by a tenth or so.
+        assert!(max * 3 < min * 4, "{counts:?}");
+        runtime.sleep(5 * SECOND).await;
+    });
+    drop((client, server));
+    simulation.finish();
 }
 
 #[rstest]

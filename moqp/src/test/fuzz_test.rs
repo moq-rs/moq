@@ -4,6 +4,7 @@
 //! Every run does the same, from fixed seeds. To search longer, with a panic
 //! on overflow as in a debug build:
 //! `CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true MOQP_FUZZ_ROUNDS=20000000 cargo test --release -p moqp fuzz`
+//! With another `MOQP_FUZZ_SEED`, the input is another one.
 
 use bytes::{Bytes, BytesMut};
 
@@ -19,6 +20,12 @@ use crate::*;
 struct Random(u64);
 
 impl Random {
+    /// Each test has its own number.
+    fn new(test: u64) -> Self {
+        let first = std::env::var("MOQP_FUZZ_SEED").map_or(0, |seed| seed.parse::<u64>().unwrap());
+        Self(first.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ test)
+    }
+
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
@@ -96,7 +103,7 @@ const REQUESTS: [FrameType; 7] = [
 
 #[test]
 fn fuzz_control_messages() {
-    let mut random = Random(1);
+    let mut random = Random::new(1);
     let mut parsed = 0;
     for &version in Version::ALL {
         let seeds = vectors(version);
@@ -150,7 +157,7 @@ fn fuzz_control_messages() {
 
 #[test]
 fn fuzz_control_streams() {
-    let mut random = Random(2);
+    let mut random = Random::new(2);
     for &version in Version::ALL {
         let mut seeds = Vec::new();
         for seed in vectors(version) {
@@ -179,7 +186,7 @@ fn fuzz_control_streams() {
 
 #[test]
 fn fuzz_object_streams() {
-    let mut random = Random(3);
+    let mut random = Random::new(3);
     let seeds = [
         "14 02 00 00 00  00 04 'abcd  00 04 'efgh",
         "7B 812C 07  05 02 3E 02 01 'x  03 00 00 03",
@@ -217,7 +224,7 @@ fn fuzz_object_streams() {
 
 #[test]
 fn fuzz_datagrams() {
-    let mut random = Random(4);
+    let mut random = Random::new(4);
     let seeds = [
         "0C 01 03 'ab",
         "03 01 03 09 07 02 3E 02 'ab",
@@ -249,7 +256,7 @@ fn fuzz_datagrams() {
 
 #[test]
 fn fuzz_properties() {
-    let mut random = Random(5);
+    let mut random = Random::new(5);
     let seeds = ["02 64 02 65 02 66 05 02 30 01 03 07 14 02", "0B 02 0B 00"].map(hex);
     for _ in 0..rounds() {
         let extensions = random.input(&seeds);

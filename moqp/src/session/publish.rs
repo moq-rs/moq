@@ -3,6 +3,7 @@
 use super::MoQSession;
 use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
 use super::namespaces::check_published_namespace;
+use super::request_update::check_new_group_request;
 use super::track_publisher::TrackPublisher;
 use super::track_receive_state::SubscribeTrackReceiveState;
 use crate::codec::MoQControlCodec;
@@ -227,6 +228,7 @@ impl MoQSession {
         self.check_answer(request_id, FrameType::Publish)?;
         let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
         let filter = ok.params.filter;
+        check_new_group_request(request, ok.params.new_group_request)?;
         let mut settings = request.settings.clone();
         let (params, update) = split_publish_ok(self.version, &mut settings, ok.params)?;
         let full_track_name = request.full_track_name.clone();

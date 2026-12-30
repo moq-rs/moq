@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use super::fetch::{FetchData, FetchReceiveState};
-use super::namespaces::{Namespaces, names_a_track};
+use super::namespaces::{Namespaces, has_uri, names_a_track};
 use super::request_update::{ReceivedUpdate, SentUpdate};
 use super::track_publisher::TrackPublisher;
 use super::track_receive_state::{PausedData, SubscribeTrackReceiveState};
@@ -20,9 +20,9 @@ use crate::{
     AbsoluteLocation, AuthToken, ControlMessage, Direction, Error, Event, FetchParameters,
     FullTrackName, GroupOrder, LocationFilter, PublishDone, PublishDoneStatusCode,
     PublishOkParameters, PublishParameters, RangeFilters, RequestError, RequestErrorCode,
-    RequestId, RequestUpdateParameters, ResetStreamErrorCode, SendPriority, SessionCloseErrorCode,
-    StreamId, SubscribeParameters, SubscribeRange, TrackNamespace, TransportAction,
-    to_subscribe_range,
+    RequestId, RequestUpdateParameters, ResetStreamErrorCode, Role, SendPriority,
+    SessionCloseErrorCode, StreamId, SubscribeParameters, SubscribeRange, TrackNamespace,
+    TransportAction, to_subscribe_range,
 };
 
 /// Bytes of messages that wait until we have answered what came before them.
@@ -573,6 +573,9 @@ impl MoQSession {
             }
             Frame::RequestError(error) if names_a_track(request.request, &error) => {
                 self.violation("a REDIRECT of a namespace names a track");
+            }
+            Frame::RequestError(error) if self.role == Role::Server && has_uri(&error) => {
+                self.violation("a client sends no URI in a REDIRECT");
             }
             Frame::RequestError(error) if is_ours && !accepted => {
                 self.on_request_rejected(request_id, error);

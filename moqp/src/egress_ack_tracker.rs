@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::delivery_timer::DeliveryTimeouts;
-use crate::uni_stream_queue::StreamRank;
+use crate::uni_stream_queue::{Lane, StreamRank};
 use crate::{DataStreamId, RequestId, StreamId};
 
 /// A transport that does not report `Finished` must not fill our memory.
@@ -31,6 +31,17 @@ pub(crate) struct SentStream {
     /// As the publisher set them.
     pub(crate) timeouts: DeliveryTimeouts,
     pub(crate) complete_at: Instant,
+}
+
+impl SentStream {
+    /// The transport has not accepted all of it.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.written < self.handed
+    }
+
+    pub(crate) fn lane(&self) -> Lane {
+        (self.request_id, self.priority.map(|_| self.data_stream_id))
+    }
 }
 
 impl EgressAckTracker {

@@ -55,6 +55,19 @@ impl ReceivedUpdate {
     }
 }
 
+/// 9.20.19: outside of SUBSCRIBE only if the track has DYNAMIC_GROUPS.
+pub(super) fn check_new_group_request(request: &Request, group: Option<u64>) -> Result<(), Error> {
+    if let Track::Subscriber(subscriber) = &request.track
+        && group.is_some()
+        && !subscriber.has_dynamic_groups
+        // Otherwise, we do not know.
+        && request.settings.include_properties
+    {
+        return Err(api_error("the track has no dynamic groups"));
+    }
+    Ok(())
+}
+
 impl MoQSession {
     // --- Updates that we send
 
@@ -87,6 +100,7 @@ impl MoQSession {
             return Err(api_error("too many updates wait for an answer"));
         }
         check_our_tokens(&params.auth_tokens)?;
+        check_new_group_request(request, params.new_group_request)?;
         if params.fill.is_some() && fills_are_fetches(self.version) {
             return Err(Error::NotSupported("a fill of a running subscription"));
         }

@@ -602,6 +602,56 @@ fn update_with_fill(existing: RequestId, filter: LocationFilter) -> Message {
     Message::RequestUpdate(RequestUpdate::new(existing, params))
 }
 
+/// Of the same group, the past goes before the present, but not if its groups come in another
+/// order (5.1.2).
+#[rstest]
+#[case(GroupOrder::OldestFirst, [(5, false), (5, true), (6, true)])]
+#[case(GroupOrder::NewestFirst, [(5, true), (6, true), (5, false)])]
+fn a_fill_and_its_subscription_have_an_order(
+    #[case] order: GroupOrder,
+    #[case] expected: [(u64, bool); 3],
+) {
+    let options = Options {
+        uni_credit: [1, 1], // For the control streams.
+        ..Options::default()
+    };
+    let mut pair = Pair::connected(Draft22, options);
+    let mut subscribe = subscribe_with_fill(LocationFilter::AbsoluteStart(at(5, 0)));
+    if let Message::Subscribe(subscribe) = &mut subscribe {
+        subscribe.params.group_order = Some(GroupOrder::OldestFirst);
+        subscribe.params.fill.as_mut().unwrap().group_order = Some(order);
+    }
+    pair.control(Client, Local(0), subscribe).unwrap();
+    pair.run(&mut Choices::default());
+    let mut ok = SubscribeOk::default();
+    ok.largest = Some(at(5, 1));
+    pair.control(Server, Peer(0), Message::SubscribeOk(ok))
+        .unwrap();
+    let next_group = DataStreamId::new(3);
+    pair.write(Server, Peer(0), begin(next_group, 6)).unwrap();
+    pair.write(Server, Peer(0), begin(A, 5)).unwrap();
+    let fill = TrackItem::BeginFill {
+        data_stream_id: B,
+        update: None,
+    };
+    pair.write(Server, Peer(0), fill).unwrap();
+    let now = pair.now;
+    pair.write(Server, Peer(0), object(B, 5, 0, 0, now))
+        .unwrap();
+    for _ in 0..3 {
+        pair.give_credit(Server, 1);
+    }
+    let mut opened = Vec::new();
+    for priority in pair.priorities(Server) {
+        if let SendPriority::Data { rank, .. } = priority {
+            // `u64::MAX - group` if the newest one goes first.
+            let group = rank.group.min(u64::MAX - rank.group);
+            opened.push((group, rank.from_subscription));
+        }
+    }
+    assert_eq!(opened, expected);
+}
+
 /// Several at a time, and each says which update it is for.
 #[test]
 fn fills_in_updates() {
