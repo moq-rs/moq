@@ -1,18 +1,28 @@
 //! SUBSCRIBE_TRACKS and PUBLISH_SKIPPED (9.18, 9.19), from both sides. The tracks themselves
 //! come as PUBLISHes, each of them a request of its own.
 
-use super::bidi_stream_control::check_our_tokens;
+use super::bidi_stream_control::{TrackSettings, check_our_tokens};
 use super::namespaces::join;
 use super::{MoQSession, api_error};
 use crate::codec::MoQControlCodec;
 use crate::framer::{Frame, FrameType};
 use crate::{
     ControlMessage, Error, Event, MoQStatsEvent, PublishBlocked, RangeFilters, RequestId, StreamId,
-    SubscribeTracks, SubscribeTracksOk,
+    SubscribeTracks, SubscribeTracksOk, SubscribeTracksParameters,
 };
 
 const KIND: FrameType = FrameType::SubscribeTracks;
 const TOO_LONG: &str = "with its prefix, the name of the track is too long";
+
+/// Only what counts for the PUBLISHes.
+fn settings_for_tracks(
+    params: &SubscribeTracksParameters,
+    range_filters: RangeFilters,
+) -> TrackSettings {
+    TrackSettings::without_data()
+        .with_range_filters(range_filters)
+        .with_properties(params.include_properties)
+}
 
 impl MoQSession {
     // --- We subscribe
@@ -28,13 +38,14 @@ impl MoQSession {
         let none = RangeFilters::default();
         let range_filters =
             self.check_our_range_filters(&none, &params.range_filters, params.fill.as_ref())?;
+        let settings = settings_for_tracks(params, range_filters);
         let prefix = subscribe_tracks.track_namespace_prefix.clone();
         self.check_our_prefix(KIND, &prefix, None)?;
         let frame = Frame::SubscribeTracks {
             request_id: self.next_request_id,
             subscribe_tracks,
         };
-        self.send_namespace_request(request_id, KIND, prefix, range_filters, frame)
+        self.send_namespace_request(request_id, KIND, prefix, settings, frame)
     }
 
     pub(super) fn on_subscribe_tracks_ok(&mut self, request_id: RequestId, ok: SubscribeTracksOk) {
@@ -82,16 +93,10 @@ impl MoQSession {
             Ok(range_filters) => range_filters,
             Err(error) => return self.reject_request(stream_id, KIND, error, fin),
         };
+        let settings = settings_for_tracks(params, range_filters);
         let message = ControlMessage::SubscribeTracks(subscribe_tracks);
         self.add_namespace_request(
-            stream_id,
-            wire_id,
-            codec,
-            fin,
-            KIND,
-            prefix,
-            range_filters,
-            message,
+            stream_id, wire_id, codec, fin, KIND, prefix, settings, message,
         );
     }
 

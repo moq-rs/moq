@@ -1,13 +1,12 @@
 //! PUBLISH_NAMESPACE (9.14), from both sides. Whoever has sent it withdraws it with a reset.
 
 use super::MoQSession;
-use super::bidi_stream_control::check_our_tokens;
+use super::bidi_stream_control::{TrackSettings, check_our_tokens};
 use super::namespaces::check_published_namespace;
 use crate::codec::MoQControlCodec;
 use crate::framer::{Frame, FrameType};
 use crate::{
-    ControlMessage, Error, MoQStatsEvent, PublishNamespace, PublishNamespaceOk, RangeFilters,
-    RequestId, StreamId,
+    ControlMessage, Error, MoQStatsEvent, PublishNamespace, PublishNamespaceOk, RequestId, StreamId,
 };
 
 const KIND: FrameType = FrameType::PublishNamespace;
@@ -26,7 +25,7 @@ impl MoQSession {
             request_id: self.next_request_id,
             publish_namespace,
         };
-        let none = RangeFilters::default();
+        let none = TrackSettings::without_data();
         self.send_namespace_request(request_id, KIND, namespace, none, frame)
     }
 
@@ -41,7 +40,7 @@ impl MoQSession {
         if self.check_peer_tokens(&publish_namespace.auth_tokens) {
             let namespace = publish_namespace.track_namespace.clone();
             let message = ControlMessage::PublishNamespace(publish_namespace);
-            let none = RangeFilters::default();
+            let none = TrackSettings::without_data();
             self.add_namespace_request(
                 stream_id, wire_id, codec, fin, KIND, namespace, none, message,
             );

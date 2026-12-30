@@ -235,6 +235,16 @@ impl RangeFilters {
     /// Whether an object passes, as far as it depends on the object: filters on properties of
     /// the track do not count here. `default_priority`: that of the track, if it has one.
     pub fn passes_object(&self, header: &ObjectHeader, default_priority: Option<u8>) -> bool {
+        let default_priority = default_priority.unwrap_or(DEFAULT_PUBLISHER_PRIORITY);
+        self.may_pass_object(header, Some(default_priority))
+    }
+
+    /// The same if the properties of the track may be unknown, and `default_priority` with them.
+    pub(crate) fn may_pass_object(
+        &self,
+        header: &ObjectHeader,
+        default_priority: Option<u8>,
+    ) -> bool {
         self.filters.is_empty()
             || self.sets().any(|set| {
                 set.iter()
@@ -292,10 +302,7 @@ fn passes(
         RangeFilterType::ObjectId => contains(ranges, header.id),
         RangeFilterType::Priority => {
             let priority = header.priority.or(default_priority);
-            contains(
-                ranges,
-                priority.unwrap_or(DEFAULT_PUBLISHER_PRIORITY).into(),
-            )
+            priority.is_none_or(|priority| contains(ranges, priority.into()))
         }
         RangeFilterType::ObjectProperty => has_property(&header.extensions, key, ranges),
         RangeFilterType::TrackProperty => true,

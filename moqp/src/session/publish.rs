@@ -24,7 +24,7 @@ impl MoQSession {
     pub(super) fn publish(
         &mut self,
         request_id: RequestId,
-        publish: PublishRequest,
+        mut publish: PublishRequest,
     ) -> Result<(), Error> {
         self.check_new_request(request_id)?;
         check_our_tokens(&publish.params.auth_tokens)?;
@@ -34,7 +34,11 @@ impl MoQSession {
         }
         let properties = TrackProperties::try_from(&publish.extensions)?;
         let namespace = &publish.full_track_name.track_namespace;
-        let range_filters = self.filters_for_our_publish(namespace, &publish.extensions)?;
+        let (range_filters, include_properties) =
+            self.filters_for_our_publish(namespace, &publish.extensions)?;
+        if !include_properties {
+            publish.extensions = Extensions::new();
+        }
         let track_alias = self.next_track_alias;
         let largest = publish.largest;
         let request = Request::new(
@@ -189,14 +193,14 @@ impl MoQSession {
         subscriber.set_properties(&properties);
         subscriber.largest = publish.largest;
         let namespace = &publish.full_track_name.track_namespace;
-        let range_filters = self.filters_for_peer_publish(namespace, &publish.extensions);
+        let settings = TrackSettings::from_publish(&publish.params, publish.largest);
+        let settings = self.settings_for_peer_publish(settings, namespace, &publish.extensions);
         let request = Request::new(
             self.now,
             FrameType::Publish,
             publish.full_track_name.clone(),
             codec,
-            TrackSettings::from_publish(&publish.params, publish.largest)
-                .with_range_filters(range_filters),
+            settings,
             Track::Subscriber(subscriber),
         )
         .on_stream(stream_id, wire_id, fin);

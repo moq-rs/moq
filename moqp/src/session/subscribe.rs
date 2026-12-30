@@ -9,9 +9,9 @@ use crate::codec::MoQControlCodec;
 use crate::compat18::allows_one_subscription_per_track;
 use crate::framer::{Frame, FrameType, StreamContext};
 use crate::{
-    ControlMessage, Error, Event, FullTrackName, MoQStatsEvent, RangeFilters, RequestError,
-    RequestErrorCode, RequestId, ResetStreamErrorCode, StreamId, SubscribeOk, SubscribeRequest,
-    TrackProperties, to_subscribe_range,
+    ControlMessage, Error, Event, Extensions, FullTrackName, MoQStatsEvent, RangeFilters,
+    RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, StreamId, SubscribeOk,
+    SubscribeRequest, TrackProperties, to_subscribe_range,
 };
 
 impl MoQSession {
@@ -33,8 +33,9 @@ impl MoQSession {
         if self.is_duplicate(&subscribe.full_track_name, false) {
             return Err(Error::NotSupported("a second subscription to a track"));
         }
-        let settings =
-            TrackSettings::from_subscribe(params, None).with_range_filters(range_filters);
+        let settings = TrackSettings::from_subscribe(params, None)
+            .with_range_filters(range_filters)
+            .with_properties(params.include_properties);
         let filter = subscribe.params.filter;
         let fill = self.plan_fill(&mut subscribe)?;
         let request = Request::new(
@@ -154,7 +155,9 @@ impl MoQSession {
             FrameType::Subscribe,
             subscribe.full_track_name.clone(),
             codec,
-            TrackSettings::from_subscribe(params, None).with_range_filters(range_filters),
+            TrackSettings::from_subscribe(params, None)
+                .with_range_filters(range_filters)
+                .with_properties(params.include_properties),
             Track::Publisher(TrackPublisher::unanswered(params.fill.clone())),
         )
         .on_stream(stream_id, wire_id, fin);
@@ -180,10 +183,10 @@ impl MoQSession {
     pub(super) fn subscribe_ok(
         &mut self,
         request_id: RequestId,
-        ok: SubscribeOk,
+        mut ok: SubscribeOk,
     ) -> Result<(), Error> {
         self.check_answer(request_id, FrameType::Subscribe)?;
-        let properties = TrackProperties::try_from(&ok.extensions)?;
+        let properties = self.answer_properties(request_id, &mut ok.extensions)?;
         let largest = ok.largest;
         let track_alias = self.next_track_alias;
         let frame = Frame::SubscribeOk {
@@ -209,6 +212,21 @@ impl MoQSession {
         self.stats(request_id, MoQStatsEvent::SubscribeSuccess);
         self.accept(request_id);
         Ok(())
+    }
+
+    /// The properties of the track, for ourselves. The peer may have asked us to leave them out
+    /// (9.20.21).
+    pub(super) fn answer_properties(
+        &self,
+        request_id: RequestId,
+        extensions: &mut Extensions,
+    ) -> Result<TrackProperties, Error> {
+        let properties = TrackProperties::try_from(&*extensions)?;
+        let request = self.requests.get(&request_id);
+        if request.is_some_and(|request| !request.settings.include_properties) {
+            *extensions = Extensions::new();
+        }
+        Ok(properties)
     }
 
     /// Reads what has waited for the answer.

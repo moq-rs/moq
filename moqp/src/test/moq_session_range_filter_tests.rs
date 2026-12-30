@@ -1027,3 +1027,100 @@ fn an_update_changes_the_filters_of_tracks() {
     let result = pair.control(Client, Local(2), update_to(&[ids(&[(1, 1)])]));
     assert!(is_api_error(&result.unwrap_err()));
 }
+
+/// 9.20.21: the publisher's session goes by the properties, and does not send them.
+#[test]
+fn a_subscriber_that_does_not_want_properties() {
+    let priority = |value| {
+        let key = property::DEFAULT_PUBLISHER_PRIORITY;
+        encode_properties([
+            (LEVEL, PropertyValue::Integer(1)),
+            (key, PropertyValue::Integer(value)),
+        ])
+    };
+    let low = RangeFilter::priority(0, [0..=9]).unwrap();
+
+    let mut pair = Pair::connected(Draft22, Options::default());
+    let mut subscribe = subscribe_with(std::slice::from_ref(&low));
+    subscribe.params.include_properties = Some(false);
+    pair.control(Client, Local(0), Message::Subscribe(subscribe))
+        .unwrap();
+    pair.run(&mut Choices::default());
+    let mut ok = SubscribeOk::default();
+    ok.extensions = priority(5).unwrap();
+    pair.control(Server, Peer(0), Message::SubscribeOk(ok))
+        .unwrap();
+    pair.run(&mut Choices::default());
+    let events = pair.take_events(Client);
+    let answer = events.iter().find_map(|event| match event {
+        Event::Control {
+            message: Message::SubscribeOk(ok),
+            ..
+        } => Some(ok),
+        _ => None,
+    });
+    assert!(answer.unwrap().extensions.is_empty());
+    let now = pair.now;
+    for (stream, group, own) in [(A, 0, None), (B, 1, Some(10))] {
+        let mut item = begin(stream, group);
+        if let TrackItem::BeginSubgroup { priority, .. } = &mut item {
+            *priority = own;
+        }
+        pair.write(Server, Peer(0), item).unwrap();
+        let mut item = object(stream, group, 0, 0, now);
+        if let TrackItem::BeginObject { header, .. } = &mut item {
+            header.priority = own;
+        }
+        pair.write(Server, Peer(0), item).unwrap();
+    }
+    pair.run(&mut Choices::default());
+    // It has the default priority. The subscriber does not know that, and does not drop it.
+    let expected = Received::new(&["group 0: 0/0"], &[]);
+    assert_eq!(pair.received(Client, Local(0)), expected);
+
+    let mut pair = Pair::connected(Draft22, Options::default());
+    let mut subscribe = SubscribeTracks::new(track("a").track_namespace);
+    subscribe.params.include_properties = Some(false);
+    subscribe.params.range_filters = vec![
+        wants_level(0, 1),
+        ids(&[(0, 1)]),
+        wants_level(1, 2),
+        RangeFilter::object_id(1, [2..=4]).unwrap(),
+    ];
+    pair.control(Client, Local(0), Message::SubscribeTracks(subscribe))
+        .unwrap();
+    pair.run(&mut Choices::default());
+    let ok = Message::SubscribeTracksOk(SubscribeTracksOk::default());
+    pair.control(Server, Peer(0), ok).unwrap();
+    pair.run(&mut Choices::default());
+    pair.control(Server, Local(0), publish("x", level(2)))
+        .unwrap();
+    pair.run(&mut Choices::default());
+    let events = pair.take_events(Client);
+    let Some(Event::Control {
+        message: Message::Publish(publish),
+        ..
+    }) = events.last()
+    else {
+        panic!("{events:?}");
+    };
+    assert!(publish.extensions.is_empty());
+    assert_eq!(published(&mut pair, Local(0), Peer(0)), [2, 3, 4]);
+    // It cannot tell which of its filters count, and what an update does to them.
+    let mut params = RequestUpdateParameters::default();
+    params.range_filters = vec![RangeFilter::subgroup(0, [0..=0]).unwrap()];
+    let update = Message::RequestUpdate(RequestUpdate::new(Peer(0), params));
+    pair.control(Client, Local(1), update).unwrap();
+    pair.run(&mut Choices::default());
+    pair.control(Server, Peer(1), update_ok()).unwrap();
+    pair.run(&mut Choices::default());
+    pair.write(Server, Local(0), begin(B, 1)).unwrap();
+    for id in 0..10 {
+        pair.write(Server, Local(0), object(B, 1, id, 0, now))
+            .unwrap();
+    }
+    pair.run(&mut Choices::default());
+    let data = pair.take_data(Client);
+    // The first set has only the new filter, the second one is what it was.
+    assert_eq!(ids_of(&data, Peer(0)), (0..10).collect::<Vec<_>>());
+}

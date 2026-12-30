@@ -19,6 +19,7 @@ use super::{MoQSession, api_error};
 use crate::codec::{MoQObjectStreamCodec, ObjectStreamItem};
 use crate::compat18::{must_trim, object_starts_with_payload};
 use crate::framer::{FrameType, SubgroupHeader};
+use crate::range_filters::DEFAULT_PUBLISHER_PRIORITY;
 use crate::timers::TimerId;
 use crate::{
     AbsoluteLocation, BeginSubgroupOptions, DataStreamId, Error, Fetch, FlowControlState,
@@ -379,8 +380,13 @@ impl Request {
             return self.accepted;
         }
         let location = AbsoluteLocation::new(header.group, header.id);
-        let default_priority = self.subscriber().and_then(|state| state.default_priority);
-        let passes = |filters: &RangeFilters| filters.passes_object(header, default_priority);
+        let mut default_priority = self.subscriber().and_then(|state| state.default_priority);
+        if self.settings.include_properties {
+            default_priority = default_priority.or(Some(DEFAULT_PUBLISHER_PRIORITY));
+        }
+        let passes = |filters: &RangeFilters| {
+            self.settings.has_unknown_filters || filters.may_pass_object(header, default_priority)
+        };
         let mut is_selected = self.settings.range.contains(location);
         if is_selected && passes(&self.settings.range_filters) {
             return true;

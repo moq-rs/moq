@@ -2,7 +2,7 @@
 //! and whoever has made it to what comes, because an update takes effect at the two sides at
 //! different times.
 
-use super::bidi_stream_control::Request;
+use super::bidi_stream_control::{Request, TrackSettings};
 use super::{MoQSession, api_error};
 use crate::framer::FrameType;
 use crate::{
@@ -98,33 +98,45 @@ impl MoQSession {
         })
     }
 
-    /// What the subscriber wants of a track that we publish (3.6.1).
+    /// What the subscriber wants of a track that we publish (3.6.1), and whether it wants to know
+    /// its properties.
     pub(super) fn filters_for_our_publish(
         &self,
         namespace: &TrackNamespace,
         extensions: &Extensions,
-    ) -> Result<RangeFilters, Error> {
+    ) -> Result<(RangeFilters, bool), Error> {
         let Some(request) = self.tracks_request(false, namespace) else {
-            return Ok(RangeFilters::default());
+            return Ok((RangeFilters::default(), true));
         };
-        let filters = &request.settings.range_filters;
-        filters.for_track(extensions).ok_or(api_error(
+        let settings = &request.settings;
+        let filters = settings.range_filters.for_track(extensions);
+        let filters = filters.ok_or(api_error(
             "the filters of the SUBSCRIBE_TRACKS leave this track out",
-        ))
+        ))?;
+        Ok((filters, settings.include_properties))
     }
 
     /// What we want of a track that the peer publishes.
-    pub(super) fn filters_for_peer_publish(
+    pub(super) fn settings_for_peer_publish(
         &self,
+        settings: TrackSettings,
         namespace: &TrackNamespace,
         extensions: &Extensions,
-    ) -> RangeFilters {
-        let request = self.tracks_request(true, namespace);
-        // While an update is under way, nobody knows which filters the publisher has used. And
-        // if ours leave the track out, it was not sent because of them.
-        request
-            .filter(|request| request.sent_updates.is_empty())
-            .and_then(|request| request.settings.range_filters.for_track(extensions))
-            .unwrap_or_default()
+    ) -> TrackSettings {
+        let Some(request) = self.tracks_request(true, namespace) else {
+            return settings;
+        };
+        let wanted = &request.settings;
+        let mut settings = settings.with_properties(Some(wanted.include_properties));
+        // While an update is under way, nobody knows which filters the publisher has used, and
+        // without the properties, not which sets of them. If ours leave the track out, it was not
+        // sent because of them.
+        let is_known = request.sent_updates.is_empty() && wanted.include_properties;
+        let filters = is_known.then(|| wanted.range_filters.for_track(extensions));
+        match filters.flatten() {
+            Some(filters) => settings.range_filters = filters,
+            None => settings.has_unknown_filters = !wanted.range_filters.is_empty(),
+        }
+        settings
     }
 }

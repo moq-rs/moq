@@ -15,7 +15,7 @@ use crate::timers::TimerId;
 use crate::{
     ControlMessage, DataStreamId, Error, Event, Fetch, FetchOk, LocationFilter, MoQStatsEvent,
     RangeFilters, RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, StreamId,
-    SubscribeRange, TrackItem, TrackProperties, to_subscribe_range,
+    SubscribeRange, TrackItem, to_subscribe_range,
 };
 
 /// A FETCH that we made.
@@ -321,9 +321,9 @@ impl MoQSession {
         self.add_peer_request(stream_id, request, ControlMessage::Fetch(fetch));
     }
 
-    pub(super) fn fetch_ok(&mut self, request_id: RequestId, ok: FetchOk) -> Result<(), Error> {
+    pub(super) fn fetch_ok(&mut self, request_id: RequestId, mut ok: FetchOk) -> Result<(), Error> {
         self.check_answer(request_id, FrameType::Fetch)?;
-        let properties = TrackProperties::try_from(&ok.extensions)?;
+        let properties = self.answer_properties(request_id, &mut ok.extensions)?;
         if let Some(publisher) = self.publisher(request_id)
             && let Some(FetchResponse {
                 range: Some(range), ..
