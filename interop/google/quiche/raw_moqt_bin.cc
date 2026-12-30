@@ -2,12 +2,13 @@
 // QUICHE.
 //
 // raw_moqt --role=server|client
-//          --action=subscribe|fetch|track_status|publish|others ...
+//          --action=subscribe|fetch|track_status|publish|
+//                   publish_namespace|subscribe_namespace ...
 //
 // A server always serves the track, accepts a PUBLISH and prints its objects.
+// It also prints the namespaces that the peer publishes, and tells it of some.
 // A client either subscribes or fetches and prints, or asks for the status, or
-// publishes, or makes the requests that moqt does not know, one after the
-// other.
+// publishes, or does the same with namespaces.
 
 #include <algorithm>
 #include <cstddef>
@@ -65,7 +66,8 @@
 DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, role, "server", "server|client");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, action, "subscribe",
                                 "Of a client: subscribe|fetch|track_status|"
-                                "publish|others");
+                                "publish|publish_namespace|"
+                                "subscribe_namespace");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(bool, web_transport, false,
                                 "WebTransport instead of plain QUIC");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(int32_t, port, 9700, "UDP port on 127.0.0.1");
@@ -73,7 +75,23 @@ DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, versions, "moqt-22,moqt-18",
                                 "ALPNs, the best one first");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, mode, "spg", "spg|spo|datagram");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, path, "/live", "Path in SETUP");
-DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, ns, "moq-date", "Namespace");
+DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, ns, "moq-date",
+                                "Namespace, its fields separated by /");
+DEFINE_QUICHE_COMMAND_LINE_FLAG(
+    bool, until_cancelled, false,
+    "publish_namespace: until the peer cancels it, not until its answers");
+DEFINE_QUICHE_COMMAND_LINE_FLAG(
+    int32_t, namespaces, 0,
+    "subscribe_namespace: unsubscribe after so many messages, or send "
+    "--new_prefix. Otherwise go on until the end");
+DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, new_prefix, "",
+                                "subscribe_namespace: see --namespaces");
+DEFINE_QUICHE_COMMAND_LINE_FLAG(
+    bool, cancel_namespaces, false,
+    "Server: cancel each namespace of the peer soon after its OK");
+DEFINE_QUICHE_COMMAND_LINE_FLAG(
+    bool, end_namespaces, false,
+    "Server: end the answer to SUBSCRIBE_NAMESPACE after the last message");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, name, "date", "Track");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(
     std::string, filter, "next",
@@ -206,9 +224,40 @@ MessageParameters SubscribeParameters() {
   return p;
 }
 
+TrackNamespace Namespace(const std::string& text) {
+  TrackNamespace made;
+  for (absl::string_view field : absl::StrSplit(text, '/')) {
+    QUICHE_CHECK(made.AddElement(field));
+  }
+  return made;
+}
+
 FullTrackName TrackName() {
-  return FullTrackName({GetQuicheCommandLineFlag(FLAGS_ns)},
+  return FullTrackName(Namespace(GetQuicheCommandLineFlag(FLAGS_ns)),
                        GetQuicheCommandLineFlag(FLAGS_name));
+}
+
+// "a/b", and not as the drafts write it.
+std::string Text(const TrackNamespace& name) {
+  std::string text;
+  for (size_t i = 0; i < name.number_of_elements(); ++i) {
+    absl::StrAppend(&text, i == 0 ? "" : "/", name.tuple()[i]);
+  }
+  return text;
+}
+
+quic::QuicTime Now() { return quic::QuicDefaultClock::Get()->Now(); }
+
+// The answer to a request.
+void PrintAnswer(
+    absl::string_view what,
+    const std::variant<MessageParameters, MoqtRequestErrorInfo>& answer) {
+  if (answer.index() == 0) {
+    Print("ns: ", what, " accepted");
+  } else {
+    Print("ns: ", what, " refused, code ",
+          static_cast<uint64_t>(std::get<1>(answer).error_code));
+  }
 }
 
 void PrintObject(absl::string_view who, const PublishedObjectMetadata& metadata,
@@ -399,6 +448,78 @@ class TestTrack : public MoqtTrackPublisher {
   bool ended_ = false;
 };
 
+// What the peer gets when it asks for namespaces: "a" and "b/c", a little later
+// the end of "a", and "d" for each new prefix.
+class ServedNamespaces : public MoqtNamespaceTask {
+ public:
+  explicit ServedNamespaces(const TrackNamespace& prefix)
+      : prefix_(prefix), started_(Now()) {
+    Add("a", TransactionType::kAdd);
+    Add("b/c", TransactionType::kAdd);
+    all().insert(this);
+  }
+  ~ServedNamespaces() override {
+    all().erase(this);
+    Print("ns: the subscriber of ", Text(prefix_), " has gone");
+  }
+
+  static absl::flat_hash_set<ServedNamespaces*>& all() {
+    static auto* set = new absl::flat_hash_set<ServedNamespaces*>();
+    return *set;
+  }
+
+  void Step() {
+    if (is_a_gone_ ||
+        Now() - started_ < quic::QuicTimeDelta::FromMilliseconds(100)) {
+      return;
+    }
+    is_a_gone_ = true;
+    Add("a", TransactionType::kDelete);
+    is_ended_ = GetQuicheCommandLineFlag(FLAGS_end_namespaces);
+    if (callback_ != nullptr) callback_();
+  }
+
+  void SetObjectsAvailableCallback(ObjectsAvailableCallback absl_nullable
+                                       callback) override {
+    callback_ = std::move(callback);
+    if (callback_ != nullptr) callback_();
+  }
+  GetNextResult GetNextSuffix(TrackNamespace& suffix,
+                              TransactionType& type) override {
+    if (next_ == messages_.size()) return is_ended_ ? kEof : kPending;
+    suffix = messages_[next_].first;
+    type = messages_[next_++].second;
+    return kSuccess;
+  }
+  std::optional<webtransport::StreamErrorCode> GetStatus() override {
+    return std::nullopt;
+  }
+  void Update(const MessageParameters& parameters,
+              MoqtResponseCallback respond) override {
+    Print("ns: new prefix ",
+          parameters.track_namespace_prefix.has_value()
+              ? Text(*parameters.track_namespace_prefix)
+              : "none");
+    std::move(respond)(MessageParameters());
+    Add("d", TransactionType::kAdd);
+    if (callback_ != nullptr) callback_();
+  }
+  const TrackNamespace& prefix() override { return prefix_; }
+
+ private:
+  void Add(const std::string& suffix, TransactionType type) {
+    messages_.emplace_back(Namespace(suffix), type);
+  }
+
+  const TrackNamespace prefix_;
+  const quic::QuicTime started_;
+  std::vector<std::pair<TrackNamespace, TransactionType>> messages_;
+  size_t next_ = 0;
+  bool is_a_gone_ = false;
+  bool is_ended_ = false;
+  ObjectsAvailableCallback absl_nullable callback_ = nullptr;
+};
+
 // Prints what a subscription gets.
 class Printer : public SubscribeVisitor {
  public:
@@ -487,6 +608,27 @@ struct App {
       std::move(respond)(MessageParameters());
       return &printer;
     };
+    callbacks.incoming_publish_namespace_callback =
+        [this](const TrackNamespace& name,
+               const MessageParameters* absl_nullable parameters,
+               MoqtResponseCallback absl_nullable respond) {
+      if (parameters == nullptr) {
+        Print("ns: PUBLISH_NAMESPACE_DONE ", Text(name));
+        return;
+      }
+      Print("ns: PUBLISH_NAMESPACE ", Text(name), ", ", Text(*parameters));
+      std::move(respond)(MessageParameters());
+      if (GetQuicheCommandLineFlag(FLAGS_cancel_namespaces)) {
+        to_cancel.emplace_back(Now(), name);
+      }
+    };
+    callbacks.incoming_subscribe_namespace_callback =
+        [](const TrackNamespace& prefix, const MessageParameters& parameters,
+           MoqtResponseCallback respond) {
+      Print("ns: SUBSCRIBE_NAMESPACE ", Text(prefix), ", ", Text(parameters));
+      std::move(respond)(MessageParameters());
+      return std::make_unique<ServedNamespaces>(prefix);
+    };
     return callbacks;
   }
 
@@ -512,6 +654,18 @@ struct App {
         now - last_tick >= quic::QuicTimeDelta::FromMilliseconds(60)) {
       last_tick = now;
       track->Tick();
+    }
+    for (ServedNamespaces* served : std::vector<ServedNamespaces*>(
+             ServedNamespaces::all().begin(), ServedNamespaces::all().end())) {
+      served->Step();
+    }
+    // A reset may overtake the OK and destroy it, so not at once.
+    if (session != nullptr && !to_cancel.empty() &&
+        now - to_cancel[0].first >=
+            quic::QuicTimeDelta::FromMilliseconds(100)) {
+      const TrackNamespace name = to_cancel[0].second;
+      to_cancel.erase(to_cancel.begin());
+      session->PublishNamespaceCancel(name, kResetCodeTooFarBehind);
     }
     const int32_t pause = GetQuicheCommandLineFlag(FLAGS_pause_after);
     if (session != nullptr && pause > 0 && !paused &&
@@ -558,6 +712,7 @@ struct App {
   bool notified = false;
   bool going_away = false;
   bool sent_goaway = false;
+  std::vector<std::pair<quic::QuicTime, TrackNamespace>> to_cancel;
 };
 
 class Dispatcher : public quic::QuicDispatcher {
@@ -710,35 +865,87 @@ int RunServer(App& app) {
   return result;
 }
 
-// Sends the next request when the one before has its answer.
-void AskForOthers(App& app, int& step, int& answers) {
-  if (step > answers || app.session == nullptr) return;
-  auto print = [&answers](absl::string_view what, uint64_t code) {
-    ++answers;
-    Print("others: ", what, " refused, code ", code);
-  };
-  auto on_answer = [print](absl::string_view what) {
-    return [=](std::variant<MessageParameters, MoqtRequestErrorInfo> answer) {
-      print(what, answer.index() == 0 ? 999
-                                      : static_cast<uint64_t>(
-                                            std::get<1>(answer).error_code));
-    };
-  };
-  static std::unique_ptr<MoqtNamespaceTask> namespaces;
-  static TrackNamespace prefix({GetQuicheCommandLineFlag(FLAGS_ns)});
-  MoqtSession& session = *app.session;
-  switch (step++) {
-    case 0:
-      session.PublishNamespace(prefix, MessageParameters(),
-                               on_answer("PUBLISH_NAMESPACE"), [] {});
-      break;
-    case 1:
-      namespaces = session.SubscribeNamespace(prefix, MessageParameters(),
-                                              on_answer("SUBSCRIBE_NAMESPACE"));
-      break;
-    default:
-      namespaces = nullptr;
-      break;
+// One namespace, with an update, until its end.
+template <typename InTime>
+void PublishNamespace(App& app, InTime in_time) {
+  const TrackNamespace name = Namespace(GetQuicheCommandLineFlag(FLAGS_ns));
+  // Each of them says whether the peer has accepted it.
+  std::optional<bool> answer, update;
+  bool ended = false;
+  const bool sent = app.session->PublishNamespace(
+      name, MessageParameters(),
+      [&](std::variant<MessageParameters, MoqtRequestErrorInfo> response) {
+        PrintAnswer("PUBLISH_NAMESPACE", response);
+        answer = response.index() == 0;
+      },
+      [&] { ended = true; });
+  Print("ns: PUBLISH_NAMESPACE sent ", sent);
+  while (in_time() && !answer.has_value()) app.Step();
+  if (!answer.value_or(false)) return;
+  MessageParameters parameters;
+  parameters.authorization_tokens.emplace_back(AuthTokenType::kOutOfBand,
+                                               "secret");
+  app.session->PublishNamespaceUpdate(
+      name, parameters,
+      [&](std::variant<MessageParameters, MoqtRequestErrorInfo> response) {
+        PrintAnswer("REQUEST_UPDATE", response);
+        update = response.index() == 0;
+      });
+  while (in_time() && !update.has_value()) app.Step();
+  if (!GetQuicheCommandLineFlag(FLAGS_until_cancelled)) {
+    app.session->PublishNamespaceDone(name);
+    return;
+  }
+  while (in_time() && !ended) app.Step();
+  Print("ns: PUBLISH_NAMESPACE cancelled ", ended);
+}
+
+// Prints the namespaces of the peer.
+template <typename InTime>
+void SubscribeNamespace(App& app, InTime in_time) {
+  TrackNamespace prefix = Namespace(GetQuicheCommandLineFlag(FLAGS_ns));
+  std::optional<bool> answer;
+  std::unique_ptr<MoqtNamespaceTask> task = app.session->SubscribeNamespace(
+      prefix, SubscribeParameters(),
+      [&](std::variant<MessageParameters, MoqtRequestErrorInfo> response) {
+        PrintAnswer("SUBSCRIBE_NAMESPACE", response);
+        answer = response.index() == 0;
+      });
+  Print("ns: SUBSCRIBE_NAMESPACE sent ", task != nullptr);
+  const std::string new_prefix = GetQuicheCommandLineFlag(FLAGS_new_prefix);
+  const int32_t most = GetQuicheCommandLineFlag(FLAGS_namespaces);
+  int32_t messages = 0;
+  while (in_time() && task != nullptr && answer.value_or(true)) {
+    app.Step();
+    TrackNamespace suffix;
+    TransactionType type;
+    switch (task->GetNextSuffix(suffix, type)) {
+      case kPending:
+        continue;
+      case kEof:
+        Print("ns: end");
+        return;
+      case kError:
+        Print("ns: failed");
+        return;
+      case kSuccess:
+        break;
+    }
+    Print(type == TransactionType::kAdd ? "ns: NAMESPACE " :
+                                          "ns: NAMESPACE_DONE ",
+          Text(suffix));
+    if (++messages != most) continue;
+    if (new_prefix.empty()) {
+      Print("ns: unsubscribes");
+      return;
+    }
+    MessageParameters parameters;
+    parameters.track_namespace_prefix = Namespace(new_prefix);
+    task->Update(
+        parameters,
+        [](std::variant<MessageParameters, MoqtRequestErrorInfo> response) {
+          PrintAnswer("REQUEST_UPDATE", response);
+        });
   }
 }
 
@@ -834,13 +1041,10 @@ int RunClient(App& app) {
   }
   const std::string action = GetQuicheCommandLineFlag(FLAGS_action);
   bool answered = false;
-  if (action == "others") {
-    int step = 0;
-    int answers = 0;
-    while (in_time() && step < 3) {
-      AskForOthers(app, step, answers);
-      app.Step();
-    }
+  if (action == "publish_namespace") {
+    PublishNamespace(app, in_time);
+  } else if (action == "subscribe_namespace") {
+    SubscribeNamespace(app, in_time);
   } else if (action == "fetch") {
     std::unique_ptr<MoqtFetchTask> task = Fetch(*app.session);
     Print("fetch: FETCH sent ", task != nullptr);

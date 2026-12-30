@@ -1,9 +1,12 @@
 # Interop with Google's QUICHE
 
-QUICHE's own programs need namespaces, which `moqt` does not have yet, and they speak MoQT only over
-WebTransport. So `raw_moqt_bin.cc` is a small program around its `MoqtSession`. Over plain QUIC it
-uses `QuicGenericSession`, and with `--web_transport` QUICHE's `MoqtServer` and `MoqtClient`. It is a
-server or a client, and each can publish and subscribe: `raw_moqt --help`.
+QUICHE's own programs speak MoQT only over WebTransport, and do little of it. So `raw_moqt_bin.cc` is
+a small program around its `MoqtSession`. Over plain QUIC it uses `QuicGenericSession`, and with
+`--web_transport` QUICHE's `MoqtServer` and `MoqtClient`. It is a server or a client, and each can
+publish and subscribe, tracks and namespaces: `raw_moqt --help`.
+
+Of QUICHE's own programs, the tests use two over WebTransport: `moqt_relay` between two sessions of
+ours, and `moq_chat`, where we are the server and the other user.
 
 | File | What it is |
 | --- | --- |
@@ -30,3 +33,11 @@ FETCH is tested at draft 18, both ways. PUBLISH_STATE_NOTIFY is new in draft 22 
 and TRACK_STATUS at both. QUICHE knows the parameters of a fill, but sends none and does not take
 the stream: the live track is complete all the same. It has no joining FETCH, so there is no fill at
 draft 18.
+
+Where QUICHE does something else than we expect, the tests go around it:
+
+| What | Where |
+| --- | --- |
+| It does not have SUBSCRIBE_TRACKS yet | a test sees the refusal |
+| Its application does not learn that we have ended our namespaces with a FIN, only that we have reset them | we reset them there. The FIN is tested the other way round |
+| Over plain QUIC, it writes the codes of resets as WebTransport does it in HTTP/3 | the tests expect that |

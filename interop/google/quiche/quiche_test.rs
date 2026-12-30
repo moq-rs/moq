@@ -5,6 +5,7 @@
 //! a Location Filter looks different, so there the tests do without.
 
 use std::cmp::Reverse;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -15,12 +16,14 @@ use moq_interop::{
 };
 use moqt::proto::{
     AbsoluteLocation, AuthToken, ControlMessage, Event, Extensions, Fetch, FillParameters,
-    FullTrackName, Goaway, GroupOrder, LocationFilter, ObjectStatus, PropertyValue, PublishOk,
-    PublishRequest, PublishStateNotify, RequestError, RequestErrorCode, RequestUpdateParameters,
-    SessionCloseErrorCode, SubscribeOk, SubscribeRequest, TrackNamespace, TrackStatus,
-    TrackStatusOk, Version, encode_properties, property, to_fetch_range,
+    FullTrackName, Goaway, GroupOrder, LocationFilter, ObjectStatus, PropertyValue,
+    PublishNamespace, PublishNamespaceOk, PublishOk, PublishRequest, PublishStateNotify,
+    RequestError, RequestErrorCode, RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode,
+    SessionCloseErrorCode, SubscribeNamespace, SubscribeNamespaceOk, SubscribeOk, SubscribeRequest,
+    SubscribeTracks, TrackNamespace, TrackStatus, TrackStatusOk, Version, encode_properties,
+    property, to_fetch_range,
 };
-use moqt::{Error, MoQSession, Request, TrackPublisher};
+use moqt::{Error, MoQSession, NamespaceEvent, NamespacePublishHandle, Request, TrackPublisher};
 use rstest::rstest;
 
 const GROUPS: u64 = 3;
@@ -1097,27 +1100,470 @@ async fn goaway_for_one_request(
     .await
 }
 
-/// The requests that we have not built yet are refused, each on its own.
+/// `"a/b"` has two fields.
+fn namespace(text: &str) -> TrackNamespace {
+    TrackNamespace::new(text.split('/').map(str::to_owned))
+}
+
+fn came(text: &str) -> Option<NamespaceEvent> {
+    Some(NamespaceEvent::Namespace(namespace(text)))
+}
+
+fn went(text: &str) -> Option<NamespaceEvent> {
+    Some(NamespaceEvent::NamespaceDone(namespace(text)))
+}
+
+fn token(value: &'static str) -> Vec<AuthToken> {
+    vec![AuthToken::UseValue {
+        token_type: 0,
+        token_value: value.into(),
+    }]
+}
+
+fn refused<T: std::fmt::Debug>(result: Result<T, Error>, code: RequestErrorCode) {
+    assert!(
+        matches!(&result, Err(Error::Request(error)) if error.error_code == code),
+        "{result:?}"
+    );
+}
+
+/// Over plain QUIC, QUICHE writes the code of a reset as WebTransport does it in HTTP/3.
+fn from_quiche(code: ResetStreamErrorCode) -> Option<ResetStreamErrorCode> {
+    let first = if IS_WEB_TRANSPORT {
+        0
+    } else {
+        0x52e4_a40f_a8db
+    };
+    Some(ResetStreamErrorCode::new(first + code.0))
+}
+
+/// What QUICHE has printed about namespaces, and nothing about sending.
+fn namespace_lines(lines: &[String]) -> Vec<&str> {
+    let lines = lines.iter().filter_map(|line| line.strip_prefix("ns: "));
+    lines.filter(|line| !line.contains(" sent ")).collect()
+}
+
 #[rstest]
 #[tokio::test]
 #[ignore = "needs raw_moqt"]
-async fn other_requests_are_refused(
+async fn we_publish_namespaces(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let (mut peer, session) = serve(version, Mode::Spg, &[]).await?;
+        let mut request = PublishNamespace::new(namespace("live/a"));
+        request.auth_tokens = token("first");
+        let mut first = session.publish_namespace(request.clone()).await?;
+        // The same one again, while there is the first.
+        let again = session.publish_namespace(request).await;
+        refused(again, RequestErrorCode::INTERNAL_ERROR);
+        let mut params = RequestUpdateParameters::default();
+        params.auth_tokens = token("second");
+        first.request_update(params).await?;
+        let request = PublishNamespace::new(namespace("live/b"));
+        let second = session.publish_namespace(request).await?;
+        first.publish_namespace_done();
+        peer.wait_for("PUBLISH_NAMESPACE_DONE live/a").await?;
+        second.publish_namespace_done();
+        peer.wait_for("PUBLISH_NAMESPACE_DONE live/b").await?;
+        session.close().await;
+        let wanted = [
+            "PUBLISH_NAMESPACE live/a, forward 1 token first",
+            "PUBLISH_NAMESPACE live/a, forward 1 token second",
+            "PUBLISH_NAMESPACE live/b, forward 1",
+            "PUBLISH_NAMESPACE_DONE live/a",
+            "PUBLISH_NAMESPACE_DONE live/b",
+        ];
+        assert_eq!(namespace_lines(&peer.succeed().await?), wanted);
+        Ok(())
+    })
+    .await
+}
+
+/// The code of QUICHE arrives.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn quiche_does_not_want_our_namespace(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let (_peer, session) = serve(version, Mode::Spg, &["--cancel_namespaces=true"]).await?;
+        let request = PublishNamespace::new(namespace("live"));
+        let mut published = session.publish_namespace(request).await?;
+        let code = published.closed().await?;
+        assert_eq!(code, from_quiche(ResetStreamErrorCode::TOO_FAR_BEHIND));
+        Ok(())
+    })
+    .await
+}
+
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn quiche_publishes_a_namespace(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[values(false, true)] we_cancel: bool,
+) -> Result<()> {
+    in_time(async {
+        let server = Server::new(&[version])?;
+        let mut args = vec!["--role=client", "--action=publish_namespace", "--ns=live/a"];
+        if we_cancel {
+            args.push("--until_cancelled=true");
+        }
+        let mut peer = start(version, Mode::Spg, server.port()?, &args)?;
+        let session = server.accept().await?;
+        let request = session.next_request().await?;
+        let Some(Request::PublishNamespace(request)) = request else {
+            anyhow::bail!("not a PUBLISH_NAMESPACE: {request:?}");
+        };
+        assert_eq!(request.track_namespace, namespace("live/a"));
+        let mut published = request.accept(PublishNamespaceOk::default())?;
+        let update = published.next_update().await?.context("no update")?;
+        assert_eq!(update.params.auth_tokens, token("secret"));
+        update.accept(RequestUpdateOk::default())?;
+        let mut wanted = vec!["PUBLISH_NAMESPACE accepted", "REQUEST_UPDATE accepted"];
+        if we_cancel {
+            peer.wait_for("REQUEST_UPDATE accepted").await?;
+            published.publish_namespace_cancel(ResetStreamErrorCode::CANCELLED);
+            wanted.push("PUBLISH_NAMESPACE cancelled 1");
+        } else {
+            let code = published.closed().await?;
+            assert_eq!(code, from_quiche(ResetStreamErrorCode::CANCELLED));
+        }
+        assert_eq!(namespace_lines(&peer.succeed().await?), wanted);
+        Ok(())
+    })
+    .await
+}
+
+/// Our refusal, and the end of a refused request.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn we_refuse_namespaces(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[values("PUBLISH_NAMESPACE", "SUBSCRIBE_NAMESPACE")] name: &str,
+) -> Result<()> {
+    in_time(async {
+        let server = Server::new(&[version])?;
+        let action = format!("--action={}", name.to_lowercase());
+        let args = ["--role=client", &action];
+        let mut peer = start(version, Mode::Spg, server.port()?, &args)?;
+        let session = server.accept().await?;
+        let request = session.next_request().await?.context("no request")?;
+        let code = RequestErrorCode::UNAUTHORIZED;
+        request.reject(RequestError::new(code, "no"))?;
+        let wanted = format!("{name} refused, code 1");
+        assert_eq!(namespace_lines(&peer.succeed().await?), [wanted.as_str()]);
+        Ok(())
+    })
+    .await
+}
+
+/// `raw_moqt` has "a" and "b/c" under any prefix, and soon only "b/c".
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn we_subscribe_to_namespaces(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let (mut peer, session) = serve(version, Mode::Spg, &[]).await?;
+        let mut request = SubscribeNamespace::new(namespace("live"));
+        request.auth_tokens = token("secret");
+        let mut namespaces = session.subscribe_namespace(request).await?;
+        for wanted in [came("live/a"), came("live/b/c"), went("live/a")] {
+            assert_eq!(namespaces.next().await?, wanted);
+        }
+        let mut params = RequestUpdateParameters::default();
+        params.track_namespace_prefix = Some(namespace("later/on"));
+        namespaces.request_update(params).await?;
+        assert_eq!(namespaces.next().await?, came("later/on/d"));
+
+        // Two at a time, if they have nothing in common.
+        let request = SubscribeNamespace::new(namespace("other"));
+        let mut others = session.subscribe_namespace(request).await?;
+        assert_eq!(others.next().await?, came("other/a"));
+        namespaces.unsubscribe_namespace(ResetStreamErrorCode::CANCELLED);
+        peer.wait_for("the subscriber of live has gone").await?;
+        assert_eq!(others.next().await?, came("other/b/c"));
+        session.close().await;
+        let lines = peer.succeed().await?;
+        let lines = namespace_lines(&lines);
+        assert_eq!(lines[0], "SUBSCRIBE_NAMESPACE live, forward 1 token secret");
+        assert_eq!(lines[1], "new prefix later/on");
+        Ok(())
+    })
+    .await
+}
+
+/// A FIN of QUICHE is the end in good order.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn quiche_ends_its_namespaces(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let (mut peer, session) = serve(version, Mode::Spg, &["--end_namespaces=true"]).await?;
+        let request = SubscribeNamespace::new(namespace("live"));
+        let mut namespaces = session.subscribe_namespace(request).await?;
+        for wanted in [came("live/a"), came("live/b/c"), went("live/a"), None] {
+            assert_eq!(namespaces.next().await?, wanted);
+        }
+        // Now the prefix is free.
+        peer.wait_for("the subscriber of live has gone").await?;
+        let request = SubscribeNamespace::new(namespace("live/deeper"));
+        let mut namespaces = session.subscribe_namespace(request).await?;
+        assert_eq!(namespaces.next().await?, came("live/deeper/a"));
+        Ok(())
+    })
+    .await
+}
+
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn quiche_subscribes_to_namespaces(
     #[values(Version::Draft18, Version::Draft22)] version: Version,
 ) -> Result<()> {
     in_time(async {
         let server = Server::new(&[version])?;
-        let args = ["--role=client", "--action=others"];
+        let args = [
+            "--role=client",
+            "--action=subscribe_namespace",
+            "--ns=live",
+            "--namespaces=3",
+            "--new_prefix=later/on",
+            "--parameters=true",
+        ];
         let mut peer = start(version, Mode::Spg, server.port()?, &args)?;
         let session = server.accept().await?;
-        let (_, lines) = tokio::join!(session.next_request(), peer.succeed());
-        let lines = lines?;
-        for name in ["PUBLISH_NAMESPACE", "SUBSCRIBE_NAMESPACE"] {
-            let wanted = format!("others: {name} refused, code 3");
-            assert!(lines.contains(&wanted), "{lines:?}");
-        }
+        let mut subscriber = accept_subscribe_namespace(&session).await?;
+        subscriber.namespace(&namespace("live/a"))?;
+        subscriber.namespace(&namespace("live/b/c"))?;
+        subscriber.namespace_done(&namespace("live/a"))?;
+        let update = subscriber.next_update().await?.context("no update")?;
+        let prefix = update.params.track_namespace_prefix.clone();
+        assert_eq!(prefix, Some(namespace("later/on")));
+        update.accept(RequestUpdateOk::default())?;
+        subscriber.namespace(&namespace("later/on/d"))?;
+        peer.wait_for("NAMESPACE d").await?;
+        // QUICHE says nothing about a FIN.
+        subscriber.cancel(ResetStreamErrorCode::GOING_AWAY);
+        let wanted = [
+            "SUBSCRIBE_NAMESPACE accepted",
+            "NAMESPACE a",
+            "NAMESPACE b/c",
+            "NAMESPACE_DONE a",
+            "REQUEST_UPDATE accepted",
+            "NAMESPACE d",
+            "end",
+        ];
+        assert_eq!(namespace_lines(&peer.succeed().await?), wanted);
         Ok(())
     })
     .await
+}
+
+async fn accept_subscribe_namespace(session: &MoQSession) -> Result<NamespacePublishHandle> {
+    let request = session.next_request().await?;
+    let Some(Request::SubscribeNamespace(request)) = request else {
+        anyhow::bail!("not a SUBSCRIBE_NAMESPACE: {request:?}");
+    };
+    ensure!(request.track_namespace_prefix == namespace("live"));
+    ensure!(request.auth_tokens == token("secret"));
+    Ok(request.accept(SubscribeNamespaceOk::default())?)
+}
+
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn quiche_unsubscribes_from_namespaces(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let server = Server::new(&[version])?;
+        let args = [
+            "--role=client",
+            "--action=subscribe_namespace",
+            "--ns=live",
+            "--namespaces=1",
+            "--parameters=true",
+        ];
+        let mut peer = start(version, Mode::Spg, server.port()?, &args)?;
+        let session = server.accept().await?;
+        let mut subscriber = accept_subscribe_namespace(&session).await?;
+        subscriber.namespace(&namespace("live/a"))?;
+        let code = subscriber.closed().await?;
+        assert_eq!(code, from_quiche(ResetStreamErrorCode::CANCELLED));
+        peer.succeed().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// QUICHE does not have SUBSCRIBE_TRACKS yet. The session goes on.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn quiche_refuses_subscribe_tracks(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let (_peer, session) = serve(version, Mode::Spg, &[]).await?;
+        let request = SubscribeTracks::new(namespace("live"));
+        let result = session.subscribe_tracks(request).await;
+        refused(result, RequestErrorCode::NOT_SUPPORTED);
+        let subscription = session.subscribe(subscribe_request(version)).await?;
+        let received = Receiver::new(subscription).rest().await?;
+        assert_eq!(received, test_track(Mode::Spg, GROUPS, 0));
+        Ok(())
+    })
+    .await
+}
+
+/// QUICHE's own relay, between two sessions of ours. It has only WebTransport.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moqt_relay"]
+async fn through_the_relay_of_quiche(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    if !IS_WEB_TRANSPORT {
+        return Ok(());
+    }
+    in_time(async {
+        let (port, certificate) = (free_port()?, Certificate::new()?);
+        let program = programs("QUICHE_BIN", "quiche").join("moqt_relay");
+        let args = [
+            format!("--port={port}"),
+            format!("--certificate_file={}", certificate.cert.display()),
+            format!("--key_file={}", certificate.key.display()),
+        ];
+        let _relay = Peer::start(&program, args)?;
+        let publisher = connect(port, "/", &certificate, &[version]).await?;
+        let subscriber = connect(port, "/", &certificate, &[version]).await?;
+        let request = PublishNamespace::new(namespace("moq-date"));
+        let first = publisher.publish_namespace(request).await?;
+        let request = SubscribeNamespace::new(TrackNamespace::default());
+        let mut namespaces = subscriber.subscribe_namespace(request).await?;
+        assert_eq!(namespaces.next().await?, came("moq-date"));
+        let request = PublishNamespace::new(namespace("live/b"));
+        let second = publisher.publish_namespace(request).await?;
+        assert_eq!(namespaces.next().await?, came("live/b"));
+
+        let publish = async {
+            let track = accept_subscribe(&publisher).await?;
+            let objects = test_track(Mode::Spg, GROUPS, 0);
+            anyhow::Ok(publish(track, objects, true, INTERVAL).await?)
+        };
+        let receive = async {
+            let subscription = subscriber.subscribe(subscribe_request(version)).await?;
+            anyhow::Ok(Receiver::new(subscription).rest().await?)
+        };
+        let (published, received) = tokio::try_join!(publish, receive)?;
+        assert_eq!(received, published.sent);
+
+        second.publish_namespace_done();
+        assert_eq!(namespaces.next().await?, went("live/b"));
+        drop(first);
+        assert_eq!(namespaces.next().await?, went("moq-date"));
+        Ok(())
+    })
+    .await
+}
+
+/// One user of QUICHE's chat, and we are the server and the other user. It has only WebTransport.
+#[tokio::test]
+#[ignore = "needs moq_chat"]
+async fn we_chat() -> Result<()> {
+    if !IS_WEB_TRANSPORT {
+        return Ok(());
+    }
+    in_time(async {
+        let server = Server::new(&[Version::Draft22])?;
+        let transcript = Transcript::new();
+        let program = programs("QUICHE_BIN", "quiche").join("moq_chat");
+        let args = [
+            "--disable_certificate_verification=true".to_owned(),
+            format!("--output_file={}", transcript.0.display()),
+            format!("https://127.0.0.1:{}/moq-relay", server.port()?),
+            "alice".to_owned(),
+            "room".to_owned(),
+            "phone".to_owned(),
+        ];
+        let mut alice = Peer::start(&program, args)?;
+        let session = server.accept().await?;
+        let Some(Request::PublishNamespace(request)) = session.next_request().await? else {
+            anyhow::bail!("not a PUBLISH_NAMESPACE");
+        };
+        let hers = request.track_namespace.clone();
+        ensure!(hers.starts_with(&namespace("moq-chat/room/alice/phone")));
+        let mut published = request.accept(PublishNamespaceOk::default())?;
+        let Some(Request::SubscribeNamespace(request)) = session.next_request().await? else {
+            anyhow::bail!("not a SUBSCRIBE_NAMESPACE");
+        };
+        assert_eq!(request.track_namespace_prefix, namespace("moq-chat/room"));
+        assert_eq!(request.auth_tokens, token("alice"));
+        let mut subscriber = request.accept(SubscribeNamespaceOk::default())?;
+
+        // We come in.
+        let ours = namespace("moq-chat/room/bob/laptop/1");
+        subscriber.namespace(&ours)?;
+        let Some(Request::Subscribe(request)) = session.next_request().await? else {
+            anyhow::bail!("not a SUBSCRIBE");
+        };
+        assert_eq!(
+            request.full_track_name,
+            FullTrackName::new(ours.clone(), "chat")
+        );
+        let track = request.accept(SubscribeOk::default())?;
+        let message =
+            |text: &'static str| Object::new(0, 0, Some(0), ObjectStatus::Normal, text.into());
+        publish(track, vec![message("hello alice")], true, INTERVAL).await?;
+        transcript.wait_for("bob: hello alice").await?;
+
+        let mut request = SubscribeRequest::new(FullTrackName::new(hers, "chat"));
+        request.params.filter = Some(LocationFilter::NextObject);
+        let mut receiver = Receiver::new(session.subscribe(request).await?);
+        alice.say("hello bob").await?;
+        let answer = receiver.next().await?.context("no answer")?;
+        assert_eq!(answer.payload, "hello bob");
+
+        subscriber.namespace_done(&ours)?;
+        alice.say("/exit").await?;
+        let cancelled = Some(ResetStreamErrorCode::CANCELLED);
+        assert_eq!(subscriber.closed().await?, cancelled);
+        assert_eq!(published.closed().await?, cancelled);
+        alice.succeed().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// The file with what a user of the chat has read. It goes when this is dropped.
+struct Transcript(PathBuf);
+
+impl Transcript {
+    fn new() -> Self {
+        let name = format!("moq-interop-{}-chat.txt", std::process::id());
+        Self(std::env::temp_dir().join(name))
+    }
+
+    async fn wait_for(&self, text: &str) -> Result<()> {
+        while !std::fs::read_to_string(&self.0).is_ok_and(|read| read.contains(text)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Transcript {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// A server for WebTransport also takes clients that use plain QUIC.
