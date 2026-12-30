@@ -9,17 +9,14 @@ moq.rs, www.moq.rs ──> GitHub Pages: the website, not touched here
 
 relay.moq.rs ──> 173.249.199.192
   UDP 443        moq-relay       drafts 22 and 18, over QUIC and WebTransport
-  UDP 4418       moq-relay-18    draft 18 only, over QUIC and WebTransport
-                 moq-date@443    publishes the time to the first relay
-                 moq-date@4418   publishes the time to the second relay
+                 moq-date        publishes the time to the relay
   TCP 443, 8443, 50051           AppRTC: web server and signaling, as before
   UDP 3478-3497                  AppRTC: SFU media, as before
 ```
 
 QUIC runs on UDP, and AppRTC has only TCP on port 443, so both can use this number.
 
-The second relay is there because a client with both drafts always gets draft 22. Against the first relay alone, hardly
-anybody would test draft 18. The time is a track that is always there, for those who have only a subscriber.
+The time is a track that is always there, for those who have only a subscriber.
 
 ## DNS and firewall
 
@@ -33,18 +30,17 @@ Check it before asking for a certificate:
 dig +short relay.moq.rs
 ```
 
-Allow UDP `443` and UDP `4418`, at the provider and on the host. TCP `80` is only needed for Certbot standalone
-validation. On Fedora:
+Allow UDP `443`, at the provider and on the host. TCP `80` is only needed for Certbot standalone validation. On Fedora:
 
 ```bash
-sudo firewall-cmd --permanent --add-port=443/udp --add-port=4418/udp
+sudo firewall-cmd --permanent --add-port=443/udp
 sudo firewall-cmd --reload
 ```
 
-Nobody else may have the two ports. This should list nothing:
+Nobody else may have this port. This should list nothing:
 
 ```bash
-sudo ss -ulnp '( sport = :443 or sport = :4418 )'
+sudo ss -ulnp 'sport = :443'
 ```
 
 ## Install prerequisites
@@ -95,11 +91,11 @@ cd target/release/examples
 sudo install -m 755 moq_relay_server moq_date_server moq_text_client /usr/local/bin/
 ```
 
-For an upgrade after the systemd units below have already been installed, do the same, and restart the relays. The
-publishers of the time come back by themselves:
+For an upgrade after the systemd units below have already been installed, do the same, and restart the relay. The
+publisher of the time comes back by itself:
 
 ```bash
-sudo systemctl restart moq-relay moq-relay-18
+sudo systemctl restart moq-relay
 ```
 
 ## Production services
@@ -149,32 +145,22 @@ WantedBy=multi-user.target
 * `MemoryMax` is the limit that counts: one connection may have up to 128 MiB on its way. Above the limit, the kernel ends
   the relay, and systemd starts it again. Choose the numbers for your host.
 
-### The relay for draft 18
-
-It is the same with another port and `--versions 18`:
-
-```bash
-sed -e 's/drafts 22 and 18/draft 18 only/' -e 's/0\.0\.0\.0:443/0.0.0.0:4418/' -e 's/--endpoint \//& --versions 18/' -e 's/^MemoryMax=.*/MemoryMax=512M/' /etc/systemd/system/moq-relay.service | sudo tee /etc/systemd/system/moq-relay-18.service
-```
-
 ### The time
 
 ```bash
-nano /etc/systemd/system/moq-date@.service
+nano /etc/systemd/system/moq-date.service
 ```
-
-`%i` is what follows the `@`, here the port of a relay:
 
 ```ini
 [Unit]
-Description=Publishes the time to the MoQ relay on port %i
-After=network-online.target moq-relay.service moq-relay-18.service
+Description=Publishes the time to the MoQ relay
+After=network-online.target moq-relay.service
 Wants=network-online.target
 
 [Service]
 Type=simple
 Environment=RUST_LOG=info
-ExecStart=/usr/local/bin/moq_date_server --relay-url moqt://relay.moq.rs:%i/ --ca /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+ExecStart=/usr/local/bin/moq_date_server --relay-url moqt://relay.moq.rs --ca /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
 Restart=always
 RestartSec=5
 DynamicUser=yes
@@ -189,17 +175,17 @@ WantedBy=multi-user.target
 
 `--ca` has the authorities that it trusts. On Debian and Ubuntu, the file is `/etc/ssl/certs/ca-certificates.crt`.
 
-The program ends when its session does. So whenever a relay restarts, systemd starts the publisher again, too.
+The program ends when its session does. So whenever the relay restarts, systemd starts the publisher again, too.
 
 ### Start them
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable --now moq-relay moq-relay-18 moq-date@443 moq-date@4418
-sudo systemctl status moq-relay moq-relay-18 moq-date@443 moq-date@4418
+sudo systemctl enable --now moq-relay moq-date
+sudo systemctl status moq-relay moq-date
 ```
 
-On SIGTERM, which `systemctl stop` sends, a relay closes all sessions and ends. To ask the clients to leave first:
+On SIGTERM, which `systemctl stop` sends, the relay closes all sessions and ends. To ask the clients to leave first:
 
 ```bash
 sudo systemctl kill --signal=SIGUSR1 moq-relay
@@ -207,18 +193,14 @@ sudo systemctl kill --signal=SIGUSR1 moq-relay
 
 ## Verify production
 
-From **another** machine, with a checkout. Each prints three numbers and ends:
+From **another** machine, with a checkout. It prints three numbers and ends:
 
 ```bash
 cargo run -p examples --example moq_text_client -- --connect-url moqt://relay.moq.rs --ca /etc/ssl/cert.pem --objects 3
 ```
 
-```bash
-cargo run -p examples --example moq_text_client -- --connect-url moqt://relay.moq.rs:4418 --ca /etc/ssl/cert.pem --objects 3
-```
-
 `/etc/ssl/cert.pem` is the file of macOS. If it works on the host but not from outside, a firewall drops UDP. If the
-publishers on the host cannot reach the public address, give them the local one with a line in `/etc/hosts`:
+publisher on the host cannot reach the public address, give it the local one with a line in `/etc/hosts`:
 `127.0.0.1 relay.moq.rs`.
 
 The log has the address of each client, its version, what its SETUP says, and how the session has ended:
@@ -236,7 +218,7 @@ sudo mkdir -p /etc/letsencrypt/renewal-hooks/deploy
 sudo tee /etc/letsencrypt/renewal-hooks/deploy/restart-moq-relay.sh >/dev/null <<'EOF'
 #!/bin/sh
 case " $RENEWED_DOMAINS " in
-    *" relay.moq.rs "*) systemctl restart moq-relay moq-relay-18 ;;
+    *" relay.moq.rs "*) systemctl restart moq-relay ;;
 esac
 EOF
 sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/restart-moq-relay.sh
@@ -249,10 +231,11 @@ SFU, and end all calls, when the certificate of the relay is renewed. Give it th
 
 ## How others test against it
 
-| | QUIC | WebTransport |
-| --- | --- | --- |
-| Draft 22, or else 18 | `moqt://relay.moq.rs` | `https://relay.moq.rs` |
-| Draft 18 only | `moqt://relay.moq.rs:4418` | `https://relay.moq.rs:4418` |
+| QUIC | WebTransport |
+| --- | --- |
+| `moqt://relay.moq.rs` | `https://relay.moq.rs` |
+
+A client with both drafts gets draft 22. To test draft 18, it has to offer only that one.
 
 * **To subscribe**: the namespace `moq-date` with the track `date` has an object each second, and a new group each minute.
 * **To publish**: any namespace. Put something random in it, so that two people do not disturb each other.
