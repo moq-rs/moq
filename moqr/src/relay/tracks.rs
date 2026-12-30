@@ -22,6 +22,9 @@ use crate::{MoQSubscriptionForwarder, SubscriberId};
 /// Of the data that waits until the publisher has answered.
 const MAX_HELD_BYTES: usize = 64 << 10;
 
+/// For a PUBLISH that a publisher must have sent already.
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Debug)]
 pub(super) struct Track {
     pub(super) name: FullTrackName,
@@ -37,6 +40,9 @@ pub(super) struct Track {
     waiting_offers: BTreeSet<RequestKey>,
     /// Who has had this track and could not keep it, since the last object.
     failed: BTreeSet<SessionId>,
+    /// The publisher has refused our SUBSCRIBE because its own PUBLISH is on its way (5.1). Nobody
+    /// is told, unless that does not come.
+    refusal: Option<RequestError>,
 }
 
 #[derive(Debug)]
@@ -105,6 +111,7 @@ impl Track {
             waiting_updates: Vec::new(),
             waiting_offers: BTreeSet::new(),
             failed: BTreeSet::new(),
+            refusal: None,
         }
     }
 
@@ -230,6 +237,10 @@ impl MoQRelay {
     /// Nobody publishes the track now.
     fn wait_for_publisher(&mut self, track: TrackId, key: RequestKey, timeout: Duration) {
         if timeout.is_zero() {
+            let track_state = self.tracks.get(&track);
+            if track_state.is_some_and(|track| track.refusal.is_some()) {
+                return; // There is a publisher, as for those who came before.
+            }
             self.remove_request(key);
             self.on_waiting_gone(track, key);
             let reason = "nobody publishes this track";
@@ -586,6 +597,7 @@ impl MoQRelay {
             }
             self.tracks.remove(&track_id);
             self.timers.arm(TimerId::Track(track_id), None);
+            self.timers.arm(TimerId::Refusal(track_id), None);
         }
     }
 
@@ -656,6 +668,7 @@ impl MoQRelay {
                 held_bytes: 0,
             });
         }
+        self.forget_refusal(track_id);
         true
     }
 
@@ -745,7 +758,36 @@ impl MoQRelay {
         if self.subscribe_upstream(track_id) {
             return self.after_track(track_id);
         }
-        let mut error = error;
+        if error.error_code == RequestErrorCode::DUPLICATE_SUBSCRIPTION {
+            // Requests have streams of their own, so the PUBLISH may come later than this.
+            if let Some(track) = self.tracks.get_mut(&track_id) {
+                track.refusal = Some(error);
+            }
+            let at = self.now().checked_add(PUBLISH_TIMEOUT);
+            self.timers.arm(TimerId::Refusal(track_id), at);
+            return self.after_track(track_id);
+        }
+        self.end_refused_track(track_id, error);
+    }
+
+    /// There is a publisher.
+    fn forget_refusal(&mut self, track_id: TrackId) {
+        if let Some(track) = self.tracks.get_mut(&track_id)
+            && track.refusal.take().is_some()
+        {
+            self.timers.arm(TimerId::Refusal(track_id), None);
+        }
+    }
+
+    pub(super) fn on_refusal_timeout(&mut self, track_id: TrackId) {
+        if let Some(track) = self.tracks.get_mut(&track_id)
+            && let Some(error) = track.refusal.take()
+        {
+            self.end_refused_track(track_id, error);
+        }
+    }
+
+    fn end_refused_track(&mut self, track_id: TrackId, mut error: RequestError) {
         error.reason_phrase = format!("the publisher has refused: {}", error.reason_phrase);
         let reason = error.reason_phrase.clone();
         let done = PublishDone::new(PublishDoneStatusCode::INTERNAL_ERROR, reason);
@@ -786,6 +828,7 @@ impl MoQRelay {
         if proposed && !forward {
             ok.params.forward = Some(false);
         }
+        self.forget_refusal(track_id);
         self.set_request(key, Request::Upstream(track_id));
         self.answer(key, ControlMessage::PublishOk(ok));
         self.establish(track_id, request.largest, request.extensions);

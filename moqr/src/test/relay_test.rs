@@ -12,6 +12,7 @@ use super::relay_net::Net;
 use crate::{CacheSettings, RelaySettings};
 
 const TRACK_ENDED: PublishDoneStatusCode = PublishDoneStatusCode::TRACK_ENDED;
+const DUPLICATE: RequestErrorCode = RequestErrorCode::DUPLICATE_SUBSCRIPTION;
 const S: DataStreamId = DataStreamId::new(1000);
 
 const fn ms(ms: u64) -> Duration {
@@ -69,6 +70,10 @@ fn subscribe_ok(largest: Option<AbsoluteLocation>) -> M {
     let mut ok = SubscribeOk::default();
     ok.largest = largest;
     M::SubscribeOk(ok)
+}
+
+fn refused(code: RequestErrorCode) -> M {
+    M::RequestError(RequestError::new(code, ""))
 }
 
 fn properties(property: u64, value: u64) -> Extensions {
@@ -578,6 +583,79 @@ fn a_subscriber_waits_only_for_a_while() {
     net.cancel(subscriber, one);
     assert_eq!(net.relay.num_tracks(), 0);
     net.wait(ms(1000));
+    assert!(net.is_quiet(subscriber));
+    net.finish();
+}
+
+/// The publisher has a namespace, and publishes a track of it at the moment when we subscribe. It
+/// has to refuse our SUBSCRIBE (5.1), and that can be here before the PUBLISH.
+#[rstest]
+fn a_refusal_may_be_faster_than_the_publish(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(false, true)] is_patient: bool,
+) {
+    let mut net = Net::new();
+    let publisher = net.publisher(version, "a");
+    let request = if is_patient {
+        patient("a/t", ms(9000))
+    } else {
+        subscribe("a/t")
+    };
+    let subscriber = net.connect(version);
+    let one = net.request(subscriber, M::Subscribe(request));
+    let (track, _) = net.message(publisher);
+    net.send(publisher, track, refused(DUPLICATE));
+    assert!(net.is_quiet(subscriber));
+    // It waits like the first one.
+    let late = net.connect(version);
+    let two = net.request(late, M::Subscribe(subscribe("a/t")));
+    net.wait(ms(1000));
+    assert!(net.is_quiet(subscriber) && net.is_quiet(late));
+    let track = net.published(publisher, "a/t");
+    net.subscribe_ok(subscriber, one);
+    net.subscribe_ok(late, two);
+    net.group(publisher, track, 0, &["a"]);
+    net.wait(ms(5000));
+    assert_eq!(net.received(subscriber, one), ["0: 0=a end"]);
+    assert_eq!(net.received(late, two), ["0: 0=a end"]);
+    net.finish();
+}
+
+/// It says that there is a subscription, but nothing comes.
+#[rstest]
+fn nobody_waits_for_ever_after_a_refusal(#[values(Draft18, Draft22)] version: Version) {
+    let mut net = Net::new();
+    let publisher = net.publisher(version, "a");
+    let subscriber = net.connect(version);
+    net.request(subscriber, M::Subscribe(patient("a/t", ms(9000))));
+    let (track, _) = net.message(publisher);
+    net.send(publisher, track, refused(DUPLICATE));
+    net.wait(ms(1999));
+    assert!(net.is_quiet(subscriber));
+    net.wait(ms(1));
+    assert_eq!(net.error(subscriber), DUPLICATE);
+    assert_eq!(net.relay.num_tracks(), 0);
+
+    // Whoever goes away before that leaves nothing behind.
+    let one = net.request(subscriber, M::Subscribe(subscribe("a/t")));
+    let (track, _) = net.message(publisher);
+    net.send(publisher, track, refused(DUPLICATE));
+    net.cancel(subscriber, one);
+    assert_eq!(net.relay.num_tracks(), 0);
+
+    // Another publisher takes over at once.
+    let one = net.request(subscriber, M::Subscribe(subscribe("a/t")));
+    let (track, _) = net.message(publisher);
+    net.send(publisher, track, refused(DUPLICATE));
+    let other = net.connect(version);
+    let request = M::PublishNamespace(PublishNamespace::new(namespace("a")));
+    net.request(other, request);
+    let messages = net.messages(other);
+    let mut messages = messages.iter();
+    let track = messages.find(|(_, message)| matches!(message, M::Subscribe(_)));
+    net.send(other, track.expect("no SUBSCRIBE").0, subscribe_ok(None));
+    net.subscribe_ok(subscriber, one);
+    net.wait(ms(3000));
     assert!(net.is_quiet(subscriber));
     net.finish();
 }

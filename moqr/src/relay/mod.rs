@@ -152,6 +152,8 @@ struct Session {
 enum TimerId {
     /// Nobody has published the track in time.
     Rendezvous(TrackId, SessionId, RequestId),
+    /// The publisher has refused our SUBSCRIBE because of a PUBLISH that does not come.
+    Refusal(TrackId),
     Fetch(FetchId),
     /// The forwarder of this track has something that goes stale.
     Track(TrackId),
@@ -783,6 +785,7 @@ impl MoQRelay {
                 TimerId::Rendezvous(track, session_id, request_id) => {
                     self.on_rendezvous_timeout(track, (session_id, request_id));
                 }
+                TimerId::Refusal(track) => self.on_refusal_timeout(track),
                 TimerId::Fetch(fetch) => self.on_fetch_timeout(fetch),
                 TimerId::Track(track) => {
                     let now = self.now();
