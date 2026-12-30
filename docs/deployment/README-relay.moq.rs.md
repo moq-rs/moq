@@ -1,27 +1,29 @@
 # MoQ relay deployment - relay.moq.rs
 
 This guide deploys [`moq_relay_server`](../../examples/examples/relay/moq_relay_server.rs) on a public host, so that
-other implementations of MoQT can test against it. The host is the one of `sfu.rs`, and the relay runs next to its SFU.
+other implementations of MoQT can test against it. The host is the one of `appr.tc`, and the relay runs next to
+AppRTC. If AppRTC leaves the host, nothing in this guide changes.
 
 ```text
 moq.rs, www.moq.rs ──> GitHub Pages: the website, not touched here
 
-relay.moq.rs ──> 173.249.204.140
+relay.moq.rs ──> 173.249.199.192
   UDP 443        moq-relay       drafts 22 and 18, over QUIC and WebTransport
   UDP 4418       moq-relay-18    draft 18 only, over QUIC and WebTransport
                  moq-date@443    publishes the time to the first relay
                  moq-date@4418   publishes the time to the second relay
-  TCP 443, UDP 3478-3497         the SFU, as before
+  TCP 443, 8443, 50051           AppRTC: web server and signaling, as before
+  UDP 3478-3497                  AppRTC: SFU media, as before
 ```
 
-QUIC runs on UDP, and the SFU has only TCP on port 443, so both can use this number.
+QUIC runs on UDP, and AppRTC has only TCP on port 443, so both can use this number.
 
 The second relay is there because a client with both drafts always gets draft 22. Against the first relay alone, hardly
 anybody would test draft 18. The time is a track that is always there, for those who have only a subscriber.
 
 ## DNS and firewall
 
-* **A Record** pointing `relay` to the server IP (e.g., `173.249.204.140`)
+* **A Record** pointing `relay` to the server IP (e.g., `173.249.199.192`)
 * **No AAAA Record**: the services below listen on IPv4 only.
 * **Note**: Leave the records of `@` and `www` as they are. They belong to the website.
 
@@ -79,7 +81,7 @@ A certificate of a public authority matters here: the clients of others, and bro
 From the checkout on your machine:
 
 ```bash
-rsync -avz --exclude target --exclude .git --exclude .idea ./ root@173.249.204.140:/opt/moq/
+rsync -avz --exclude target --exclude .git --exclude .idea ./ root@173.249.199.192:/opt/moq/
 ```
 
 This also copies your `Cargo.lock`, which is not in Git. The host then builds with the versions that you have tested.
@@ -133,7 +135,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 
-# The SFU on the same host needs its share.
+# AppRTC on the same host needs its share.
 MemoryMax=1G
 CPUQuota=100%
 
@@ -242,8 +244,8 @@ sudo systemctl enable --now certbot-renew.timer
 sudo certbot renew --dry-run
 ```
 
-**Note**: `restart-sfu.sh` of the SFU has no such condition. It would also restart the SFU, and end its calls, when the
-certificate of the relay is renewed. Give it the same `case`, with `sfu.rs`.
+**Note**: `restart-apprtc.sh` of AppRTC has no such condition. It would also restart signaling, the web server and the
+SFU, and end all calls, when the certificate of the relay is renewed. Give it the same `case`, with `appr.tc`.
 
 ## How others test against it
 
