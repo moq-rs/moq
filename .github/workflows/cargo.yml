@@ -40,7 +40,7 @@ jobs:
       - name: Run tests
         run: |
           cargo test -p moqt --features transport-quiche,runtime-smol \
-            --lib --test quiche --test tokio_test --test smol_test -- --skip priority_tests
+            --lib --test transport_quiche --test tokio_test --test smol_test -- --skip priority_tests
 
   web_transport:
     name: Test over WebTransport
@@ -51,7 +51,7 @@ jobs:
       - name: Run tests
         run: |
           cargo test -p moqt --features web-transport-quinn,web-transport-quiche,runtime-smol \
-            --lib --test web_transport --test tokio_test --test smol_test
+            --lib --test web_transport_quinn --test tokio_test --test smol_test
       # It takes real time as well.
       - name: Run tests on `quiche`
         run: |
@@ -73,7 +73,7 @@ jobs:
       - name: Build with the oldest supported Rust
         env:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
-        run: cargo check --workspace --all-targets --verbose
+        run: cargo check --workspace --all-targets --features moqt/web-transport-quinn --verbose
 
   rustfmt_and_clippy:
     name: Check rustfmt style && run clippy
@@ -117,8 +117,6 @@ jobs:
               | grep -vE '^moqt/src/transport/(quic|web_transport)/quinn/|^moqt/src/lib\.rs:[0-9]+:pub use quinn::'
             grep -rnE '(\bquiche|boring)::' moqt/src --include='*.rs' \
               | grep -vE '^moqt/src/transport/(quic|web_transport)/quiche/'
-            grep -rnE 'web_transport_[a-z]+::' moqt/src --include='*.rs' \
-              | grep -v '^moqt/src/transport/web_transport/'
             grep -rnE '(tokio|smol|async_io)::' moqt/src --include='*.rs' \
               | grep -v 'tokio::sync::'
           ) || true

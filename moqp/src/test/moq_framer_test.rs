@@ -590,11 +590,11 @@ fn a_stream_cut_anywhere_gives_the_same_messages() {
             }
             let stream = stream.freeze();
             for cut in 0..=stream.len() {
-                let mut codec = MoQControlCodec::new(version);
+                let mut codec = MoQControlCodec::new();
                 let mut frames = Vec::new();
                 for part in [stream.slice(..cut), stream.slice(cut..)] {
                     codec.push(part);
-                    while let Some(frame) = codec.poll_frame(vector.context).unwrap() {
+                    while let Some(frame) = codec.poll_frame(version, vector.context).unwrap() {
                         frames.push(frame);
                     }
                 }

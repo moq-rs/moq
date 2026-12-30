@@ -1,8 +1,8 @@
 use std::future::poll_fn;
 
 use moqp::{
-    Command, ControlMessage, RequestId, RequestUpdate, RequestUpdateOk, RequestUpdateParameters,
-    ResetStreamErrorCode, SubscribeOk, TrackItem,
+    Command, ControlMessage, Goaway, RequestId, RequestUpdate, RequestUpdateOk,
+    RequestUpdateParameters, ResetStreamErrorCode, SubscribeOk, TrackItem,
 };
 
 use super::IncomingRequest;
@@ -55,6 +55,10 @@ impl SubscriptionHandle {
     /// example with the session.
     ///
     /// The items of one stream are in order. Streams can come in any order, and mixed.
+    ///
+    /// If a fill was asked for, it is one more stream, from `BeginFill` to `EndOfFetch` or
+    /// `Reset`. It has what was published before the subscription. There is none if nothing
+    /// was. Together with the filter `NextObject`, each object comes once.
     pub async fn next(&mut self) -> Result<Option<TrackItem>, Error> {
         let request_id = self.request_id;
         poll_fn(|cx| self.handle.with(|state| state.poll_item(request_id, cx))).await
@@ -75,6 +79,13 @@ impl SubscriptionHandle {
     /// send any. `None`: there will be no more.
     pub async fn next_update(&mut self) -> Result<Option<IncomingRequest<RequestUpdate>>, Error> {
         next_update(&self.handle, self.request_id).await
+    }
+
+    /// Asks the publisher to end this, as we go away. If `Goaway::timeout` is over before that,
+    /// the subscription ends with GOING_AWAY.
+    pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
+        let request_id = self.request_id;
+        self.handle.with(|state| state.goaway(request_id, goaway))
     }
 
     /// The same as dropping it, with a code for the publisher.

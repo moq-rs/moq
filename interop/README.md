@@ -39,5 +39,5 @@ CI does the same for every pull request (`.github/workflows/interop.yml`). Each 
 `REVISION` with the commit that we test. A change there makes CI build it again, else the programs
 come from the cache.
 
-Not covered yet, because `moqt` does not have it: FETCH, fills, TRACK_STATUS and namespaces. The
-tests only see that they are refused, and that the session goes on.
+Not covered yet, because `moqt` does not have them: namespaces. The tests only see that they are
+refused, and that the session goes on.

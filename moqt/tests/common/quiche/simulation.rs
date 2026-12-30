@@ -10,10 +10,10 @@ use moqt::transport::quic::quiche::QuicheTransport;
 use moqt::transport::quic::quiche::quiche::Config as TransportConfig;
 use moqt::{Config, Error, MoQSession, Runtime, Transport};
 
+use crate::common::network::{Link, Pipe, Rng};
+use crate::common::runtime::{Slot, TestRuntime};
 use crate::kind::{Kind, client_config, server_config};
 pub use crate::kind::{NO_PATH, Reason, SERVER_CHOOSES_VERSION, few_streams, reason};
-use crate::network::{Link, Pipe, Rng};
-use crate::runtime::{Slot, TestRuntime};
 
 pub const CLIENT: &str = "192.0.2.1:50000";
 pub const SERVER: &str = "192.0.2.2:4433";
@@ -55,13 +55,13 @@ pub fn address(text: &str) -> SocketAddr {
 
 /// Two files, for a certificate and its key: `quiche` only takes files. They go when this is
 /// dropped. Several test programs may run at once, so each one has its own.
-struct Certificate {
+pub struct Certificate {
     cert: String,
     key: String,
 }
 
 impl Certificate {
-    fn new() -> Self {
+    pub fn new() -> Self {
         static MADE: OnceLock<(String, String)> = OnceLock::new();
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let (cert, key) = MADE.get_or_init(|| {
@@ -79,6 +79,11 @@ impl Certificate {
             cert: write("cert", cert),
             key: write("key", key),
         }
+    }
+
+    /// For a client.
+    pub fn trust(&self, config: &mut TransportConfig) {
+        config.load_verify_locations_from_file(&self.cert).unwrap();
     }
 }
 
@@ -150,9 +155,7 @@ impl Simulation {
         let server = QuicheTransport::new(dyn_runtime.clone(), socket, None, Some(config));
 
         let mut config = client_config(&options.client_versions).unwrap();
-        config
-            .load_verify_locations_from_file(&certificate.cert)
-            .unwrap();
+        certificate.trust(&mut config);
         (options.client_transport)(&mut config);
         let socket = runtime.socket(address(CLIENT));
         let client = QuicheTransport::new(dyn_runtime.clone(), socket, None, None).unwrap();

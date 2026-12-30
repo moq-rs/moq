@@ -4,18 +4,21 @@
 //! QUICHE writes one format under both names, draft 22 but for some of FETCH. At draft 18
 //! a Location Filter looks different, so there the tests do without.
 
+use std::cmp::Reverse;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use moq_interop::{
     Certificate, IS_WEB_TRANSPORT, Mode, Object, Peer, Receiver, Server, connect, drafts,
-    free_port, in_time, programs, publish, publish_some, test_track, track_name,
+    fetch_all, fetchable, free_port, in_time, programs, publish, publish_some, serve_fetch,
+    test_track, track_name, write_range,
 };
 use moqt::proto::{
-    AbsoluteLocation, AuthToken, Event, Extensions, FullTrackName, Goaway, GroupOrder,
-    LocationFilter, ObjectStatus, PropertyValue, PublishOk, PublishRequest, RequestError,
-    RequestErrorCode, RequestUpdateParameters, SubscribeOk, SubscribeRequest, TrackNamespace,
-    Version, encode_properties, property,
+    AbsoluteLocation, AuthToken, ControlMessage, Event, Extensions, Fetch, FillParameters,
+    FullTrackName, Goaway, GroupOrder, LocationFilter, ObjectStatus, PropertyValue, PublishOk,
+    PublishRequest, PublishStateNotify, RequestError, RequestErrorCode, RequestUpdateParameters,
+    SessionCloseErrorCode, SubscribeOk, SubscribeRequest, TrackNamespace, TrackStatus,
+    TrackStatusOk, Version, encode_properties, property, to_fetch_range,
 };
 use moqt::{Error, MoQSession, Request, TrackPublisher};
 use rstest::rstest;
@@ -767,8 +770,334 @@ async fn goaway_differs_at_draft_18() -> Result<()> {
     .await
 }
 
-/// The requests that we have not built yet are refused, each on its own. QUICHE writes FETCH
-/// as at draft 18 even at draft 22, where the same bytes mean something else.
+/// With a mebibyte in the middle, so that it does not fit into one window.
+const HUGE: usize = 1 << 20;
+
+fn fetch_request(filter: LocationFilter) -> Fetch {
+    let mut request = Fetch::new(track_name());
+    request.params.filter = Some(filter);
+    request
+}
+
+/// What each object has of its own. QUICHE always writes the priority into a FETCH.
+fn without_priority(objects: &[Object]) -> Vec<Object> {
+    let mut objects = objects.to_vec();
+    for object in &mut objects {
+        object.priority = None;
+    }
+    objects
+}
+
+/// QUICHE has the whole track, and we fetch all of it, a part, and what is not there. Only at
+/// draft 18, because QUICHE writes FETCH as in draft 18 even at draft 22.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn we_fetch(#[values(Mode::Spg, Mode::Spo, Mode::Datagram)] mode: Mode) -> Result<()> {
+    in_time(async {
+        let big = if mode == Mode::Datagram { 0 } else { HUGE };
+        let huge = format!("--big={HUGE}");
+        let args = ["--complete=true", "--groups=7", &huge];
+        let (mut peer, session) = serve(Version::Draft18, mode, &args).await?;
+        let objects = test_track(mode, 7, big);
+        let last = objects.last().context("no objects")?.location();
+        let whole = LocationFilter::None;
+        let mut fetch = session.fetch(fetch_request(whole))?;
+        let received = fetch_all(&mut fetch).await?;
+        assert!(without_priority(&received) == fetchable(&objects));
+        let ok = fetch.fetch_ok().await?;
+        assert_eq!((ok.end_location, ok.end_of_track), (last, true));
+
+        let end = AbsoluteLocation::new(5, 1);
+        let is_wanted = |object: &Object| (START..=end).contains(&object.location());
+        let mut wanted = fetchable(&objects);
+        wanted.retain(is_wanted);
+        let range = LocationFilter::AbsoluteRange { start: START, end };
+        let mut fetch = session.fetch(fetch_request(range))?;
+        let received = fetch_all(&mut fetch).await?;
+        assert!(without_priority(&received) == wanted);
+        let ok = fetch.fetch_ok().await?;
+        assert_eq!((ok.end_location, ok.end_of_track), (end, false));
+
+        // The newest group first, but forwards in each.
+        let mut backwards = fetch_request(range);
+        backwards.params.group_order = Some(GroupOrder::NewestFirst);
+        wanted.sort_by_key(|object| (Reverse(object.group), object.id));
+        let received = fetch_all(&mut session.fetch(backwards)?).await?;
+        assert!(without_priority(&received) == wanted);
+
+        let behind = LocationFilter::AbsoluteStart(AbsoluteLocation::new(9, 0));
+        let result = session.fetch(fetch_request(behind))?.next().await;
+        let Err(Error::Request(error)) = result else {
+            anyhow::bail!("{result:?}");
+        };
+        assert_eq!(error.error_code, RequestErrorCode::INVALID_RANGE);
+        // One that we give up does not disturb the next one.
+        drop(session.fetch(fetch_request(whole))?);
+        let mut fetch = session.fetch(fetch_request(whole))?;
+        fetch.fetch_ok().await?;
+        if big > 0 {
+            // Long before the end. The priority can change, and QUICHE answers that.
+            let mut params = RequestUpdateParameters::default();
+            params.priority = Some(3);
+            fetch.request_update(params).await?;
+        }
+        let received = fetch_all(&mut fetch).await?;
+        assert_eq!(received.len(), fetchable(&objects).len());
+        session.close().await;
+        peer.succeed().await?;
+        Ok(())
+    })
+    .await
+}
+
+#[rstest]
+#[case("none", AbsoluteLocation::new(0, 0), AbsoluteLocation::new(6, 5))]
+#[case("group_end", START, AbsoluteLocation::new(4, u64::MAX))]
+#[case("range", START, AbsoluteLocation::new(5, 1))]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn quiche_fetches(
+    #[values(Mode::Spg, Mode::Spo, Mode::Datagram)] mode: Mode,
+    #[case] filter: &str,
+    #[case] first: AbsoluteLocation,
+    #[case] last: AbsoluteLocation,
+) -> Result<()> {
+    in_time(async {
+        let server = Server::new(&[Version::Draft18])?;
+        let filter = format!("--filter={filter}");
+        let args = ["--role=client", "--action=fetch", "--groups=7", &filter];
+        let mut peer = start(Version::Draft18, mode, server.port()?, &args)?;
+        let session = server.accept().await?;
+        let Some(Request::Fetch(request)) = session.next_request().await? else {
+            anyhow::bail!("not a FETCH");
+        };
+        assert_eq!(request.full_track_name, track_name());
+        let big = if mode == Mode::Datagram { 0 } else { BIG };
+        let objects = test_track(mode, 7, big);
+        serve_fetch(request, &objects, track_properties()?, Duration::ZERO).await?;
+        let lines = peer.succeed().await?;
+        let mut wanted = fetchable(&objects);
+        wanted.retain(|object| (first..=last).contains(&object.location()));
+        let received = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix("fetch: object "));
+        let received = received.map(|line| line.split_once(" [").unwrap_or((line, "")).0);
+        // A FETCH has one stream, so nothing overtakes anything.
+        let received: Vec<_> = received.collect();
+        let wanted: Vec<_> = wanted.iter().map(printed).collect();
+        assert_eq!(received, wanted);
+        assert!(lines.contains(&"fetch: end".to_owned()), "{lines:?}");
+        let ok = lines
+            .iter()
+            .find(|line| line.starts_with("fetch: accepted"));
+        let is_whole = last.group == 6;
+        let wanted = format!("of track {}, properties e=200", u8::from(is_whole));
+        assert!(ok.is_some_and(|ok| ok.ends_with(&wanted)), "{ok:?}");
+        Ok(())
+    })
+    .await
+}
+
+/// At draft 22 the same bytes mean something else, so we close the session.
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn fetch_differs_at_draft_22() -> Result<()> {
+    in_time(async {
+        let server = Server::new(&[Version::Draft22])?;
+        let args = ["--role=client", "--action=fetch"];
+        let _peer = start(Version::Draft22, Mode::Spg, server.port()?, &args)?;
+        // It may be over before we have the session.
+        let request = async { anyhow::Ok(server.accept().await?.next_request().await?) };
+        let error = request.await.err().context("the FETCH was taken")?;
+        let is_violation = matches!(
+            error.downcast_ref(),
+            Some(Error::Closed { code, by_peer: false }) if *code == SessionCloseErrorCode::PROTOCOL_VIOLATION
+        );
+        assert!(is_violation, "{error:?}");
+        Ok(())
+    })
+    .await
+}
+
+/// A track that has everything, one that nobody has asked for yet, and none.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn track_status(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let last = AbsoluteLocation::new(GROUPS - 1, 5);
+        for largest in [None, Some(last)] {
+            let complete = format!("--complete={}", largest.is_some());
+            let args = ["--properties=true", complete.as_str()];
+            let (mut peer, session) = serve(version, Mode::Spg, &args).await?;
+            let ok = session.track_status(TrackStatus::new(track_name())).await?;
+            assert_eq!(ok.largest, largest);
+            assert_eq!(ok.track_properties, track_properties()?);
+            let unknown = FullTrackName::new(TrackNamespace::new(["unknown"]), "x");
+            let result = session.track_status(TrackStatus::new(unknown)).await;
+            let Err(Error::Request(error)) = result else {
+                anyhow::bail!("{result:?}");
+            };
+            assert_eq!(error.error_code, RequestErrorCode::DOES_NOT_EXIST);
+            session.close().await;
+            peer.succeed().await?;
+        }
+
+        let server = Server::new(&[version])?;
+        let ask = || {
+            let args = ["--role=client", "--action=track_status"];
+            anyhow::Ok(start(version, Mode::Spg, server.port()?, &args)?)
+        };
+        let mut peer = ask()?;
+        let session = server.accept().await?;
+        let Some(Request::TrackStatus(request)) = session.next_request().await? else {
+            anyhow::bail!("not a TRACK_STATUS");
+        };
+        assert_eq!(request.full_track_name, track_name());
+        let mut ok = TrackStatusOk::default();
+        ok.largest = Some(last);
+        ok.track_properties = track_properties()?;
+        request.accept(ok)?;
+        let lines = peer.succeed().await?;
+        let wanted = "status: largest (2; 5), properties e=200".to_owned();
+        assert!(lines.contains(&wanted), "{lines:?}");
+
+        let mut peer = ask()?;
+        let session = server.accept().await?;
+        let Some(Request::TrackStatus(request)) = session.next_request().await? else {
+            anyhow::bail!("not a TRACK_STATUS");
+        };
+        let code = RequestErrorCode::DOES_NOT_EXIST;
+        request.reject(RequestError::new(code, "no such track"))?;
+        let lines = peer.succeed().await?;
+        let wanted = "status: refused, code 16, no such track".to_owned();
+        assert!(lines.contains(&wanted), "{lines:?}");
+        Ok(())
+    })
+    .await
+}
+
+/// QUICHE reads and writes the parameters of a fill, but has none itself. As the publisher it
+/// leaves the fill out, and as the subscriber it does not want the stream. The live track is
+/// complete in both cases. Only at draft 22, because at 18 a fill is a joining FETCH.
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn quiche_has_no_fills() -> Result<()> {
+    in_time(async {
+        let version = Version::Draft22;
+        let mut fill = FillParameters::default();
+        fill.filter = Some(LocationFilter::RelativeStart(1));
+        let (mut peer, session) = serve(version, Mode::Spg, &[]).await?;
+        let mut request = subscribe_request(version);
+        request.params.fill = Some(fill.clone());
+        let mut receiver = Receiver::new(session.subscribe(request).await?);
+        assert_eq!(receiver.rest().await?, test_track(Mode::Spg, GROUPS, 0));
+        assert_eq!(receiver.fills(), 0);
+        session.close().await;
+        peer.succeed().await?;
+
+        let server = Server::new(&[version])?;
+        let args = ["--role=client", "--action=subscribe", "--fill=true"];
+        let mut peer = start(version, Mode::Spg, server.port()?, &args)?;
+        let session = server.accept().await?;
+        let Some(Request::Subscribe(request)) = session.next_request().await? else {
+            anyhow::bail!("not a SUBSCRIBE");
+        };
+        assert_eq!(request.params.fill, Some(fill));
+        let objects = test_track(Mode::Spg, GROUPS, 0);
+        let (past, live) = objects.split_at(3);
+        let mut ok = SubscribeOk::default();
+        ok.largest = past.last().map(Object::location);
+        let largest = ok.largest;
+        let mut track = request.accept(ok)?;
+        let stream = track.begin_fill(None).await?;
+        let range = to_fetch_range(LocationFilter::None, largest).context("no range")?;
+        let before_end = Duration::from_millis(100);
+        let fill = write_range(stream, past, range, before_end);
+        let (fill, published) = tokio::join!(fill, publish(track, live.to_vec(), true, INTERVAL));
+        println!("{fill:?}");
+        published?;
+        assert_printed(&peer.succeed().await?, live);
+        Ok(())
+    })
+    .await
+}
+
+/// QUICHE says that it has changed the subscription, and we say it. QUICHE does not tell its
+/// application, but it closes the session if it cannot read the message.
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn publish_state_notify() -> Result<()> {
+    in_time(async {
+        let version = Version::Draft22;
+        let (mut peer, session) = serve(version, Mode::Spg, &["--notify_after=3"]).await?;
+        let subscription = session.subscribe(subscribe_request(version)).await?;
+        let mut receiver = Receiver::new(subscription);
+        let (event, received) = tokio::join!(session.next_event(), receiver.rest());
+        let Some(Event::Control {
+            message: ControlMessage::PublishStateNotify(notify),
+            ..
+        }) = event?
+        else {
+            anyhow::bail!("not a PUBLISH_STATE_NOTIFY");
+        };
+        assert_eq!(notify.forward, Some(true));
+        assert_eq!(notify.largest, Some(AbsoluteLocation::new(0, 2)));
+        assert_eq!(received?, test_track(Mode::Spg, GROUPS, 0));
+        session.close().await;
+        peer.succeed().await?;
+
+        let server = Server::new(&[version])?;
+        let args = ["--role=client", "--action=subscribe"];
+        let mut peer = start(version, Mode::Spg, server.port()?, &args)?;
+        let session = server.accept().await?;
+        let mut track = accept_subscribe(&session).await?;
+        let mut notify = PublishStateNotify::default();
+        notify.forward = Some(true);
+        notify.filter = Some(LocationFilter::AbsoluteStart(AbsoluteLocation::new(0, 0)));
+        track.publish_state_notify(notify)?;
+        let objects = test_track(Mode::Spg, GROUPS, 0);
+        publish(track, objects.clone(), true, INTERVAL).await?;
+        assert_printed(&peer.succeed().await?, &objects);
+        Ok(())
+    })
+    .await
+}
+
+/// A GOAWAY for one request, as the publisher and as the subscriber. It has no Request ID, so
+/// it works at both drafts. QUICHE leaves everything as it is.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn goaway_for_one_request(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let objects = test_track(Mode::Spg, GROUPS, 0);
+        let server = Server::new(&[version])?;
+        let args = ["--role=client", "--action=subscribe"];
+        let mut peer = start(version, Mode::Spg, server.port()?, &args)?;
+        let session = server.accept().await?;
+        let mut track = accept_subscribe(&session).await?;
+        track.goaway(Goaway::new("moqt://localhost:1/other", None))?;
+        publish(track, objects.clone(), true, INTERVAL).await?;
+        assert_printed(&peer.succeed().await?, &objects);
+
+        let (mut peer, session) = serve(version, Mode::Spg, &[]).await?;
+        let mut subscription = session.subscribe(subscribe_request(version)).await?;
+        subscription.goaway(Goaway::new("", None))?;
+        assert_eq!(Receiver::new(subscription).rest().await?, objects);
+        session.close().await;
+        peer.succeed().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// The requests that we have not built yet are refused, each on its own.
 #[rstest]
 #[tokio::test]
 #[ignore = "needs raw_moqt"]
@@ -780,17 +1109,9 @@ async fn other_requests_are_refused(
         let args = ["--role=client", "--action=others"];
         let mut peer = start(version, Mode::Spg, server.port()?, &args)?;
         let session = server.accept().await?;
-        let (request, lines) = tokio::join!(session.next_request(), peer.finish());
-        println!("{request:?}");
-        let (status, lines) = lines?;
-        assert_eq!(status.success(), version == Version::Draft18);
-        let mut names = vec!["TRACK_STATUS", "PUBLISH_NAMESPACE", "SUBSCRIBE_NAMESPACE"];
-        if version == Version::Draft18 {
-            names.push("FETCH");
-        } else {
-            assert!(matches!(request, Err(Error::Closed { by_peer: false, .. })));
-        }
-        for name in names {
+        let (_, lines) = tokio::join!(session.next_request(), peer.succeed());
+        let lines = lines?;
+        for name in ["PUBLISH_NAMESPACE", "SUBSCRIBE_NAMESPACE"] {
             let wanted = format!("others: {name} refused, code 3");
             assert!(lines.contains(&wanted), "{lines:?}");
         }

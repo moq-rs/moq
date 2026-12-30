@@ -4,6 +4,8 @@
 //! wakes whoever waits for what has come.
 
 mod events;
+mod fetch_handle;
+mod fetch_publisher;
 mod request;
 pub(crate) mod state;
 mod stream_publisher;
@@ -15,8 +17,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use moqp::{
-    Command, ControlMessage, Event, Goaway, MoQSettings, PublishRequest, Role,
-    SessionCloseErrorCode, Setup, SubscribeRequest, TransportType, Version,
+    Command, ControlMessage, Event, Fetch, Goaway, MoQSettings, PublishRequest, RequestId,
+    ResetStreamErrorCode, Role, SessionCloseErrorCode, Setup, SubscribeRequest, TrackStatus,
+    TrackStatusOk, TransportType, Version,
 };
 
 use self::state::{Handle, MoQSessionRef, State};
@@ -25,6 +28,8 @@ use crate::driver::MoQDriver;
 use crate::transport::{Connection, Transport};
 use crate::{Error, MoQUri};
 
+pub use self::fetch_handle::FetchHandle;
+pub use self::fetch_publisher::{FetchPublisher, FetchStreamPublisher};
 pub use self::request::{IncomingRequest, Request};
 pub use self::stream_publisher::StreamPublisher;
 pub use self::subscription_handle::SubscriptionHandle;
@@ -38,8 +43,8 @@ pub struct Config {
     /// its URI, unless they are set here.
     pub setup: Setup,
     pub settings: MoQSettings,
-    /// Bytes of one subscription that wait in its `SubscriptionHandle`. When there are
-    /// more, they wait in the core, which has limits of its own, and then the peer has to
+    /// Bytes of one subscription that wait in its `SubscriptionHandle`, or of a FETCH in its
+    /// `FetchHandle`. When there are more, they wait in the core, which has limits of its own, and then the peer has to
     /// wait. When the session ends, everything that the core has comes at once.
     pub subscription_receive: usize,
 }
@@ -105,6 +110,9 @@ const _: () = {
     assert_send::<SubscriptionHandle>();
     assert_send::<TrackPublisher>();
     assert_send::<StreamPublisher>();
+    assert_send::<FetchHandle>();
+    assert_send::<FetchPublisher>();
+    assert_send::<FetchStreamPublisher>();
     assert_send::<Error>();
 };
 
@@ -234,6 +242,39 @@ impl MoQSession {
         Ok(publisher)
     }
 
+    /// Asks for objects that were published already. This does not wait for the publisher:
+    /// `FetchHandle::fetch_ok` does, and `FetchHandle::next` has the objects.
+    ///
+    /// For those before a new subscription, use `fill` in the parameters of `subscribe`. It
+    /// leaves no gap between the two.
+    pub fn fetch(&self, fetch: Fetch) -> Result<FetchHandle, Error> {
+        let message = ControlMessage::Fetch(fetch);
+        let request_id = self.handle.with(|state| state.request(message))?;
+        Ok(FetchHandle::new(self.handle.clone(), request_id))
+    }
+
+    /// Asks how far a track is, without subscribing. If the future is dropped, the request is
+    /// cancelled.
+    pub async fn track_status(&self, track_status: TrackStatus) -> Result<TrackStatusOk, Error> {
+        struct Waiting<'a>(&'a Handle, RequestId);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                let request_id = self.1;
+                let code = Some(ResetStreamErrorCode::CANCELLED);
+                let cancel = Command::Cancel { request_id, code };
+                self.0
+                    .with(|state| state.drop_track(request_id, Some(cancel)));
+            }
+        }
+        let message = ControlMessage::TrackStatus(track_status);
+        let request_id = self.handle.with(|state| state.request(message))?;
+        let _waiting = Waiting(&self.handle, request_id);
+        match subscription_handle::answer(&self.handle, request_id).await? {
+            ControlMessage::TrackStatusOk(ok) => Ok(ok),
+            _ => Ok(TrackStatusOk::default()), // The core gives no other answer.
+        }
+    }
+
     /// The next request of the peer. `None`: the session has ended without an error.
     pub async fn next_request(&self) -> Result<Option<Request>, Error> {
         loop {
@@ -254,6 +295,11 @@ impl MoQSession {
 
     /// What concerns the whole session: `Event::Goaway`, and the optional events that
     /// `Config::settings` turns on. `None`: the session has ended without an error.
+    ///
+    /// Two messages about a single request come here as well, so that whoever reads a track
+    /// does not have to stop for them. They are `Event::Control` with the `request_id` of the
+    /// handle: `PublishStateNotify` says that a publisher has changed our subscription, and
+    /// `Goaway` that we should make this request again, somewhere else, and drop the handle.
     ///
     /// Nobody has to call this. If too many optional events wait, the oldest ones go, and
     /// `Event::Lost` counts them.

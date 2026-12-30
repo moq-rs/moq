@@ -14,6 +14,8 @@ use crate::{AsyncTimer, Error};
 
 #[cfg(test)]
 mod driver_test;
+#[cfg(test)]
+pub(crate) mod mock_test;
 
 /// So many inputs of the connection come before the timer has its turn.
 const INPUTS: usize = 64;

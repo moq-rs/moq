@@ -1,12 +1,16 @@
 // MoQT over plain QUIC or over WebTransport, for interop tests. Not a part of
 // QUICHE.
 //
-// raw_moqt --role=server|client --action=subscribe|publish|others ...
+// raw_moqt --role=server|client
+//          --action=subscribe|fetch|track_status|publish|others ...
 //
 // A server always serves the track, accepts a PUBLISH and prints its objects.
-// A client either subscribes and prints, or publishes, or makes the requests
-// that moqt does not know, one after the other.
+// A client either subscribes or fetches and prints, or asks for the status, or
+// publishes, or makes the requests that moqt does not know, one after the
+// other.
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -37,6 +41,7 @@
 #include "quiche/quic/core/quic_generic_session.h"
 #include "quiche/quic/core/quic_server_id.h"
 #include "quiche/quic/core/quic_version_manager.h"
+#include "quiche/quic/moqt/moqt_fetch_task.h"
 #include "quiche/quic/moqt/moqt_known_track_publisher.h"
 #include "quiche/quic/moqt/moqt_messages.h"
 #include "quiche/quic/moqt/moqt_object.h"
@@ -59,7 +64,8 @@
 
 DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, role, "server", "server|client");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, action, "subscribe",
-                                "Of a client: subscribe|publish|others");
+                                "Of a client: subscribe|fetch|track_status|"
+                                "publish|others");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(bool, web_transport, false,
                                 "WebTransport instead of plain QUIC");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(int32_t, port, 9700, "UDP port on 127.0.0.1");
@@ -72,7 +78,16 @@ DEFINE_QUICHE_COMMAND_LINE_FLAG(std::string, name, "date", "Track");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(
     std::string, filter, "next",
     "Subscriber: none|next|relative|start|group_end|range. They begin at 2/3, "
-    "or 2 groups back, and end with group 4 or at 5/1");
+    "or 2 groups back, and end with group 4 or at 5/1. FETCH takes group_end "
+    "and range, and the whole track otherwise");
+DEFINE_QUICHE_COMMAND_LINE_FLAG(
+    bool, fill, false, "Subscriber: ask for a fill, one group back");
+DEFINE_QUICHE_COMMAND_LINE_FLAG(
+    bool, complete, false,
+    "Publisher: the track has all of its objects from the beginning");
+DEFINE_QUICHE_COMMAND_LINE_FLAG(
+    int32_t, notify_after, 0,
+    "Publisher: PUBLISH_STATE_NOTIFY after so many objects");
 DEFINE_QUICHE_COMMAND_LINE_FLAG(
     bool, parameters, false,
     "Subscriber: send priority 7, newest group first, timeouts of 700 and 900 "
@@ -177,6 +192,10 @@ MessageParameters SubscribeParameters() {
     p.location_filter =
         LocationFilter::AbsoluteRangeFilter(start, Location(5, 1));
   }
+  if (GetQuicheCommandLineFlag(FLAGS_fill)) {
+    p.fill_parameters.emplace();
+    p.fill_parameters->location_filter = LocationFilter::RelativeStartFilter(1);
+  }
   if (GetQuicheCommandLineFlag(FLAGS_parameters)) {
     p.subscriber_priority = 7;
     p.group_order = MoqtGroupOrder::kDescending;
@@ -191,6 +210,38 @@ FullTrackName TrackName() {
   return FullTrackName({GetQuicheCommandLineFlag(FLAGS_ns)},
                        GetQuicheCommandLineFlag(FLAGS_name));
 }
+
+void PrintObject(absl::string_view who, const PublishedObjectMetadata& metadata,
+                 absl::string_view payload) {
+  Print(who, ": object ", metadata.location, " subgroup ",
+        metadata.subgroup.has_value() ? absl::StrCat(*metadata.subgroup)
+                                      : "datagram",
+        " status ", static_cast<uint64_t>(metadata.status), " length ",
+        metadata.payload_length, " [", payload, "] priority ",
+        static_cast<int>(metadata.publisher_priority), " properties",
+        Text(metadata.properties));
+}
+
+// Objects that are all there.
+class FetchTask : public MoqtFetchTask {
+ public:
+  explicit FetchTask(std::vector<PublishedObject> objects)
+      : objects_(std::move(objects)) {}
+
+  GetNextObjectResult GetNextObject(PublishedObject& output) override {
+    if (next_ == objects_.size()) return kEof;
+    output = std::move(objects_[next_++]);
+    return kSuccess;
+  }
+  void SetObjectAvailableCallback(ObjectsAvailableCallback callback) override {
+    callback();
+  }
+  absl::Status GetStatus() override { return absl::OkStatus(); }
+
+ private:
+  std::vector<PublishedObject> objects_;
+  size_t next_ = 0;
+};
 
 // Five objects a group and then the end of the group, "g<group>-o<object>".
 class TestTrack : public MoqtTrackPublisher {
@@ -241,11 +292,40 @@ class TestTrack : public MoqtTrackPublisher {
     return quic::QuicTimeDelta::Zero();
   }
   std::unique_ptr<MoqtFetchTask> StandaloneFetch(
-      Location, Location, MoqtGroupOrder,
+      Location start, Location end, MoqtGroupOrder order,
       FetchResponseCallback callback) override {
-    std::move(callback)(MoqtRequestErrorInfo{RequestErrorCode::kNotSupported,
-                                             std::nullopt, "no FETCH here"});
-    return nullptr;
+    Print("track: FETCH from ", start, " to ", end.group, "/",
+          end.object == kMaxObjectId ? "end" : absl::StrCat(end.object),
+          ", order ", static_cast<int>(order));
+    if (objects_.empty() || start > *largest_location()) {
+      std::move(callback)(MoqtRequestErrorInfo{RequestErrorCode::kInvalidRange,
+                                               std::nullopt, "nothing there"});
+      return nullptr;
+    }
+    std::vector<Location> locations;
+    for (auto it = objects_.lower_bound(start);
+         it != objects_.end() && it->first <= end; ++it) {
+      if (it->second->metadata().status == MoqtObjectStatus::kNormal) {
+        locations.push_back(it->first);
+      }
+    }
+    if (order == MoqtGroupOrder::kDescending) {
+      absl::c_stable_sort(locations, [](const Location& a, const Location& b) {
+        return a.group > b.group;
+      });
+    }
+    std::vector<PublishedObject> objects;
+    for (const Location& location : locations) {
+      objects.push_back(objects_.at(location)->ToPublishedObject(0));
+    }
+    const Location last = std::min(end, *largest_location());
+    std::move(callback)(FetchOkData{ended_ && last == *largest_location(), last,
+                                    MessageParameters(), properties_});
+    return std::make_unique<FetchTask>(std::move(objects));
+  }
+
+  void Complete() {
+    while (!ended_) Tick();
   }
 
   bool has_listeners() const { return !listeners_.empty(); }
@@ -345,14 +425,8 @@ class Printer : public SubscribeVisitor {
                         absl::string_view object, uint64_t offset) override {
     if (offset + object.size() < metadata.payload_length) return;
     ++received;
-    Print("sub: object ", metadata.location, " subgroup ",
-          metadata.subgroup.has_value() ? absl::StrCat(*metadata.subgroup)
-                                        : "datagram",
-          " status ", static_cast<uint64_t>(metadata.status), " length ",
-          metadata.payload_length, " [",
-          offset == 0 ? object.substr(0, 40) : "in pieces", "] priority ",
-          static_cast<int>(metadata.publisher_priority), " properties",
-          Text(metadata.properties));
+    PrintObject("sub", metadata,
+                offset == 0 ? object.substr(0, 40) : "in pieces");
   }
   void OnPublishDone(FullTrackName) override {
     Print("sub: publish done");
@@ -452,6 +526,17 @@ struct App {
           });
       Print("sub: update sent ", sent);
     }
+    const int32_t notify = GetQuicheCommandLineFlag(FLAGS_notify_after);
+    if (session != nullptr && notify > 0 && !notified &&
+        track->published() >= notify) {
+      notified = true;
+      MessageParameters parameters;
+      parameters.set_forward(true);
+      const bool sent = session->PublishUpdate(
+          TrackName(), parameters,
+          [](std::variant<MessageParameters, MoqtRequestErrorInfo>) {});
+      Print("track: PUBLISH_STATE_NOTIFY sent ", sent);
+    }
     const int32_t goaway = GetQuicheCommandLineFlag(FLAGS_goaway_after);
     if (session != nullptr && goaway > 0 && !sent_goaway &&
         printer.received + track->published() >= goaway) {
@@ -470,6 +555,7 @@ struct App {
 
   quic::QuicTime last_tick = quic::QuicTime::Zero();
   bool paused = false;
+  bool notified = false;
   bool going_away = false;
   bool sent_goaway = false;
 };
@@ -638,44 +724,80 @@ void AskForOthers(App& app, int& step, int& answers) {
                                             std::get<1>(answer).error_code));
     };
   };
-  static std::unique_ptr<MoqtFetchTask> fetch;
   static std::unique_ptr<MoqtNamespaceTask> namespaces;
   static TrackNamespace prefix({GetQuicheCommandLineFlag(FLAGS_ns)});
   MoqtSession& session = *app.session;
   switch (step++) {
     case 0:
-      session.TrackStatus(
-          TrackName(), MessageParameters(),
-          [print](std::variant<TrackStatusOkData, MoqtRequestErrorInfo> a) {
-            print("TRACK_STATUS",
-                  a.index() == 0
-                      ? 999
-                      : static_cast<uint64_t>(std::get<1>(a).error_code));
-          });
-      break;
-    case 1:
       session.PublishNamespace(prefix, MessageParameters(),
                                on_answer("PUBLISH_NAMESPACE"), [] {});
       break;
-    case 2:
+    case 1:
       namespaces = session.SubscribeNamespace(prefix, MessageParameters(),
                                               on_answer("SUBSCRIBE_NAMESPACE"));
       break;
-    case 3:  // Last, because it has the format of draft 18 at draft 22, too.
-      fetch = session.Fetch(
-          TrackName(),
-          [print](std::variant<FetchOkData, MoqtRequestErrorInfo> a) {
-            print("FETCH",
-                  a.index() == 0
-                      ? 999
-                      : static_cast<uint64_t>(std::get<1>(a).error_code));
-          },
-          Location(0, 0), 1, std::nullopt, MessageParameters());
-      break;
     default:
-      fetch = nullptr;
       namespaces = nullptr;
       break;
+  }
+}
+
+// The end is inclusive. Without an object it is the whole group.
+std::unique_ptr<MoqtFetchTask> Fetch(MoqtSession& session) {
+  Location start(0, 0);
+  uint64_t end_group = GetQuicheCommandLineFlag(FLAGS_groups);
+  std::optional<uint64_t> end_object;
+  const std::string filter = GetQuicheCommandLineFlag(FLAGS_filter);
+  if (filter == "group_end" || filter == "range") {
+    start = Location(2, 3);
+    end_group = filter == "range" ? 5 : 4;
+    if (filter == "range") end_object = 1;
+  }
+  MessageParameters parameters;
+  if (GetQuicheCommandLineFlag(FLAGS_parameters)) {
+    parameters.subscriber_priority = 7;
+    parameters.group_order = MoqtGroupOrder::kDescending;
+  }
+  return session.Fetch(
+      TrackName(),
+      [](std::variant<FetchOkData, MoqtRequestErrorInfo> answer) {
+        if (answer.index() == 1) {
+          const auto& error = std::get<1>(answer);
+          Print("fetch: refused, code ",
+                static_cast<uint64_t>(error.error_code), ", ",
+                error.reason_phrase);
+          return;
+        }
+        const auto& ok = std::get<0>(answer);
+        Print("fetch: accepted, end ", ok.end_location, ", of track ",
+              ok.end_of_track, ", properties", Text(ok.properties));
+      },
+      start, end_group, end_object, parameters);
+}
+
+// Prints what has come. Returns true when there is no more.
+bool PrintFetched(MoqtFetchTask& task) {
+  PublishedObject object;
+  while (true) {
+    switch (task.GetNextObject(object)) {
+      case MoqtFetchTask::kSuccess: {
+        std::string payload;
+        for (const quiche::QuicheMemSlice& slice : object.payload) {
+          absl::StrAppend(&payload, slice.AsStringView());
+        }
+        PrintObject("fetch", object.metadata, payload.substr(0, 40));
+        object = PublishedObject();
+        break;
+      }
+      case MoqtFetchTask::kPending:
+        return false;
+      case MoqtFetchTask::kEof:
+        Print("fetch: end");
+        return true;
+      case MoqtFetchTask::kError:
+        Print("fetch: failed, ", task.GetStatus().ToString());
+        return true;
+    }
   }
 }
 
@@ -715,10 +837,34 @@ int RunClient(App& app) {
   if (action == "others") {
     int step = 0;
     int answers = 0;
-    while (in_time() && step < 5) {
+    while (in_time() && step < 3) {
       AskForOthers(app, step, answers);
       app.Step();
     }
+  } else if (action == "fetch") {
+    std::unique_ptr<MoqtFetchTask> task = Fetch(*app.session);
+    Print("fetch: FETCH sent ", task != nullptr);
+    while (in_time() && task != nullptr && !PrintFetched(*task)) app.Step();
+  } else if (action == "track_status") {
+    app.session->TrackStatus(
+        TrackName(), MessageParameters(),
+        [&](std::variant<TrackStatusOkData, MoqtRequestErrorInfo> answer) {
+          answered = true;
+          if (answer.index() == 1) {
+            const auto& error = std::get<1>(answer);
+            Print("status: refused, code ",
+                  static_cast<uint64_t>(error.error_code), ", ",
+                  error.reason_phrase);
+            return;
+          }
+          const auto& ok = std::get<0>(answer);
+          Print("status: largest ",
+                ok.parameters.largest_object.has_value()
+                    ? absl::StrCat(*ok.parameters.largest_object)
+                    : "none",
+                ", properties", Text(ok.properties));
+        });
+    while (in_time() && !answered) app.Step();
   } else if (action == "publish") {
     const bool sent = app.session->Publish(
         app.track, MessageParameters(), app.track->properties(),
@@ -754,6 +900,7 @@ int main(int argc, char* argv[]) {
   quiche::QuicheParseCommandLineFlags("raw_moqt [options]", argc, argv);
   App app;
   app.tracks.Add(app.track);
+  if (GetQuicheCommandLineFlag(FLAGS_complete)) app.track->Complete();
   if (GetQuicheCommandLineFlag(FLAGS_role) != "server") return RunClient(app);
   return GetQuicheCommandLineFlag(FLAGS_web_transport)
              ? RunWebTransportServer(app)

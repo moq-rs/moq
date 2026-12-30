@@ -12,7 +12,7 @@ use moqp::{
 use rstest::rstest;
 
 use super::*;
-use crate::mock::{MockRuntime, Wakes, now_or_never};
+use crate::driver::mock_test::{MockRuntime, Wakes, now_or_never};
 use crate::session::{
     Config, IncomingRequest, MoQSession, Request, StreamPublisher, SubscriptionHandle,
     TrackPublisher,

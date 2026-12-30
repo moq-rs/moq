@@ -3,6 +3,7 @@ use std::time::Duration;
 use rstest::rstest;
 use sansio::Protocol;
 
+use super::hex;
 use super::is_api_error;
 use super::moq_session_test_common::*;
 use crate::moq_framer::{Frame, FrameType};
@@ -282,7 +283,11 @@ fn waiting_for_missing_streams(#[values(Draft18, Draft22)] version: Version) {
     solo.uni(StreamId::Peer(11), &subgroup(), false);
     let received = Received::of(&solo.end.data, Peer(0));
     assert_eq!((received.streams.len(), received.done), (2, None));
+    // The next one gets as much time, and then the wait is over.
+    solo.wait(GRACE - Duration::from_millis(1));
+    assert!(solo.end.session.poll_timeout().is_some());
     solo.wait(Duration::from_millis(1));
+    assert_eq!(solo.end.session.poll_timeout(), None);
     // Nothing new is taken, but this one is open. It may go on.
     solo.uni(StreamId::Peer(12), &subgroup(), false);
     solo.wait(10 * ONE_SECOND);
@@ -295,6 +300,60 @@ fn waiting_for_missing_streams(#[values(Draft18, Draft22)] version: Version) {
     assert_eq!(received, expected.done(Done::TRACK_ENDED));
     solo.assert_open();
     assert_eq!(solo.end.session.leftovers(), []);
+}
+
+/// PUBLISH_DONE overtakes data, so on a slow line the streams that it counted may take much
+/// longer than the timeout.
+#[rstest]
+fn waiting_while_other_data_comes(#[values(Draft18, Draft22)] version: Version) {
+    // Data of any stream, also if nobody knows whose it is.
+    let other = |solo: &mut Solo| {
+        solo.data(StreamId::Peer(10), &hex("00 01 'b"), false);
+    };
+    let step = GRACE - Duration::from_millis(1);
+    let mut solo = accepted(version, MoQSettings::default());
+    solo.uni(StreamId::Peer(10), &subgroup(), false);
+    receive_done(&mut solo, Some(2));
+    for _ in 0..5 {
+        solo.wait(step);
+        other(&mut solo);
+    }
+    solo.wait(step);
+    solo.uni(StreamId::Peer(11), &subgroup(), true);
+    solo.data(StreamId::Peer(10), &[], true);
+    let received = Received::of(&solo.end.data, Peer(0));
+    assert_eq!(
+        (received.streams.len(), received.done),
+        (2, Some(Done::TRACK_ENDED))
+    );
+    solo.assert_open();
+
+    // But not for ever, and the peer may have counted wrong.
+    let mut solo = accepted(version, MoQSettings::default());
+    solo.uni(StreamId::Peer(10), &subgroup(), false);
+    receive_done(&mut solo, Some(2));
+    let since = solo.now;
+    while solo.end.session.poll_timeout().is_some() {
+        assert!(solo.now - since < MoQSettings::default().max_publish_done_timeout);
+        solo.wait(ONE_SECOND);
+        other(&mut solo);
+    }
+    assert_eq!(
+        solo.now - since,
+        MoQSettings::default().max_publish_done_timeout
+    );
+    solo.data(StreamId::Peer(10), &[], true);
+    let received = Received::of(&solo.end.data, Peer(0));
+    assert_eq!(received.done, Some(Done::TRACK_ENDED));
+
+    // If the publisher does not know the count, nothing says that something is missing.
+    let mut solo = accepted(version, MoQSettings::default());
+    solo.uni(StreamId::Peer(10), &subgroup(), false);
+    receive_done(&mut solo, None);
+    solo.wait(ONE_SECOND);
+    other(&mut solo);
+    solo.wait(GRACE - ONE_SECOND);
+    assert_eq!(solo.end.session.poll_timeout(), None);
 }
 
 /// The count is all there is to wait for.

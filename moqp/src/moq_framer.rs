@@ -1806,11 +1806,13 @@ pub(crate) fn write_fetch_header(buf: &mut BytesMut, request_id: u64) {
 }
 
 /// A padding stream, or a part of one that follows it: `len` more zeros.
+#[cfg(test)]
 pub(crate) fn write_padding_stream(buf: &mut BytesMut, len: usize) {
     write_varint(buf, PADDING_STREAM);
     buf.put_bytes(0, len);
 }
 
+#[cfg(test)]
 pub(crate) fn write_padding_datagram(buf: &mut BytesMut, len: usize) {
     write_varint(buf, PADDING_DATAGRAM);
     buf.put_bytes(0, len);

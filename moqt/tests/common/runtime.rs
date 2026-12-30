@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use moqt::udp::{RecvMeta, Transmit};
 use moqt::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller};
 
-use crate::network::{Link, Packet, Pipe, Rng};
+use super::network::{Link, Packet, Pipe, Rng};
 
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 

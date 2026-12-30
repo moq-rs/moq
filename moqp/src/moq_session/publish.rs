@@ -37,7 +37,7 @@ impl MoQSession {
             self.now,
             FrameType::Publish,
             publish.full_track_name.clone(),
-            MoQControlCodec::new(self.version),
+            MoQControlCodec::new(),
             TrackSettings::from_publish(&publish.params, largest),
             Track::Publisher(TrackPublisher::new(track_alias, largest, &properties)),
         );
@@ -79,6 +79,7 @@ impl MoQSession {
             message: ControlMessage::PublishOk(ok),
         });
         self.on_settings_changed(request_id, old_priority);
+        self.check_joining_fetches();
     }
 
     /// From the application. Goes out behind the last data stream.
@@ -149,6 +150,7 @@ impl MoQSession {
     pub(super) fn on_publish(
         &mut self,
         stream_id: StreamId,
+        wire_id: u64,
         codec: MoQControlCodec,
         fin: bool,
         track_alias: u64,
@@ -181,6 +183,7 @@ impl MoQSession {
         };
         let mut subscriber = SubscribeTrackReceiveState::default();
         subscriber.set_properties(&properties);
+        subscriber.largest = publish.largest;
         let request = Request::new(
             self.now,
             FrameType::Publish,
@@ -188,9 +191,10 @@ impl MoQSession {
             codec,
             TrackSettings::from_publish(&publish.params, publish.largest),
             Track::Subscriber(subscriber),
-        );
+        )
+        .on_stream(stream_id, wire_id, fin);
         let message = ControlMessage::Publish(publish);
-        let request_id = self.add_peer_request(stream_id, fin, request, message);
+        let request_id = self.add_peer_request(stream_id, request, message);
         self.add_alias(request_id, track_alias);
     }
 
@@ -198,9 +202,10 @@ impl MoQSession {
     /// when the application accepts the PUBLISH.
     fn is_duplicate_publish(&self, publish: &PublishRequest) -> bool {
         allows_one_subscription_per_track(self.version)
-            && self.requests.iter().any(|(request_id, request)| {
-                let is_waiting = matches!(request_id, RequestId::Local(_)) && !request.accepted;
-                !request.is_publisher()
+            && self.requests.values().any(|request| {
+                let is_waiting = request.is_ours && !request.accepted;
+                request.is_subscription()
+                    && !request.is_publisher()
                     && !request.is_ending()
                     && !is_waiting
                     && request.full_track_name == publish.full_track_name
@@ -256,8 +261,9 @@ impl MoQSession {
         if !allows_one_subscription_per_track(self.version) {
             return;
         }
-        let waiting = self.requests.iter().find(|(request_id, request)| {
-            matches!(request_id, RequestId::Local(_))
+        let waiting = self.requests.iter().find(|(_, request)| {
+            request.is_ours
+                && request.is_subscription()
                 && !request.is_publisher()
                 && !request.accepted
                 && request.full_track_name == *full_track_name
@@ -278,7 +284,7 @@ impl MoQSession {
         stream_count: Option<u64>,
         publish_done: PublishDone,
     ) {
-        let limits = self.settings;
+        let (now, limits) = (self.now, self.settings);
         let Some(request) = self.requests.get_mut(&request_id) else {
             return;
         };
@@ -290,6 +296,7 @@ impl MoQSession {
             return;
         };
         subscriber.publish_done = Some(publish_done);
+        subscriber.publish_done_at = Some(now);
         subscriber.stream_count = stream_count;
         // Late objects may take as long as their delivery timeout.
         let wait = timeouts
@@ -307,10 +314,18 @@ impl MoQSession {
     }
 
     pub(super) fn on_publish_done_timeout(&mut self, request_id: RequestId) {
+        if let Some(subscriber) = self.subscriber(request_id)
+            && subscriber.misses_streams()
+            && let Some(since) = subscriber.publish_done_at
+            && let Some(more) = self.more_time(since)
+        {
+            return self.arm(TimerId::PublishDoneStreamCount(request_id), more);
+        }
         if let Some(request) = self.requests.get_mut(&request_id)
             && let Track::Subscriber(subscriber) = &mut request.track
         {
             subscriber.is_final = true;
+            self.give_up_fill_fetches(request_id);
             self.check_publish_done(request_id);
         }
     }

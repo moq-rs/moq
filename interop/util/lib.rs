@@ -19,7 +19,10 @@ use moqt::proto::Version;
 use moqt::{Config, MoQSession, Transport};
 
 pub use peer::Peer;
-pub use track::{Mode, Object, Published, Receiver, publish, publish_some, test_track, track_name};
+pub use track::{
+    Mode, Object, Published, Receiver, fetch_all, fetchable, publish, publish_and_pause,
+    publish_some, serve_fetch, test_track, track_name, write_range,
+};
 pub use transport::IS_WEB_TRANSPORT;
 
 /// Nothing here takes longer, unless it hangs.

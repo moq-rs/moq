@@ -39,7 +39,7 @@ fn two_sessions_connect_in_every_order(#[values(Draft18, Draft22)] version: Vers
         let mut pair = Pair::new(version, Options::default());
         // Requests and data that are faster than the SETUP of their side.
         let requests = ROLES.map(|role| {
-            let request = track_status(version, index(role) as u64);
+            let request = unbuilt_request(version, index(role) as u64);
             pair.open_raw(role, true, &request, false)
         });
         pair.open_raw(Role::Client, false, &subgroup(), true);
@@ -69,7 +69,7 @@ fn the_size_of_the_pieces_does_not_matter(#[values(Draft18, Draft22)] version: V
         let mut pair = Pair::new(version, Options::default());
         pair.split = 1 + (seed % 5) as usize;
         for role in ROLES {
-            let request = track_status(version, index(role) as u64);
+            let request = unbuilt_request(version, index(role) as u64);
             pair.open_raw(role, true, &request, true);
             pair.open_raw(role, false, &subgroup(), true);
         }
@@ -88,7 +88,7 @@ fn setup_waits_for_credit(#[values(Draft18, Draft22)] version: Version) {
         ..Options::default()
     };
     let mut pair = Pair::new(version, options);
-    let request = pair.open_raw(Role::Server, true, &track_status(version, 1), false);
+    let request = pair.open_raw(Role::Server, true, &unbuilt_request(version, 1), false);
     pair.input(
         Role::Client,
         TransportInput::UniStreamCredit { additional: 0 },
@@ -316,15 +316,15 @@ fn tokens_in_setup(
 fn early_streams_wait_for_the_setup(#[values(Draft18, Draft22)] version: Version) {
     let mut solo = Solo::new(version, Role::Server);
     solo.actions.clear();
-    solo.bidi(StreamId::Peer(1), &track_status(version, 0), false);
+    solo.bidi(StreamId::Peer(1), &unbuilt_request(version, 0), false);
     solo.uni(StreamId::Peer(2), &subgroup(), false);
     // Not even a mistake is looked at.
-    solo.bidi(StreamId::Peer(3), &track_status(version, 2)[..5], false);
+    solo.bidi(StreamId::Peer(3), &unbuilt_request(version, 2)[..5], false);
     assert_eq!(solo.actions, []);
     assert_eq!(solo.end.events, []);
 
     solo.uni(CONTROL, &setup(version, Setup::default()), false);
-    let code = solo.refused_with(StreamId::Peer(1), FrameType::TrackStatus);
+    let code = solo.refused_with(StreamId::Peer(1), FrameType::SubscribeNamespace);
     assert_eq!(code, RequestErrorCode::NOT_SUPPORTED);
     let stop = TransportAction::StopSending {
         stream_id: StreamId::Peer(2),
@@ -335,8 +335,8 @@ fn early_streams_wait_for_the_setup(#[values(Draft18, Draft22)] version: Version
     solo.wait(MoQSettings::default().unknown_alias_timeout);
     assert!(solo.actions.contains(&stop));
     assert!(!solo.written(StreamId::Peer(3)).1);
-    solo.data(StreamId::Peer(3), &track_status(version, 2)[5..], false);
-    solo.refused_with(StreamId::Peer(3), FrameType::TrackStatus);
+    solo.data(StreamId::Peer(3), &unbuilt_request(version, 2)[5..], false);
+    solo.refused_with(StreamId::Peer(3), FrameType::SubscribeNamespace);
     solo.assert_open();
 
     // A stream that has ended needs no STOP_SENDING.
@@ -411,7 +411,7 @@ fn early_streams_do_not_fill_the_memory(#[values(Draft18, Draft22)] version: Ver
     assert_eq!(solo.actions, []);
     solo.data(StreamId::Peer(1), &[0; 10], false);
     assert_eq!(std::mem::take(&mut solo.actions), [readable(1, false)]);
-    solo.bidi(StreamId::Peer(2), &track_status(version, 0), false);
+    solo.bidi(StreamId::Peer(2), &unbuilt_request(version, 0), false);
     solo.uni(StreamId::Peer(3), &data, false);
     assert_eq!(solo.actions, []);
     // All together are over the limit now, so this one has to wait at once.
@@ -429,7 +429,7 @@ fn early_streams_do_not_fill_the_memory(#[values(Draft18, Draft22)] version: Ver
     solo.actions.clear();
 
     solo.uni(CONTROL, &setup(version, Setup::default()), false);
-    solo.refused_with(StreamId::Peer(2), FrameType::TrackStatus);
+    solo.refused_with(StreamId::Peer(2), FrameType::SubscribeNamespace);
     // Its stream is read to the end. The other has to wait again, now because
     // nobody knows what it is for.
     assert!(solo.actions.contains(&readable(2, true)));
@@ -568,45 +568,38 @@ fn request_streams_start_with_a_request(#[values(Draft18, Draft22)] version: Ver
     }
     for len in [0, 1, 6] {
         let mut solo = Solo::connected(version, role);
-        solo.bidi(StreamId::Peer(1), &track_status(version, 0)[..len], true);
+        solo.bidi(StreamId::Peer(1), &unbuilt_request(version, 0)[..len], true);
         assert_eq!(solo.closed_with(), Code::PROTOCOL_VIOLATION);
     }
 }
 
 #[rstest]
 fn only_goaway_follows_setup_on_the_control_stream(#[values(Draft18, Draft22)] version: Version) {
-    for data in [track_status(version, 0), hex("07 0001 00"), hex("3F 0000")] {
+    for data in [
+        unbuilt_request(version, 0),
+        hex("07 0001 00"),
+        hex("3F 0000"),
+    ] {
         let mut solo = Solo::connected(version, Role::Server);
         solo.data(CONTROL, &data, false);
         assert_eq!(solo.closed_with(), Code::PROTOCOL_VIOLATION);
     }
 }
 
-/// All but SUBSCRIBE and PUBLISH, which are built.
+/// Those that are not built yet.
 fn requests(version: Version, first_id: u64) -> Vec<(FrameType, Bytes)> {
     let namespace = || TrackNamespace::new(["a"]);
-    let name = || FullTrackName::new(namespace(), "b");
-    let mut fetch = Fetch::new(name());
-    fetch.params.filter = Some(LocationFilter::AbsoluteStart(AbsoluteLocation::MIN));
     let frames = [
-        Frame::Fetch {
-            request_id: first_id,
-            fetch,
-        },
-        Frame::TrackStatus {
-            request_id: first_id + 2,
-            track_status: TrackStatus::new(name()),
-        },
         Frame::PublishNamespace {
-            request_id: first_id + 4,
+            request_id: first_id,
             publish_namespace: PublishNamespace::new(namespace()),
         },
         Frame::SubscribeNamespace {
-            request_id: first_id + 6,
+            request_id: first_id + 2,
             subscribe_namespace: SubscribeNamespace::new(namespace()),
         },
         Frame::SubscribeTracks {
-            request_id: first_id + 8,
+            request_id: first_id + 4,
             subscribe_tracks: SubscribeTracks::new(namespace()),
         },
     ];
@@ -627,7 +620,7 @@ fn requests_are_refused_until_they_are_built(
     let mut solo = Solo::with(version, role, transport_type, Setup::default(), settings).unwrap();
     solo.uni(CONTROL, &setup(version, Setup::default()), false);
     let requests = requests(version, peer_id(role));
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 3);
     for (stream, (request, data)) in (1..).zip(&requests) {
         let stream_id = StreamId::Peer(stream);
         solo.bidi(stream_id, data, false);
@@ -652,18 +645,16 @@ fn requests_are_refused_until_they_are_built(
         event,
     };
     let stats = [
-        publisher(0, Stats::FetchError(code)),
-        publisher(1, Stats::TrackStatus),
-        subscriber(2, Stats::PublishNamespaceError(code)),
-        publisher(3, Stats::SubscribeNamespaceError(code)),
-        publisher(4, Stats::SubscribeTracksError(code)),
+        subscriber(0, Stats::PublishNamespaceError(code)),
+        publisher(1, Stats::SubscribeNamespaceError(code)),
+        publisher(2, Stats::SubscribeTracksError(code)),
     ];
     assert_eq!(solo.end.optional, stats);
 
     let mut solo = Solo::connected(version, role);
     solo.bidi(
         StreamId::Peer(1),
-        &track_status(version, 1 - peer_id(role)),
+        &unbuilt_request(version, 1 - peer_id(role)),
         false,
     );
     assert_eq!(solo.closed_with(), Code::INVALID_REQUEST_ID);
@@ -677,7 +668,7 @@ fn a_request_can_be_cancelled_while_it_arrives(
     let stream_id = StreamId::Peer(1);
     let code = ResetStreamErrorCode::CANCELLED;
     let mut solo = Solo::connected(version, Role::Server);
-    solo.bidi(stream_id, &track_status(version, 0)[..4], false);
+    solo.bidi(stream_id, &unbuilt_request(version, 0)[..4], false);
     if by_reset {
         solo.input(TransportInput::ResetStream { stream_id, code });
         let ours = [TransportAction::ResetStream { stream_id, code }];
@@ -745,7 +736,7 @@ fn sessions_drain_in_every_order(#[values(Draft18, Draft22)] version: Version) {
         let command = Command::Goaway(goaway(uri, Some(10 * ONE_SECOND)));
         pair.command(Role::Server, command).unwrap();
         // A request that is under way at the same time still gets its answer.
-        pair.open_raw(Role::Client, true, &track_status(version, 0), true);
+        pair.open_raw(Role::Client, true, &unbuilt_request(version, 0), true);
         // The client leaves when it has seen the GOAWAY.
         let mut leaving = false;
         while pair.step(choices) {
@@ -769,7 +760,7 @@ fn sessions_drain_in_every_order(#[values(Draft18, Draft22)] version: Version) {
 fn the_last_answer_arrives_before_the_session_closes(#[values(Draft18, Draft22)] version: Version) {
     for_every_order(|choices| {
         let mut pair = Pair::connected(version, Options::default());
-        let request = track_status(version, 0);
+        let request = unbuilt_request(version, 0);
         let id = pair.open_raw(Role::Client, true, &request[..4], false);
         while pair.step(choices) {}
         // It is still arriving, so there is something to wait for.
@@ -809,7 +800,7 @@ fn drain_flush_timeout(#[values(Draft18, Draft22)] version: Version) {
     let timeout = MoQSettings::default().drain_flush_timeout;
     let mut pair = Pair::connected(version, Options::default());
     pair.hold_acknowledgements = true;
-    pair.open_raw(Role::Client, true, &track_status(version, 0), true);
+    pair.open_raw(Role::Client, true, &unbuilt_request(version, 0), true);
     pair.run(&mut Choices::default());
     pair.command(Role::Server, Command::Drain).unwrap();
     let end = pair.end(Role::Server);
@@ -819,8 +810,8 @@ fn drain_flush_timeout(#[values(Draft18, Draft22)] version: Version) {
 
     // More requests do not keep it open for longer. They are refused.
     pair.wait(timeout / 2);
-    let id = pair.open_raw(Role::Client, true, &track_status(version, 2), true);
-    pair.open_raw(Role::Client, true, &track_status(version, 4)[..3], false);
+    let id = pair.open_raw(Role::Client, true, &unbuilt_request(version, 2), true);
+    pair.open_raw(Role::Client, true, &unbuilt_request(version, 4)[..3], false);
     pair.run(&mut Choices::default());
     assert!(pair.unread(id, Role::Server).1);
     assert_eq!(pair.end(Role::Server).session.poll_timeout(), at);
@@ -837,7 +828,7 @@ fn an_answer_that_nobody_wants_does_not_hold_up_the_end(
 ) {
     let stream_id = StreamId::Peer(1);
     let mut solo = Solo::connected(version, Role::Server);
-    solo.bidi(stream_id, &track_status(version, 0), true);
+    solo.bidi(stream_id, &unbuilt_request(version, 0), true);
     solo.command(Command::Drain).unwrap();
     solo.assert_open();
     solo.input(TransportInput::StopSending {
@@ -850,10 +841,10 @@ fn an_answer_that_nobody_wants_does_not_hold_up_the_end(
 #[rstest]
 fn a_draining_session_refuses_requests(#[values(Draft18, Draft22)] version: Version) {
     let mut solo = Solo::connected(version, Role::Server);
-    solo.bidi(StreamId::Peer(1), &track_status(version, 0)[..3], false);
+    solo.bidi(StreamId::Peer(1), &unbuilt_request(version, 0)[..3], false);
     solo.command(Command::Drain).unwrap();
-    solo.bidi(StreamId::Peer(2), &track_status(version, 2), true);
-    let code = solo.refused_with(StreamId::Peer(2), FrameType::TrackStatus);
+    solo.bidi(StreamId::Peer(2), &unbuilt_request(version, 2), true);
+    let code = solo.refused_with(StreamId::Peer(2), FrameType::SubscribeNamespace);
     assert_eq!(code, RequestErrorCode::GOING_AWAY);
     let request = ControlMessage::TrackStatus(TrackStatus::default());
     let command = Command::Control {
@@ -867,7 +858,7 @@ fn a_draining_session_refuses_requests(#[values(Draft18, Draft22)] version: Vers
 #[rstest]
 fn goaway_timeout(#[values(Draft18, Draft22)] version: Version) {
     let mut solo = Solo::connected(version, Role::Server);
-    solo.bidi(StreamId::Peer(1), &track_status(version, 0)[..3], false);
+    solo.bidi(StreamId::Peer(1), &unbuilt_request(version, 0)[..3], false);
     let timeout = 3 * ONE_SECOND;
     solo.command(Command::Goaway(goaway("", Some(timeout))))
         .unwrap();
@@ -892,7 +883,7 @@ fn goaway_timeout(#[values(Draft18, Draft22)] version: Version) {
     // Without a timeout only the requests count.
     for timeout in [None, Some(Duration::ZERO), Some(Duration::MAX)] {
         let mut solo = Solo::connected(version, Role::Server);
-        solo.bidi(StreamId::Peer(1), &track_status(version, 0)[..3], false);
+        solo.bidi(StreamId::Peer(1), &unbuilt_request(version, 0)[..3], false);
         solo.command(Command::Goaway(goaway("", timeout))).unwrap();
         assert_eq!(solo.end.session.poll_timeout(), None);
     }
@@ -905,7 +896,7 @@ fn goaway_names_the_first_request_that_is_too_late(
     let sent = |version, requests: &[u64]| {
         let mut solo = Solo::connected(version, role);
         for (stream, request_id) in (1..).zip(requests) {
-            let data = track_status(version, *request_id);
+            let data = unbuilt_request(version, *request_id);
             solo.bidi(StreamId::Peer(stream), &data, true);
         }
         solo.command(Command::Goaway(Goaway::default())).unwrap();
@@ -1118,7 +1109,7 @@ fn frames_are_reported_if_asked_for(#[values(Draft18, Draft22)] version: Version
     let mut options = Options::default();
     options.settings.events.frames = true;
     let mut pair = Pair::connected(version, options);
-    pair.open_raw(Role::Client, true, &track_status(version, 0), false);
+    pair.open_raw(Role::Client, true, &unbuilt_request(version, 0), false);
     pair.run(&mut Choices::default());
     let command = Command::Goaway(Goaway::default());
     pair.command(Role::Server, command).unwrap();
@@ -1142,7 +1133,7 @@ fn frames_are_reported_if_asked_for(#[values(Draft18, Draft22)] version: Version
     assert_eq!(client_sent.len(), 1);
     // The test sent the SUBSCRIBE, not the client.
     assert_eq!(server_received[..1], client_sent);
-    assert_eq!(server_received[1..], [track_status(version, 0)]);
+    assert_eq!(server_received[1..], [unbuilt_request(version, 0)]);
     // SETUP, the refusal, and GOAWAY.
     assert_eq!(server_sent.len(), 3);
     assert_eq!(
@@ -1183,7 +1174,7 @@ fn slow_applications_lose_only_optional_events() {
         input(TransportInput::NewBidiStream { stream_id });
         input(TransportInput::StreamData {
             stream_id,
-            data: track_status(Draft22, 2 * id),
+            data: unbuilt_request(Draft22, 2 * id),
             fin: true,
         });
     }
@@ -1285,7 +1276,7 @@ fn random_message(version: Version, role: Role, random: &mut Choices) -> Bytes {
     };
     match random.next(16) {
         0..3 => setup(version, Setup::default()),
-        3 => track_status(version, id),
+        3 => unbuilt_request(version, id),
         4 | 5 => raw_subscribe(version, id),
         6 | 7 => raw_publish(version, id, alias),
         8 => goaway_frame(version, role, ""),

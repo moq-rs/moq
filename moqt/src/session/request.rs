@@ -2,13 +2,13 @@ use std::fmt::Debug;
 use std::ops::Deref;
 
 use moqp::{
-    Command, ControlMessage, PublishOk, PublishRequest, ReplyContext, RequestError,
+    Command, ControlMessage, Fetch, FetchOk, PublishOk, PublishRequest, ReplyContext, RequestError,
     RequestErrorCode, RequestId, RequestMessage, RequestUpdate, RequestUpdateOk, SubscribeOk,
-    SubscribeRequest,
+    SubscribeRequest, TrackStatus, TrackStatusOk,
 };
 
 use super::state::{Handle, refusal};
-use super::{SubscriptionHandle, TrackPublisher};
+use super::{FetchPublisher, SubscriptionHandle, TrackPublisher};
 use crate::Error;
 
 /// A request of the peer.
@@ -20,6 +20,10 @@ pub enum Request {
     Subscribe(IncomingRequest<SubscribeRequest>),
     /// The peer offers a track.
     Publish(IncomingRequest<PublishRequest>),
+    /// The peer wants to have objects that were published already.
+    Fetch(IncomingRequest<Fetch>),
+    /// The peer wants to know how far a track is.
+    TrackStatus(IncomingRequest<TrackStatus>),
 }
 
 impl Request {
@@ -37,6 +41,12 @@ impl Request {
             ControlMessage::Publish(message) => {
                 Self::Publish(IncomingRequest::new(handle, request_id, message, error))
             }
+            ControlMessage::Fetch(message) => {
+                Self::Fetch(IncomingRequest::new(handle, request_id, message, error))
+            }
+            ControlMessage::TrackStatus(message) => {
+                Self::TrackStatus(IncomingRequest::new(handle, request_id, message, error))
+            }
             _ => {
                 let command = Command::Control {
                     request_id,
@@ -52,6 +62,8 @@ impl Request {
         match self {
             Self::Subscribe(request) => request.reject(error),
             Self::Publish(request) => request.reject(error),
+            Self::Fetch(request) => request.reject(error),
+            Self::TrackStatus(request) => request.reject(error),
         }
     }
 }
@@ -97,7 +109,15 @@ impl<R: RequestMessage + Debug> IncomingRequest<R> {
 
     pub fn reject(mut self, error: RequestError) -> Result<(), Error> {
         let reply = ReplyContext::new(self.request_id, &self.message);
-        self.answer(reply.error(error))
+        self.answer(reply.error(error))?;
+        self.forget();
+        Ok(())
+    }
+
+    /// Nothing follows the answer.
+    fn forget(&self) {
+        self.handle
+            .with(|state| state.drop_track(self.request_id, None));
     }
 
     fn accept_with(&mut self, ok: R::Ok) -> Result<(), Error> {
@@ -131,6 +151,34 @@ impl IncomingRequest<PublishRequest> {
             self.handle.clone(),
             self.request_id,
         ))
+    }
+}
+
+impl IncomingRequest<Fetch> {
+    /// `ok` says where the objects end, so we have to know that.
+    pub fn accept(mut self, ok: FetchOk) -> Result<FetchPublisher, Error> {
+        self.accept_with(ok)?;
+        Ok(FetchPublisher::new(
+            self.handle.clone(),
+            self.request_id,
+            true,
+        ))
+    }
+
+    /// The objects can go out before the answer, which is `FetchPublisher::fetch_ok` then.
+    /// Until it is there, each of them needs a priority in its header, because the answer says
+    /// what the one of the track is.
+    pub fn accept_later(mut self) -> FetchPublisher {
+        self.refusal = None;
+        FetchPublisher::new(self.handle.clone(), self.request_id, false)
+    }
+}
+
+impl IncomingRequest<TrackStatus> {
+    pub fn accept(mut self, ok: TrackStatusOk) -> Result<(), Error> {
+        self.accept_with(ok)?;
+        self.forget();
+        Ok(())
     }
 }
 

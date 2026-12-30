@@ -14,9 +14,9 @@ use rstest::rstest;
 
 use Version::{Draft18, Draft22};
 
-use crate::live::{Show, Track, full_track_name};
-use crate::network::{Link, Rng};
-use crate::runtime::{Slot, timeout};
+use super::live::{Show, Track, full_track_name};
+use super::network::{Link, Rng};
+use super::runtime::{Slot, timeout};
 use crate::simulation::{
     Options, Reason, SERVER_CHOOSES_VERSION, SLACK, STRIDE, Simulation, few_streams, impatient,
     no_datagrams, reason,
@@ -465,8 +465,6 @@ fn random_links_lose_nothing(
             options.client_transport = few_streams;
         }
         options.server.settings.events.delivery = true;
-        // A stream that is late must not be given up.
-        options.client.settings.publish_done_stream_count_timeout = 30 * SECOND;
         let tracks = ["a", "b", "c"].map(|name| {
             let (priority, kbps) = (u8::try_from(below(3)).unwrap(), 20 + below(1_500));
             let mut track = Track::new(name, priority, kbps, 1 + below(30));

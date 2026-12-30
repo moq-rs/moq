@@ -201,9 +201,9 @@ fn stream_types() {
     let setup = ObjectStreamItem::Header(StreamHeader::Setup);
     assert_eq!(codec.poll_item(), Ok(Some(setup)));
     assert_eq!(codec.poll_item(), Ok(None));
-    let mut control = MoQControlCodec::new(Draft22);
+    let mut control = MoQControlCodec::new();
     control.push(codec.into_buffered());
-    let frame = control.poll_frame(StreamContext::None).unwrap();
+    let frame = control.poll_frame(Draft22, StreamContext::None).unwrap();
     assert_eq!(frame, Some(Frame::Setup(Setup::default())));
 }
 

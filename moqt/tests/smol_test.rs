@@ -1,7 +1,8 @@
 //! That sessions also work on `smol`, with real sockets and the real clock. The other
 //! tests with real sockets are on `tokio`.
 
-mod transports;
+#[path = "common/sockets.rs"]
+mod sockets;
 
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use moqt::proto::{
 use moqt::{Config, Error, MoQSession, Request, Runtime, SmolRuntime, Transport, default_runtime};
 use rstest::rstest;
 
-use transports::{Certificate, Kind};
+use sockets::{Certificate, Kind};
 
 const SIZE: usize = 3_000_000;
 

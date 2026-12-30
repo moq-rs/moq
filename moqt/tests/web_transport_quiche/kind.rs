@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 use moqt::proto::Version;
 use moqt::transport::quic::quiche::quiche::{self, Config};
-use moqt::transport::quic::quiche::{ConnectionError, QuicheTransport};
+use moqt::transport::quic::quiche::{self as native, ConnectionError, QuicheTransport};
 use moqt::transport::web_transport::WebTransportError;
 use moqt::transport::web_transport::quiche::{self as web, QuicheWebTransport};
 use moqt::{Error, Runtime};
+
+use crate::simulation::{Certificate, Options, Simulation};
 
 pub use web::server_config;
 
@@ -27,6 +29,20 @@ pub fn kind(runtime: Arc<dyn Runtime>, quic: QuicheTransport, versions: &[Versio
     QuicheWebTransport::new(runtime, quic, versions)
 }
 
+/// What the client's QUIC opens from now on is native.
+pub fn use_native_client(simulation: &Simulation, version: Version) {
+    let mut config = native::client_config(&[version]).unwrap();
+    Certificate::new().trust(&mut config);
+    simulation.client.quic().set_client_config(config);
+}
+
+/// The server does not know `h3`.
+pub fn only_native_server() -> Simulation {
+    let mut options = Options::new(Version::Draft22);
+    options.server_transport = |config| native::configure(config, Version::ALL).unwrap();
+    Simulation::new(&options)
+}
+
 pub fn few_streams(config: &mut Config) {
     // One is the control stream, and one is that of HTTP/3.
     config.set_initial_max_streams_uni(4);
@@ -36,6 +52,8 @@ pub fn few_streams(config: &mut Config) {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reason {
     NoCommonVersion,
+    /// The server does not know `h3`.
+    NoHttp,
     Refused,
     WrongCertificate,
     TimedOut,
@@ -66,6 +84,8 @@ pub fn reason(error: &Error) -> Reason {
             code: 2,
             ..
         } => Reason::Refused,
+        // Of ALPN, not of WebTransport.
+        ConnectionError::NoCommonVersion => Reason::NoHttp,
         ConnectionError::TimedOut => Reason::TimedOut,
         _ => Reason::Other,
     }

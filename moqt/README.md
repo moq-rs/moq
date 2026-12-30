@@ -32,8 +32,8 @@
   `transport-quinn`) and on Cloudflare's `quiche` (feature `transport-quiche`), and WebTransport
   on each of them (features `web-transport-quinn` and `web-transport-quiche`).
 
-`runtime-tokio` and `transport-quinn` are on by default. The two on `quiche` build BoringSSL, so
-they need `cmake` and a C++ compiler. All of them use the same `Runtime` for their tasks, sockets
+`runtime-tokio` and `web-transport-quinn` are on by default, and the latter has `transport-quinn` in
+it. The two on `quiche` build BoringSSL, so they need `cmake` and a C++ compiler. All of them use the same `Runtime` for their tasks, sockets
 and timers.
 
 A session is the same over WebTransport, also its URI, `moqt://host:port/path`. A server for
@@ -42,9 +42,6 @@ HTTP/3 and WebTransport are a layer of `moqt` itself, without I/O, which needs o
 datagrams of a connection. So it also works on a QUIC transport of yours, one with the traits
 `QuicTransport` and `QuicConnection`. It opens one session per connection, and serves nothing else
 over HTTP/3.
-
-The format of its messages is that of the crate `web-transport-proto`, which needs Rust 1.95.
-Everything else needs Rust 1.89.
 
 There is one type for a session, `MoQSession`, for clients and servers. `connect` and
 `accept` make one, and then both sides can publish and subscribe. A task in the background
