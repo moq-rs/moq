@@ -14,16 +14,16 @@
 mod connection;
 mod endpoint;
 mod error;
-mod http3;
+pub(crate) mod http3;
 mod huffman;
-mod messages;
+pub(crate) mod messages;
 mod parts;
-mod qpack;
+pub(crate) mod qpack;
 #[cfg(feature = "web-transport-quiche")]
 pub mod quiche;
 #[cfg(feature = "web-transport-quinn")]
 pub mod quinn;
-mod varint;
+pub(crate) mod varint;
 
 pub use connection::WebTransportConnection;
 pub use endpoint::WebTransport;

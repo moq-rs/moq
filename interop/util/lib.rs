@@ -1,12 +1,15 @@
 //! What the interop tests share. The other implementation is a program that a test
 //! starts, a `Peer`. Our side is a session of `moqt` in the test itself, so the test sees
-//! every object.
+//! every object. `RelayServer` is our relay, between programs of the peer.
 
 /// The example, with our own `Chat` and the forwarder that serves it.
 #[path = "../../examples/examples/chat/chat.rs"]
 pub mod chat;
 mod namespaces;
 mod peer;
+#[path = "../../examples/examples/util/relay.rs"]
+mod relay;
+mod relay_server;
 #[path = "../../examples/examples/util/mod.rs"]
 mod sessions;
 mod track;
@@ -26,6 +29,7 @@ use chat::forwarder::Forwarder;
 
 pub use namespaces::Namespaces;
 pub use peer::Peer;
+pub use relay_server::RelayServer;
 pub use track::{
     Mode, Object, Published, Receiver, fetch_all, fetchable, forward, publish, publish_and_pause,
     publish_some, publish_to, serve_fetch, test_track, track_name, write_range,

@@ -3,8 +3,8 @@ use rstest::rstest;
 
 use super::moq_session_test_common::*;
 use super::{hex, is_api_error};
-use crate::moq_framer::{Frame, FrameType, StreamContext};
-use crate::moq_varint::Cursor;
+use crate::framer::{Frame, FrameType, StreamContext};
+use crate::varint::Cursor;
 use crate::*;
 
 use ControlMessage as Message;
@@ -478,8 +478,8 @@ fn the_ids_of_our_updates(#[values(Draft18, Draft22)] version: Version) {
             update: true,
         };
         let data = pair.last_written(Client);
-        let raw = crate::moq_framer::parse_raw_frame(&mut Cursor::new(&data)).unwrap();
-        match crate::moq_framer::parse_frame(version, context, &raw).unwrap() {
+        let raw = crate::framer::parse_raw_frame(&mut Cursor::new(&data)).unwrap();
+        match crate::framer::parse_frame(version, context, &raw).unwrap() {
             Frame::RequestUpdate { request_id, .. } | Frame::Subscribe { request_id, .. } => {
                 pair.run(&mut Choices::default());
                 request_id

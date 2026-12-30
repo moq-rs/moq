@@ -10,13 +10,13 @@
 | Program | What the tests use it for |
 | --- | --- |
 | `moqrelayserver` | between two sessions of ours, also at different drafts, on different transports and with many subscribers. Late ones get the past from its cache, and what that does not have it fetches from us. It passes on our namespaces, and offers our tracks to whoever has asked for them with SUBSCRIBE_TRACKS |
-| `moqdateserver` | publishes to the relay, and to a forwarder of ours |
-| `moqtextclient` | subscribes to us, several at once to one forwarder, with filters, timeouts, a token and fills, fetches, and asks for all tracks of a namespace |
-| `moqchatclient` | chats with our example, directly and through the relay |
-| `moqtest_server` | publishes to us tracks with streams, datagrams, gaps, priorities and properties, and answers FETCH, fills and TRACK_STATUS |
-| `moqtest_client` | subscribes to the same tracks of ours, joins them in the middle or fetches them, and checks each object and each header |
-| `moqtest_publisher` | connects to us and offers these tracks with PUBLISH |
-| `moq_interop_client` | connects to us as if we were a relay, publishes namespaces and subscribes to them |
+| `moqdateserver` | publishes to the relay, to a forwarder of ours and to our relay |
+| `moqtextclient` | subscribes to us, several at once to one forwarder, with filters, timeouts, a token and fills, fetches, and asks for all tracks of a namespace. To our relay it also comes before the publisher, and leaves after a GOAWAY |
+| `moqchatclient` | chats with our example, directly and through both relays |
+| `moqtest_server` | publishes to us tracks with streams, datagrams, gaps, priorities and properties, and answers FETCH, fills and TRACK_STATUS. It also stands behind our relay |
+| `moqtest_client` | subscribes to the same tracks of ours, joins them in the middle or fetches them, and checks each object and each header. It does the same with our relay, and offers it tracks |
+| `moqtest_publisher` | connects to us, or to our relay, and offers these tracks with PUBLISH |
+| `moq_interop_client` | connects to us as if we were a relay, publishes namespaces and subscribes to them. With our real relay, it runs all of its tests |
 
 `build.sh` needs git, CMake, Ninja, a C++20 compiler and some libraries. moxygen has a script that
 installs them, for Linux and macOS:
@@ -38,6 +38,7 @@ Where moxygen does something else than we expect, the tests go around it:
 | `moqtextclient` waits for ever if the end of a FETCH comes together with the last object | our stream ends a little later |
 | The relay loses the last object for some subscribers if PUBLISH_DONE overtakes it | PUBLISH_DONE comes a little later |
 | The relay forgets that an object was a datagram if a FETCH brings it in two pieces | the subgroup is not compared |
+| `moqtest_client` wants the groups in their order, but even ones are more important than odd ones, so on a busy line a relay sends them first | the objects behind our relay are small, and a test runs once more if only the order was wrong |
 | As the publisher, moxygen closes the session after a GOAWAY for one request | a test says so |
 | At draft 18, moxygen puts a length in front of TRACK_NAMESPACE_PREFIX. The draft and QUICHE do not, and nor do we | the prefix changes only at draft 22 |
 | Over WebTransport, `moqchatclient` stops our control stream before it closes the session, and we say that this is against the draft | a test expects that |

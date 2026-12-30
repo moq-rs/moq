@@ -5,9 +5,9 @@ use rstest::rstest;
 
 use super::moq_session_test_common::*;
 use super::{hex, is_api_error};
-use crate::moq_framer::{Frame, FrameType, StreamContext};
-use crate::moq_session::bidi_stream_control::MAX_UNREAD_REQUEST_BYTES;
-use crate::moq_session::streams::MAX_EARLY_STREAMS;
+use crate::framer::{Frame, FrameType, StreamContext};
+use crate::session::bidi_stream_control::MAX_UNREAD_REQUEST_BYTES;
+use crate::session::streams::MAX_EARLY_STREAMS;
 use crate::*;
 
 use ControlMessage as Message;

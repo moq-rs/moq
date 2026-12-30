@@ -6,7 +6,7 @@ use sansio::Protocol;
 use super::hex;
 use super::is_api_error;
 use super::moq_session_test_common::*;
-use crate::moq_framer::{Frame, FrameType};
+use crate::framer::{Frame, FrameType};
 use crate::*;
 
 use ControlMessage as Message;

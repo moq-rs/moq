@@ -6,6 +6,7 @@ mod util;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -132,6 +133,8 @@ async fn main() -> Result<()> {
     log::info!("{:?}", subscription.subscribe_ok());
     let mut receiver = TextReceiver::default();
     let is_enough = |received| args.objects.is_some_and(|objects| received >= objects);
+    // A new one in each round would miss a signal between two rounds.
+    let mut ctrl_c = pin!(tokio::signal::ctrl_c());
     while !is_enough(receiver.received) {
         tokio::select! {
             item = subscription.next() => match item? {
@@ -144,7 +147,7 @@ async fn main() -> Result<()> {
                 Some(event) => log::info!("{event:?}"),
                 None => break,
             },
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut ctrl_c => break,
         }
     }
     session.close().await;

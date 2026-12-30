@@ -13,7 +13,7 @@ pub(super) const MAX_SECTION: usize = 16 << 10;
 const FIELD_OVERHEAD: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Error {
+pub(crate) enum Error {
     /// It ends too early, or says something that has no sense.
     Invalid,
     /// It needs the table that we have not allowed.
@@ -252,7 +252,7 @@ fn write_string(buffer: &mut Vec<u8>, flags: u8, bits: u32, string: &str) {
 }
 
 /// For a HEADERS frame.
-pub(super) fn encode(fields: &[(&str, &str)]) -> Vec<u8> {
+pub(crate) fn encode(fields: &[(&str, &str)]) -> Vec<u8> {
     let mut buffer = vec![0, 0]; // It needs no dynamic table.
     for field in fields {
         let (name, value) = *field;

@@ -1,5 +1,6 @@
 //! Sessions on `tokio`, with real sockets and the real clock.
 
+#[macro_use]
 #[path = "common/sockets.rs"]
 mod sockets;
 #[path = "common/stock.rs"]
@@ -133,63 +134,6 @@ async fn subscribe(session: MoQSession, track: Track) -> Result<Vec<Duration>, E
 async fn connect(client: &dyn Transport, remote: SocketAddr) -> Result<MoQSession, Error> {
     let uri = format!("moqt://{remote}");
     MoQSession::connect(runtime(), client, remote, &uri, Config::default()).await
-}
-
-/// Each test, with every transport on both sides.
-macro_rules! on_all_transports {
-    ($($(#[$meta:meta])* $test:ident,)*) => {
-        on_all_transports! {
-            @ quinn (Quinn, Quinn) $($(#[$meta])* $test,)*
-        }
-        #[cfg(feature = "transport-quiche")]
-        on_all_transports! {
-            @ quiche (Quiche, Quiche) $($(#[$meta])* $test,)*
-        }
-        #[cfg(feature = "transport-quiche")]
-        on_all_transports! {
-            @ quiche_client (Quiche, Quinn) $($(#[$meta])* $test,)*
-        }
-        #[cfg(feature = "transport-quiche")]
-        on_all_transports! {
-            @ quiche_server (Quinn, Quiche) $($(#[$meta])* $test,)*
-        }
-        #[cfg(feature = "web-transport-quinn")]
-        on_all_transports! {
-            @ web_quinn (QuinnWeb, QuinnWeb) $($(#[$meta])* $test,)*
-        }
-        #[cfg(feature = "web-transport-quinn")]
-        on_all_transports! {
-            @ web_quinn_with_a_native_client (Quinn, QuinnWeb) $($(#[$meta])* $test,)*
-        }
-        #[cfg(feature = "web-transport-quiche")]
-        on_all_transports! {
-            @ web_quiche_with_a_native_client (Quiche, QuicheWeb) $($(#[$meta])* $test,)*
-        }
-        #[cfg(feature = "web-transport-quiche")]
-        on_all_transports! {
-            @ web_quiche (QuicheWeb, QuicheWeb) $($(#[$meta])* $test,)*
-        }
-        #[cfg(all(feature = "web-transport-quinn", feature = "web-transport-quiche"))]
-        on_all_transports! {
-            @ web_quiche_client (QuicheWeb, QuinnWeb) $($(#[$meta])* $test,)*
-        }
-        #[cfg(all(feature = "web-transport-quinn", feature = "web-transport-quiche"))]
-        on_all_transports! {
-            @ web_quiche_server (QuinnWeb, QuicheWeb) $($(#[$meta])* $test,)*
-        }
-    };
-    (@ $module:ident ($client:ident, $server:ident) $($(#[$meta:meta])* $test:ident,)*) => {
-        mod $module {
-            use super::sockets::Kind;
-            $(
-                #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-                $(#[$meta])*
-                async fn $test() {
-                    super::$test(Kind::$client, Kind::$server).await;
-                }
-            )*
-        }
-    };
 }
 
 on_all_transports! {

@@ -1,0 +1,357 @@
+//! PUBLISH, its answer, and PUBLISH_DONE (9.8, 9.3, 9.9), from both sides.
+
+use super::MoQSession;
+use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
+use super::namespaces::check_published_namespace;
+use super::track_publisher::TrackPublisher;
+use super::track_receive_state::SubscribeTrackReceiveState;
+use crate::codec::MoQControlCodec;
+use crate::compat18::{
+    allows_one_subscription_per_track, apply_publish_ok, check_publish_done, split_publish_ok,
+};
+use crate::framer::{Frame, FrameType, StreamContext};
+use crate::timers::TimerId;
+use crate::track_properties::check_track;
+use crate::{
+    ControlMessage, Error, Event, Extensions, FullTrackName, MoQStatsEvent, PublishDone, PublishOk,
+    PublishRequest, RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, StreamId,
+    TrackProperties,
+};
+
+impl MoQSession {
+    // --- We publish
+
+    pub(super) fn publish(
+        &mut self,
+        request_id: RequestId,
+        publish: PublishRequest,
+    ) -> Result<(), Error> {
+        self.check_new_request(request_id)?;
+        check_our_tokens(&publish.params.auth_tokens)?;
+        check_published_namespace(&publish.full_track_name.track_namespace)?;
+        if self.is_duplicate(&publish.full_track_name, true) {
+            return Err(Error::NotSupported("a second subscription to a track"));
+        }
+        let properties = TrackProperties::try_from(&publish.extensions)?;
+        let track_alias = self.next_track_alias;
+        let largest = publish.largest;
+        let request = Request::new(
+            self.now,
+            FrameType::Publish,
+            publish.full_track_name.clone(),
+            MoQControlCodec::new(),
+            TrackSettings::from_publish(&publish.params, largest),
+            Track::Publisher(TrackPublisher::new(track_alias, largest, &properties)),
+        );
+        let frame = Frame::Publish {
+            request_id: self.next_request_id,
+            track_alias,
+            publish,
+        };
+        let message = self.encode(StreamContext::None, frame)?;
+        self.next_track_alias += 1;
+        self.add_our_request(request_id, request, message);
+        self.stats(request_id, MoQStatsEvent::Publish);
+        Ok(())
+    }
+
+    pub(super) fn on_publish_ok(&mut self, request_id: RequestId, mut ok: PublishOk) {
+        let Some(request) = self.requests.get_mut(&request_id) else {
+            return;
+        };
+        request.accepted = true;
+        let latency = self.now.saturating_duration_since(request.since);
+        let Track::Publisher(publisher) = &request.track else {
+            return;
+        };
+        if publisher.publish_done.is_some() {
+            return; // For the application, the request has ended.
+        }
+        let old_priority = request.settings.priority;
+        apply_publish_ok(
+            self.version,
+            &mut request.settings,
+            &mut ok.params,
+            publisher.largest,
+        );
+        self.stats(request_id, MoQStatsEvent::PublishSuccess);
+        self.stats(request_id, MoQStatsEvent::PublishLatency(latency));
+        self.emit(Event::Control {
+            request_id,
+            message: ControlMessage::PublishOk(ok),
+        });
+        self.on_settings_changed(request_id, old_priority);
+        self.check_joining_fetches();
+    }
+
+    /// From the application. Goes out behind the last data stream.
+    pub(super) fn publish_done(
+        &mut self,
+        request_id: RequestId,
+        done: PublishDone,
+    ) -> Result<(), Error> {
+        check_publish_done(self.version, done.status_code)?;
+        self.set_publish_done(request_id, done);
+        Ok(())
+    }
+
+    pub(super) fn set_publish_done(&mut self, request_id: RequestId, done: PublishDone) {
+        self.stats(request_id, MoQStatsEvent::PublishDone(done.status_code));
+        if let Some(request) = self.requests.get_mut(&request_id)
+            && let Track::Publisher(publisher) = &mut request.track
+        {
+            publisher.publish_done = Some(done);
+        }
+        self.send_publish_done(request_id);
+    }
+
+    /// Only when all data streams have ended, because it says how many there
+    /// were.
+    pub(super) fn send_publish_done(&mut self, request_id: RequestId) {
+        let Some(request) = self.requests.get(&request_id) else {
+            return;
+        };
+        let is_on_wire = request.stream_id.is_some();
+        let Track::Publisher(publisher) = &request.track else {
+            return;
+        };
+        let Some(publish_done) = &publisher.publish_done else {
+            return;
+        };
+        if !publisher.streams.is_empty() || request.send_ended {
+            return;
+        }
+        let frame = Frame::PublishDone {
+            stream_count: Some(publisher.stream_count),
+            publish_done: publish_done.clone(),
+        };
+        self.send_on_request(request_id, frame, true);
+        // Before that, it still has to go out.
+        if is_on_wire {
+            self.remove_request(request_id, ResetStreamErrorCode::CANCELLED);
+            self.check_for_close_on_drain();
+        }
+    }
+
+    // --- The peer publishes
+
+    /// `Err(None)`: the session is closed.
+    pub(super) fn check_track_properties(
+        &mut self,
+        extensions: &Extensions,
+    ) -> Result<TrackProperties, Option<RequestError>> {
+        match TrackProperties::parse(extensions) {
+            Err(error) => {
+                self.close_on(error);
+                Err(None)
+            }
+            Ok(properties) => check_track(properties).map_err(Some),
+        }
+    }
+
+    pub(super) fn on_publish(
+        &mut self,
+        stream_id: StreamId,
+        wire_id: u64,
+        codec: MoQControlCodec,
+        fin: bool,
+        track_alias: u64,
+        publish: PublishRequest,
+    ) {
+        if !self.check_peer_tokens(&publish.params.auth_tokens) {
+            return;
+        }
+        if !self.check_alias(track_alias, &publish.full_track_name) {
+            return;
+        }
+        let properties = match self.check_track_properties(&publish.extensions) {
+            Ok(_) if self.is_duplicate_publish(&publish) => {
+                let code = RequestErrorCode::DUPLICATE_SUBSCRIPTION;
+                Err(RequestError::new(
+                    code,
+                    "there is a subscription to this track",
+                ))
+            }
+            Ok(properties) => Ok(properties),
+            Err(Some(error)) => Err(error),
+            Err(None) => return,
+        };
+        let properties = match properties {
+            Ok(properties) => properties,
+            Err(error) => {
+                self.end_alias(track_alias);
+                return self.reject_request(stream_id, FrameType::Publish, error, fin);
+            }
+        };
+        let mut subscriber = SubscribeTrackReceiveState::default();
+        subscriber.set_properties(&properties);
+        subscriber.largest = publish.largest;
+        let request = Request::new(
+            self.now,
+            FrameType::Publish,
+            publish.full_track_name.clone(),
+            codec,
+            TrackSettings::from_publish(&publish.params, publish.largest),
+            Track::Subscriber(subscriber),
+        )
+        .on_stream(stream_id, wire_id, fin);
+        let message = ControlMessage::Publish(publish);
+        let request_id = self.add_peer_request(stream_id, request, message);
+        self.add_alias(request_id, track_alias);
+    }
+
+    /// A SUBSCRIBE of ours that has no answer yet does not count: it gives way
+    /// when the application accepts the PUBLISH.
+    fn is_duplicate_publish(&self, publish: &PublishRequest) -> bool {
+        allows_one_subscription_per_track(self.version)
+            && self.requests.values().any(|request| {
+                let is_waiting = request.is_ours && !request.accepted;
+                request.is_subscription()
+                    && !request.is_publisher()
+                    && !request.is_ending()
+                    && !is_waiting
+                    && request.full_track_name == publish.full_track_name
+            })
+    }
+
+    pub(super) fn publish_ok(&mut self, request_id: RequestId, ok: PublishOk) -> Result<(), Error> {
+        self.check_answer(request_id, FrameType::Publish)?;
+        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let filter = ok.params.filter;
+        let mut settings = request.settings.clone();
+        let (params, update) = split_publish_ok(self.version, &mut settings, ok.params)?;
+        let full_track_name = request.full_track_name.clone();
+        let frame = Frame::PublishOk(PublishOk {
+            params,
+            expires: ok.expires,
+        });
+        let message = self.encode_on_request(request_id, frame)?;
+        if let Some(update) = &update {
+            // Its mistakes have to be found before anything goes out.
+            self.encode_on_request(
+                request_id,
+                Frame::RequestUpdate {
+                    request_id: self.next_request_id,
+                    params: update.clone(),
+                },
+            )?;
+        }
+
+        self.give_way(&full_track_name);
+        self.queue_on_request(request_id, message, false);
+        if let Some(request) = self.requests.get_mut(&request_id) {
+            request.settings = settings;
+            request.accepted = true;
+        }
+        self.note_filter(request_id, filter);
+        self.stats(request_id, MoQStatsEvent::PublishOk);
+        let send_ended = |request: &Request| request.send_ended;
+        if let Some(update) = update
+            && !self.requests.get(&request_id).is_some_and(send_ended)
+        {
+            self.send_request_update(request_id, None, update)?;
+        }
+        // The data that is here comes before a PUBLISH_DONE that is.
+        self.release_track(request_id);
+        self.accept(request_id);
+        Ok(())
+    }
+
+    /// Draft 18: our own SUBSCRIBE to the track has to end before we accept the
+    /// PUBLISH (5.1). The peer refuses it anyway.
+    fn give_way(&mut self, full_track_name: &FullTrackName) {
+        if !allows_one_subscription_per_track(self.version) {
+            return;
+        }
+        let waiting = self.requests.iter().find(|(_, request)| {
+            request.is_ours
+                && request.is_subscription()
+                && !request.is_publisher()
+                && !request.accepted
+                && request.full_track_name == *full_track_name
+        });
+        if let Some((&request_id, _)) = waiting {
+            let code = RequestErrorCode::DUPLICATE_SUBSCRIPTION;
+            self.emit(Event::Control {
+                request_id,
+                message: RequestError::new(code, "we accepted a PUBLISH of this track").into(),
+            });
+            self.abandon_request(request_id, ResetStreamErrorCode::CANCELLED);
+        }
+    }
+
+    pub(super) fn on_publish_done(
+        &mut self,
+        request_id: RequestId,
+        stream_count: Option<u64>,
+        publish_done: PublishDone,
+    ) {
+        let (now, limits) = (self.now, self.settings);
+        let Some(request) = self.requests.get_mut(&request_id) else {
+            return;
+        };
+        let timeouts = [
+            request.settings.object_delivery_timeout,
+            request.settings.subgroup_delivery_timeout,
+        ];
+        let Track::Subscriber(subscriber) = &mut request.track else {
+            return;
+        };
+        subscriber.publish_done = Some(publish_done);
+        subscriber.publish_done_at = Some(now);
+        subscriber.stream_count = stream_count;
+        // Late objects may take as long as their delivery timeout.
+        let wait = timeouts
+            .into_iter()
+            .flatten()
+            .chain(subscriber.delivery_timeout)
+            .max()
+            .unwrap_or_default()
+            .min(limits.max_publish_done_timeout)
+            .max(limits.publish_done_stream_count_timeout);
+        self.arm(TimerId::PublishDoneStreamCount(request_id), wait);
+        self.fail_sent_updates(request_id);
+        self.finish_request_stream(request_id);
+        self.check_publish_done(request_id);
+    }
+
+    pub(super) fn on_publish_done_timeout(&mut self, request_id: RequestId) {
+        if let Some(subscriber) = self.subscriber(request_id)
+            && subscriber.misses_streams()
+            && let Some(since) = subscriber.publish_done_at
+            && let Some(more) = self.more_time(since)
+        {
+            return self.arm(TimerId::PublishDoneStreamCount(request_id), more);
+        }
+        if let Some(request) = self.requests.get_mut(&request_id)
+            && let Track::Subscriber(subscriber) = &mut request.track
+        {
+            subscriber.is_final = true;
+            self.give_up_fill_fetches(request_id);
+            self.check_publish_done(request_id);
+        }
+    }
+
+    /// Hands PUBLISH_DONE on when all data streams have ended.
+    pub(super) fn check_publish_done(&mut self, request_id: RequestId) {
+        let Some(request) = self.requests.get_mut(&request_id) else {
+            return;
+        };
+        let Track::Subscriber(subscriber) = &mut request.track else {
+            return;
+        };
+        if !subscriber.is_complete() {
+            return;
+        }
+        let Some(publish_done) = subscriber.publish_done.take() else {
+            return;
+        };
+        self.stats(
+            request_id,
+            MoQStatsEvent::PublishDone(publish_done.status_code),
+        );
+        self.deliver_publish_done(request_id, publish_done);
+        self.remove_request(request_id, ResetStreamErrorCode::CANCELLED);
+        self.check_for_close_on_drain();
+    }
+}

@@ -12,13 +12,13 @@ mod chat;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::pin;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use moqt::proto::Version;
 use moqt::transport::quic::quinn::{QuinnTransport, server_config, transport_config};
 use moqt::{Config, Connection, MoQSession, MoQUri, Transport};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -82,6 +82,20 @@ fn print(event: ChatEvent) {
     }
 }
 
+/// What the user types. In a thread of its own: with the one of `tokio`, the program would not end
+/// before the next line.
+fn lines() -> mpsc::Receiver<String> {
+    let (sender, lines) = mpsc::channel(16);
+    std::thread::spawn(move || {
+        let mut lines = std::io::stdin().lines().map_while(Result::ok);
+        while lines
+            .next()
+            .is_some_and(|line| sender.blocking_send(line).is_ok())
+        {}
+    });
+    lines
+}
+
 /// What has happened before the last session ended.
 fn print_rest(happened: &mut mpsc::Receiver<ChatEvent>) {
     while let Ok(event) = happened.try_recv() {
@@ -106,7 +120,9 @@ async fn main() -> Result<()> {
         sessions.spawn(async move { Ok(chat.run(session).await?) });
     }
     let transport = listen(&args)?;
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut lines = lines();
+    // A new one in each round would miss a signal between two rounds.
+    let mut ctrl_c = pin!(tokio::signal::ctrl_c());
     loop {
         let next_connection = async {
             match &transport {
@@ -115,7 +131,7 @@ async fn main() -> Result<()> {
             }
         };
         tokio::select! {
-            line = lines.next_line() => match line? {
+            line = lines.recv() => match line {
                 Some(line) if line == "/leave" => break,
                 Some(line) if line.is_empty() => {}
                 Some(line) => {
@@ -140,7 +156,7 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
             }
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut ctrl_c => break,
         }
     }
     chat.leave()?;

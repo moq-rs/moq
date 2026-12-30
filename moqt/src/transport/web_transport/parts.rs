@@ -8,7 +8,7 @@ const MAX_KEPT: u64 = 64 << 10;
 /// Divides a stream into parts that each begin with a type and a length: the frames of
 /// HTTP/3, and also its capsules. The stream comes in pieces of any size.
 #[derive(Debug, Default)]
-pub(super) struct Parts {
+pub(crate) struct Parts {
     /// The begin of a part, as far as it is here.
     buffer: BytesMut,
     /// `None`: between two parts, or in the type and the length of the next one.

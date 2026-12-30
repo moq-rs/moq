@@ -8,8 +8,8 @@ use sansio::Protocol;
 use super::is_api_error;
 use super::moq_session_test_common::*;
 use crate::egress_ack_tracker::MAX_PENDING;
-use crate::moq_framer::{Frame, FrameType};
-use crate::moq_session::stream_publisher::MAX_IN_TRANSPORT;
+use crate::framer::{Frame, FrameType};
+use crate::session::stream_publisher::MAX_IN_TRANSPORT;
 use crate::*;
 
 use ControlMessage as Message;

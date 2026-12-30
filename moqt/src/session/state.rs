@@ -17,14 +17,10 @@ use sansio::Protocol;
 use tokio::sync::Notify;
 
 use super::events::Events;
+use super::relay_session::SessionOutput;
 use super::reports::{Report, Reports};
 use crate::{Error, TransportError};
 use crate::{MoQUri, Runtime};
-
-/// Next to the other tests that run a session without a transport.
-#[cfg(test)]
-#[path = "../driver/session_state_test.rs"]
-mod session_state_test;
 
 /// The session of the core, and who waits for what.
 pub(crate) struct MoQSessionRef {
@@ -149,10 +145,10 @@ pub(crate) struct State {
     requests: VecDeque<(RequestId, ControlMessage)>,
     pub(super) events: Events,
     /// Our requests and updates that wait for an answer.
-    answers: BTreeMap<RequestId, Answer>,
+    pub(crate) answers: BTreeMap<RequestId, Answer>,
     /// Those with a handle.
-    tracks: BTreeMap<RequestId, Track>,
-    writers: BTreeMap<(RequestId, DataStreamId), Writer>,
+    pub(crate) tracks: BTreeMap<RequestId, Track>,
+    pub(crate) writers: BTreeMap<(RequestId, DataStreamId), Writer>,
 
     /// Why the connection was lost.
     lost: Option<TransportError>,
@@ -164,10 +160,19 @@ pub(crate) struct State {
     /// Set when it sleeps.
     driver: Option<Waker>,
     has_beginners: bool,
+    /// Of a `MoQRelaySession`: there are no handles, and all goes there.
+    raw: Option<Raw>,
+}
+
+/// For the reader of a `MoQRelaySession`. The rest waits in the core.
+#[derive(Debug, Default)]
+struct Raw {
+    next: Option<SessionOutput>,
+    has_room: bool,
 }
 
 #[derive(Debug, Default)]
-struct Answer {
+pub(crate) struct Answer {
     message: Option<ControlMessage>,
     waker: Option<Waker>,
     /// Nobody waits any more, but it still comes.
@@ -178,13 +183,13 @@ struct Answer {
 
 /// Any request with a handle, on either side.
 #[derive(Debug, Default)]
-struct Track {
+pub(crate) struct Track {
     /// We fetch it. Then it ends with its only stream.
     is_fetch: bool,
     items: VecDeque<TrackItem>,
-    bytes: usize,
+    pub(crate) bytes: usize,
     /// The core keeps the rest.
-    is_blocked: bool,
+    pub(crate) is_blocked: bool,
     /// The application has got the last item, or has sent the only stream of a FETCH.
     is_done: bool,
     reader: Option<Waker>,
@@ -204,11 +209,11 @@ struct Track {
 
 /// A stream that we write.
 #[derive(Debug, Default)]
-struct Writer {
+pub(crate) struct Writer {
     kind: StreamKind,
     is_unblocked: bool,
     /// The payload of an object whose header has gone already.
-    pending: Option<Bytes>,
+    pub(crate) pending: Option<Bytes>,
     /// The end follows `pending`. The application knows this stream no more.
     fin: bool,
     cancelled: Option<ResetStreamErrorCode>,
@@ -306,10 +311,11 @@ impl State {
             is_told: false,
             driver: None,
             has_beginners: false,
+            raw: None,
         }
     }
 
-    pub(super) fn now(&self) -> Instant {
+    pub(crate) fn now(&self) -> Instant {
         self.now
     }
 
@@ -360,15 +366,68 @@ impl State {
     /// Gives everybody what they wait for. Events come first, so that an answer is there
     /// before the data that follows it.
     fn sort(&mut self) {
-        while let Some(core) = &mut self.core {
+        while self.raw.as_ref().is_none_or(|raw| raw.next.is_none())
+            && let Some(core) = &mut self.core
+        {
             if let Some(event) = core.poll_event() {
-                self.on_event(event.message);
+                match (&mut self.raw, event.message) {
+                    // These two are for the whole session.
+                    (_, event @ (Event::Setup(_) | Event::Closed { .. })) => self.on_event(event),
+                    (Some(raw), event) => raw.next = Some(SessionOutput::Event(event)),
+                    (None, event) => self.on_event(event),
+                }
             } else if let Some(data) = core.poll_read() {
-                self.on_data(data.message);
+                match &mut self.raw {
+                    Some(raw) => raw.next = Some(SessionOutput::Data(data.message)),
+                    None => self.on_data(data.message),
+                }
             } else {
                 break;
             }
         }
+        if self.raw.as_ref().is_some_and(|raw| raw.next.is_some()) {
+            self.shared.event_received.notify_waiters();
+        }
+    }
+
+    // --- For a `MoQRelaySession`
+
+    pub(crate) fn set_raw(&mut self) {
+        self.raw = Some(Raw::default());
+    }
+
+    pub(super) fn take_output(&mut self) -> Option<SessionOutput> {
+        let raw = self.raw.as_mut()?;
+        let Some(next) = raw.next.take() else {
+            let has_room = std::mem::take(&mut raw.has_room);
+            return has_room.then_some(SessionOutput::HasRoom);
+        };
+        self.sort();
+        self.wake_driver(); // The peer may have waited for room.
+        Some(next)
+    }
+
+    /// See `Shared::event_received`.
+    pub(super) fn poll_output(&mut self) -> Poll<Result<Option<SessionOutput>, Error>> {
+        match self.take_output() {
+            Some(output) => Poll::Ready(Ok(Some(output))),
+            None => self.poll_no_more(),
+        }
+    }
+
+    pub(super) fn write_raw(&mut self, data: TrackData) -> Result<(), Error> {
+        let is_begin = matches!(
+            data.item,
+            TrackItem::BeginSubgroup { .. }
+                | TrackItem::BeginFill { .. }
+                | TrackItem::BeginFetch { .. }
+        );
+        let result = self.write(data.request_id, data.item);
+        // For the rest, there is an event.
+        if is_begin && result.as_ref().is_err_and(is_too_far_behind) {
+            self.has_beginners = true;
+        }
+        result
     }
 
     fn on_event(&mut self, event: Event) {
@@ -584,6 +643,12 @@ impl State {
 
     pub(super) fn drop_session(&mut self) {
         self.sessions -= 1;
+        // From now on, the rest is refused as in any other session.
+        match self.raw.take().and_then(|raw| raw.next) {
+            Some(SessionOutput::Event(event)) => self.on_event(event),
+            Some(SessionOutput::Data(data)) => self.on_data(data),
+            _ => {}
+        }
         self.refuse_if_alone();
         self.sort();
         self.wake_driver();
@@ -924,6 +989,10 @@ impl State {
         if std::mem::take(&mut self.has_beginners) {
             let tracks = self.tracks.values_mut();
             tracks.for_each(|track| wake(&mut track.beginner));
+            if let Some(raw) = &mut self.raw {
+                raw.has_room = true;
+                self.shared.event_received.notify_waiters();
+            }
         }
     }
 
@@ -1091,7 +1160,7 @@ impl State {
     // --- The begin and the end
 
     /// See `Shared::phase_changed`.
-    pub(super) fn poll_begun(&self) -> Poll<Result<(Arc<Setup>, Version), Error>> {
+    pub(crate) fn poll_begun(&self) -> Poll<Result<(Arc<Setup>, Version), Error>> {
         if let Some(end) = &self.end {
             return Poll::Ready(Err(end.clone()));
         }

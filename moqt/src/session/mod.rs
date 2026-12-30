@@ -8,6 +8,7 @@ mod fetch_handle;
 mod fetch_publisher;
 mod namespace_request;
 mod publish_namespace_handle;
+mod relay_session;
 mod reports;
 mod request;
 pub(crate) mod state;
@@ -36,6 +37,7 @@ use crate::{Error, MoQUri};
 pub use self::fetch_handle::FetchHandle;
 pub use self::fetch_publisher::{FetchPublisher, FetchStreamPublisher};
 pub use self::publish_namespace_handle::{PublishNamespaceHandle, PublishedNamespace};
+pub use self::relay_session::{MoQRelaySession, SessionOutput};
 pub use self::request::{IncomingRequest, Request};
 pub use self::stream_publisher::StreamPublisher;
 pub use self::subscribe_namespace_handle::{
@@ -78,6 +80,13 @@ impl Config {
         }
     }
 
+    /// Finds mistakes before anybody hears of us.
+    fn check(&self, runtime: &Arc<dyn Runtime>, role: Role) -> Result<(), moqp::Error> {
+        let version = Version::ALL[0];
+        let session = self.begin(runtime.now(), version, role, TransportType::Quic);
+        session.map(drop)
+    }
+
     pub(crate) fn begin(
         &self,
         now: Instant,
@@ -107,9 +116,9 @@ impl Config {
 /// Futures can be dropped at any time. Nothing is lost then, and nothing sent twice.
 #[derive(Debug)]
 pub struct MoQSession {
-    handle: Handle,
-    setup: Arc<Setup>,
-    version: Version,
+    pub(crate) handle: Handle,
+    pub(crate) setup: Arc<Setup>,
+    pub(crate) version: Version,
 }
 
 /// Fails to compile if a session or a part of it cannot move to another task.
@@ -129,6 +138,7 @@ const _: () = {
     assert_send::<NamespacePublishHandle>();
     assert_send::<SubscribeTracksHandle>();
     assert_send::<TracksPublishHandle>();
+    assert_send::<MoQRelaySession>();
     assert_send::<Error>();
 };
 
@@ -162,29 +172,33 @@ impl MoQSession {
         transport: &dyn Transport,
         addr: SocketAddr,
         uri: &str,
-        mut config: Config,
+        config: Config,
     ) -> Result<Self, Error> {
+        let (connection, config) = Self::open(&runtime, transport, addr, uri, config)?;
+        Self::begin(runtime, connection, Role::Client, config, false).await
+    }
+
+    fn open(
+        runtime: &Arc<dyn Runtime>,
+        transport: &dyn Transport,
+        addr: SocketAddr,
+        uri: &str,
+        mut config: Config,
+    ) -> Result<(Box<dyn Connection>, Config), Error> {
         let mut uri: MoQUri = uri.parse()?;
         let setup = &mut config.setup;
         setup.path.get_or_insert_with(|| uri.path().to_owned());
         setup
             .authority
             .get_or_insert_with(|| uri.authority().to_owned());
-        // Finds mistakes before anybody hears of us.
-        config.begin(
-            runtime.now(),
-            Version::ALL[0],
-            Role::Client,
-            TransportType::Quic,
-        )?;
+        config.check(runtime, Role::Client)?;
 
         // What the application has set in the configuration counts more.
         let Setup {
             authority, path, ..
         } = &config.setup;
         uri.ask_for(authority.as_deref(), path.as_deref());
-        let connection = transport.connect(addr, &uri)?;
-        Self::begin(runtime, connection, Role::Client, config).await
+        Ok((transport.connect(addr, &uri)?, config))
     }
 
     /// Takes a connection of `Transport::accept`. Returns when the client has sent its
@@ -194,24 +208,23 @@ impl MoQSession {
         connection: Box<dyn Connection>,
         config: Config,
     ) -> Result<Self, Error> {
-        config.begin(
-            runtime.now(),
-            Version::ALL[0],
-            Role::Server,
-            TransportType::Quic,
-        )?;
-        Self::begin(runtime, connection, Role::Server, config).await
+        config.check(&runtime, Role::Server)?;
+        Self::begin(runtime, connection, Role::Server, config, false).await
     }
 
-    /// If the future is dropped, the connection ends.
+    /// `is_raw`: for a `MoQRelaySession`. If the future is dropped, the connection ends.
     async fn begin(
         runtime: Arc<dyn Runtime>,
         connection: Box<dyn Connection>,
         role: Role,
         config: Config,
+        is_raw: bool,
     ) -> Result<Self, Error> {
         let max_items = config.subscription_receive;
         let inner = Arc::new(MoQSessionRef::new(runtime.clone(), max_items));
+        if is_raw {
+            inner.with(|state| state.set_raw());
+        }
         let handle = Handle::new(inner.clone());
         runtime.spawn(Box::pin(MoQDriver::new(inner, connection, role, config)));
         let begun = handle

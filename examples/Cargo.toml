@@ -27,6 +27,7 @@ chrono.workspace = true
 log.workspace = true
 serde.workspace = true
 bytes.workspace = true
+sansio.workspace = true
 rand.workspace = true
 ctrlc.workspace = true
 rcgen.workspace = true
@@ -45,4 +46,9 @@ bench = false
 [[example]]
 name = "moq_text_client"
 path = "examples/text_client/moq_text_client.rs"
+bench = false
+
+[[example]]
+name = "moq_relay_server"
+path = "examples/relay/moq_relay_server.rs"
 bench = false

@@ -6,7 +6,7 @@ use rstest::rstest;
 
 use super::is_api_error;
 use super::moq_session_test_common::{object as object_without_priority, *};
-use crate::moq_framer::{Frame, FrameType, StreamContext};
+use crate::framer::{Frame, FrameType, StreamContext};
 use crate::*;
 
 use ControlMessage as Message;

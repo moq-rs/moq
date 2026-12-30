@@ -11,6 +11,7 @@ mod util;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -288,6 +289,8 @@ async fn serve(args: &Args) -> Result<()> {
     log::info!("listening on {}", transport.local_addr()?);
     let (stop, stopped) = watch::channel(());
     let mut sessions = JoinSet::new();
+    // A new one in each round would miss a signal between two rounds.
+    let mut ctrl_c = pin!(tokio::signal::ctrl_c());
     loop {
         tokio::select! {
             connection = transport.accept() => {
@@ -296,7 +299,7 @@ async fn serve(args: &Args) -> Result<()> {
                 sessions.spawn(session);
             }
             Some(result) = sessions.join_next() => log::info!("a session has ended: {result:?}"),
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut ctrl_c => break,
         }
     }
     transport.close();

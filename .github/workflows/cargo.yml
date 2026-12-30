@@ -40,7 +40,7 @@ jobs:
       - name: Run tests
         run: |
           cargo test -p moqt --features transport-quiche,runtime-smol \
-            --lib --test transport_quiche --test tokio_test --test smol_test -- --skip priority_tests
+            --lib --test transport_quiche --test tokio_test --test relay_test --test smol_test -- --skip priority_tests
 
   web_transport:
     name: Test over WebTransport
@@ -51,7 +51,7 @@ jobs:
       - name: Run tests
         run: |
           cargo test -p moqt --features web-transport-quinn,web-transport-quiche,runtime-smol \
-            --lib --test web_transport_quinn --test tokio_test --test smol_test
+            --lib --test web_transport_quinn --test tokio_test --test relay_test --test smol_test
       # It takes real time as well.
       - name: Run tests on `quiche`
         run: |
@@ -107,7 +107,7 @@ jobs:
       - name: Check that only the codec looks at the version
         run: |
           ! grep -rnE 'Draft(18|22)' moqp/src --include='*.rs' \
-            | grep -vE '^moqp/src/(moq_versions|moq_framer|moq_codec|compat18)\.rs:|^moqp/src/test/'
+            | grep -vE '^moqp/src/(versions|framer|codec|compat18)\.rs:|^moqp/src/test/'
       # The rest of `moqt` knows a transport and a runtime by their traits. Those of the
       # runtime come from `quinn`, by way of `lib.rs`. `tokio::sync` works on any runtime.
       - name: Check that only their modules know a transport library and tokio

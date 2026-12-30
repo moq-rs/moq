@@ -46,6 +46,7 @@ web-transport-quinn = ["transport-quinn"]
 web-transport-quiche = ["transport-quiche"]
 
 [dev-dependencies]
+moqr.workspace = true
 rcgen.workspace = true
 rstest.workspace = true
 smol.workspace = true
@@ -78,3 +79,7 @@ required-features = ["runtime-tokio", "transport-quinn"]
 [[test]]
 name = "smol_test"
 required-features = ["runtime-smol", "transport-quinn"]
+
+[[test]]
+name = "relay_test"
+required-features = ["runtime-tokio", "transport-quinn"]

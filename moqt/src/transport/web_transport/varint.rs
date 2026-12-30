@@ -6,7 +6,7 @@ use bytes::BufMut;
 const MAX: u64 = (1 << 62) - 1;
 
 /// Takes one from the front. `None`: it is not complete, and nothing was taken.
-pub(super) fn read(bytes: &mut &[u8]) -> Option<u64> {
+pub(crate) fn read(bytes: &mut &[u8]) -> Option<u64> {
     let first = *bytes.first()?;
     // The first two bits say how long it is.
     let (number, rest) = bytes.split_at_checked(1 << (first >> 6))?;
@@ -17,7 +17,7 @@ pub(super) fn read(bytes: &mut &[u8]) -> Option<u64> {
 }
 
 /// In the shortest form.
-pub(super) fn write(buffer: &mut impl BufMut, value: u64) {
+pub(crate) fn write(buffer: &mut impl BufMut, value: u64) {
     debug_assert!(value <= MAX);
     match value {
         0..0x40 => buffer.put_u8(value as u8),

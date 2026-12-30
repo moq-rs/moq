@@ -40,6 +40,7 @@ bytes.workspace = true
 env_logger.workspace = true
 log.workspace = true
 rcgen.workspace = true
+sansio.workspace = true
 tokio = { workspace = true, features = ["full"] }
 
 [dev-dependencies]

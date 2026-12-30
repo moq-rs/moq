@@ -17,8 +17,8 @@ workspace = true
 
 [dependencies]
 moqp.workspace = true
+bytes.workspace = true
+sansio.workspace = true
 
 [dev-dependencies]
-bytes.workspace = true
 rstest.workspace = true
-sansio.workspace = true

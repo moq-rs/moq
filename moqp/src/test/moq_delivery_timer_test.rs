@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-use crate::moq_delivery_timer::DeliveryTimeouts;
+use crate::delivery_timer::DeliveryTimeouts;
 use crate::{PropertyValue, encode_properties, property};
 
 fn timeouts(object: Option<u64>, subgroup: Option<u64>) -> DeliveryTimeouts {

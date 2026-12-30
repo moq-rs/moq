@@ -196,3 +196,60 @@ impl Certificate {
         }
     }
 }
+
+/// Each test, with every transport on both sides.
+#[allow(unused_macros)]
+macro_rules! on_all_transports {
+    ($($(#[$meta:meta])* $test:ident,)*) => {
+        on_all_transports! {
+            @ quinn (Quinn, Quinn) $($(#[$meta])* $test,)*
+        }
+        #[cfg(feature = "transport-quiche")]
+        on_all_transports! {
+            @ quiche (Quiche, Quiche) $($(#[$meta])* $test,)*
+        }
+        #[cfg(feature = "transport-quiche")]
+        on_all_transports! {
+            @ quiche_client (Quiche, Quinn) $($(#[$meta])* $test,)*
+        }
+        #[cfg(feature = "transport-quiche")]
+        on_all_transports! {
+            @ quiche_server (Quinn, Quiche) $($(#[$meta])* $test,)*
+        }
+        #[cfg(feature = "web-transport-quinn")]
+        on_all_transports! {
+            @ web_quinn (QuinnWeb, QuinnWeb) $($(#[$meta])* $test,)*
+        }
+        #[cfg(feature = "web-transport-quinn")]
+        on_all_transports! {
+            @ web_quinn_with_a_native_client (Quinn, QuinnWeb) $($(#[$meta])* $test,)*
+        }
+        #[cfg(feature = "web-transport-quiche")]
+        on_all_transports! {
+            @ web_quiche_with_a_native_client (Quiche, QuicheWeb) $($(#[$meta])* $test,)*
+        }
+        #[cfg(feature = "web-transport-quiche")]
+        on_all_transports! {
+            @ web_quiche (QuicheWeb, QuicheWeb) $($(#[$meta])* $test,)*
+        }
+        #[cfg(all(feature = "web-transport-quinn", feature = "web-transport-quiche"))]
+        on_all_transports! {
+            @ web_quiche_client (QuicheWeb, QuinnWeb) $($(#[$meta])* $test,)*
+        }
+        #[cfg(all(feature = "web-transport-quinn", feature = "web-transport-quiche"))]
+        on_all_transports! {
+            @ web_quiche_server (QuinnWeb, QuicheWeb) $($(#[$meta])* $test,)*
+        }
+    };
+    (@ $module:ident ($client:ident, $server:ident) $($(#[$meta:meta])* $test:ident,)*) => {
+        mod $module {
+            $(
+                #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+                $(#[$meta])*
+                async fn $test() {
+                    super::$test(super::Kind::$client, super::Kind::$server).await;
+                }
+            )*
+        }
+    };
+}
