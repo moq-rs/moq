@@ -469,6 +469,12 @@ const SMALL_STREAM_PER_GROUP: TestTrack = TestTrack {
     size_of_others: 1000,
     ..STREAM_PER_GROUP
 };
+/// Enough that a FETCH has to wait for its reader. moxygen's client does not wait for ever.
+const MEDIUM_STREAM_PER_GROUP: TestTrack = TestTrack {
+    size_of_first: 40_000,
+    size_of_others: 20_000,
+    ..STREAM_PER_GROUP
+};
 const STREAM_PER_OBJECT: TestTrack = TestTrack {
     preference: 1,
     size_of_first: 50_000,
@@ -2083,6 +2089,20 @@ async fn our_relay_tells_the_time(
     .await
 }
 
+/// moxygen's test client wants the groups in their order, although each has a stream of its own.
+/// Its code says that this can fail without a reason. On a busy machine it does, and then `test`
+/// runs once more. Every other failure counts.
+async fn until_in_order(test: impl AsyncFn() -> Result<Peer>) -> Result<()> {
+    const TRIES: usize = 5;
+    for _ in 1..TRIES {
+        let mut client = test().await?;
+        if !client.has_logged("reason: Group Mismatch") {
+            return assert_success(&mut client).await;
+        }
+    }
+    assert_success(&mut test().await?).await
+}
+
 /// moxygen looks at every object that our relay sends.
 #[rstest]
 #[case::stream_per_group(SMALL_STREAM_PER_GROUP)]
@@ -2097,23 +2117,23 @@ async fn our_relay_keeps_their_objects(
     #[values(Version::Draft18, Version::Draft22)] to: Version,
     #[case] track: TestTrack,
 ) -> Result<()> {
-    in_time(async {
+    in_time(until_in_order(async || {
         let relay = RelayServer::new(BOTH)?;
         let port = relay.port()?;
         let mut publisher = test_publisher(&track, from, port)?;
         relay.wait_until(|relay| relay.num_tracks() == 1).await;
         let mut subscriber = test_client_for(&track, to, port, Vec::new())?;
-        assert_success(&mut subscriber).await?;
+        subscriber.finish().await?;
         publisher.succeed().await?;
-        Ok(())
-    })
+        Ok(subscriber)
+    }))
     .await
 }
 
 /// moxygen's test server is behind our relay. A FETCH and a joining subscriber find their objects,
 /// once from the server, and then from the cache.
 #[rstest]
-#[case::stream_per_group(STREAM_PER_GROUP)]
+#[case::stream_per_group(MEDIUM_STREAM_PER_GROUP)]
 #[case::stream_per_object(STREAM_PER_OBJECT)]
 #[case::two_streams_and_gaps(TWO_STREAMS_AND_GAPS)]
 #[case::datagrams(DATAGRAMS)]
@@ -2167,15 +2187,16 @@ async fn our_relay_offers_their_track(
     #[values("subscribe_first", "publish_first")] order: &str,
     #[case] track: TestTrack,
 ) -> Result<()> {
-    in_time(async {
+    in_time(until_in_order(async || {
         let relay = RelayServer::new(&[version])?;
         let args = vec![
             "--request=publish".to_owned(),
             format!("--publish_order={order}"),
         ];
         let mut client = test_client_for(&track, version, relay.port()?, args)?;
-        assert_success(&mut client).await
-    })
+        client.finish().await?;
+        Ok(client)
+    }))
     .await
 }
 

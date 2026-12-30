@@ -38,7 +38,7 @@ Where moxygen does something else than we expect, the tests go around it:
 | `moqtextclient` waits for ever if the end of a FETCH comes together with the last object | our stream ends a little later |
 | The relay loses the last object for some subscribers if PUBLISH_DONE overtakes it | PUBLISH_DONE comes a little later |
 | The relay forgets that an object was a datagram if a FETCH brings it in two pieces | the subgroup is not compared |
-| `moqtest_client` wants the groups in their order, but even ones are more important than odd ones, so on a busy line a relay sends them first | the objects behind our relay are small |
+| `moqtest_client` wants the groups in their order, but even ones are more important than odd ones, so on a busy line a relay sends them first | the objects behind our relay are small, and a test runs once more if only the order was wrong |
 | As the publisher, moxygen closes the session after a GOAWAY for one request | a test says so |
 | At draft 18, moxygen puts a length in front of TRACK_NAMESPACE_PREFIX. The draft and QUICHE do not, and nor do we | the prefix changes only at draft 22 |
 | Over WebTransport, `moqchatclient` stops our control stream before it closes the session, and we say that this is against the draft | a test expects that |
