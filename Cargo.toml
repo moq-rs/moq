@@ -1,8 +1,8 @@
 [workspace]
 members = [
     "moqp", # Sans-IO MoQ Protocol
+    "moqr", # Sans-IO MoQ Relay
     "moqt", # Async MoQ Transport
-    "moqr", # Relay MoQ
     "examples", # Examples
     "interop", # Interop Tests with other implementations
     "reserved/moqa", # Agent
@@ -17,7 +17,7 @@ members = [
     "reserved/moqn", # Network
     "reserved/moqs", # Server
     "reserved/moqw", # WebAssembly
-    "reserved/moqx", # X-Async
+    "reserved/moqx", # X?
 ]
 resolver = "2"
 
@@ -28,7 +28,6 @@ opt-level = 0
 version = "0.0.1"
 authors = ["Rain Liu <y@liu.mx>"]
 edition = "2024"
-# The oldest Rust that must work. CI builds with it.
 rust-version = "1.89"
 license = "MIT/Apache-2.0"
 homepage = "https://moq.rs"
