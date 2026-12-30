@@ -484,6 +484,8 @@ struct Program {
     child: Child,
     input: ChildStdin,
     lines: sync::Receiver<String>,
+    /// What nobody has waited for yet.
+    unread: Vec<String>,
 }
 
 impl Program {
@@ -518,16 +520,24 @@ impl Program {
             child,
             input,
             lines,
+            unread: Vec::new(),
         }
     }
 
-    fn wait_for(&self, text: &str) -> String {
+    /// The first line with the text that no other call has returned. The order of different lines
+    /// does not matter: it depends on how fast the programs are.
+    fn wait_for(&mut self, text: &str) -> String {
+        if let Some(index) = self.unread.iter().position(|line| line.contains(text)) {
+            return self.unread.remove(index);
+        }
         loop {
-            let line = self.lines.recv_timeout(TIMEOUT);
-            let line = line.unwrap_or_else(|_| panic!("it does not say {text:?}"));
+            let Ok(line) = self.lines.recv_timeout(TIMEOUT) else {
+                panic!("it does not say {text:?}, but {:#?}", self.unread);
+            };
             if line.contains(text) {
                 return line;
             }
+            self.unread.push(line);
         }
     }
 
@@ -574,20 +584,20 @@ fn three_programs_chat() {
     let pem = Pem::new();
     let (cert, key) = (pem.0.to_str().unwrap(), pem.1.to_str().unwrap());
     let listen = ["--listen", "127.0.0.1:0", "--cert", cert, "--key", key];
-    let address = |program: &Program| {
+    let address = |program: &mut Program| {
         let line = program.wait_for("listening on ");
         let address = line.rsplit(' ').next().unwrap();
         let address: SocketAddr = address.parse().unwrap();
         format!("moqt://{address}")
     };
     let mut alice = Program::start("alice", &listen);
-    let to_alice = address(&alice);
+    let to_alice = address(&mut alice);
     let args = ["--ca", cert, "--versions", "18", "--connect-url", &to_alice];
     let mut bob = Program::start("bob", &[&args[..], &listen].concat());
-    let to_bob = address(&bob);
+    let to_bob = address(&mut bob);
     let both = format!("{to_alice},{to_bob}");
     let mut carol = Program::start("carol", &["--ca", cert, "--connect-url", &both]);
-    for program in [&alice, &bob, &carol] {
+    for program in [&mut alice, &mut bob, &mut carol] {
         program.wait_for("a subscriber has come");
         program.wait_for("a subscriber has come");
     }
@@ -606,6 +616,9 @@ fn three_programs_chat() {
     alice.say("/leave");
     alice.succeed();
     bob.wait_for("* alice (12345) has left");
+    // Those of carol and alice. Until then, they may still be listeners.
+    bob.wait_for("a session has ended");
+    bob.wait_for("a session has ended");
     bob.say("anybody?");
     bob.wait_for("* nobody hears you");
     bob.say("/leave");
