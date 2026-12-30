@@ -698,7 +698,7 @@ fn a_prefix_that_changes(
     params.track_namespace_prefix = Some(name(&["a", "b"]));
     {
         let wakes = Arc::new(Wakes::default());
-        let mut update = Box::pin(subscription.request_update(params));
+        let mut update = pin!(subscription.request_update(params));
         assert!(wakes.poll(update.as_mut()).is_pending());
         pair.run();
         let request = now_or_never(publisher.next_update()).unwrap().unwrap();
