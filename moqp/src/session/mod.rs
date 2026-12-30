@@ -1,3 +1,15 @@
+//! One session with one peer: the state machine at the center of this crate.
+//!
+//! The modules below each have one part of it. Those with the name of a message handle that message
+//! in both directions. The others:
+//!
+//! - `setup` and `goaway`: how a session begins and ends.
+//! - `streams`: the streams of the peer, from their first byte to their last, and the statistics.
+//! - `bidi_stream_control`: what all requests have in common.
+//! - `track_publisher` and `stream_publisher`: the data that we send.
+//! - `track_receive_state` and `fetch_stream`: the data that we receive.
+//! - `fill`: the fills of subscriptions.
+
 pub(crate) mod bidi_stream_control;
 mod fetch;
 mod fetch_stream;
@@ -43,10 +55,16 @@ use crate::{
     TransportAction, TransportInput, Version,
 };
 
+/// Which side of the connection a session is on.
+///
+/// It matters little: both sides can publish and subscribe. Only a client sends PATH and AUTHORITY,
+/// and only a server can send its peer to another URI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Role {
+    /// The side that has opened the connection.
     Client,
+    /// The side that has accepted the connection.
     Server,
 }
 
@@ -67,45 +85,73 @@ impl Role {
     }
 }
 
-/// What carries the session. Only native QUIC needs PATH and AUTHORITY:
-/// WebTransport has them in its own request.
+/// What carries the session.
+///
+/// Only native QUIC needs PATH and AUTHORITY in the SETUP. WebTransport has them in its own
+/// request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TransportType {
+    /// Native QUIC.
     Quic,
+    /// WebTransport, over HTTP/3.
     WebTransport,
 }
 
+/// The limits and timeouts of a session.
+///
+/// The defaults fit most applications. A limit exists for everything that a peer could make grow.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use moqp::MoQSettings;
+///
+/// let mut settings = MoQSettings::default();
+/// settings.setup_timeout = Duration::from_secs(10);
+/// settings.events.stats = true;
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MoQSettings {
+    /// How much data may wait in the session.
     pub buffering_thresholds: BufferingThresholds,
-    /// Turns optional events on.
+    /// Which optional events the session reports.
     pub events: EventSettings,
-    /// Until both SETUPs are through.
+    /// How long the SETUPs of both sides may take. The default is 5 seconds.
     pub setup_timeout: Duration,
-    /// After the last request of a draining session: how long to wait until the
-    /// peer has received everything.
+    /// How long a draining session waits, after its last request, for the peer to receive
+    /// everything. The default is 2 seconds.
     pub drain_flush_timeout: Duration,
+    /// How long data waits for the message that says which track it belongs to. The default is 2
+    /// seconds.
     pub unknown_alias_timeout: Duration,
-    /// Subgroup streams that stay open although the application does not take their data: it has
-    /// paused the subscription, or has not answered the PUBLISH. They count for all requests
-    /// together, because the peer may only open so many streams in all. This has to be well below
-    /// that number. If there are more, the oldest ones are given up,
+    /// How many streams with objects may stay open although the application does not take their
+    /// data, because it has paused the subscription or has not answered the PUBLISH. The default is
+    /// 256.
+    ///
+    /// They count for all requests together, because the peer may open only so many streams in all.
+    /// This number has to be well below that one. If there are more, the oldest ones are given up,
+    /// once they have waited for [`unread_stream_timeout`](Self::unread_stream_timeout).
     pub max_unread_streams: usize,
-    /// but only if they have waited for so long.
+    /// How long a stream has to wait unread before it can be given up. The default is 2 seconds.
+    /// See [`max_unread_streams`](Self::max_unread_streams).
     pub unread_stream_timeout: Duration,
-    /// After PUBLISH_DONE: how long to wait for data streams that are missing. As long as data
-    /// comes, on any stream, theirs may be behind it, so only the time after that counts. It is
-    /// longer if the track has a longer delivery timeout,
+    /// How long to wait for streams that are missing after a PUBLISH_DONE. The default is 2
+    /// seconds.
+    ///
+    /// As long as data comes in, on any stream, the missing ones may be behind it, so only the time
+    /// after that counts. If the track has a longer delivery timeout, that one applies.
     pub publish_done_stream_count_timeout: Duration,
-    /// but not longer than this.
+    /// How long that wait may take in all, whatever comes in. The default is 30 seconds.
     pub max_publish_done_timeout: Duration,
-    /// Draft 18: how long a joining FETCH waits for its subscription.
+    /// How long a joining FETCH of draft 18 waits for its subscription. The default is 2 seconds.
     pub joining_fetch_timeout: Duration,
-    /// Of one SUBSCRIBE_NAMESPACE: bytes of the namespaces that the peer has reported, with what
-    /// it takes to keep them, and of the reports that the peer has not read. If there are more,
-    /// the request ends.
+    /// How many bytes the namespaces of one SUBSCRIBE_NAMESPACE may take, both those that the peer
+    /// has reported and the reports that the peer has not read yet. The default is 4 MiB. If there
+    /// are more, the request ends.
     pub max_namespace_bytes: usize,
 }
 
@@ -127,20 +173,25 @@ impl Default for MoQSettings {
     }
 }
 
-/// Bytes. Starting values, to be measured. Control and request streams are
-/// exempt, so they never wait behind data.
+/// How many bytes may wait in a session.
+///
+/// Control messages do not count, and never wait behind data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BufferingThresholds {
-    /// Accepted from the application but not yet by the transport. Streams are
-    /// blocked at half of it, and the rest is a hard limit. One item that is larger
-    /// than half of it can exceed it.
+    /// For one stream: bytes that the application has written, and the transport has not accepted
+    /// yet. The default is 64 KiB.
+    ///
+    /// The stream is blocked at half of it, and the rest is a hard limit. Only a single item that
+    /// is larger than half of it can exceed the limit.
     pub per_stream_send: usize,
-    /// The same for all streams together. The second half is for the most important
-    /// ones.
+    /// The same for all streams together. The default is 4 MiB. The second half is for the most
+    /// important streams.
     pub per_session_send: usize,
-    /// Received but not yet taken by the application.
+    /// For one stream: bytes that have arrived, and the application has not read yet. The default
+    /// is 256 KiB. When it is reached, the transport stops reading the stream.
     pub per_stream_receive: usize,
+    /// The same for all streams together. The default is 16 MiB.
     pub per_session_receive: usize,
 }
 
@@ -155,12 +206,15 @@ impl Default for BufferingThresholds {
     }
 }
 
-/// Which optional events the session emits. All off by default.
+/// Which optional events a session reports. All of them are off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EventSettings {
+    /// Reports [`Event::PublisherStats`], [`Event::SubscriberStats`] and [`Event::Buffered`].
     pub stats: bool,
+    /// Reports [`Event::Delivered`].
     pub delivery: bool,
+    /// Reports [`Event::Frame`].
     pub frames: bool,
 }
 
@@ -168,10 +222,33 @@ fn api_error(reason: &'static str) -> Error {
     MoQPublishError::ApiError(reason).into()
 }
 
-/// One session with one peer, without I/O. It is a `sansio::Protocol`.
+/// One session with one peer, without any I/O.
 ///
-/// What the peer does wrong is never an `Err`: it closes the session. After
-/// `Event::Closed` there is nothing more to do.
+/// It implements [`sansio::Protocol`], so import that trait to use it:
+///
+/// | | In | Out |
+/// | --- | --- | --- |
+/// | The transport | `handle_read` | `poll_write` |
+/// | The application, objects | `handle_write` | `poll_read` |
+/// | The application, requests and answers | `handle_event` | `poll_event` |
+/// | The time | `handle_timeout` | `poll_timeout` |
+///
+/// After anything has gone in, call all `poll_` methods until they return `None`. The [crate
+/// documentation](crate#two-sessions-in-memory) has a complete example.
+///
+/// [`at`](Self::at) gives the requests and the data as methods, so that you need not write a
+/// [`Command`] or a [`TrackData`] yourself.
+///
+/// # Errors
+///
+/// What the peer does wrong is never an error: the session answers it, or closes. `handle_read`,
+/// `handle_timeout` and `close` never fail. `handle_write` and `handle_event` fail if the call was
+/// wrong, or came too late. Nothing has changed then.
+///
+/// # The end
+///
+/// `close` ends the session normally. The last event is always [`Event::Closed`], and there is
+/// nothing more to do after it. A session that is dropped sends nothing.
 #[derive(Debug)]
 pub struct MoQSession {
     /// The latest time that we were given.
@@ -272,19 +349,23 @@ const _: () = {
 };
 
 impl MoQSession {
-    /// Call it when the connection is there. The version is known by then, from
-    /// ALPN or from the WebTransport protocol.
+    /// Creates a session. Call this when the connection is there, so that the version is known.
     ///
-    /// Some options of `setup` have a meaning of their own here:
+    /// The session opens its control stream and sends `setup` as soon as it has got
+    /// [`TransportInput::UniStreamCredit`]. Requests can be made at once: they do not wait for the
+    /// SETUP of the peer.
     ///
-    /// - `moqt_implementation`: `None` sends the name and version of this
-    ///   crate, an empty text sends nothing.
-    /// - `max_request_updates`: `None` sends a limit of our own. 0, which would
-    ///   be no limit, is an error.
-    /// - `max_filter_ranges`: `None` sends a limit of our own. With 0, the peer cannot use range
-    ///   filters.
-    /// - `path`, `authority`: only from a client over QUIC.
-    /// - `auth_tokens`: by value only.
+    /// `None` has a meaning of its own in some options of `setup`: see [`Setup`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if `setup` has something that this side must not send:
+    ///
+    /// - `path` or `authority`, unless this is a client over native QUIC, or if they do not have
+    ///   the form that a URI needs.
+    /// - `auth_tokens` that are not [`AuthToken::UseValue`](crate::AuthToken::UseValue).
+    /// - `max_auth_token_cache_size` above 0, which is not supported yet.
+    /// - `max_request_updates` of 0.
     pub fn new(
         now: Instant,
         version: Version,
@@ -358,22 +439,28 @@ impl MoQSession {
         Ok(session)
     }
 
+    /// Returns the version that the session speaks.
     pub fn version(&self) -> Version {
         self.version
     }
 
+    /// Returns the side that the session is on.
     pub fn role(&self) -> Role {
         self.role
     }
 
-    /// The session has ended. Nothing more comes in, but events and data may still wait to be
-    /// polled, with `Event::Closed` behind them.
+    /// Returns `true` if the session has ended.
+    ///
+    /// Nothing more goes in. Events and data may still wait to be polled, with [`Event::Closed`]
+    /// behind them.
     pub fn is_closed(&self) -> bool {
         self.closed
     }
 
-    /// What `Namespace`, `NamespaceDone` and `PublishBlocked` of this request are relative to
-    /// now, or the namespace of a PUBLISH_NAMESPACE. A REQUEST_UPDATE changes the prefix.
+    /// Returns the namespace of a request about namespaces, or `None` if there is no such request.
+    ///
+    /// For a SUBSCRIBE_NAMESPACE or a SUBSCRIBE_TRACKS, this is the prefix that `Namespace`,
+    /// `NamespaceDone` and `PublishBlocked` are relative to. A REQUEST_UPDATE can change it.
     pub fn track_namespace_prefix(&self, request_id: RequestId) -> Option<&TrackNamespace> {
         self.namespace_prefix(request_id)
     }

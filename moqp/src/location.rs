@@ -1,28 +1,46 @@
-//! From a Location Filter to the range that it selects (3.3.1).
+//! From a Location Filter to the range that it selects (section 3.3.1).
 
 use crate::{AbsoluteLocation, LocationFilter};
 
-/// What a subscription asks for. Both ends are inclusive.
+/// A range of locations. Both ends are inclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct SubscribeRange {
+    /// The first location.
     pub start: AbsoluteLocation,
+    /// The last location.
     pub end: AbsoluteLocation,
 }
 
 impl SubscribeRange {
+    /// The range of all locations.
     pub const EVERYTHING: Self = Self {
         start: AbsoluteLocation::MIN,
         end: AbsoluteLocation::new(u64::MAX, u64::MAX),
     };
 
+    /// Returns `true` if the location is in the range.
     pub fn contains(&self, location: AbsoluteLocation) -> bool {
         self.start <= location && location <= self.end
     }
 }
 
-/// `largest`: the Largest Object of the track when the filter takes effect, so
-/// the one in the answer to the request. `None`: nothing is published yet.
+/// Returns the range that a filter selects for a subscription.
+///
+/// `largest` is the Largest Object of the track when the filter takes effect, so the one in the
+/// answer to the request. `None` means that nothing is published yet.
+///
+/// # Examples
+///
+/// ```
+/// use moqp::{AbsoluteLocation, LocationFilter, to_subscribe_range};
+///
+/// let largest = Some(AbsoluteLocation::new(7, 3));
+/// let range = to_subscribe_range(LocationFilter::RelativeStart(1), largest);
+/// assert_eq!(range.start, AbsoluteLocation::new(7, 0)); // The current group.
+/// let range = to_subscribe_range(LocationFilter::NextObject, largest);
+/// assert_eq!(range.start, AbsoluteLocation::new(7, 4));
+/// ```
 pub fn to_subscribe_range(
     filter: LocationFilter,
     largest: Option<AbsoluteLocation>,
@@ -49,9 +67,23 @@ pub fn to_subscribe_range(
     }
 }
 
-/// The objects that a FETCH or a fill with this filter gets. `largest`: the Largest Object
-/// of the track. `None`: there are none, so a FETCH is refused with INVALID_RANGE, and a fill
-/// opens no stream (3.4).
+/// Returns the range that a filter selects for a FETCH or a fill, which never goes beyond the
+/// Largest Object of the track.
+///
+/// Returns `None` if there is nothing in it. A FETCH is then refused with
+/// [`INVALID_RANGE`](crate::RequestErrorCode::INVALID_RANGE), and a fill opens no stream (section
+/// 3.4).
+///
+/// # Examples
+///
+/// ```
+/// use moqp::{AbsoluteLocation, LocationFilter, to_fetch_range};
+///
+/// let largest = AbsoluteLocation::new(7, 3);
+/// let range = to_fetch_range(LocationFilter::None, Some(largest)).unwrap();
+/// assert_eq!((range.start, range.end), (AbsoluteLocation::MIN, largest));
+/// assert!(to_fetch_range(LocationFilter::None, None).is_none());
+/// ```
 pub fn to_fetch_range(
     filter: LocationFilter,
     largest: Option<AbsoluteLocation>,

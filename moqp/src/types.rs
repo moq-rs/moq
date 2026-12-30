@@ -909,7 +909,9 @@ pub enum SubgroupIdFormat {
 pub struct ObjectHeader {
     /// The Group ID.
     pub group: u64,
-    /// The Subgroup ID. `None` for an object that was sent as a datagram.
+    /// The Subgroup ID. `None` for an object that travels as a datagram.
+    ///
+    /// On the stream of a subgroup, it has to be the ID of that subgroup.
     pub subgroup: Option<u64>,
     /// The Object ID.
     pub id: u64,

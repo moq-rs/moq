@@ -1,5 +1,6 @@
-//! Properties of tracks and objects (8.4, 10). They are Key-Value-Pairs (8.3),
-//! as are the options of SETUP.
+//! The properties of tracks and objects (sections 8.4 and 10).
+//!
+//! They are Key-Value-Pairs (section 8.3), as are the options of SETUP.
 
 use std::time::Duration;
 
@@ -9,36 +10,55 @@ use crate::error::ParseError;
 use crate::varint::{Cursor, write_length_prefixed, write_varint};
 use crate::{Error, GroupOrder, MoQPublishError, RequestError, RequestErrorCode};
 
-/// The properties of a track or an object, encoded. A relay forwards the ones it
-/// does not know, so they stay as they came. `Properties` reads them,
-/// `encode_properties` writes them.
+/// The properties of a track or an object, in their encoded form.
+///
+/// They stay encoded because a relay has to forward them as they came, even those that it does not
+/// know. [`Properties`] reads them, and [`encode_properties`] writes them. Empty bytes are no
+/// properties.
 pub type Extensions = Bytes;
 
-/// The types that the drafts define (10).
+/// The types of the properties that the drafts define (section 10).
+///
+/// The types from `0x78` to `0x7F` and from `0x3800` to `0x3FFF` are for applications. An even type
+/// has a number as its value, and an odd one has bytes: see [`PropertyValue`].
 pub mod property {
+    /// How long an object is worth sending, in milliseconds. For tracks, and for the first object
+    /// of a subgroup. See [`DeliveryTimeouts`](crate::DeliveryTimeouts).
     pub const OBJECT_DELIVERY_TIMEOUT: u64 = 0x02;
+    /// How long an object may be served from a cache, in milliseconds. For tracks.
     pub const MAX_CACHE_DURATION: u64 = 0x04;
+    /// How long a complete subgroup is worth sending, in milliseconds. For tracks, and for the
+    /// first object of a subgroup. See [`DeliveryTimeouts`](crate::DeliveryTimeouts).
     pub const SUBGROUP_DELIVERY_TIMEOUT: u64 = 0x06;
-    /// Holds properties that relays must not change.
+    /// A list of properties inside this one, which relays must not change. For tracks and objects.
     pub const IMMUTABLE_PROPERTIES: u64 = 0x0B;
+    /// The priority of all objects that have none of their own, from 0 to 255. For tracks. The
+    /// default is 128.
     pub const DEFAULT_PUBLISHER_PRIORITY: u64 = 0x0E;
+    /// Which groups the publisher wants to go first: 1 for ascending, 2 for descending. For tracks.
+    /// The default is ascending.
     pub const DEFAULT_PUBLISHER_GROUP_ORDER: u64 = 0x22;
+    /// 1 if subscribers may ask for a new group with NEW_GROUP_REQUEST. For tracks. The default is
+    /// 0.
     pub const DYNAMIC_GROUPS: u64 = 0x30;
+    /// How many groups right before the one of this object do not exist. For objects.
     pub const PRIOR_GROUP_ID_GAP: u64 = 0x3C;
+    /// How many objects right before this one do not exist. For objects.
     pub const PRIOR_OBJECT_ID_GAP: u64 = 0x3E;
 
-    /// Whoever does not know such a property must not use the track (3.7).
+    /// Returns `true` if whoever does not know this property must not use the track (section 3.7).
     pub const fn is_mandatory(property_type: u64) -> bool {
         matches!(property_type, 0x4000..=0x7FFF)
     }
 }
 
+/// The value of a property. Its type says which kind it has.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PropertyValue {
-    /// For even types.
+    /// A number, for an even type.
     Integer(u64),
-    /// For odd types. At most 65,535 bytes.
+    /// Bytes, for an odd type. At most 65,535 of them.
     Bytes(Bytes),
 }
 
@@ -66,7 +86,28 @@ pub(crate) fn parse_key_value(
     Ok((key, value))
 }
 
-/// Sorts by type. The order of equal types stays.
+/// Encodes properties, sorted by their type. Those with the same type stay in their order.
+///
+/// # Errors
+///
+/// Fails if a value does not fit its type: see [`PropertyValue`].
+///
+/// # Examples
+///
+/// ```
+/// use moqp::{Error, Properties, PropertyValue, encode_properties, property};
+///
+/// fn main() -> Result<(), Error> {
+///     let extensions = encode_properties([
+///         (0x79, PropertyValue::Bytes("de".into())),
+///         (property::MAX_CACHE_DURATION, PropertyValue::Integer(60_000)),
+///     ])?;
+///     let decoded: Vec<_> = Properties::new(extensions).collect::<Result<_, _>>()?;
+///     assert_eq!(decoded[0], (property::MAX_CACHE_DURATION, PropertyValue::Integer(60_000)));
+///     assert_eq!(decoded.len(), 2);
+///     Ok(())
+/// }
+/// ```
 pub fn encode_properties(
     properties: impl IntoIterator<Item = (u64, PropertyValue)>,
 ) -> Result<Extensions, Error> {
@@ -92,8 +133,11 @@ fn api_error(reason: &'static str) -> Error {
     MoQPublishError::ApiError(reason).into()
 }
 
-/// Iterates over encoded properties. Those inside IMMUTABLE_PROPERTIES are not
-/// unpacked. It ends after the first error.
+/// An iterator over encoded properties, with the type and the value of each.
+///
+/// Those inside [`IMMUTABLE_PROPERTIES`](property::IMMUTABLE_PROPERTIES) are not unpacked: give its
+/// value to another `Properties`. If something cannot be decoded, the iterator returns an error and
+/// then ends.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Properties {
@@ -102,6 +146,7 @@ pub struct Properties {
 }
 
 impl Properties {
+    /// Creates an iterator over these properties.
     pub fn new(extensions: Extensions) -> Self {
         Self {
             rest: extensions,
@@ -164,20 +209,45 @@ pub(crate) fn write_track_properties(
     Ok(())
 }
 
-/// What the properties of a track say, as far as the drafts define them. `None`
-/// means that the property is absent, so the default of the draft applies.
+/// What the properties of a track say, as far as the drafts define them.
+///
+/// `None` means that a property is absent, so the default of the draft applies. Those inside
+/// [`IMMUTABLE_PROPERTIES`](property::IMMUTABLE_PROPERTIES) count, too.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use moqp::{Error, PropertyValue, TrackProperties, encode_properties, property};
+///
+/// fn main() -> Result<(), Error> {
+///     let cache = (property::MAX_CACHE_DURATION, PropertyValue::Integer(5_000));
+///     let properties = TrackProperties::try_from(&encode_properties([cache])?)?;
+///     assert_eq!(properties.max_cache_duration, Some(Duration::from_secs(5)));
+///     assert_eq!(properties.dynamic_groups, None);
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TrackProperties {
+    /// From [`OBJECT_DELIVERY_TIMEOUT`](property::OBJECT_DELIVERY_TIMEOUT).
     pub object_delivery_timeout: Option<Duration>,
+    /// From [`SUBGROUP_DELIVERY_TIMEOUT`](property::SUBGROUP_DELIVERY_TIMEOUT).
     pub subgroup_delivery_timeout: Option<Duration>,
+    /// From [`MAX_CACHE_DURATION`](property::MAX_CACHE_DURATION).
     pub max_cache_duration: Option<Duration>,
+    /// From [`DEFAULT_PUBLISHER_PRIORITY`](property::DEFAULT_PUBLISHER_PRIORITY).
     pub default_publisher_priority: Option<u8>,
+    /// From [`DEFAULT_PUBLISHER_GROUP_ORDER`](property::DEFAULT_PUBLISHER_GROUP_ORDER).
     pub default_publisher_group_order: Option<GroupOrder>,
-    /// Whether NEW_GROUP_REQUEST may be used.
+    /// From [`DYNAMIC_GROUPS`](property::DYNAMIC_GROUPS): whether subscribers may ask for a new
+    /// group.
     pub dynamic_groups: Option<bool>,
-    /// A mandatory property that we do not know. Such a track is refused with
-    /// UNSUPPORTED_EXTENSION.
+    /// The type of a mandatory property that this crate does not know, if there is one. A session
+    /// refuses such a track with
+    /// [`UNSUPPORTED_EXTENSION`](RequestErrorCode::UNSUPPORTED_EXTENSION).
     pub unknown_mandatory: Option<u64>,
 }
 

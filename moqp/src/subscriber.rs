@@ -1,3 +1,5 @@
+//! The trait for whoever can be offered tracks, and the way from a message to the traits.
+
 use std::task::Poll;
 
 use crate::publisher::not_supported;
@@ -7,23 +9,32 @@ use crate::{
 };
 
 // `Pending`: the answer follows, as a `ControlMessage`.
+/// The answer to a PUBLISH.
+///
+/// [`Poll::Pending`] means that the answer follows later, as a [`ControlMessage`].
 pub type PublishResult = Result<Poll<PublishOk>, PublishError>;
+/// The answer to a PUBLISH_NAMESPACE. For `Pending`, see [`PublishResult`].
 pub type PublishNamespaceResult = Result<Poll<PublishNamespaceOk>, PublishNamespaceError>;
 
-/// Whoever can be offered tracks and namespaces. For a filter, see `Publisher`.
+/// Whoever can be offered tracks and namespaces: an application, a relay, or a session, which
+/// passes the offer on to its peer.
+///
+/// It is the counterpart of [`Publisher`], and its defaults work in the same way.
 pub trait Subscriber {
-    /// Who gets the requests that this one does not serve itself. `None`: they are refused.
+    /// Returns who gets the requests that this subscriber does not serve itself. With `None`, which
+    /// is the default, they are refused.
     fn downstream(&mut self) -> Option<&mut dyn Subscriber> {
         None
     }
 
-    /// Data may follow at once, unless `forward` is off.
+    /// Offers a track. Its objects may follow before the answer, unless `forward` is off.
     fn publish(&mut self, request_id: RequestId, request: PublishRequest) -> PublishResult {
         match self.downstream() {
             Some(downstream) => downstream.publish(request_id, request),
             None => not_supported(),
         }
     }
+    /// Says that there are tracks in a namespace.
     fn publish_namespace(
         &mut self,
         request_id: RequestId,
@@ -36,8 +47,35 @@ pub trait Subscriber {
     }
 }
 
-/// Hands an incoming request to whoever serves it. `Ok(None)`: the answer
-/// follows. `Err`: the message was not a request, so here it is again.
+/// Hands a request that has arrived to whoever serves it.
+///
+/// Returns the command that answers it, or `None` if the answer follows later.
+///
+/// # Errors
+///
+/// Returns the message itself if it is not a request: an answer, for example, or a message on a
+/// request that is already open.
+///
+/// # Examples
+///
+/// ```
+/// use moqp::{Command, ControlMessage, Publisher, RequestId, Subscriber, dispatch};
+///
+/// fn on_message(
+///     request_id: RequestId,
+///     message: ControlMessage,
+///     publisher: &mut impl Publisher,
+///     subscriber: &mut impl Subscriber,
+/// ) -> Option<Command> {
+///     match dispatch(request_id, message, publisher, subscriber) {
+///         Ok(answer) => answer,
+///         Err(message) => {
+///             println!("not a request: {message:?}");
+///             None
+///         }
+///     }
+/// }
+/// ```
 #[allow(clippy::result_large_err)] // Not an error: the message goes back.
 pub fn dispatch(
     request_id: RequestId,

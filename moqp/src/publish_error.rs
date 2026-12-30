@@ -1,17 +1,23 @@
+//! The error of whoever writes track data.
+
 /// A call that breaks the rules for publishing.
 ///
-/// Of moxygen's codes, BLOCKED and CANCELLED are events here, and WRITE_ERROR
-/// cannot happen without I/O.
+/// Only [`TooFarBehind`](Self::TooFarBehind) can happen to a correct application.
+///
+/// Of moxygen's codes, `BLOCKED` and `CANCELLED` are events here, and `WRITE_ERROR` cannot happen
+/// without I/O.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MoQPublishError {
-    /// A call out of order, or an answer that does not fit its request.
+    /// The call came out of order, or an answer does not fit its request. The text says more.
     #[error("API error: {0}")]
     ApiError(&'static str),
-    /// Too much waits already. The item was not taken.
+    /// Too much is waiting already, so the item was not taken. It may come again when there is
+    /// room: see [`Event::FlowControl`](crate::Event::FlowControl).
     #[error("too far behind")]
     TooFarBehind,
-    /// The objects break the order that the draft sets for a track.
+    /// The objects contradict what the track has said before, or their properties cannot be read.
+    /// The text says more.
     #[error("malformed track: {0}")]
     MalformedTrack(&'static str),
 }

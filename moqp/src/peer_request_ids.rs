@@ -1,3 +1,8 @@
+//! Which Request IDs the peer has used (section 6.4.2.1).
+//!
+//! Each of them may come only once, but they can come in any order. So this keeps ranges, not
+//! single IDs, and a long session takes no more memory than a short one.
+
 use std::collections::BTreeMap;
 
 /// Gaps between the IDs that we remember.

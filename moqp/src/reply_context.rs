@@ -1,3 +1,5 @@
+//! Answers that cannot go wrong: the right kind, and only one for each request.
+
 use std::marker::PhantomData;
 
 use crate::{
@@ -7,13 +9,33 @@ use crate::{
     TrackStatus, TrackStatusOk,
 };
 
-/// A message that starts a request, with the only answer that fits it.
+/// A message that starts a request, with the only positive answer that fits it.
 pub trait RequestMessage {
+    /// The answer that accepts the request.
     type Ok: Into<ControlMessage>;
 }
 
-/// One pending answer. Answering consumes it, so there is no second answer, and
-/// `R` admits only the right kind.
+/// The answer that a request still waits for.
+///
+/// Answering consumes it, so there is no second answer, and `R` admits only the right kind.
+///
+/// # Examples
+///
+/// ```
+/// use moqp::{
+///     ReplyContext, RequestError, RequestErrorCode, RequestId, SubscribeOk, SubscribeRequest,
+/// };
+/// # use moqp::Command;
+///
+/// fn on_subscribe(request_id: RequestId, request: &SubscribeRequest) -> Command {
+///     let reply = ReplyContext::new(request_id, request);
+///     if request.full_track_name.track_name == "date" {
+///         reply.ok(SubscribeOk::default())
+///     } else {
+///         reply.error(RequestError::new(RequestErrorCode::DOES_NOT_EXIST, "no such track"))
+///     }
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "the peer waits for an answer"]
 pub struct ReplyContext<R> {
@@ -22,7 +44,7 @@ pub struct ReplyContext<R> {
 }
 
 impl<R: RequestMessage> ReplyContext<R> {
-    /// Make one per request, when it arrives.
+    /// Creates the context for a request that has just arrived. Make only one for each request.
     pub fn new(request_id: RequestId, _: &R) -> Self {
         Self {
             request_id,
@@ -30,10 +52,12 @@ impl<R: RequestMessage> ReplyContext<R> {
         }
     }
 
+    /// Returns the ID of the request.
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }
 
+    /// Accepts the request. The session has to get the command that this returns.
     pub fn ok(self, ok: R::Ok) -> Command {
         Command::Control {
             request_id: self.request_id,
@@ -41,6 +65,7 @@ impl<R: RequestMessage> ReplyContext<R> {
         }
     }
 
+    /// Refuses the request. The session has to get the command that this returns.
     pub fn error(self, error: RequestError) -> Command {
         Command::Control {
             request_id: self.request_id,

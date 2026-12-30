@@ -1,3 +1,7 @@
+//! What the peer has not acknowledged yet, of streams that have ended for us.
+//!
+//! A draining session waits for it, because closing throws away what is still under way.
+
 use std::collections::BTreeMap;
 use std::time::Instant;
 
