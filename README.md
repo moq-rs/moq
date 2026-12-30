@@ -20,9 +20,9 @@
  Media over QUIC in Rust!
 </p>
 <p align="center">
-    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/uncheck.png">MoQ-Relay &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqr"><img src="https://img.shields.io/crates/v/moqr.svg"></a>
-    <br>
     <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/uncheck.png">MoQ-Transport &nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqt"><img src="https://img.shields.io/crates/v/moqt.svg"></a>
+    <br>
+    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/uncheck.png">MoQ-Relay &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqr"><img src="https://img.shields.io/crates/v/moqr.svg"></a>
     <br>
     <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/uncheck.png">MoQ-Protocol &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqp"><img src="https://img.shields.io/crates/v/moqp.svg"></a>
 </p>
@@ -37,9 +37,6 @@ applications, and a relay.
 - **`tokio`, `smol`,** or a runtime of yours
 - **A relay with a cache,** for peers at different drafts and on different transports
 - **Interop tests** against Google's QUICHE and Meta's moxygen, for every pull request
-
-> [!NOTE]
-> This is version 0.0.1. The interfaces may still change, and so may the drafts.
 
 ## Crates
 
@@ -69,7 +66,7 @@ An application needs only `moqt`:
 
 ```toml
 [dependencies]
-moqt = "0.0.1"
+moqt = "0.0.2"
 ```
 
 To subscribe to a track, and to print the size of each object:

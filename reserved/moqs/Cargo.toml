@@ -2,13 +2,14 @@
 name = "moqs"
 description = "Media over QUIC - Subscriber"
 documentation = "https://docs.rs/moqs"
-version.workspace = true
+version = "0.0.1"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
+publish = false
 
 [lints]
 workspace = true

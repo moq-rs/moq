@@ -2,6 +2,8 @@
 //! starts, a `Peer`. Our side is a session of `moqt` in the test itself, so the test sees
 //! every object. `RelayServer` is our relay, between programs of the peer.
 
+#![allow(dead_code, unused_imports)] // No test program needs everything.
+
 /// The example, with our own `Chat` and the forwarder that serves it.
 #[path = "../../examples/examples/chat/chat.rs"]
 pub mod chat;

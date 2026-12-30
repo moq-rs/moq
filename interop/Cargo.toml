@@ -15,7 +15,6 @@ autotests = false
 workspace = true
 
 [lib]
-path = "util/lib.rs"
 doctest = false
 
 [features]
@@ -31,7 +30,7 @@ web-transport-quinn = ["moqt/web-transport-quinn"]
 ## WebTransport, and our side is on Cloudflare's `quiche`.
 web-transport-quiche = ["moqt/web-transport-quiche"]
 
-[dependencies]
+[dev-dependencies]
 moqr.workspace = true
 moqt.workspace = true
 
@@ -40,11 +39,9 @@ bytes.workspace = true
 env_logger.workspace = true
 log.workspace = true
 rcgen.workspace = true
+rstest.workspace = true
 sansio.workspace = true
 tokio = { workspace = true, features = ["full"] }
-
-[dev-dependencies]
-rstest.workspace = true
 
 [[test]]
 name = "quiche"
