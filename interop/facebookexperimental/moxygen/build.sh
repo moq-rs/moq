@@ -15,7 +15,7 @@ target=$(cd "$here/../../.." && pwd)/target/interop
 source=$target/src/moxygen
 revision=${MOXYGEN_REVISION:-$(cat "$here/REVISION")}
 programs=(moqrelayserver moqdateserver moqtextclient
-  moqtest_server moqtest_client moqtest_publisher)
+  moqtest_server moqtest_client moqtest_publisher moq_interop_client)
 
 mkdir -p "$source" "$target/moxygen"
 cd "$source"
