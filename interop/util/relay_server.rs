@@ -7,8 +7,8 @@ use moqt::proto::{Goaway, Version};
 use moqt::{Config, MoQRelaySession, MoQSession, Transport};
 use tokio::task::AbortHandle;
 
-use crate::relay::Relay;
-use crate::{Certificate, connect, sessions, transport};
+use super::relay::Relay;
+use super::{Certificate, connect, sessions, transport};
 
 /// Our own relay, at any path. Its sessions end when this is dropped.
 #[derive(Debug)]

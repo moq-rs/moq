@@ -5,7 +5,7 @@ use anyhow::Result;
 use moqt::Transport;
 use moqt::proto::Version;
 
-use crate::{Certificate, sessions};
+use super::{Certificate, sessions};
 
 /// Then the peer has to use it too, unless we are the server.
 pub const IS_WEB_TRANSPORT: bool = cfg!(any(

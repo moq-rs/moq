@@ -4,6 +4,9 @@
 //! QUICHE writes one format under both names, draft 22 but for some of FETCH. At draft 18
 //! a Location Filter looks different, so there the tests do without.
 
+#[path = "../../util/mod.rs"]
+mod util;
+
 use std::cmp::Reverse;
 use std::iter::once;
 use std::path::PathBuf;
@@ -11,14 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use interop::chat::forwarder::Forwarder;
-use interop::chat::{Chat, ChatEvent, Person};
-use interop::{
-    Certificate, Filtered, IS_WEB_TRANSPORT, Mode, Object, Peer, Receiver, RelayServer, Server,
-    connect, connect_with, drafts, ensure_no_filters_go_to, fetch_all, fetch_filtered, fetchable,
-    forward, free_port, in_time, little_room, programs, publish, publish_some, serve_fetch,
-    serve_next, subscribe_filtered, test_track, track_name, write_range,
-};
 use moqr::MoQSubscriptionForwarder;
 use moqt::proto::{
     AbsoluteLocation, AuthToken, ControlMessage, Event, Extensions, Fetch, FillParameters,
@@ -32,6 +27,15 @@ use moqt::proto::{
 use moqt::{Error, MoQSession, NamespaceEvent, NamespacePublishHandle, Request, TrackPublisher};
 use rstest::rstest;
 use tokio::sync::mpsc;
+
+use util::chat::forwarder::Forwarder;
+use util::chat::{Chat, ChatEvent, Person};
+use util::{
+    Certificate, Filtered, IS_WEB_TRANSPORT, Mode, Object, Peer, Receiver, RelayServer, Server,
+    connect, connect_with, drafts, ensure_no_filters_go_to, fetch_all, fetch_filtered, fetchable,
+    forward, free_port, in_time, little_room, programs, publish, publish_some, serve_fetch,
+    serve_next, subscribe_filtered, test_track, track_name, write_range,
+};
 
 const GROUPS: u64 = 3;
 /// As `raw_moqt` does it.

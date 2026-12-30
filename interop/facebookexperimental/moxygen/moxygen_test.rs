@@ -1,19 +1,13 @@
 //! `moqt` with the programs of moxygen, over plain QUIC or over WebTransport: its relay, its
 //! clients and its servers. README.md says how to build them.
 
+#[path = "../../util/mod.rs"]
+mod util;
+
 use std::iter::once;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use interop::chat::forwarder::Forwarder;
-use interop::chat::{Chat, ChatEvent, Person};
-use interop::{
-    Certificate, Filtered, IS_WEB_TRANSPORT, Mode, Namespaces, Object, Peer, Receiver, RelayServer,
-    Server, connect, connect_with, drafts, ensure_no_filters_go_to, fetch_all, fetch_filtered,
-    fetchable, forward, free_port, in_time, little_room, many_streams, programs, publish,
-    publish_and_pause, publish_to, serve_fetch, serve_next, subscribe_filtered, test_track,
-    track_name, write_range,
-};
 use moqr::MoQSubscriptionForwarder;
 use moqt::proto::{
     AbsoluteLocation, Event, Extensions, Fetch, FillParameters, FullTrackName, Goaway, GroupOrder,
@@ -26,6 +20,16 @@ use moqt::proto::{
 use moqt::{Error, MoQSession, NamespaceEvent, Request, SubscriptionHandle};
 use rstest::rstest;
 use tokio::sync::mpsc;
+
+use util::chat::forwarder::Forwarder;
+use util::chat::{Chat, ChatEvent, Person};
+use util::{
+    Certificate, Filtered, IS_WEB_TRANSPORT, Mode, Namespaces, Object, Peer, Receiver, RelayServer,
+    Server, connect, connect_with, drafts, ensure_no_filters_go_to, fetch_all, fetch_filtered,
+    fetchable, forward, free_port, in_time, little_room, many_streams, programs, publish,
+    publish_and_pause, publish_to, serve_fetch, serve_next, subscribe_filtered, test_track,
+    track_name, write_range,
+};
 
 /// The best one first.
 const BOTH: &[Version] = &[Version::Draft22, Version::Draft18];

@@ -98,6 +98,7 @@ cache.
 | File | What it is |
 | --- | --- |
 | `*/*/*_test.rs` | the tests of one peer |
+| `util/mod.rs` | what all tests share: ports, certificates, and our side of a session |
 | `util/peer.rs` | starts a program, reads what it prints, and ends it |
 | `util/track.rs` | the objects of a test track, how to publish them, and how to receive them |
 | `util/filters.rs` | our subscribers with range filters |

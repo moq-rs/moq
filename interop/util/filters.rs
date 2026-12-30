@@ -10,7 +10,7 @@ use moqt::{Error, MoQSession};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::{Object, Receiver, RelayServer, fetch_all};
+use super::{Object, Receiver, RelayServer, fetch_all};
 
 type Passes = Box<dyn Fn(&Object) -> bool + Send>;
 
