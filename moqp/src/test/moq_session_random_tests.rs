@@ -44,6 +44,7 @@ struct Counts {
     namespaces_done: usize,
     blocked_tracks: usize,
     finished: usize,
+    given_up: usize,
 }
 
 struct Random {
@@ -62,6 +63,10 @@ impl Random {
     fn new(version: Version, seed: u64) -> Self {
         let mut settings = MoQSettings::default();
         settings.setup_timeout = Duration::from_secs(10_000);
+        if seed % 8 < 4 {
+            settings.max_unread_streams = 0;
+            settings.unread_stream_timeout = Duration::from_millis(50);
+        }
         settings.events.stats = true;
         settings.events.frames = true;
         let thresholds = &mut settings.buffering_thresholds;
@@ -596,6 +601,10 @@ impl Random {
                         event: MoQStatsEvent::FetchError(_),
                         ..
                     } => counts.failed_fetches += 1,
+                    Event::SubscriberStats {
+                        event: MoQStatsEvent::SubgroupReset { .. },
+                        ..
+                    } => counts.given_up += 1,
                     _ => {}
                 }
             }
@@ -721,6 +730,7 @@ fn random_applications(
         namespaces_done,
         blocked_tracks,
         finished,
+        given_up,
     } = counts;
     let rounds = rounds as usize;
     let all = [
@@ -744,8 +754,9 @@ fn random_applications(
         namespaces_done,
         blocked_tracks,
         finished,
+        given_up,
     ];
     assert_eq!(notifications > rounds / 20, version == Draft22);
     assert!(all.iter().all(|count| *count > rounds / 20), "{all:?}");
-    assert!(objects > 8 * rounds, "{objects}");
+    assert!(objects > 7 * rounds, "{objects}");
 }

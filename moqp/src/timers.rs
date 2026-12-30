@@ -11,6 +11,8 @@ pub(crate) enum TimerId {
     Goaway(Option<RequestId>),
     /// Nobody has told us which track this data stream belongs to.
     UnknownAlias(StreamId),
+    /// Too many data streams wait for an application that does not read.
+    UnreadStreams,
     /// PUBLISH_DONE is there, but some of its streams may still come.
     PublishDoneStreamCount(RequestId),
     /// The same for the data of a FETCH that has its answer.

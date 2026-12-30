@@ -88,6 +88,13 @@ pub struct MoQSettings {
     /// peer has received everything.
     pub drain_flush_timeout: Duration,
     pub unknown_alias_timeout: Duration,
+    /// Subgroup streams that stay open although the application does not take their data: it has
+    /// paused the subscription, or has not answered the PUBLISH. They count for all requests
+    /// together, because the peer may only open so many streams in all. This has to be well below
+    /// that number. If there are more, the oldest ones are given up,
+    pub max_unread_streams: usize,
+    /// but only if they have waited for so long.
+    pub unread_stream_timeout: Duration,
     /// After PUBLISH_DONE: how long to wait for data streams that are missing. As long as data
     /// comes, on any stream, theirs may be behind it, so only the time after that counts. It is
     /// longer if the track has a longer delivery timeout,
@@ -110,6 +117,8 @@ impl Default for MoQSettings {
             setup_timeout: Duration::from_secs(5),
             drain_flush_timeout: Duration::from_secs(2),
             unknown_alias_timeout: Duration::from_secs(2),
+            max_unread_streams: 256,
+            unread_stream_timeout: Duration::from_secs(2),
             publish_done_stream_count_timeout: Duration::from_secs(2),
             max_publish_done_timeout: Duration::from_secs(30),
             joining_fetch_timeout: Duration::from_secs(2),
@@ -244,6 +253,8 @@ pub struct MoQSession {
     received_bytes: usize,
     /// We stopped reading them.
     paused_streams: BTreeSet<StreamId>,
+    /// Open streams with data that nobody takes now, and since when.
+    unread_streams: BTreeSet<(Instant, StreamId)>,
     /// The application does not take their data now. They may have ended.
     paused_requests: BTreeMap<RequestId, PausedData>,
     /// `Event::Buffered` has said so.
@@ -334,6 +345,7 @@ impl MoQSession {
             held_datagrams: HeldDatagrams::default(),
             received_bytes: 0,
             paused_streams: BTreeSet::new(),
+            unread_streams: BTreeSet::new(),
             paused_requests: BTreeMap::new(),
             receive_is_full: false,
             draining: false,
@@ -386,6 +398,7 @@ impl MoQSession {
             ("joining FETCHes", self.joining_fetches.len()),
             ("received bytes", self.received_bytes),
             ("paused streams", self.paused_streams.len()),
+            ("unread streams", self.unread_streams.len()),
             ("paused requests", self.paused_requests.len()),
         ];
         leftovers.retain(|(_, count)| *count > 0);
@@ -519,6 +532,7 @@ impl MoQSession {
         self.early_streams = EarlyStreams::default();
         self.held_datagrams = HeldDatagrams::default();
         self.paused_streams.clear();
+        self.unread_streams.clear();
         self.egress = EgressAckTracker::default();
         self.unsent_bytes = 0;
         self.closing = Some(Timed::new(self.now, Event::Closed { code, by_peer }));
@@ -710,6 +724,7 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
                 TimerId::Goaway(None) => self.on_goaway_timeout(),
                 TimerId::Goaway(Some(id)) => self.on_request_goaway_timeout(id),
                 TimerId::UnknownAlias(stream_id) => self.on_unknown_alias_timeout(stream_id),
+                TimerId::UnreadStreams => self.give_up_unread_streams(),
                 TimerId::PublishDoneStreamCount(id) => self.on_publish_done_timeout(id),
                 TimerId::FetchData(id) => self.on_fetch_data_timeout(id),
                 TimerId::JoiningFetch(stream_id) => self.on_joining_fetch_timeout(stream_id),

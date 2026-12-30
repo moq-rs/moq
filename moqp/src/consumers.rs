@@ -97,6 +97,13 @@ impl TrackItem {
         }
     }
 
+    pub(crate) fn is_end_of_stream(&self) -> bool {
+        matches!(
+            self,
+            Self::EndOfSubgroup { .. } | Self::EndOfFetch { .. } | Self::Reset { .. }
+        )
+    }
+
     /// For a `BeginSubgroup`: how the stream begins if we pass it on only from this object.
     /// `first_object`: the one that the stream began with when we got it. Other items do not
     /// change.
