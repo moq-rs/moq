@@ -3,6 +3,8 @@
 //! packets. What they need of the transport is in `crate::simulation` and `crate::kind`.
 
 mod fetch_tests;
+#[allow(clippy::single_range_in_vec_init)] // One range is not the numbers in it.
+mod filter_tests;
 mod handle_tests;
 pub mod live;
 mod namespace_tests;

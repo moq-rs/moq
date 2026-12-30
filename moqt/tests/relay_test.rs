@@ -1,6 +1,9 @@
 //! `MoQRelaySession` under a real relay, on `tokio`, with real sockets and the real clock. The
 //! clients are sessions as any application has them.
 
+// One range is not the numbers in it.
+#![allow(clippy::single_range_in_vec_init)]
+
 #[path = "../../examples/examples/util/relay.rs"]
 mod relay;
 #[macro_use]
@@ -17,10 +20,10 @@ use bytes::Bytes;
 use moqr::{CacheSettings, RelaySettings};
 use moqt::proto::{
     AbsoluteLocation, BeginSubgroupOptions, Event, Fetch, FullTrackName, Goaway, LocationFilter,
-    ObjectHeader, PublishDone, PublishDoneStatusCode, PublishNamespace, PublishOk, PublishRequest,
-    ReceivedItem, RequestErrorCode, RequestUpdateOk, ResetStreamErrorCode, SubgroupIdFormat,
-    SubscribeNamespace, SubscribeOk, SubscribeRequest, SubscribeTracks, TrackItem, TrackNamespace,
-    TrackStatus, Version,
+    ObjectHeader, PropertyValue, PublishDone, PublishDoneStatusCode, PublishNamespace, PublishOk,
+    PublishRequest, RangeFilter, ReceivedItem, RequestErrorCode, RequestUpdateOk,
+    ResetStreamErrorCode, SubgroupIdFormat, SubscribeNamespace, SubscribeOk, SubscribeRequest,
+    SubscribeTracks, TrackItem, TrackNamespace, TrackStatus, Version, encode_properties,
 };
 use moqt::{
     Config, Error, MoQRelaySession, MoQSession, NamespaceEvent, PublishNamespaceHandle, Request,
@@ -125,6 +128,8 @@ on_all_transports! {
     late_subscribers_miss_nothing,
     old_objects_come_from_the_cache_or_the_publisher,
     a_track_that_is_offered,
+    each_subscriber_gets_what_passes_its_filters,
+    only_tracks_that_pass_are_offered,
     a_slow_subscriber_does_not_delay_the_others,
     a_subscriber_waits_for_its_publisher,
     a_publisher_that_goes_away,
@@ -305,6 +310,106 @@ async fn a_track_that_is_offered(client: Kind, server: Kind) {
             drop(tracks);
             session.close().await;
         }
+        publisher.close().await;
+        net.finish().await;
+    })
+    .await;
+}
+
+/// Two with Range Filters, and one without. The publisher does not know of them, and the objects in
+/// the cache are for all.
+async fn each_subscriber_gets_what_passes_its_filters(client: Kind, server: Kind) {
+    with_versions(async |version| {
+        let net = Net::new(client, server);
+        let publisher = net.connect(version).await;
+        let stock = Arc::new(Stock::default());
+        tokio::spawn(stock.clone().serve(runtime(), publisher.clone()));
+        let _namespace = publish_live(&publisher).await;
+        let ids = |start, end| RangeFilter::object_id(0, [start..=end]).unwrap();
+        let publish = async {
+            for number in 0..100 {
+                stock.push(number / 10, number % 10, vec![number as u8; 3000]);
+                sleep(Duration::from_millis(3)).await;
+            }
+            stock.finish();
+        };
+        let subscribe = async |filters: Vec<RangeFilter>, start: u64, end: u64| {
+            sleep(Duration::from_millis(100)).await;
+            let session = net.connect(Draft22).await;
+            let mut request = from_the_past(full_track_name("a"), LocationFilter::None);
+            request.params.range_filters = filters.clone();
+            let mut subscription = session.subscribe(request).await.unwrap();
+            let received = collect(&mut subscription).await.unwrap();
+            let mut expected = stock.objects();
+            expected.retain(|at, _| (start..=end).contains(&at.object));
+            assert_eq!(received.objects, expected);
+
+            let mut request = Fetch::new(full_track_name("a"));
+            request.params.filter = Some(LocationFilter::AbsoluteStartGroupEnd {
+                start: AbsoluteLocation::new(5, 0),
+                end_group: 6,
+            });
+            request.params.range_filters = filters;
+            let mut fetch = session.fetch(request).unwrap();
+            let mut received = Collector::default();
+            while let Some(item) = fetch.next().await.unwrap() {
+                received.take(item);
+            }
+            expected.retain(|at, _| (5..=6).contains(&at.group));
+            assert_eq!(received.objects, expected);
+            session.close().await;
+        };
+        tokio::join!(
+            publish,
+            subscribe(vec![ids(2, 3)], 2, 3),
+            subscribe(vec![ids(9, u64::MAX)], 9, 9),
+            subscribe(vec![], 0, 9),
+        );
+        publisher.close().await;
+        net.finish().await;
+    })
+    .await;
+}
+
+/// Only tracks with this property come, and only some of their objects.
+async fn only_tracks_that_pass_are_offered(client: Kind, server: Kind) {
+    const LEVEL: u64 = 0x100;
+    with_versions(async |version| {
+        let net = Net::new(client, server);
+        let subscriber = net.connect(Draft22).await;
+        let mut request = SubscribeTracks::new(live());
+        let level = RangeFilter::track_property(0, LEVEL, [1..=1]).unwrap();
+        let groups = RangeFilter::object_id(0, [0..=0]).unwrap();
+        request.params.range_filters = vec![level, groups];
+        let _tracks = subscriber.subscribe_tracks(request).await.unwrap();
+        let publisher = net.connect(version).await;
+        let mut others = Vec::new();
+        for (name, level) in [("b", 2), ("a", 1)] {
+            let mut request = PublishRequest::new(full_track_name(name));
+            let property = (LEVEL, PropertyValue::Integer(level));
+            request.extensions = encode_properties([property]).unwrap();
+            let track = publisher.publish(request).await.unwrap();
+            others.push(track);
+        }
+        let mut track = others.pop().unwrap();
+        // This is `a`: the other one was published before.
+        let mut subscription = next_publish(&subscriber).await;
+        let ok = track.publish_ok().unwrap();
+        let mut forward = ok.params.forward.unwrap_or(true);
+        while !forward {
+            let update = track.next_update().await.unwrap().unwrap();
+            forward = update.params.forward.unwrap_or(forward);
+            update.accept(RequestUpdateOk::default()).unwrap();
+        }
+        // Until PUBLISH_OK is there, the first ones may be faster.
+        for group in 0..5 {
+            publish_object(&mut track, group, 3000).await.unwrap();
+        }
+        track.publish_done(track_ended()).unwrap();
+        let received = collect(&mut subscription).await.unwrap();
+        assert!(!received.objects.is_empty());
+        drop(others);
+        subscriber.close().await;
         publisher.close().await;
         net.finish().await;
     })

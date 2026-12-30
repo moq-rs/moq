@@ -39,7 +39,8 @@ pub struct RangeFilter {
 }
 
 /// The constructors sort the ranges and join those that touch each other, because the peer
-/// limits their number. Each filter needs at least one.
+/// limits their number. Each filter needs at least one. For a single range, there is
+/// `std::iter::once(1..=2)`: Clippy takes `[1..=2]` for a mistake.
 impl RangeFilter {
     pub fn new(filter_type: RangeFilterType, value: impl Into<Bytes>) -> Self {
         Self {
