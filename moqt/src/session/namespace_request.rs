@@ -1,0 +1,103 @@
+use std::future::poll_fn;
+
+use moqp::{
+    Command, ControlMessage, Goaway, RequestId, RequestUpdateOk, RequestUpdateParameters,
+    ResetStreamErrorCode, TrackNamespace,
+};
+
+use super::IncomingRequest;
+use super::reports::Report;
+use super::state::Handle;
+use super::subscription_handle::{answer, next_update, request_update};
+use crate::Error;
+
+/// What all handles of requests about namespaces have in common. If it is dropped, the request
+/// ends with a reset.
+#[derive(Debug)]
+pub(super) struct NamespaceRequest {
+    handle: Handle,
+    pub(super) request_id: RequestId,
+    dropped: ResetStreamErrorCode,
+}
+
+impl NamespaceRequest {
+    pub(super) fn ours(handle: Handle, request_id: RequestId) -> Self {
+        Self {
+            handle,
+            request_id,
+            dropped: ResetStreamErrorCode::CANCELLED,
+        }
+    }
+
+    pub(super) fn of_peer(handle: Handle, request_id: RequestId) -> Self {
+        Self {
+            handle,
+            request_id,
+            dropped: ResetStreamErrorCode::INTERNAL_ERROR,
+        }
+    }
+
+    pub(super) async fn wait_for_ok(&self) -> Result<ControlMessage, Error> {
+        answer(&self.handle, self.request_id).await
+    }
+
+    pub(super) async fn next_report(&self) -> Result<Option<Report>, Error> {
+        let request_id = self.request_id;
+        poll_fn(|cx| self.handle.with(|state| state.poll_report(request_id, cx))).await
+    }
+
+    pub(super) async fn closed(&self) -> Result<Option<ResetStreamErrorCode>, Error> {
+        let request_id = self.request_id;
+        poll_fn(|cx| self.handle.with(|state| state.poll_ended(request_id, cx))).await
+    }
+
+    pub(super) fn report(
+        &self,
+        namespace: &TrackNamespace,
+        message: impl FnOnce(TrackNamespace) -> ControlMessage,
+    ) -> Result<(), Error> {
+        let request_id = self.request_id;
+        self.handle
+            .with(|state| state.report_name(request_id, namespace, message))
+    }
+
+    pub(super) async fn request_update(
+        &self,
+        params: RequestUpdateParameters,
+    ) -> Result<RequestUpdateOk, Error> {
+        request_update(&self.handle, self.request_id, params).await
+    }
+
+    pub(super) async fn next_update(
+        &self,
+    ) -> Result<Option<IncomingRequest<moqp::RequestUpdate>>, Error> {
+        next_update(&self.handle, self.request_id).await
+    }
+
+    pub(super) fn goaway(&self, goaway: Goaway) -> Result<(), Error> {
+        let request_id = self.request_id;
+        self.handle.with(|state| state.goaway(request_id, goaway))
+    }
+
+    /// It is no error if the peer was faster.
+    pub(super) fn finish(self) -> Result<(), Error> {
+        let request_id = self.request_id;
+        let code = None;
+        let finish = Command::Cancel { request_id, code };
+        self.handle.with(|state| state.answer(request_id, finish))
+    }
+
+    pub(super) fn cancel(mut self, code: ResetStreamErrorCode) {
+        self.dropped = code;
+    }
+}
+
+impl Drop for NamespaceRequest {
+    fn drop(&mut self) {
+        let request_id = self.request_id;
+        let code = Some(self.dropped);
+        let command = Command::Cancel { request_id, code };
+        self.handle
+            .with(|state| state.drop_track(request_id, Some(command)));
+    }
+}

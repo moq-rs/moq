@@ -6,16 +6,16 @@ use std::pin::pin;
 
 use moqp::{
     BeginSubgroupOptions, FullTrackName, Goaway, ObjectHeader, RequestUpdateOk,
-    RequestUpdateParameters, Role, StreamId, SubgroupIdFormat, SubscribeOk, SubscribeRequest,
-    TrackNamespace, TransportType,
+    RequestUpdateParameters, Role, StreamId, SubgroupIdFormat, SubscribeNamespace,
+    SubscribeNamespaceOk, SubscribeOk, SubscribeRequest, TransportType,
 };
 use rstest::rstest;
 
 use super::*;
 use crate::driver::mock_test::{MockRuntime, Wakes, now_or_never};
 use crate::session::{
-    Config, IncomingRequest, MoQSession, Request, StreamPublisher, SubscriptionHandle,
-    TrackPublisher,
+    Config, IncomingRequest, MoQSession, NamespaceEvent, NamespacePublishHandle, Request,
+    StreamPublisher, SubscribeNamespaceHandle, SubscriptionHandle, TrackPublisher,
 };
 
 const CLIENT: usize = 0;
@@ -618,4 +618,111 @@ fn a_track_that_is_dropped(#[values(Version::Draft18, Version::Draft22)] version
     );
     assert_eq!(done.reason_phrase, "the publisher has stopped");
     assert!(now_or_never(subscription.next()).unwrap().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Requests about namespaces
+
+fn name(fields: &[&'static str]) -> TrackNamespace {
+    TrackNamespace::new(fields.iter().copied())
+}
+
+/// The client has asked for the namespaces with the prefix `a`.
+fn namespaces(
+    pair: &mut Pair,
+    client: &MoQSession,
+    server: &MoQSession,
+) -> (SubscribeNamespaceHandle, NamespacePublishHandle) {
+    let wakes = Arc::new(Wakes::default());
+    let mut subscribe = pin!(client.subscribe_namespace(SubscribeNamespace::new(name(&["a"]))));
+    assert!(wakes.poll(subscribe.as_mut()).is_pending());
+    pair.run();
+    let publisher = match now_or_never(server.next_request()).unwrap().unwrap() {
+        Request::SubscribeNamespace(request) => request.accept(SubscribeNamespaceOk::default()),
+        request => panic!("{request:?}"),
+    };
+    pair.run();
+    assert!(wakes.take() > 0);
+    let Poll::Ready(subscription) = wakes.poll(subscribe.as_mut()) else {
+        panic!("it was accepted");
+    };
+    (subscription.unwrap(), publisher.unwrap())
+}
+
+/// What waits for a slow application does not grow with the number of changes.
+#[rstest]
+fn an_application_that_does_not_read_namespaces(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) {
+    let (mut pair, client, server) = Pair::new(version, &Config::default());
+    let (mut subscription, mut publisher) = namespaces(&mut pair, &client, &server);
+    let (b, c) = (name(&["a", "b"]), name(&["a", "c"]));
+    for _ in 0..100 {
+        publisher.namespace(&b).unwrap();
+        publisher.namespace_done(&b).unwrap();
+        pair.run();
+    }
+    publisher.namespace(&c).unwrap();
+    pair.run();
+    let next = now_or_never(subscription.next()).unwrap();
+    assert_eq!(next, Some(NamespaceEvent::Namespace(c)));
+    let wakes = Arc::new(Wakes::default());
+    let mut next = Box::pin(subscription.next());
+    assert!(wakes.poll(next.as_mut()).is_pending());
+    publisher.namespace(&b).unwrap();
+    assert_eq!(wakes.take(), 0);
+    pair.run();
+    assert!(wakes.take() > 0);
+    let Poll::Ready(event) = wakes.poll(next.as_mut()) else {
+        panic!("it is there");
+    };
+    assert_eq!(event.unwrap(), Some(NamespaceEvent::Namespace(b)));
+    drop(next);
+    drop((subscription, publisher));
+    pair.run();
+    pair.assert_empty();
+}
+
+/// The new prefix counts from the answer on, also if nobody looks at the answer.
+#[rstest]
+fn a_prefix_that_changes(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[values(true, false)] waits: bool,
+) {
+    let (mut pair, client, server) = Pair::new(version, &Config::default());
+    let (mut subscription, mut publisher) = namespaces(&mut pair, &client, &server);
+    publisher.namespace(&name(&["a", "b"])).unwrap();
+    publisher.namespace(&name(&["a", "c"])).unwrap();
+    pair.run();
+    let mut params = RequestUpdateParameters::default();
+    params.track_namespace_prefix = Some(name(&["a", "b"]));
+    {
+        let wakes = Arc::new(Wakes::default());
+        let mut update = Box::pin(subscription.request_update(params));
+        assert!(wakes.poll(update.as_mut()).is_pending());
+        pair.run();
+        let request = now_or_never(publisher.next_update()).unwrap().unwrap();
+        // Not before we have agreed.
+        let error = publisher.namespace(&name(&["b"])).unwrap_err();
+        assert!(matches!(error, Error::Api(_)), "{error:?}");
+        publisher.namespace(&name(&["a", "d"])).unwrap();
+        request.accept(RequestUpdateOk::default()).unwrap();
+        assert!(publisher.namespace(&name(&["a", "e"])).is_err());
+        publisher.namespace(&name(&["a", "b", "x"])).unwrap();
+        if waits {
+            pair.run();
+            assert!(matches!(wakes.poll(update.as_mut()), Poll::Ready(Ok(_))));
+        }
+    }
+    pair.run();
+    for expected in [name(&["a", "b"]), name(&["a", "b", "x"])] {
+        let next = now_or_never(subscription.next()).unwrap();
+        assert_eq!(next, Some(NamespaceEvent::Namespace(expected)));
+    }
+    publisher.finish().unwrap();
+    pair.run();
+    assert_eq!(now_or_never(subscription.next()).unwrap(), None);
+    drop(subscription);
+    pair.run();
+    pair.assert_empty();
 }

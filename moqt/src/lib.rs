@@ -95,6 +95,9 @@
 //! | [`StreamPublisher`] | The stream is reset. `end_of_subgroup` ends it in good order |
 //! | [`FetchPublisher`] | The FETCH ends with an error, unless its answer and its stream have begun |
 //! | [`FetchStreamPublisher`] | The stream is reset. `end_of_fetch` ends it in good order |
+//! | [`PublishNamespaceHandle`] | The namespace is withdrawn |
+//! | [`SubscribeNamespaceHandle`], [`SubscribeTracksHandle`] | The request is cancelled. Tracks that have come go on |
+//! | [`PublishedNamespace`], [`NamespacePublishHandle`], [`TracksPublishHandle`] | The request ends with an error. `finish` ends it in good order |
 
 #![warn(rust_2018_idioms)]
 
@@ -109,7 +112,9 @@ pub use moqp as proto;
 pub use error::{Error, TransportError};
 pub use session::{
     Config, FetchHandle, FetchPublisher, FetchStreamPublisher, IncomingRequest, MoQSession,
-    Request, StreamPublisher, SubscriptionHandle, TrackPublisher,
+    NamespaceEvent, NamespacePublishHandle, PublishNamespaceHandle, PublishedNamespace, Request,
+    StreamPublisher, SubscribeNamespaceHandle, SubscribeTracksHandle, SubscriptionHandle,
+    TrackPublisher, TracksPublishHandle,
 };
 pub use transport::{Connected, Connection, Transport};
 pub use uri::MoQUri;

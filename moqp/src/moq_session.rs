@@ -38,7 +38,7 @@ use crate::timers::{TimerId, Timers};
 use crate::uni_stream_queue::UniStreamQueue;
 use crate::{
     Command, ControlMessage, DataStreamId, Direction, Error, Event, MoQPublishError, RequestId,
-    ResetStreamErrorCode, SessionCloseErrorCode, Setup, StreamId, Timed, TrackData,
+    ResetStreamErrorCode, SessionCloseErrorCode, Setup, StreamId, Timed, TrackData, TrackNamespace,
     TransportAction, TransportInput, Version,
 };
 
@@ -343,6 +343,12 @@ impl MoQSession {
 
     pub fn role(&self) -> Role {
         self.role
+    }
+
+    /// What `Namespace`, `NamespaceDone` and `PublishBlocked` of this request are relative to
+    /// now, or the namespace of a PUBLISH_NAMESPACE. A REQUEST_UPDATE changes the prefix.
+    pub fn track_namespace_prefix(&self, request_id: RequestId) -> Option<&TrackNamespace> {
+        self.namespace_prefix(request_id)
     }
 
     /// What the session still remembers of its requests. For tests: nothing may

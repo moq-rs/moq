@@ -10,13 +10,14 @@ use bytes::Bytes;
 use moqp::{
     Command, ControlMessage, DataStreamId, Event, FlowControlState, Goaway, MoQPublishError,
     RequestError, RequestErrorCode, RequestId, RequestUpdate, ResetStreamErrorCode,
-    SessionCloseErrorCode, Setup, Timed, TrackData, TrackItem, TransportAction, TransportInput,
-    Version,
+    SessionCloseErrorCode, Setup, Timed, TrackData, TrackItem, TrackNamespace, TransportAction,
+    TransportInput, Version,
 };
 use sansio::Protocol;
 use tokio::sync::Notify;
 
 use super::events::Events;
+use super::reports::{Report, Reports};
 use crate::{Error, TransportError};
 use crate::{MoQUri, Runtime};
 
@@ -171,9 +172,11 @@ struct Answer {
     waker: Option<Waker>,
     /// Nobody waits any more, but it still comes.
     is_abandoned: bool,
+    /// Of an update: the request, and its prefix from the answer on.
+    new_prefix: Option<(RequestId, TrackNamespace)>,
 }
 
-/// A SUBSCRIBE, a PUBLISH or a FETCH, on either side.
+/// Any request with a handle, on either side.
 #[derive(Debug, Default)]
 struct Track {
     /// We fetch it. Then it ends with its only stream.
@@ -191,6 +194,10 @@ struct Track {
     update_reader: Option<Waker>,
     /// The peer has ended the request.
     cancelled: Option<ResetStreamErrorCode>,
+    /// It has done so in good order, which only requests about namespaces have.
+    is_finished: bool,
+    /// Of a SUBSCRIBE_NAMESPACE or a SUBSCRIBE_TRACKS of ours.
+    reports: Reports,
     /// Waits for room to begin a stream.
     beginner: Option<Waker>,
 }
@@ -264,6 +271,15 @@ fn is_too_far_behind(error: &Error) -> bool {
 fn wake(waker: &mut Option<Waker>) {
     if let Some(waker) = waker.take() {
         waker.wake();
+    }
+}
+
+impl Track {
+    fn with_prefix(prefix: &TrackNamespace) -> Self {
+        Self {
+            reports: Reports::new(prefix.clone()),
+            ..Self::default()
+        }
     }
 }
 
@@ -410,7 +426,10 @@ impl State {
             ControlMessage::Subscribe(_)
             | ControlMessage::Publish(_)
             | ControlMessage::Fetch(_)
-            | ControlMessage::TrackStatus(_) => {
+            | ControlMessage::TrackStatus(_)
+            | ControlMessage::PublishNamespace(_)
+            | ControlMessage::SubscribeNamespace(_)
+            | ControlMessage::SubscribeTracks(_) => {
                 self.tracks.insert(request_id, Track::default());
                 self.requests.push_back((request_id, message));
                 self.shared.request_received.notify_waiters();
@@ -426,6 +445,34 @@ impl State {
                 request_id,
                 message,
             }),
+            ControlMessage::Namespace(_)
+            | ControlMessage::NamespaceDone(_)
+            | ControlMessage::PublishBlocked(_)
+                if has_handle(request_id) =>
+            {
+                if let Some(track) = self.tracks.get_mut(&request_id) {
+                    match message {
+                        ControlMessage::Namespace(namespace) => {
+                            track
+                                .reports
+                                .on_namespace(&namespace.track_namespace_suffix);
+                        }
+                        ControlMessage::NamespaceDone(done) => {
+                            track
+                                .reports
+                                .on_namespace_done(&done.track_namespace_suffix);
+                        }
+                        ControlMessage::PublishBlocked(blocked) => {
+                            track.reports.on_publish_blocked(
+                                &blocked.track_namespace_suffix,
+                                blocked.track_name,
+                            )
+                        }
+                        _ => {}
+                    }
+                    wake(&mut track.reader);
+                }
+            }
             // Not an answer. If the handle is gone, it does not matter.
             ControlMessage::Goaway(_) | ControlMessage::PublishStateNotify(_) => {
                 if !has_handle(request_id) || self.tracks.contains_key(&request_id) {
@@ -435,20 +482,36 @@ impl State {
                     });
                 }
             }
-            message => match self.answers.get_mut(&request_id) {
-                Some(answer) if answer.is_abandoned => {
-                    self.answers.remove(&request_id);
+            message => {
+                if matches!(message, ControlMessage::RequestUpdateOk(_)) {
+                    self.set_prefix(request_id);
                 }
-                Some(answer) => {
-                    answer.message = Some(message);
-                    wake(&mut answer.waker);
+                match self.answers.get_mut(&request_id) {
+                    Some(answer) if answer.is_abandoned => {
+                        self.answers.remove(&request_id);
+                    }
+                    Some(answer) => {
+                        answer.message = Some(message);
+                        wake(&mut answer.waker);
+                    }
+                    None if has_handle(request_id) => {}
+                    None => self.report(Event::Control {
+                        request_id,
+                        message,
+                    }),
                 }
-                None if has_handle(request_id) => {}
-                None => self.report(Event::Control {
-                    request_id,
-                    message,
-                }),
-            },
+            }
+        }
+    }
+
+    /// The peer has agreed. This is about what comes after that, so it cannot wait until
+    /// somebody looks at the answer.
+    fn set_prefix(&mut self, update_id: RequestId) {
+        let answer = self.answers.get_mut(&update_id);
+        if let Some((request_id, prefix)) = answer.and_then(|answer| answer.new_prefix.take())
+            && let Some(track) = self.tracks.get_mut(&request_id)
+        {
+            track.reports.set_prefix(prefix);
         }
     }
 
@@ -462,6 +525,7 @@ impl State {
         match self.tracks.get_mut(&request_id) {
             Some(track) => {
                 track.cancelled = Some(code.unwrap_or(ResetStreamErrorCode::CANCELLED));
+                track.is_finished = code.is_none();
                 track.updates.clear(); // The core has forgotten them.
                 let waiting = [&mut track.reader, &mut track.update_reader];
                 let waiting = waiting.into_iter().chain([&mut track.beginner]);
@@ -567,20 +631,32 @@ impl State {
 
     /// Sends a request or an update, which then waits for its answer.
     pub(super) fn request(&mut self, message: ControlMessage) -> Result<RequestId, Error> {
-        let is_fetch = matches!(message, ControlMessage::Fetch(_));
-        let has_track = is_fetch
-            || matches!(
-                message,
-                ControlMessage::Subscribe(_) | ControlMessage::Publish(_)
-            );
+        let mut answer = Answer::default();
+        let track = match &message {
+            ControlMessage::Subscribe(_)
+            | ControlMessage::Publish(_)
+            | ControlMessage::PublishNamespace(_) => Some(Track::default()),
+            ControlMessage::Fetch(_) => Some(Track {
+                is_fetch: true,
+                ..Track::default()
+            }),
+            ControlMessage::SubscribeNamespace(subscribe) => {
+                Some(Track::with_prefix(&subscribe.track_namespace_prefix))
+            }
+            ControlMessage::SubscribeTracks(subscribe) => {
+                Some(Track::with_prefix(&subscribe.track_namespace_prefix))
+            }
+            ControlMessage::RequestUpdate(update) => {
+                let prefix = update.params.track_namespace_prefix.clone();
+                answer.new_prefix = prefix.map(|prefix| (update.existing_request_id, prefix));
+                None
+            }
+            _ => None,
+        };
         let request_id = RequestId::Local(self.next_request_id);
         self.next_request_id += 1;
-        self.answers.insert(request_id, Answer::default());
-        if has_track {
-            let track = Track {
-                is_fetch,
-                ..Track::default()
-            };
+        self.answers.insert(request_id, answer);
+        if let Some(track) = track {
             self.tracks.insert(request_id, track);
         }
         let result = self.command(Command::Control {
@@ -715,6 +791,75 @@ impl State {
             return Err(Error::DeliveryCancelled(code));
         }
         self.write(request_id, item)
+    }
+
+    // --- Requests about namespaces
+
+    /// `None`: the publisher has nothing more to report, and all is gone that it has reported.
+    pub(super) fn poll_report(
+        &mut self,
+        request_id: RequestId,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Report>, Error>> {
+        if let Some(track) = self.tracks.get_mut(&request_id)
+            && let Some(report) = track.reports.pop()
+        {
+            return Poll::Ready(Ok(Some(report)));
+        }
+        self.poll_ended(request_id, cx).map(|end| match end? {
+            None => Ok(None),
+            Some(code) => Err(Error::DeliveryCancelled(code)),
+        })
+    }
+
+    /// Ready when the peer has ended the request. `None`: in good order.
+    pub(super) fn poll_ended(
+        &mut self,
+        request_id: RequestId,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<ResetStreamErrorCode>, Error>> {
+        let Some(track) = self.tracks.get_mut(&request_id) else {
+            return Poll::Ready(Ok(None));
+        };
+        match (track.cancelled, &self.end) {
+            (Some(_), _) if track.is_finished => Poll::Ready(Ok(None)),
+            // The core ends all requests with the session. Why it ended helps more.
+            (Some(ResetStreamErrorCode::SESSION_CLOSED) | None, Some(end)) => {
+                Poll::Ready(Err(end.clone()))
+            }
+            (Some(code), _) => Poll::Ready(Ok(Some(code))),
+            (None, None) => {
+                track.reader = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    /// `message` gets what follows the prefix of the request.
+    pub(super) fn report_name(
+        &mut self,
+        request_id: RequestId,
+        namespace: &TrackNamespace,
+        message: impl FnOnce(TrackNamespace) -> ControlMessage,
+    ) -> Result<(), Error> {
+        let track = self.tracks.get(&request_id);
+        if let Some(code) = track.and_then(|track| track.cancelled) {
+            return Err(Error::DeliveryCancelled(code));
+        }
+        self.call(|core, now| {
+            let prefix = core.track_namespace_prefix(request_id);
+            let prefix = prefix.ok_or(moqp::Error::UnknownId)?;
+            let suffix = namespace.strip_prefix(prefix);
+            let suffix = suffix.ok_or(MoQPublishError::ApiError(
+                "the peer has not asked for this namespace",
+            ))?;
+            let message = message(suffix);
+            let command = Command::Control {
+                request_id,
+                message,
+            };
+            core.handle_event(Timed::new(now, command))
+        })
     }
 
     // --- Streams
@@ -1074,7 +1219,9 @@ impl State {
 /// For a request that nobody has answered.
 pub(super) fn refusal(message: &ControlMessage) -> RequestError {
     let code = match message {
-        ControlMessage::Publish(_) => RequestErrorCode::UNINTERESTED,
+        ControlMessage::Publish(_) | ControlMessage::PublishNamespace(_) => {
+            RequestErrorCode::UNINTERESTED
+        }
         _ => RequestErrorCode::NOT_SUPPORTED,
     };
     RequestError::new(code, "the application does not take it")

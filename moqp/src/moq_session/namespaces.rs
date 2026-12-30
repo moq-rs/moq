@@ -238,6 +238,12 @@ impl MoQSession {
         }
     }
 
+    pub(super) fn namespace_prefix(&self, request_id: RequestId) -> Option<&TrackNamespace> {
+        let request = self.requests.get(&request_id)?;
+        matches!(request.track, Track::Namespaces(_))
+            .then_some(&request.full_track_name.track_namespace)
+    }
+
     // --- Reports of the publisher, which get no answer
 
     /// Whether we may report something on this request now. Returns its prefix.

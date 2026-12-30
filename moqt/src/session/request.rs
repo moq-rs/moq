@@ -2,13 +2,17 @@ use std::fmt::Debug;
 use std::ops::Deref;
 
 use moqp::{
-    Command, ControlMessage, Fetch, FetchOk, PublishOk, PublishRequest, ReplyContext, RequestError,
-    RequestErrorCode, RequestId, RequestMessage, RequestUpdate, RequestUpdateOk, SubscribeOk,
-    SubscribeRequest, TrackStatus, TrackStatusOk,
+    Command, ControlMessage, Fetch, FetchOk, PublishNamespace, PublishNamespaceOk, PublishOk,
+    PublishRequest, ReplyContext, RequestError, RequestErrorCode, RequestId, RequestMessage,
+    RequestUpdate, RequestUpdateOk, SubscribeNamespace, SubscribeNamespaceOk, SubscribeOk,
+    SubscribeRequest, SubscribeTracks, SubscribeTracksOk, TrackStatus, TrackStatusOk,
 };
 
 use super::state::{Handle, refusal};
-use super::{FetchPublisher, SubscriptionHandle, TrackPublisher};
+use super::{
+    FetchPublisher, NamespacePublishHandle, PublishedNamespace, SubscriptionHandle, TrackPublisher,
+    TracksPublishHandle,
+};
 use crate::Error;
 
 /// A request of the peer.
@@ -24,6 +28,12 @@ pub enum Request {
     Fetch(IncomingRequest<Fetch>),
     /// The peer wants to know how far a track is.
     TrackStatus(IncomingRequest<TrackStatus>),
+    /// The peer has tracks in a namespace.
+    PublishNamespace(IncomingRequest<PublishNamespace>),
+    /// The peer wants to know which namespaces there are.
+    SubscribeNamespace(IncomingRequest<SubscribeNamespace>),
+    /// The peer wants to be offered every track in some namespaces.
+    SubscribeTracks(IncomingRequest<SubscribeTracks>),
 }
 
 impl Request {
@@ -47,6 +57,15 @@ impl Request {
             ControlMessage::TrackStatus(message) => {
                 Self::TrackStatus(IncomingRequest::new(handle, request_id, message, error))
             }
+            ControlMessage::PublishNamespace(message) => {
+                Self::PublishNamespace(IncomingRequest::new(handle, request_id, message, error))
+            }
+            ControlMessage::SubscribeNamespace(message) => {
+                Self::SubscribeNamespace(IncomingRequest::new(handle, request_id, message, error))
+            }
+            ControlMessage::SubscribeTracks(message) => {
+                Self::SubscribeTracks(IncomingRequest::new(handle, request_id, message, error))
+            }
             _ => {
                 let command = Command::Control {
                     request_id,
@@ -64,6 +83,9 @@ impl Request {
             Self::Publish(request) => request.reject(error),
             Self::Fetch(request) => request.reject(error),
             Self::TrackStatus(request) => request.reject(error),
+            Self::PublishNamespace(request) => request.reject(error),
+            Self::SubscribeNamespace(request) => request.reject(error),
+            Self::SubscribeTracks(request) => request.reject(error),
         }
     }
 }
@@ -179,6 +201,32 @@ impl IncomingRequest<TrackStatus> {
         self.accept_with(ok)?;
         self.forget();
         Ok(())
+    }
+}
+
+impl IncomingRequest<PublishNamespace> {
+    pub fn accept(mut self, ok: PublishNamespaceOk) -> Result<PublishedNamespace, Error> {
+        self.accept_with(ok)?;
+        let handle = self.handle.clone();
+        Ok(PublishedNamespace::new(handle, self.request_id))
+    }
+}
+
+impl IncomingRequest<SubscribeNamespace> {
+    pub fn accept(mut self, ok: SubscribeNamespaceOk) -> Result<NamespacePublishHandle, Error> {
+        self.accept_with(ok)?;
+        let handle = self.handle.clone();
+        Ok(NamespacePublishHandle::new(handle, self.request_id))
+    }
+}
+
+impl IncomingRequest<SubscribeTracks> {
+    /// After this, offer each track with `MoQSession::publish`, as the parameters say: they have
+    /// the order of the groups, and whether the objects have to wait.
+    pub fn accept(mut self, ok: SubscribeTracksOk) -> Result<TracksPublishHandle, Error> {
+        self.accept_with(ok)?;
+        let handle = self.handle.clone();
+        Ok(TracksPublishHandle::new(handle, self.request_id))
     }
 }
 
