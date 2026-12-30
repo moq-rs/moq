@@ -96,7 +96,10 @@ async fn all(fetch: &mut FetchHandle) -> Result<Collector, Error> {
 }
 
 /// Runs `test` with both ends, and then nothing is left.
-fn with_sessions(options: &Options, test: impl AsyncFnOnce(&Simulation, &MoQSession, &MoQSession)) {
+pub fn with_sessions(
+    options: &Options,
+    test: impl AsyncFnOnce(&Simulation, &MoQSession, &MoQSession),
+) {
     let simulation = Simulation::new(options);
     let (client, server) = simulation.sessions();
     simulation
