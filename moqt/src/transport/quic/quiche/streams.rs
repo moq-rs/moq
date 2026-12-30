@@ -661,7 +661,7 @@ impl Streams {
         }
         if written > 0 {
             self.writable.on_written(&priority, written);
-            if matches!(priority, SendPriority::Data { .. }) {
+            if priority != SendPriority::Control {
                 self.inputs
                     .push_back(TransportInput::Written { stream_id, total });
             }
