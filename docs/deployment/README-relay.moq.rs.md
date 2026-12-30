@@ -30,12 +30,24 @@ Check it before asking for a certificate:
 dig +short relay.moq.rs
 ```
 
-Allow UDP `443`, at the provider and on the host. TCP `80` is only needed for Certbot standalone validation. On Fedora:
+Allow UDP `443` at the provider, if it has a firewall. TCP `80` is only needed for Certbot standalone validation.
+
+The host may have a firewall of its own, or none. This shows its rules. Without any output, it blocks nothing, and there
+is nothing to do:
+
+```bash
+sudo nft list ruleset
+```
+
+If `firewalld` is running there:
 
 ```bash
 sudo firewall-cmd --permanent --add-port=443/udp
 sudo firewall-cmd --reload
 ```
+
+**Note**: `firewall-cmd: command not found` means that there is no `firewalld`. Do not install it only for this: once it
+runs, it blocks the ports of AppRTC until they are allowed, too.
 
 Nobody else may have this port. This should list nothing:
 
