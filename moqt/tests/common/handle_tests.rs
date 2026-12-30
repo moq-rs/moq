@@ -713,7 +713,12 @@ fn streams_that_nobody_reads(#[values(Draft18, Draft22)] version: Version) {
         // The first ones are in the handle, and the last ones in the core.
         let groups = groups_of(&mut unread).await;
         assert_eq!((groups[0], *groups.last().unwrap()), (0, COUNT - 1));
-        assert!((256..1200).contains(&groups.len()), "{}", groups.len());
+        // How many are given up depends on the time that they wait. On `quiche` that is real time.
+        assert!(
+            (256..COUNT as usize).contains(&groups.len()),
+            "{}",
+            groups.len()
+        );
     });
     drop((client, server));
     simulation.finish();
