@@ -23,6 +23,8 @@ cd "$source"
 git fetch --quiet --depth 1 https://github.com/facebookexperimental/moxygen "$revision"
 git checkout --quiet --force FETCH_HEAD
 [ "${1:-}" = fetch ] && exit
+# Without this, `moqchatclient` crashes when GCC has built it: see README.md.
+git apply "$here/chat.patch"
 
 build=$target/build/moxygen
 # The date server and the client are samples, which the standalone build leaves out.

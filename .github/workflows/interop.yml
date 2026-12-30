@@ -72,7 +72,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/interop/moxygen
-          key: interop-moxygen-ubuntu-22.04-${{ hashFiles('interop/facebookexperimental/moxygen/REVISION', 'interop/facebookexperimental/moxygen/build.sh') }}
+          key: interop-moxygen-ubuntu-22.04-${{ hashFiles('interop/facebookexperimental/moxygen/REVISION', 'interop/facebookexperimental/moxygen/build.sh', 'interop/facebookexperimental/moxygen/chat.patch') }}
       - name: Build moxygen
         if: steps.cache.outputs.cache-hit != 'true'
         run: interop/facebookexperimental/moxygen/build.sh

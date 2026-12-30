@@ -4,6 +4,7 @@
 | --- | --- |
 | `REVISION` | the commit of moxygen. It names the commits of folly, fizz, wangle, mvfst and proxygen |
 | `build.sh` | builds the programs into `target/interop/moxygen` |
+| `chat.patch` | what it changes in `moqchatclient` before that |
 | `moxygen_test.rs` | the tests |
 
 | Program | What the tests use it for |
@@ -23,6 +24,11 @@ installs them, for Linux and macOS:
     interop/facebookexperimental/moxygen/build.sh fetch
     target/interop/src/moxygen/standalone/install-system-deps.sh
     interop/facebookexperimental/moxygen/build.sh
+
+Built with GCC 11, `moqchatclient` crashes right after its first request has been answered. The likely
+cause is a fault of GCC, which destroys some temporary values of a coroutine twice, among them structs with
+strings (GCC bugs 98401 and 107288). `chat.patch` makes these values outside of the coroutines, and
+changes nothing else. Built with Clang, the program does not crash.
 
 Where moxygen does something else than we expect, the tests go around it:
 
