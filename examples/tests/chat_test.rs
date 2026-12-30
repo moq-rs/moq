@@ -18,15 +18,17 @@ use moqr::{ForwarderSettings, MoQSubscriptionForwarder};
 use moqt::proto::{
     BeginSubgroupOptions, DataStreamId, FullTrackName, MoQSettings, ObjectHeader, PublishDone,
     PublishDoneStatusCode, PublishNamespace, PublishNamespaceOk, ReceivedItem, RequestId,
-    ResetStreamErrorCode, Setup, SubgroupIdFormat, SubscribeNamespace, SubscribeNamespaceOk,
-    SubscribeRequest, TrackConsumer, TrackItem, TrackNamespace, Version,
+    ResetStreamErrorCode, SessionCloseErrorCode, Setup, SubgroupIdFormat, SubscribeNamespace,
+    SubscribeNamespaceOk, SubscribeRequest, TrackConsumer, TrackItem, TrackNamespace, Version,
 };
+use moqt::transport::quic::quinn::rustls::pki_types::pem::PemObject;
 use moqt::transport::quic::quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use moqt::transport::quic::quinn::rustls::{self, RootCertStore};
 use moqt::transport::quic::quinn::{
     QuinnTransport, client_config, server_config, transport_config,
 };
-use moqt::{Config, Error, MoQSession, Request, Runtime, Transport, default_runtime};
+use moqt::transport::web_transport::quinn::{self as web_transport, QuinnWebTransport};
+use moqt::{Config, Error, MoQSession, MoQUri, Request, Runtime, Transport, default_runtime};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -47,6 +49,17 @@ struct Server {
 fn runtime() -> Arc<dyn Runtime> {
     let _ = env_logger::try_init();
     default_runtime().unwrap()
+}
+
+fn client_tls(certificate: CertificateDer<'static>) -> rustls::ClientConfig {
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth()
 }
 
 impl Server {
@@ -80,14 +93,7 @@ impl Server {
             quic_settings.receive_window(100_000_u32.into());
         }
         let config = Config::new(Setup::default(), settings);
-        let mut roots = RootCertStore::empty();
-        roots.add(self.certificate.clone()).unwrap();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let tls = client_tls(self.certificate.clone());
         let quic = client_config(tls, &[version], quic_settings).unwrap();
         let local = "127.0.0.1:0".parse().unwrap();
         let transport = QuinnTransport::client(runtime(), local, quic).unwrap();
@@ -742,6 +748,64 @@ fn the_relay_has_only_one_endpoint() {
     alice.wait_for("connected with");
     alice.say("/leave");
     alice.succeed();
+}
+
+/// A session with a program at `uri`, over WebTransport or over native QUIC.
+async fn session_with(pem: &Pem, uri: &str, is_web: bool) -> Result<MoQSession, Error> {
+    let certificate = CertificateDer::from_pem_file(&pem.0).unwrap();
+    let tls = client_tls(certificate);
+    let address = uri.parse::<MoQUri>().unwrap();
+    let address = format!("{}:{}", address.host(), address.port());
+    let local = "127.0.0.1:0".parse().unwrap();
+    let versions = Version::ALL;
+    let transport: Box<dyn Transport> = if is_web {
+        let quic = web_transport::client_config(tls, transport_config()).unwrap();
+        Box::new(QuinnWebTransport::client(runtime(), local, quic, versions).unwrap())
+    } else {
+        let quic = client_config(tls, versions, transport_config()).unwrap();
+        Box::new(QuinnTransport::client(runtime(), local, quic).unwrap())
+    };
+    let address = address.parse().unwrap();
+    MoQSession::connect(runtime(), &*transport, address, uri, Config::default()).await
+}
+
+/// What the relay thinks of the session: it answers a request, or closes the session. The client may
+/// learn of that at once.
+async fn is_welcome(session: Result<MoQSession, Error>) -> bool {
+    let request = SubscribeRequest::new(FullTrackName::new(TrackNamespace::new(["no"]), "track"));
+    let result = match session {
+        Ok(session) => session.subscribe(request).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Err(Error::Request(_)) => true,
+        Err(Error::Closed { code, .. }) => {
+            assert_eq!(code, SessionCloseErrorCode::INVALID_PATH);
+            false
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Over HTTP/3 there is always a path, and over native QUIC there may be none.
+#[tokio::test]
+async fn the_root_needs_no_path() {
+    let pem = Pem::new();
+    for endpoint in ["/", ""] {
+        let (_relay, uri) = relay(&pem, &["--endpoint", endpoint]);
+        let uri = uri.strip_suffix("/moq-relay").unwrap();
+        for is_web in [false, true] {
+            for (path, is_there) in [("", true), ("/", true), ("/chat", false)] {
+                let uri = format!("{uri}{path}");
+                let session = in_time(session_with(&pem, &uri, is_web)).await;
+                let result = in_time(is_welcome(session)).await;
+                assert_eq!(
+                    result, is_there,
+                    "{uri} at {endpoint:?}, WebTransport: {is_web}"
+                );
+            }
+        }
+    }
 }
 
 /// SIGUSR1 and SIGINT.

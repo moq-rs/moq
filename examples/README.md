@@ -69,7 +69,7 @@ cargo run -p examples --example moq_text_client -- --connect-url moqt://localhos
 | Option of the relay | Default | |
 | --- | --- | --- |
 | `--listen` | `[::]:9668` | |
-| `--endpoint` | `/moq-relay` | the path that clients have to ask for |
+| `--endpoint` | `/moq-relay` | the path that clients have to ask for. With `/`, a URI needs no path |
 | `--allowed-ns` | everything | only namespaces that begin with these fields: `a/b/c` |
 | `--enable-cache` | `true` | |
 | `--max-cached-tracks` | 100 | |

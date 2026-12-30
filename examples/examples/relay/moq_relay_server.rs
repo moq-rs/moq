@@ -34,7 +34,7 @@ struct Args {
     /// The key, as PEM
     #[arg(long)]
     key: PathBuf,
-    /// The path that clients have to ask for
+    /// The path that clients have to ask for. With "/", a URI does not need a path
     #[arg(long, default_value = "/moq-relay")]
     endpoint: String,
     /// Where it listens
@@ -79,6 +79,12 @@ impl Args {
     }
 }
 
+/// A URI without a path arrives as none, as an empty one or as "/": that depends on the client, and
+/// on the transport.
+fn or_root(path: &str) -> &str {
+    if path.is_empty() { "/" } else { path }
+}
+
 async fn serve_session(
     relay: Relay,
     endpoint: String,
@@ -88,8 +94,8 @@ async fn serve_session(
     let session = MoQRelaySession::accept(util::runtime()?, connection, config).await?;
     let (version, setup) = (session.version(), session.peer_setup());
     log::info!("a client with {version:?}: {setup:?}");
-    if setup.path.as_deref() != Some(&endpoint) {
-        let path = setup.path.clone();
+    let path = setup.path.clone();
+    if or_root(path.as_deref().unwrap_or_default()) != or_root(&endpoint) {
         let code = SessionCloseErrorCode::INVALID_PATH;
         session.close_with(code, "no such endpoint").await;
         bail!("nothing is at {path:?}");
