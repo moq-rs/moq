@@ -205,11 +205,21 @@ sudo systemctl kill --signal=SIGUSR1 moq-relay
 
 ## Verify production
 
-From **another** machine, with a checkout. It prints three numbers and ends:
+From **another** machine, with a checkout, read the time with `moq_text_client`. The scheme of the URL chooses the
+transport. Over QUIC:
 
 ```bash
-cargo run -p examples --example moq_text_client -- --connect-url moqt://relay.moq.rs --ca /etc/ssl/cert.pem --objects 3
+RUST_LOG=info cargo run -p examples --example moq_text_client -- --connect-url moqt://relay.moq.rs --ca /etc/ssl/cert.pem --objects 3
 ```
+
+Over WebTransport:
+
+```bash
+RUST_LOG=info cargo run -p examples --example moq_text_client -- --connect-url https://relay.moq.rs --ca /etc/ssl/cert.pem --objects 3
+```
+
+Each says `connected with Draft22 over QUIC` or `over WebTransport`, prints three objects, one each second, and ends. Add
+`--versions 18` to test draft 18.
 
 `/etc/ssl/cert.pem` is the file of macOS. If it works on the host but not from outside, a firewall drops UDP. If the
 publisher on the host cannot reach the public address, give it the local one with a line in `/etc/hosts`:
@@ -245,7 +255,9 @@ SFU, and end all calls, when the certificate of the relay is renewed. Give it th
 
 | QUIC | WebTransport |
 | --- | --- |
-| `moqt://relay.moq.rs` | `https://relay.moq.rs` |
+| `moqt://relay.moq.rs:443` | `https://relay.moq.rs:443` |
+
+The port is the default one, but moxygen's client does not find the relay over QUIC without it.
 
 A client with both drafts gets draft 22. To test draft 18, it has to offer only that one.
 
