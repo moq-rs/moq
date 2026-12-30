@@ -13,8 +13,8 @@ use anyhow::{Context, Result, ensure};
 use interop::chat::forwarder::Forwarder;
 use interop::chat::{Chat, ChatEvent, Person};
 use interop::{
-    Certificate, IS_WEB_TRANSPORT, Mode, Object, Peer, Receiver, Server, connect, drafts,
-    fetch_all, fetchable, forward, free_port, in_time, programs, publish, publish_some,
+    Certificate, IS_WEB_TRANSPORT, Mode, Object, Peer, Receiver, RelayServer, Server, connect,
+    drafts, fetch_all, fetchable, forward, free_port, in_time, programs, publish, publish_some,
     serve_fetch, serve_next, test_track, track_name, write_range,
 };
 use moqr::MoQSubscriptionForwarder;
@@ -1665,6 +1665,233 @@ async fn both_transports_on_one_port(
             publish(track, objects.clone(), true, INTERVAL).await?;
             assert_printed(&peer.succeed().await?, &objects);
         }
+        Ok(())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Our relay, between programs of QUICHE
+
+/// A track of QUICHE for its subscribers at both drafts, and for one of ours. QUICHE sends at once,
+/// so they have to be there before, and wait.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn our_relay_from_quiche_to_quiche(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[values(Mode::Spg, Mode::Spo, Mode::Datagram)] mode: Mode,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let port = relay.port()?;
+        // The relay needs somebody who publishes the namespace. It is asked for the track, and says
+        // that it is there but empty.
+        let holder = relay.connect().await?;
+        let mut held = holder.publish(PublishRequest::new(track_name())).await?;
+        let mut subscribers = Vec::new();
+        for version in [Version::Draft18, Version::Draft22, Version::Draft22] {
+            let args = ["--role=client", "--action=subscribe"];
+            let mut subscriber = start(version, mode, port, &args)?;
+            loop {
+                tokio::select! {
+                    update = held.next_update() => {
+                        update?.context("no update")?.accept(RequestUpdateOk::default())?;
+                    }
+                    result = subscriber.wait_for("sub: accepted") => break result?,
+                }
+            }
+            subscribers.push(subscriber);
+        }
+        let ours = relay.connect().await?;
+        let ours = ours.subscribe(subscribe_request(Version::Draft22)).await?;
+
+        // The newest publisher takes over.
+        let args = ["--role=client", "--action=publish"];
+        let mut publisher = start(from, mode, port, &args)?;
+        let objects = test_track(mode, GROUPS, 0);
+        assert_eq!(Receiver::new(ours).rest().await?, objects);
+        publisher.succeed().await?;
+        for mut subscriber in subscribers {
+            let lines = subscriber.succeed().await?;
+            assert_printed(&lines, &objects);
+            assert!(lines.contains(&"sub: publish done".to_owned()));
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Our own publisher, which says only that it has the namespace, and QUICHE's subscribers.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn our_relay_from_us_to_quiche(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[values(Version::Draft18, Version::Draft22)] to: Version,
+    #[values(Mode::Spg, Mode::Spo, Mode::Datagram)] mode: Mode,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let publisher = relay.connect_with(&[from]).await?;
+        let request = PublishNamespace::new(track_name().track_namespace);
+        let _namespace = publisher.publish_namespace(request).await?;
+        let args = ["--role=client", "--action=subscribe"];
+        let mut one = start(to, mode, relay.port()?, &args)?;
+        let track = accept_subscribe(&publisher).await?;
+        // There is only one subscription for both.
+        let mut other = start(to, mode, relay.port()?, &args)?;
+        for subscriber in [&mut one, &mut other] {
+            subscriber.wait_for("sub: accepted").await?;
+        }
+        let big = if mode == Mode::Datagram { 0 } else { BIG };
+        let objects = test_track(mode, GROUPS, big);
+        publish(track, objects.clone(), true, INTERVAL).await?;
+        for mut subscriber in [one, other] {
+            let lines = subscriber.succeed().await?;
+            assert_printed(&lines, &objects);
+            assert!(lines.contains(&"sub: publish done".to_owned()));
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// QUICHE has FETCH only as it was at draft 18. Our publisher may have another one. The second time,
+/// all of it comes from the cache.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn our_relay_answers_a_fetch_of_quiche(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[values(Mode::Spg, Mode::Spo, Mode::Datagram)] mode: Mode,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let publisher = relay.connect_with(&[from]).await?;
+        let request = PublishNamespace::new(track_name().track_namespace);
+        let _namespace = publisher.publish_namespace(request).await?;
+        let big = if mode == Mode::Datagram { 0 } else { BIG };
+        let objects = test_track(mode, 7, big);
+        let serve = async {
+            loop {
+                match publisher.next_request().await? {
+                    Some(Request::Fetch(request)) => {
+                        let extensions = track_properties()?;
+                        serve_fetch(request, &objects, extensions, Duration::ZERO).await?;
+                    }
+                    other => anyhow::bail!("not a FETCH: {other:?}"),
+                }
+            }
+        };
+        let fetch = async {
+            for _ in 0..2 {
+                let args = ["--role=client", "--action=fetch", "--groups=7"];
+                let mut peer = start(Version::Draft18, mode, relay.port()?, &args)?;
+                let lines = peer.succeed().await?;
+                let received = lines
+                    .iter()
+                    .filter_map(|line| line.strip_prefix("fetch: object "));
+                let received = received.map(|line| line.split_once(" [").unwrap_or((line, "")).0);
+                let received: Vec<_> = received.collect();
+                let wanted: Vec<_> = fetchable(&objects).iter().map(printed).collect();
+                assert_eq!(received, wanted);
+                assert!(lines.contains(&"fetch: end".to_owned()), "{lines:?}");
+            }
+            Ok(())
+        };
+        tokio::select! {
+            result = serve => result,
+            result = fetch => result,
+        }
+    })
+    .await
+}
+
+/// One program of QUICHE publishes a namespace, and another one hears of it. So do we.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn our_relay_tells_quiche_of_namespaces(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[values(Version::Draft18, Version::Draft22)] to: Version,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let port = relay.port()?;
+        let args = [
+            "--role=client",
+            "--action=subscribe_namespace",
+            "--ns=live",
+            "--namespaces=2",
+        ];
+        let mut subscriber = start(to, Mode::Spg, port, &args)?;
+        subscriber.wait_for("SUBSCRIBE_NAMESPACE accepted").await?;
+        let session = relay.connect().await?;
+        let request = SubscribeNamespace::new(namespace("live"));
+        let mut namespaces = session.subscribe_namespace(request).await?;
+        let args = ["--role=client", "--action=publish_namespace", "--ns=live/a"];
+        start(from, Mode::Spg, port, &args)?.succeed().await?;
+        // It has gone at once.
+        assert_eq!(namespaces.next().await?, came("live/a"));
+        assert_eq!(namespaces.next().await?, went("live/a"));
+        let wanted = [
+            "SUBSCRIBE_NAMESPACE accepted",
+            "NAMESPACE a",
+            "NAMESPACE_DONE a",
+            "unsubscribes",
+        ];
+        assert_eq!(namespace_lines(&subscriber.succeed().await?), wanted);
+        Ok(())
+    })
+    .await
+}
+
+/// QUICHE learns that nobody has the track, and where it is if somebody has.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn our_relay_answers_quiche(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let port = relay.port()?;
+        let args = ["--role=client", "--action=subscribe"];
+        let mut peer = start(version, Mode::Spg, port, &args)?;
+        peer.wait_for("sub: refused, code 16").await?;
+
+        let publisher = relay.connect().await?;
+        let mut request = PublishRequest::new(track_name());
+        request.largest = Some(AbsoluteLocation::new(4, 2));
+        let _track = publisher.publish(request).await?;
+        let args = ["--role=client", "--action=track_status"];
+        let mut peer = start(version, Mode::Spg, port, &args)?;
+        peer.wait_for("status: largest ").await?;
+        Ok(())
+    })
+    .await
+}
+
+/// A user of QUICHE's chat, and one of us at draft 18.
+#[tokio::test]
+#[ignore = "needs moq_chat"]
+async fn our_relay_with_a_chat() -> Result<()> {
+    if !IS_WEB_TRANSPORT {
+        return Ok(());
+    }
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let session = relay.connect_with(&[Version::Draft18]).await?;
+        let (sender, mut events) = mpsc::channel(16);
+        let bob = Chat::new("room", "bob", "laptop", sender);
+        let run = tokio::spawn({
+            let bob = bob.clone();
+            async move { bob.run(session).await }
+        });
+        Alice::start(relay.port()?)?.chat(&bob, &mut events).await?;
+        bob.leave()?;
+        run.await??;
         Ok(())
     })
     .await

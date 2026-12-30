@@ -7,8 +7,8 @@ use anyhow::{Context, Result, ensure};
 use interop::chat::forwarder::Forwarder;
 use interop::chat::{Chat, ChatEvent, Person};
 use interop::{
-    Certificate, IS_WEB_TRANSPORT, Mode, Namespaces, Object, Peer, Receiver, Server, connect,
-    drafts, fetch_all, fetchable, forward, free_port, in_time, programs, publish,
+    Certificate, IS_WEB_TRANSPORT, Mode, Namespaces, Object, Peer, Receiver, RelayServer, Server,
+    connect, drafts, fetch_all, fetchable, forward, free_port, in_time, programs, publish,
     publish_and_pause, publish_to, serve_fetch, serve_next, test_track, track_name, write_range,
 };
 use moqr::MoQSubscriptionForwarder;
@@ -462,6 +462,13 @@ const STREAM_PER_GROUP: TestTrack = TestTrack {
     ends_groups: false,
     extensions: (-1, -1),
 };
+/// Even groups are more important than odd ones. If the line is busy, a relay sends them first, but
+/// moxygen's client wants the groups in order.
+const SMALL_STREAM_PER_GROUP: TestTrack = TestTrack {
+    size_of_first: 2000,
+    size_of_others: 1000,
+    ..STREAM_PER_GROUP
+};
 const STREAM_PER_OBJECT: TestTrack = TestTrack {
     preference: 1,
     size_of_first: 50_000,
@@ -599,6 +606,20 @@ async fn test_client(
     .await
 }
 
+fn test_publisher(track: &TestTrack, version: Version, port: u16) -> Result<Peer> {
+    let name = track.name();
+    let fields = name.track_namespace.0.iter();
+    let fields: Vec<_> = fields.map(|field| String::from_utf8_lossy(field)).collect();
+    let args = [
+        format!("--url=https://127.0.0.1:{port}{RELAY_PATH}"),
+        format!("--transport={}", transport_name()),
+        format!("--track={}", fields.join("/")),
+        "--connect_timeout=10000".to_owned(),
+    ];
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    start("moqtest_publisher", &[version], &args)
+}
+
 /// moxygen connects to us, and offers a track.
 #[rstest]
 #[case::stream_per_group(STREAM_PER_GROUP)]
@@ -615,16 +636,7 @@ async fn moxygen_publishes(
     in_time(async {
         let server = Server::new(&[version])?;
         let name = track.name();
-        let fields = name.track_namespace.0.iter();
-        let fields: Vec<_> = fields.map(|field| String::from_utf8_lossy(field)).collect();
-        let args = [
-            format!("--url=https://127.0.0.1:{}{RELAY_PATH}", server.port()?),
-            format!("--transport={}", transport_name()),
-            format!("--track={}", fields.join("/")),
-            "--connect_timeout=10000".to_owned(),
-        ];
-        let args: Vec<_> = args.iter().map(String::as_str).collect();
-        let mut publisher = start("moqtest_publisher", &[version], &args)?;
+        let mut publisher = test_publisher(&track, version, server.port()?)?;
         let session = server.accept().await?;
         let Some(Request::Publish(request)) = session.next_request().await? else {
             anyhow::bail!("not a PUBLISH");
@@ -1709,7 +1721,16 @@ async fn moxygen_subscribes_to_tracks(
     .await
 }
 
-/// moxygen's own interop tests, with us as the relay. In the last one, moxygen subscribes to the
+/// moxygen's own interop tests, for the relay at `port`.
+fn interop_client(version: Version, port: u16, test: &str) -> Result<Peer> {
+    let scheme = if IS_WEB_TRANSPORT { "https" } else { "moqt" };
+    let relay = format!("--relay={scheme}://127.0.0.1:{port}{RELAY_PATH}");
+    let test = format!("--test={test}");
+    let args = [relay.as_str(), &test, "--tls_disable_verify"];
+    start("moq_interop_client", &[version], &args)
+}
+
+/// Three of these tests, with us as a relay for namespaces only. In the last one, moxygen subscribes to the
 /// namespaces of two publishers, and to those that were there before.
 #[rstest]
 #[case("announce-only")]
@@ -1723,14 +1744,7 @@ async fn we_relay_namespaces(
 ) -> Result<()> {
     in_time(async {
         let server = Server::new(&[version])?;
-        let scheme = if IS_WEB_TRANSPORT { "https" } else { "moqt" };
-        let relay = format!(
-            "--relay={scheme}://127.0.0.1:{}{RELAY_PATH}",
-            server.port()?
-        );
-        let test = format!("--test={test}");
-        let args = [relay.as_str(), &test, "--tls_disable_verify"];
-        let mut client = start("moq_interop_client", &[version], &args)?;
+        let mut client = interop_client(version, server.port()?, test)?;
         let namespaces = Namespaces::default();
         let serve = async {
             loop {
@@ -1799,6 +1813,38 @@ async fn we_forward_to_several_subscribers(
     .await
 }
 
+/// moxygen's date server, as a client of the relay at `port`.
+fn date_publisher(version: Version, port: u16, mode: Mode, more: &[&str]) -> Result<Peer> {
+    let args = [
+        format!("--relay_url=https://127.0.0.1:{port}{RELAY_PATH}"),
+        format!("--port={}", free_port()?),
+        format!("--mode={}", mode.name()),
+        format!("--interval_ms={}", TICK.as_millis()),
+    ];
+    let mut args: Vec<_> = args.iter().map(String::as_str).collect();
+    args.push("--insecure");
+    args.extend(without_web_transport(IS_WEB_TRANSPORT));
+    args.extend(more);
+    start("moqdateserver", &[version], &args)
+}
+
+/// A client prints the time without a gap.
+async fn assert_seconds(client: &Peer) {
+    // Each second is a number. Between two minutes there is a date, and an end.
+    let seconds = loop {
+        let lines = client.lines();
+        let seconds = lines.iter().filter_map(|line| line.parse::<u64>().ok());
+        let seconds: Vec<_> = seconds.collect();
+        if seconds.len() >= 20 {
+            break seconds;
+        }
+        tokio::time::sleep(TICK).await;
+    };
+    for pair in seconds.windows(2) {
+        assert!(pair[1] == pair[0] + 1 || pair[1] == 0, "{seconds:?}");
+    }
+}
+
 /// A track of moxygen's publisher goes through our forwarder to moxygen's clients.
 #[rstest]
 #[tokio::test]
@@ -1809,19 +1855,7 @@ async fn we_forward_from_moxygen_to_moxygen(
 ) -> Result<()> {
     in_time(async {
         let server = Server::new(BOTH)?;
-        let args = [
-            format!(
-                "--relay_url=https://127.0.0.1:{}{RELAY_PATH}",
-                server.port()?
-            ),
-            format!("--port={}", free_port()?),
-            format!("--mode={}", mode.name()),
-            format!("--interval_ms={}", TICK.as_millis()),
-        ];
-        let mut args: Vec<_> = args.iter().map(String::as_str).collect();
-        args.extend(["--publish", "--insecure"]);
-        args.extend(without_web_transport(IS_WEB_TRANSPORT));
-        let _publisher = start("moqdateserver", &[from], &args)?;
+        let _publisher = date_publisher(from, server.port()?, mode, &["--publish"])?;
         let source = server.accept().await?;
         let request = loop {
             match source.next_request().await?.context("no PUBLISH")? {
@@ -1846,20 +1880,8 @@ async fn we_forward_from_moxygen_to_moxygen(
                 clients.push(text_client(version, server.port()?)?);
                 serve_next(&forwarder, server.accept().await?).await?;
             }
-            for client in &mut clients {
-                // Each second is a number. Between two minutes there is a date, and an end.
-                let seconds = loop {
-                    let lines = client.lines();
-                    let seconds = lines.iter().filter_map(|line| line.parse::<u64>().ok());
-                    let seconds: Vec<_> = seconds.collect();
-                    if seconds.len() >= 20 {
-                        break seconds;
-                    }
-                    tokio::time::sleep(TICK).await;
-                };
-                for pair in seconds.windows(2) {
-                    assert!(pair[1] == pair[0] + 1 || pair[1] == 0, "{seconds:?}");
-                }
+            for client in &clients {
+                assert_seconds(client).await;
             }
             anyhow::Ok(())
         };
@@ -1985,6 +2007,303 @@ async fn relay_with_a_chat(
         chat_with_alice(&mut alice, &bob, &mut bobs_events).await?;
         bob.leave()?;
         sessions.join_next().await.context("nobody")???;
+        Ok(())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Our relay, between programs of moxygen
+
+/// All of moxygen's own interop tests.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn our_relay_and_their_interop_tests(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[values(
+        "setup-only",
+        "announce-only",
+        "subscribe-error",
+        "announce-subscribe",
+        "publish-namespace-done",
+        "publish-namespace-multi-publisher-retention",
+        "subscribe-before-announce"
+    )]
+    test: &str,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(&[version])?;
+        let lines = interop_client(version, relay.port()?, test)?
+            .succeed()
+            .await?;
+        assert!(
+            lines.iter().any(|line| line.starts_with("ok 1 ")),
+            "{lines:?}"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// One publisher, and clients at both drafts. The publisher offers its track with PUBLISH, or
+/// only says that it has the namespace.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn our_relay_tells_the_time(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[values(Mode::Spg, Mode::Spo, Mode::Datagram)] mode: Mode,
+    #[values(false, true)] publishes: bool,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let more: &[&str] = if publishes { &["--publish"] } else { &[] };
+        let _publisher = date_publisher(from, relay.port()?, mode, more)?;
+        // A client of moxygen gives up if there is no track yet.
+        let session = relay.connect().await?;
+        let request = SubscribeNamespace::new(track_name().track_namespace);
+        let mut namespaces = session.subscribe_namespace(request).await?;
+        if publishes {
+            relay.wait_until(|relay| relay.num_tracks() == 1).await;
+        } else {
+            ensure!(matches!(
+                namespaces.next().await?,
+                Some(NamespaceEvent::Namespace(_))
+            ));
+        }
+        let clients = [Version::Draft18, Version::Draft22, Version::Draft18]
+            .map(|version| text_client(version, relay.port().unwrap_or_default()));
+        for client in clients {
+            assert_seconds(&client?).await;
+        }
+        relay.wait_until(|relay| relay.num_tracks() <= 1).await;
+        Ok(())
+    })
+    .await
+}
+
+/// moxygen looks at every object that our relay sends.
+#[rstest]
+#[case::stream_per_group(SMALL_STREAM_PER_GROUP)]
+#[case::stream_per_object(STREAM_PER_OBJECT)]
+#[case::two_streams_and_gaps(TWO_STREAMS_AND_GAPS)]
+#[case::datagrams(DATAGRAMS)]
+#[case::ends_of_groups(ENDS_OF_GROUPS)]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn our_relay_keeps_their_objects(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[values(Version::Draft18, Version::Draft22)] to: Version,
+    #[case] track: TestTrack,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let port = relay.port()?;
+        let mut publisher = test_publisher(&track, from, port)?;
+        relay.wait_until(|relay| relay.num_tracks() == 1).await;
+        let mut subscriber = test_client_for(&track, to, port, Vec::new())?;
+        assert_success(&mut subscriber).await?;
+        publisher.succeed().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// moxygen's test server is behind our relay. A FETCH and a joining subscriber find their objects,
+/// once from the server, and then from the cache.
+#[rstest]
+#[case::stream_per_group(STREAM_PER_GROUP)]
+#[case::stream_per_object(STREAM_PER_OBJECT)]
+#[case::two_streams_and_gaps(TWO_STREAMS_AND_GAPS)]
+#[case::datagrams(DATAGRAMS)]
+#[case::ends_of_groups(ENDS_OF_GROUPS)]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn our_relay_fetches_from_them(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[values(Version::Draft18, Version::Draft22)] to: Version,
+    #[case] track: TestTrack,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let port = relay.port()?;
+        let relay_url = format!("--relay_url=https://127.0.0.1:{port}{RELAY_PATH}");
+        let transport = format!("--transport={}", transport_name());
+        let args = [
+            relay_url.as_str(),
+            &transport,
+            "--relay_connect_timeout=10000",
+        ];
+        let _server = TheirServer::start("moqtest_server", &[from], &args)?;
+        let session = relay.connect().await?;
+        let request = SubscribeNamespace::new(TrackNamespace::default());
+        let mut namespaces = session.subscribe_namespace(request).await?;
+        let event = namespaces.next().await?;
+        ensure!(
+            matches!(event, Some(NamespaceEvent::Namespace(_))),
+            "{event:?}"
+        );
+        for _ in 0..2 {
+            let args = vec!["--request=fetch".to_owned()];
+            assert_success(&mut test_client_for(&track, to, port, args)?).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// moxygen's client asks for all tracks of a namespace, and offers one in another session.
+#[rstest]
+#[case::stream_per_group(SMALL_STREAM_PER_GROUP)]
+#[case::stream_per_object(STREAM_PER_OBJECT)]
+#[case::two_streams_and_gaps(TWO_STREAMS_AND_GAPS)]
+#[case::datagrams(DATAGRAMS)]
+#[case::ends_of_groups(ENDS_OF_GROUPS)]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn our_relay_offers_their_track(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[values("subscribe_first", "publish_first")] order: &str,
+    #[case] track: TestTrack,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(&[version])?;
+        let args = vec![
+            "--request=publish".to_owned(),
+            format!("--publish_order={order}"),
+        ];
+        let mut client = test_client_for(&track, version, relay.port()?, args)?;
+        assert_success(&mut client).await
+    })
+    .await
+}
+
+/// Our own publisher, and clients of moxygen on this transport and on the other one if the relay
+/// has both.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn our_relay_between_us_and_them(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[values(Mode::Spg, Mode::Spo, Mode::Datagram)] mode: Mode,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let publisher = relay.connect_with(&[from]).await?;
+        let mut track = publisher.publish(PublishRequest::new(track_name())).await?;
+        let mut clients = Vec::new();
+        for (version, is_web_transport) in [
+            (Version::Draft18, IS_WEB_TRANSPORT),
+            (Version::Draft22, IS_WEB_TRANSPORT),
+            (Version::Draft22, false),
+        ] {
+            let port = relay.port()?;
+            clients.push(text_client_with(&[version], port, is_web_transport, &[])?);
+        }
+        // At draft 22, the first one says that nobody wants the track yet.
+        let mut is_wanted = false;
+        while !is_wanted {
+            let update = track.next_update().await?.context("no update")?;
+            is_wanted = update.params.forward == Some(true);
+            update.accept(RequestUpdateOk::default())?;
+        }
+        for client in &mut clients {
+            client.wait_for("] requestID=").await?;
+        }
+        let objects = test_track(mode, GROUPS, 0);
+        publish(track, objects.clone(), true, INTERVAL).await?;
+        for mut client in clients {
+            assert_printed(&client.succeed().await?, &objects);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// moxygen's clients come first, and give their publisher some time.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn our_relay_lets_them_wait(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[values(false, true)] publishes: bool,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let port = relay.port()?;
+        let args = ["--rendezvous_timeout=10000"];
+        let mut clients = Vec::new();
+        for version in [Version::Draft18, Version::Draft22] {
+            clients.push(text_client_with(&[version], port, IS_WEB_TRANSPORT, &args)?);
+        }
+        for client in &mut clients {
+            client.wait_for("] subscribe sess").await?;
+        }
+        relay.wait_until(|relay| relay.num_tracks() == 1).await;
+        let more: &[&str] = if publishes { &["--publish"] } else { &[] };
+        let _publisher = date_publisher(from, port, Mode::Spg, more)?;
+        for client in &clients {
+            assert_seconds(client).await;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Two of moxygen, at different drafts, and one of us.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn our_relay_with_a_chat() -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let port = relay.port()?;
+        let (sender, mut events) = mpsc::channel(16);
+        let bob = Chat::new("room", "bob", "laptop", sender);
+        let session = relay.connect().await?;
+        let run = tokio::spawn({
+            let bob = bob.clone();
+            async move { bob.run(session).await }
+        });
+        let mut carol = chat_client(Version::Draft18, port, "carol")?;
+        let is_carol = Person::new("carol", "phone");
+        assert_eq!(events.recv().await, Some(ChatEvent::Joined(is_carol)));
+        while bob.listeners() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        bob.say("hello carol")?;
+        carol.wait_for("bob: hello carol").await?;
+
+        let mut alice = chat_client(Version::Draft22, port, "alice")?;
+        chat_with_alice(&mut alice, &bob, &mut events).await?;
+        carol.wait_for("alice: hello bob").await?;
+        carol.say("/leave").await?;
+        carol.succeed().await?;
+        bob.leave()?;
+        run.await??;
+        Ok(())
+    })
+    .await
+}
+
+/// moxygen's client leaves when our relay says so.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn our_relay_goes_away(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(&[version])?;
+        let _publisher = date_publisher(version, relay.port()?, Mode::Spg, &["--publish"])?;
+        relay.wait_until(|relay| relay.num_tracks() == 1).await;
+        let mut client = text_client(version, relay.port()?)?;
+        assert_seconds(&client).await;
+        relay.goaway();
+        client.wait_for("Goaway uri=").await?;
+        client.succeed().await?;
+        relay.close().await;
         Ok(())
     })
     .await
