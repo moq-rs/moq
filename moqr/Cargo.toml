@@ -14,5 +14,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-#moqp.workspace = true
-#sansio.workspace = true
+moqp.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+rstest.workspace = true
+sansio.workspace = true

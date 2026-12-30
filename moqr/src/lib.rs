@@ -5,3 +5,11 @@
 #![warn(rust_2018_idioms)]
 #![deny(clippy::disallowed_methods)] // No clock is read here: see clippy.toml.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
+
+mod moq_subscription_forwarder;
+#[cfg(test)]
+mod test;
+
+pub use moq_subscription_forwarder::{
+    ForwarderAt, ForwarderEvent, ForwarderSettings, MoQSubscriptionForwarder, SubscriberId,
+};

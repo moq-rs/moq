@@ -1,5 +1,5 @@
 [package]
-name = "moq-interop"
+name = "interop"
 description = "Interop tests of MOQ with other implementations"
 version.workspace = true
 authors.workspace = true
@@ -34,7 +34,7 @@ web-transport-quiche = ["moqt/web-transport-quiche"]
 [dependencies]
 moqt.workspace = true
 
-anyhow = "1.0.100"
+anyhow.workspace = true
 bytes.workspace = true
 env_logger.workspace = true
 log.workspace = true
