@@ -6,6 +6,7 @@
 
 use std::cmp::Reverse;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -1620,7 +1621,10 @@ struct Transcript(PathBuf);
 
 impl Transcript {
     fn new() -> Self {
-        let name = format!("moq-interop-{}-chat.txt", std::process::id());
+        // Other tests of this program may be chatting too.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("moq-interop-{}-{next}-chat.txt", std::process::id());
         Self(std::env::temp_dir().join(name))
     }
 
