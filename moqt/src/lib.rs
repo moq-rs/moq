@@ -134,3 +134,8 @@ pub use quinn::SmolRuntime;
 #[cfg(feature = "runtime-tokio")]
 pub use quinn::TokioRuntime;
 pub use quinn::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller, default_runtime, udp};
+
+/// The examples in the README have to work, too.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

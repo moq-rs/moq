@@ -71,3 +71,8 @@ pub use track_properties::{
 };
 pub use types::*;
 pub use versions::Version;
+
+/// The examples in the README have to work, too.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

@@ -18,6 +18,13 @@
 | `moqtest_publisher` | connects to us, or to our relay, and offers these tracks with PUBLISH |
 | `moq_interop_client` | connects to us as if we were a relay, publishes namespaces and subscribes to them. With our real relay, it runs all of its tests |
 
+moxygen has no range filters, but its test tracks have all that these look at: two streams per group, gaps,
+priorities and properties. Our relay takes such a track from `moqtest_publisher` or from `moqtest_server`, and
+gives subscribers of ours only what passes their filters.
+
+moxygen itself has all these programs, over QUIC and over WebTransport. So there is none of ours here, unlike
+for QUICHE.
+
 `build.sh` needs git, CMake, Ninja, a C++20 compiler and some libraries. moxygen has a script that
 installs them, for Linux and macOS:
 
@@ -44,7 +51,9 @@ Where moxygen does something else than we expect, the tests go around it:
 | Over WebTransport, `moqchatclient` stops our control stream before it closes the session, and we say that this is against the draft | a test expects that |
 | With `--publish`, `moqtextclient` does not end before the session does | we close the session |
 
-moxygen does not have PUBLISH_STATE_NOTIFY.
+| moxygen's interface for the objects of a FETCH has no priority, so each of them says 128 | a filter on the priority of such objects goes by that |
+
+moxygen does not have PUBLISH_STATE_NOTIFY, and no range filters: it does not send MAX_FILTER_RANGES.
 
 With a certificate of its own, `moqdateserver` ignores `--versions` and offers only draft 16. So the
 tests use it only as a publisher that connects to the relay.
