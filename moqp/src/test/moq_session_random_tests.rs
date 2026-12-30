@@ -164,7 +164,7 @@ impl Random {
     }
 
     fn fill(&mut self) -> Option<FillParameters> {
-        (self.choices.next(2) == 0).then(|| {
+        (self.choices.next(4) > 0).then(|| {
             let mut fill = FillParameters::default();
             fill.filter = self.filter();
             fill.priority = self.priority();
@@ -426,7 +426,7 @@ impl Random {
                         data_stream_id: stream,
                     },
                 )),
-                Kind::Publisher if self.choices.next(2) == 0 => {
+                Kind::Publisher if self.choices.next(4) > 0 => {
                     let begin = |update| TrackItem::BeginFill {
                         data_stream_id: stream,
                         update,
@@ -581,7 +581,8 @@ impl Random {
                     TrackItem::PublishDone(_) => counts.done += 1,
                     TrackItem::BeginFetch { .. } => counts.fetches += 1,
                     TrackItem::BeginFill { .. } => counts.fills += 1,
-                    TrackItem::EndOfUnknownRange { .. } => counts.gaps += 1,
+                    TrackItem::EndOfUnknownRange { .. }
+                    | TrackItem::EndOfNonExistentRange { .. } => counts.gaps += 1,
                     _ => {}
                 }
             }
