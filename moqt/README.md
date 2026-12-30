@@ -77,3 +77,4 @@ async fn watch(
 [`moq_date_server`](../examples/examples/date/moq_date_server.rs) and
 [`moq_text_client`](../examples/examples/text_client/moq_text_client.rs) are complete programs.
 [`chat_client`](../examples/examples/chat/client.rs) shows several peers that publish and subscribe.
+[`moq_relay_server`](../examples/examples/relay/moq_relay_server.rs) stands between them.

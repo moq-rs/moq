@@ -28,8 +28,10 @@ A feature of this crate chooses the transport:
 | `web-transport-quinn` | WebTransport | `quinn` |
 | `web-transport-quiche` | WebTransport | Cloudflare's `quiche` |
 
-The tests also run the parts of our examples that need no transport of their own: the chat, and the
-forwarder that gives one track to many subscribers.
+The tests also run the parts of our examples that need no transport of their own: the chat, the
+forwarder that gives one track to many subscribers, and the relay. The tests of the relay begin with
+`our_relay`: there it is between the peer's own programs, which may be at different drafts, and
+sometimes a session of ours is with them.
 
 Every test runs on all four of them, with both peers. A server of ours for WebTransport also takes
 clients with plain QUIC on the same port, which has its own tests.
