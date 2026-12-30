@@ -483,6 +483,7 @@ impl MoQRelay {
             }
             Some(Request::SubscribeTracks) => {
                 self.tracks_subscribers.remove(&key);
+                self.remove_offers(key);
             }
             Some(Request::Upstream(track)) => self.on_upstream_lost(track, key, "it has gone"),
             Some(Request::UpstreamUpdate(track)) => self.on_update_answered(track, key, None),

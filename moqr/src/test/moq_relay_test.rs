@@ -153,6 +153,21 @@ impl Net {
         update
     }
 
+    /// All of them, and those that come because of the answers.
+    fn answer_updates(&mut self, link: usize) {
+        loop {
+            let messages = self.messages(link).into_iter();
+            let updates = messages.filter(|(_, message)| matches!(message, M::RequestUpdate(_)));
+            let updates: Vec<_> = updates.collect();
+            if updates.is_empty() {
+                return;
+            }
+            for (id, _) in updates {
+                self.send(link, id, M::RequestUpdateOk(RequestUpdateOk::default()));
+            }
+        }
+    }
+
     #[track_caller]
     fn published(&mut self, link: usize, track: &str) -> RequestId {
         self.published_as(link, PublishRequest::new(name(track)))
@@ -211,18 +226,6 @@ impl Net {
         self.send(publisher, track, subscribe_ok(None));
         self.subscribe_ok(subscriber, subscription);
         (publisher, track, subscriber, subscription)
-    }
-
-    /// Whatever has happened, nothing is left when all sessions are gone.
-    #[track_caller]
-    fn finish(mut self) {
-        for link in 0..self.links.len() {
-            self.disconnect(link);
-        }
-        assert_eq!(self.relay.num_tracks(), 0);
-        assert_eq!(self.relay.buffered_bytes(), 0);
-        let left = self.relay.leftovers();
-        assert!(left.is_empty(), "{left:?}");
     }
 }
 
@@ -729,6 +732,8 @@ fn a_new_prefix_brings_only_new_tracks() {
     let mut params = RequestUpdateParameters::default();
     params.track_namespace_prefix = Some(namespace("a"));
     net.update(subscriber, tracks, params);
+    // The publisher has to send again before the relay can tell where the track is.
+    net.answer_updates(publisher);
     assert_eq!(
         net.incoming_publish(subscriber).1.full_track_name,
         name("a/t")

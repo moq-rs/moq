@@ -28,6 +28,9 @@ pub(super) struct Track {
     /// They get their answer when the publisher has given its own.
     waiting: Vec<Waiting>,
     waiting_updates: Vec<WaitingUpdate>,
+    /// SUBSCRIBE_TRACKS requests that get their PUBLISH when the publisher sends again. Before,
+    /// we could not tell the Largest Object.
+    waiting_offers: BTreeSet<RequestKey>,
     /// Who has had this track and could not keep it, since the last object.
     failed: BTreeSet<SessionId>,
 }
@@ -89,6 +92,7 @@ impl Track {
             subscribers: BTreeMap::new(),
             waiting: Vec::new(),
             waiting_updates: Vec::new(),
+            waiting_offers: BTreeSet::new(),
             failed: BTreeSet::new(),
         }
     }
@@ -100,6 +104,7 @@ impl Track {
     fn is_wanted(&self) -> bool {
         self.waiting.iter().any(|w| wants_data(&w.request))
             || !self.waiting_updates.is_empty()
+            || !self.waiting_offers.is_empty()
             || self.forwarder.as_ref().is_some_and(|f| f.is_forwarding())
     }
 
@@ -235,6 +240,25 @@ impl MoQRelay {
         {
             let update = track.waiting_updates.remove(0);
             self.apply_update(update.key, track_id, update.id, &update.params);
+        }
+        if let Some(track) = self.tracks.get_mut(&track_id)
+            && track.is_live()
+        {
+            for key in std::mem::take(&mut track.waiting_offers) {
+                if let Some(subscriber) = self.tracks_subscribers.get(&key).cloned() {
+                    self.offer(track_id, key, &subscriber);
+                }
+            }
+        }
+    }
+
+    /// Its SUBSCRIBE_TRACKS has ended.
+    pub(super) fn remove_offers(&mut self, key: RequestKey) {
+        let tracks = self.tracks.iter_mut();
+        let tracks =
+            tracks.filter_map(|(id, track)| track.waiting_offers.remove(&key).then_some(*id));
+        for track in tracks.collect::<Vec<_>>() {
+            self.after_track(track);
         }
     }
 
@@ -404,6 +428,10 @@ impl MoQRelay {
             || publisher.is_none_or(|upstream| upstream.key.0 == session_id)
             || track.is_known_to(session_id)
         {
+            return;
+        }
+        if subscriber.forward && !track.is_live() {
+            track.waiting_offers.insert(for_request);
             return;
         }
         let Some(forwarder) = &mut track.forwarder else {

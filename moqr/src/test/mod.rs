@@ -3,6 +3,7 @@
 
 mod location_ranges_test;
 mod moq_cache_test;
+mod moq_relay_random_test;
 mod moq_relay_test;
 mod moq_subscription_forwarder_test;
 mod relay_net;

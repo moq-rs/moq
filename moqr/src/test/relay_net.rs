@@ -309,10 +309,14 @@ impl Net {
         self.try_send(link, request_id, message).unwrap();
     }
 
+    pub(super) fn next_request(&mut self, link: usize) -> RequestId {
+        self.links[link].next_request += 1;
+        RequestId::Local(self.links[link].next_request)
+    }
+
     #[track_caller]
     pub(super) fn request(&mut self, link: usize, message: ControlMessage) -> RequestId {
-        self.links[link].next_request += 1;
-        let request_id = RequestId::Local(self.links[link].next_request);
+        let request_id = self.next_request(link);
         self.send(link, request_id, message);
         request_id
     }
@@ -330,10 +334,29 @@ impl Net {
 
     #[track_caller]
     pub(super) fn cancel(&mut self, link: usize, request_id: RequestId) {
+        self.try_cancel(link, request_id).unwrap();
+    }
+
+    pub(super) fn try_cancel(&mut self, link: usize, request_id: RequestId) -> Result<(), Error> {
         let code = Some(ResetStreamErrorCode::CANCELLED);
         let command = Timed::new(self.now, Command::Cancel { request_id, code });
-        self.links[link].client.handle_event(command).unwrap();
+        let result = self.links[link].client.handle_event(command);
         self.run();
+        result
+    }
+
+    /// Whatever has happened, nothing is left when all sessions are gone.
+    #[track_caller]
+    pub(super) fn finish(mut self) {
+        for link in 0..self.links.len() {
+            if self.links[link].is_known {
+                self.disconnect(link);
+            }
+        }
+        assert_eq!(self.relay.num_tracks(), 0);
+        assert_eq!(self.relay.buffered_bytes(), 0);
+        let left = self.relay.leftovers();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     pub(super) fn try_write(
