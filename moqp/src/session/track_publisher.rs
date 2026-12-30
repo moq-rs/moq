@@ -14,15 +14,13 @@ use crate::codec::{EndOfRange, MoQObjectStreamWriter};
 use crate::compat18::has_timeouts_per_subgroup;
 use crate::delivery_timer::DeliveryTimeouts;
 use crate::framer::{SubgroupHeader, write_datagram};
+use crate::range_filters::DEFAULT_PUBLISHER_PRIORITY;
 use crate::uni_stream_queue::StreamRank;
 use crate::{
     AbsoluteLocation, DataStreamId, Error, Event, FillParameters, GroupOrder, MoQPublishError,
     MoQStatsEvent, ObjectHeader, ObjectStatus, PublishDone, RankInRequest, RequestId,
     ResetStreamErrorCode, SubscribeRange, TrackData, TrackItem, TrackProperties, TransportAction,
 };
-
-/// 10.4: of a track that does not say it.
-pub(super) const DEFAULT_PUBLISHER_PRIORITY: u8 = 128;
 
 /// More than any subgroup or object header has, without the properties.
 pub(super) const MAX_HEADER_BYTES: usize = 64;

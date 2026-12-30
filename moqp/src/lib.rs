@@ -27,6 +27,7 @@ mod peer_request_ids;
 mod protocol;
 mod publish_error;
 mod publisher;
+mod range_filters;
 mod reply_context;
 mod session;
 mod session_at;
@@ -57,6 +58,7 @@ pub use publisher::{
     FetchResult, Publisher, SubscribeNamespaceResult, SubscribeResult, SubscribeTracksResult,
     TrackStatusResult,
 };
+pub use range_filters::{RangeFilter, RangeFilterType, RangeFilters};
 pub use reply_context::{ReplyContext, RequestMessage};
 pub use session::{
     BufferingThresholds, EventSettings, MoQSession, MoQSettings, Role, TransportType,

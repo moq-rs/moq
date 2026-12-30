@@ -12,11 +12,11 @@ use bytes::Bytes;
 
 use super::MoQSession;
 use super::bidi_stream_control::Track;
-use super::track_publisher::DEFAULT_PUBLISHER_PRIORITY;
 use crate::codec::MoQObjectStreamWriter;
 use crate::delivery_timer::DeliveryTimeouts;
 use crate::egress_ack_tracker::SentStream;
 use crate::framer::SubgroupHeader;
+use crate::range_filters::DEFAULT_PUBLISHER_PRIORITY;
 use crate::timers::TimerId;
 use crate::uni_stream_queue::{Lane, StreamRank, UniStreamQueue};
 use crate::{

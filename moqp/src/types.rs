@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::Extensions;
+use crate::{Extensions, RangeFilter};
 
 /// A request, as the application sees it. The number on the wire is another
 /// one, which only the core knows. The application names the requests it makes,
@@ -136,34 +136,6 @@ pub enum AuthToken {
         token_type: u64,
         token_value: Bytes,
     },
-}
-
-/// One of the five kinds of Range Filter (3.3.2). Draft 22 only.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub struct RangeFilter {
-    pub filter_type: RangeFilterType,
-    /// What follows the Length field, undecoded. Empty: remove the filter.
-    pub value: Bytes,
-}
-
-impl RangeFilter {
-    pub fn new(filter_type: RangeFilterType, value: impl Into<Bytes>) -> Self {
-        Self {
-            filter_type,
-            value: value.into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[non_exhaustive]
-pub enum RangeFilterType {
-    Subgroup,
-    ObjectId,
-    Priority,
-    ObjectProperty,
-    TrackProperty,
 }
 
 // The parameters of each message. `None` means that the parameter is absent, so
