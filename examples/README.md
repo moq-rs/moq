@@ -70,12 +70,14 @@ cargo run -p examples --example moq_text_client -- --connect-url moqt://localhos
 | --- | --- | --- |
 | `--listen` | `[::]:9668` | |
 | `--endpoint` | `/moq-relay` | the path that clients have to ask for. With `/`, a URI needs no path |
+| `--max-connections` | 1024 | how many clients may be connected at the same time |
 | `--allowed-ns` | everything | only namespaces that begin with these fields: `a/b/c` |
 | `--enable-cache` | `true` | |
 | `--max-cached-tracks` | 100 | |
 | `--max-cached-groups-per-track` | 3 | |
 
-On Unix, the signal `SIGUSR1` makes it tell all clients to leave.
+On Unix, the signal `SIGUSR1` makes it tell all clients to leave. `SIGINT` (Ctrl-C) and `SIGTERM` close all sessions
+and end it.
 
 ## The chat
 

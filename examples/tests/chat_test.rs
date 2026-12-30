@@ -810,12 +810,38 @@ async fn the_root_needs_no_path() {
     }
 }
 
-/// SIGUSR1 and SIGINT.
+#[test]
+fn the_relay_has_room_for_so_many() {
+    let pem = Pem::new();
+    let (mut relay, uri) = relay(&pem, &["--max-connections", "1"]);
+    let args = ["--ca", pem.0.to_str().unwrap(), "--connect-url", &uri];
+    let mut alice = Program::start("alice", &args);
+    alice.wait_for("connected with");
+    let mut lost = Program::start("bob", &args);
+    assert!(!lost.end().success());
+    alice.say("/leave");
+    alice.succeed();
+    relay.wait_for("a session has ended");
+    // Now there is room again.
+    let mut carol = Program::start("carol", &args);
+    carol.wait_for("connected with");
+    carol.say("/leave");
+    carol.succeed();
+}
+
+/// SIGUSR1, and then SIGINT or SIGTERM.
 #[cfg(unix)]
 #[test]
 fn the_relay_goes_away() {
     let pem = Pem::new();
-    let (mut relay, uri) = relay(&pem, &[]);
+    for end in ["-INT", "-TERM"] {
+        goes_away(&pem, end);
+    }
+}
+
+#[cfg(unix)]
+fn goes_away(pem: &Pem, end: &str) {
+    let (mut relay, uri) = relay(pem, &[]);
     let args = ["--ca", pem.0.to_str().unwrap(), "--connect-url", &uri];
     let mut alice = Program::start("alice", &args);
     let mut bob = Program::start("bob", &args);
@@ -828,7 +854,7 @@ fn the_relay_goes_away() {
     };
     signal("-USR1");
     relay.wait_for("GOAWAY to 2 sessions");
-    signal("-INT");
+    signal(end);
     relay.succeed();
     alice.wait_for("* nobody is left");
     alice.succeed();
