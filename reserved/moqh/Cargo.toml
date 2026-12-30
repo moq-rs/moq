@@ -1,0 +1,17 @@
+[package]
+name = "moqh"
+version = "0.0.0"
+authors = ["Rain Liu <y@liu.mx>"]
+edition = "2024"
+rust-version.workspace = true
+description = "Media over QUIC - High Profile"
+license = "MIT/Apache-2.0"
+documentation = "https://docs.rs/moqh"
+homepage = "https://moq.rs"
+repository = "https://github.com/moq-rs/moq"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]

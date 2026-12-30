@@ -48,7 +48,7 @@ no task and knows no QUIC library. Bytes go in, bytes and events come out.
 
 ```toml
 [dependencies]
-moqp = "0.0.1"
+moqp = "0.0.2"
 sansio = "2"
 ```
 

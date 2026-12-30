@@ -39,7 +39,7 @@ applications, and a relay.
 - **Interop tests** against Google's QUICHE and Meta's moxygen, for every pull request
 
 > [!NOTE]
-> This is version 0.0.1. The interfaces may still change, and so may the drafts.
+> This is version 0.0.2. The interfaces may still change, and so may the drafts.
 
 ## Crates
 
@@ -69,7 +69,7 @@ An application needs only `moqt`:
 
 ```toml
 [dependencies]
-moqt = "0.0.1"
+moqt = "0.0.2"
 ```
 
 To subscribe to a track, and to print the size of each object:

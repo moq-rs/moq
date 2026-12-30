@@ -12,12 +12,18 @@ members = [
     "reserved/moqe", # Extension
     "reserved/moqf", # Format
     "reserved/moqg", # Geocode
+    "reserved/moqh", # High Profile
+    "reserved/moqi", # Integration
+    "reserved/moqj", # Javascript
+    "reserved/moqk", # Kia
     "reserved/moql", # Lite/LOC
     "reserved/moqm", # Media
     "reserved/moqn", # Network
     "reserved/moqs", # Server
     "reserved/moqw", # WebAssembly
     "reserved/moqx", # X?
+    # To be published
+    "reserved/moqo", "reserved/moqq", "reserved/moqu", "reserved/moqv", "reserved/moqy", "reserved/moqz",
 ]
 resolver = "2"
 
@@ -25,7 +31,7 @@ resolver = "2"
 opt-level = 0
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 authors = ["Rain Liu <y@liu.mx>"]
 edition = "2024"
 rust-version = "1.89"
@@ -41,9 +47,9 @@ exhaustive_structs = "deny"
 exhaustive_enums = "deny"
 
 [workspace.dependencies]
-moqp = { version = "0.0.1", path = "moqp" }
-moqt = { version = "0.0.1", path = "moqt" }
-moqr = { version = "0.0.1", path = "moqr" }
+moqp = { version = "0.0.2", path = "moqp" }
+moqt = { version = "0.0.2", path = "moqt" }
+moqr = { version = "0.0.2", path = "moqr" }
 
 # common dependencies
 sansio = "2.0.0"

@@ -1,0 +1,18 @@
+[package]
+name = "moqy"
+version = "0.0.0"
+authors = ["Rain Liu <y@liu.mx>"]
+edition = "2024"
+rust-version.workspace = true
+description = "Media over QUIC - Yet"
+license = "MIT/Apache-2.0"
+documentation = "https://docs.rs/moqy"
+homepage = "https://moq.rs"
+repository = "https://github.com/moq-rs/moq"
+#TODO: to be published
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]

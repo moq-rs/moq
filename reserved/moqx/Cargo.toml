@@ -5,10 +5,11 @@ authors = ["Rain Liu <y@liu.mx>"]
 edition = "2024"
 rust-version.workspace = true
 description = "Media over QUIC - X"
-license = "MIT OR pache-2.0"
+license = "MIT/Apache-2.0"
 documentation = "https://docs.rs/moqx"
 homepage = "https://moq.rs"
 repository = "https://github.com/moq-rs/moq"
+publish = false
 
 [lints]
 workspace = true
