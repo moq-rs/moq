@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use moq_interop::{
+use interop::{
     Certificate, IS_WEB_TRANSPORT, Mode, Namespaces, Object, Peer, Receiver, Server, connect,
     drafts, fetch_all, fetchable, free_port, in_time, programs, publish, publish_and_pause,
     serve_fetch, test_track, track_name, write_range,

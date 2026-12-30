@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use moq_interop::{
+use interop::{
     Certificate, IS_WEB_TRANSPORT, Mode, Object, Peer, Receiver, Server, connect, drafts,
     fetch_all, fetchable, free_port, in_time, programs, publish, publish_some, serve_fetch,
     test_track, track_name, write_range,
