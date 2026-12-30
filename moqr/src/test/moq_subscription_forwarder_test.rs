@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use moqp::{
     AbsoluteLocation, BeginSubgroupOptions, DataStreamId, Error, FlowControlState, FullTrackName,
-    LocationFilter, ObjectHeader, PublishDone, PublishDoneStatusCode, PublishOk, RequestErrorCode,
-    RequestId, RequestUpdateParameters, ResetStreamErrorCode, SubgroupIdFormat, SubscribeRequest,
-    TrackConsumer, TrackItem, TrackNamespace, encode_properties, property,
+    LocationFilter, ObjectHeader, PropertyValue, PublishDone, PublishDoneStatusCode, PublishOk,
+    RequestErrorCode, RequestId, RequestUpdateParameters, ResetStreamErrorCode, SubgroupIdFormat,
+    SubscribeRequest, TrackConsumer, TrackItem, TrackNamespace, encode_properties, property,
 };
 use rstest::rstest;
 
@@ -759,6 +759,128 @@ fn a_source_that_breaks_the_order_gets_errors() {
         test.try_give(TrackItem::BeginFetch { data_stream_id })
             .is_err()
     );
+}
+
+const C: DataStreamId = DataStreamId::new(300);
+
+/// The second publisher begins its groups again. Everybody goes on where the first one was.
+#[test]
+fn another_source_can_take_over() {
+    let mut test = Test::new();
+    let (early, slow) = (test.subscriber(), test.subscriber());
+    test.begin(A, 0);
+    test.object(A, 0, 0, "a");
+    test.object(A, 0, 1, "b");
+    test.read(early);
+    // Half of an object.
+    let half = |stream, id| TrackItem::BeginObject {
+        data_stream_id: stream,
+        header: header(0, id),
+        length: 2,
+        at: Instant::now(),
+    };
+    let payload = |stream, text: &'static str| TrackItem::ObjectPayload {
+        data_stream_id: stream,
+        payload: Bytes::from_static(text.as_bytes()),
+    };
+    test.give(half(A, 2));
+    test.give(payload(A, "c"));
+    test.read(early);
+    test.forwarder.change_source();
+    assert!(test.try_give(payload(A, "c")).is_err());
+    let late = test.subscriber();
+
+    test.begin(C, 0);
+    for (id, text) in [(0, "a"), (1, "b")] {
+        test.object(C, 0, id, text);
+    }
+    test.give(half(C, 2));
+    test.give(payload(C, "cc"));
+    test.object(C, 0, 3, "d");
+    test.end(C);
+    test.begin(B, 1);
+    test.object(B, 1, 0, "e");
+    test.end(B);
+    for id in [early, slow, late] {
+        test.read(id);
+    }
+    let rest = ["group 0: 2 cc 3 d end", "group 1: 0 e end"];
+    assert_eq!(test.streams(early)[1..], rest);
+    assert_eq!(test.streams(early)[0], "group 0: 0 a 1 b 2 c reset 1");
+    // It has read nothing of the stream that is gone.
+    assert_eq!(test.streams(slow), rest);
+    // Object 2 is the Largest one that it knows of.
+    assert_eq!(test.streams(late), ["group 0: 3 d end", "group 1: 0 e end"]);
+    let TrackItem::BeginSubgroup { options, .. } = &test.begins[1] else {
+        panic!("{:?}", test.begins);
+    };
+    assert!(!options.begins_with_first_object);
+    assert_eq!(test.forwarder.buffered_bytes(), 0);
+}
+
+/// Only the ID of the first object says which subgroup it is, and that object is left out.
+#[test]
+fn a_skipped_object_still_names_its_subgroup() {
+    let mut test = Test::new();
+    let id = test.subscriber();
+    test.subgroup = 4;
+    test.begin_with(A, 0, SubgroupIdFormat::FirstObject);
+    let mut source = test.forwarder.at(test.now);
+    source
+        .skip_object(SOURCE, A, &header_in(4, 0, 4), 3)
+        .unwrap();
+    source
+        .object_payload(SOURCE, A, Bytes::from_static(b"abc"))
+        .unwrap();
+    test.object(A, 0, 6, "x");
+    test.end(A);
+    test.read(id);
+    assert_eq!(test.streams(id), ["group 0: 6 x end"]);
+    let TrackItem::BeginSubgroup { subgroup, .. } = test.begins[0] else {
+        panic!("{:?}", test.begins);
+    };
+    assert_eq!(subgroup, SubgroupIdFormat::Present(4));
+}
+
+#[test]
+fn a_datagram_comes_once() {
+    let mut test = Test::new();
+    let id = test.subscriber();
+    for object in [1, 2, 1, 2, 3] {
+        test.give(TrackItem::Datagram {
+            header: ObjectHeader::new(0, object),
+            payload: Bytes::from_static(b"x"),
+            last_in_group: false,
+            at: test.now,
+        });
+    }
+    test.read(id);
+    assert_eq!(test.others(id), ["0.1", "0.2", "0.3"]);
+}
+
+/// Many subscribers ask for a new group, and the publisher hears it once (9.20.18).
+#[test]
+fn requests_for_a_new_group_become_one() {
+    let dynamic = PropertyValue::Integer(1);
+    let extensions = encode_properties([(property::DYNAMIC_GROUPS, dynamic)]).unwrap();
+    let largest = Some(AbsoluteLocation::new(5, 1));
+    let mut forwarder = MoQSubscriptionForwarder::with_track(name(), largest, extensions);
+    assert!(!forwarder.new_group_request(5), "there is one already");
+    assert!(forwarder.new_group_request(0));
+    assert!(!forwarder.new_group_request(0));
+    assert!(forwarder.new_group_request(6));
+    assert!(!forwarder.new_group_request(6));
+    assert!(!forwarder.new_group_request(0));
+    assert!(forwarder.new_group_request(8));
+    forwarder.update_largest(AbsoluteLocation::new(5, 9));
+    assert!(!forwarder.new_group_request(7), "still the same group");
+    forwarder.update_largest(AbsoluteLocation::new(6, 0));
+    assert!(forwarder.new_group_request(7));
+    forwarder.change_source();
+    assert!(forwarder.new_group_request(7));
+
+    let mut other = MoQSubscriptionForwarder::new(name());
+    assert!(!other.new_group_request(0), "the publisher cannot do that");
 }
 
 /// Whatever happens in whatever order: each subscriber gets each stream without gaps, with one

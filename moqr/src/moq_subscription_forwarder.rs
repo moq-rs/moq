@@ -6,11 +6,13 @@ use moqp::{
     FullTrackName, LocationFilter, MoQPublishError, ObjectHeader, PublishDone, PublishOk,
     PublishRequest, RequestError, RequestErrorCode, RequestId, RequestUpdateOk,
     RequestUpdateParameters, ResetStreamErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRange,
-    SubscribeRequest, TrackConsumer, TrackItem, to_subscribe_range,
+    SubscribeRequest, TrackConsumer, TrackItem, TrackProperties, to_subscribe_range,
 };
 
 /// What an item takes at least, so that empty ones count as well.
 const ITEM_BYTES: usize = 64;
+/// How many subgroups, and how many datagrams, it remembers in case they come again.
+const MAX_REMEMBERED: usize = 256;
 
 /// One of the subscribers of a forwarder, which gives them their IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -56,6 +58,8 @@ pub enum ForwarderEvent {
 /// last one has read it, so a slow subscriber does not hold up the others, and costs no more than
 /// `ForwarderSettings::max_bytes`.
 ///
+/// The source may change (`change_source`), without the subscribers noticing more than a gap.
+///
 /// It has live data only. Who asks for a fill gets the live part here, and the rest from whoever
 /// keeps old objects. A stream of the source is a stream for each subscriber that wants all of
 /// it. Who comes later begins with the next object.
@@ -73,6 +77,12 @@ pub struct MoQSubscriptionForwarder {
     bytes: usize,
     /// The source has ended.
     is_done: bool,
+    /// The last complete object of each subgroup, and the datagrams. After `change_source`, the
+    /// new source may send them again.
+    received: BTreeMap<(u64, u64), u64>,
+    received_datagrams: BTreeSet<AbsoluteLocation>,
+    /// The highest NEW_GROUP_REQUEST that the source knows of and has not answered with a group.
+    new_group_request: Option<u64>,
 
     subscribers: BTreeMap<SubscriberId, Subscriber>,
     /// When a stream that has sent nothing yet goes stale.
@@ -94,10 +104,14 @@ struct Subgroup {
     begins_with_first_object: bool,
     first_object: Option<u64>,
     last_object: Option<u64>,
+    /// The group and the subgroup, once there is an object.
+    place: Option<(u64, u64)>,
     /// Of the publisher.
     timeouts: DeliveryTimeouts,
     /// Payload bytes that the current object still needs.
     remaining: u64,
+    /// Nobody gets the current object.
+    is_skipping: bool,
     complete_at: Option<Instant>,
     /// What at least one subscriber has not read yet.
     items: VecDeque<Entry>,
@@ -274,6 +288,9 @@ impl MoQSubscriptionForwarder {
             open: BTreeMap::new(),
             bytes: 0,
             is_done: false,
+            received: BTreeMap::new(),
+            received_datagrams: BTreeSet::new(),
+            new_group_request: None,
             subscribers: BTreeMap::new(),
             deadlines: BTreeSet::new(),
             next_id: 0,
@@ -303,7 +320,24 @@ impl MoQSubscriptionForwarder {
 
     /// The source has more than we have seen, for example because it was paused.
     pub fn update_largest(&mut self, largest: AbsoluteLocation) {
+        if self.largest.is_none_or(|known| known.group < largest.group) {
+            self.new_group_request = None;
+        }
         self.largest = self.largest.max(Some(largest));
+    }
+
+    /// A subscriber asks for a new group: with the largest Group ID that it knows plus 1, or 0
+    /// (9.20.18). Says whether the source has to be asked. It does not if it cannot do that, if
+    /// there is such a group already, or if one that was asked for is still to come.
+    pub fn new_group_request(&mut self, group: u64) -> bool {
+        let properties = TrackProperties::try_from(&self.extensions).unwrap_or_default();
+        let is_there = self.largest.is_some_and(|largest| group <= largest.group);
+        let is_asked = self.new_group_request.is_some_and(|asked| asked >= group);
+        if properties.dynamic_groups != Some(true) || (group != 0 && is_there) || is_asked {
+            return false;
+        }
+        self.new_group_request = Some(group);
+        true
     }
 
     /// Of all that waits for some subscriber.
@@ -699,6 +733,26 @@ impl MoQSubscriptionForwarder {
         }
     }
 
+    /// Another source takes over, for example because the publisher has gone. The subscriptions
+    /// go on. Streams that are open are reset, and what the new source sends again is left out.
+    pub fn change_source(&mut self) {
+        for key in std::mem::take(&mut self.open).into_values() {
+            self.reset_subgroup(key, ResetStreamErrorCode::CANCELLED);
+        }
+        // It knows nothing of the requests.
+        self.new_group_request = None;
+    }
+
+    fn remember_object(&mut self, header: &ObjectHeader) {
+        if let Some(subgroup) = header.subgroup {
+            let last = self.received.entry((header.group, subgroup)).or_default();
+            *last = header.id.max(*last);
+            if self.received.len() > MAX_REMEMBERED {
+                self.received.pop_first();
+            }
+        }
+    }
+
     fn begin_subgroup(&mut self, source: (RequestId, DataStreamId), begin: TrackItem) {
         let options = match &begin {
             TrackItem::BeginSubgroup { options, .. } => *options,
@@ -713,8 +767,10 @@ impl MoQSubscriptionForwarder {
             begins_with_first_object: options.begins_with_first_object,
             first_object: None,
             last_object: None,
+            place: None,
             timeouts,
             remaining: 0,
+            is_skipping: false,
             complete_at: None,
             items: VecDeque::new(),
             first_position: 0,
@@ -736,8 +792,11 @@ impl MoQSubscriptionForwarder {
         source: (RequestId, DataStreamId),
         header: &ObjectHeader,
         length: u64,
-        item: TrackItem,
+        item: Option<TrackItem>,
     ) -> Result<(), Error> {
+        let place = header.subgroup.map(|subgroup| (header.group, subgroup));
+        let last = place.and_then(|place| self.received.get(&place));
+        let is_known = last.is_some_and(|last| *last >= header.id);
         let (key, subgroup) = self.source_subgroup(source)?;
         if subgroup.remaining > 0 {
             return Err(api_error("the object before is not complete"));
@@ -745,6 +804,7 @@ impl MoQSubscriptionForwarder {
         subgroup.check(header)?;
         subgroup.remaining = length;
         subgroup.last_object = Some(header.id);
+        subgroup.place = place;
         let position = subgroup.end_position();
         if subgroup.first_object.is_none() {
             subgroup.first_object = Some(header.id);
@@ -752,8 +812,16 @@ impl MoQSubscriptionForwarder {
                 subgroup.timeouts.override_with(&header.extensions);
             }
         }
+        subgroup.is_skipping = is_known;
+        let Some(item) = item.filter(|_| !is_known) else {
+            subgroup.is_skipping = true;
+            return Ok(());
+        };
         let location = location_of(header);
         self.update_largest(location);
+        if length == 0 {
+            self.remember_object(header);
+        }
 
         let (mut new, mut ended) = (Vec::new(), Vec::new());
         for (id, subscriber) in &self.subscribers {
@@ -840,6 +908,16 @@ impl MoQSubscriptionForwarder {
             return Err(api_error("the payload is longer than its object"));
         };
         subgroup.remaining = remaining;
+        if subgroup.is_skipping {
+            return Ok(());
+        }
+        if remaining == 0
+            && let (Some(id), Some(place)) = (subgroup.last_object, subgroup.place)
+        {
+            let mut header = ObjectHeader::new(place.0, id);
+            header.subgroup = Some(place.1);
+            self.remember_object(&header);
+        }
         self.push(key, item);
         self.make_room();
         Ok(())
@@ -892,6 +970,12 @@ impl MoQSubscriptionForwarder {
 
     fn datagram(&mut self, header: &ObjectHeader, item: &TrackItem) {
         let location = location_of(header);
+        if !self.received_datagrams.insert(location) {
+            return;
+        }
+        if self.received_datagrams.len() > MAX_REMEMBERED {
+            self.received_datagrams.pop_first();
+        }
         self.update_largest(location);
         let max = self.settings.max_datagrams;
         for subscriber in self.subscribers.values_mut() {
@@ -912,6 +996,21 @@ impl MoQSubscriptionForwarder {
         for subscriber in self.subscribers.values_mut() {
             subscriber.done = Some(done.clone());
         }
+    }
+}
+
+impl ForwarderAt<'_> {
+    /// Instead of a `BeginObject`: nobody gets this one, because it is known not to exist. Its
+    /// payload may follow as always.
+    pub fn skip_object(
+        &mut self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+        header: &ObjectHeader,
+        length: u64,
+    ) -> Result<(), Error> {
+        let source = (request_id, data_stream_id);
+        self.forwarder.begin_object(source, header, length, None)
     }
 }
 
@@ -940,7 +1039,7 @@ impl TrackConsumer for ForwarderAt<'_> {
                 ..
             } => {
                 let (source, header, length) = (source(data_stream_id), header.clone(), *length);
-                forwarder.begin_object(source, &header, length, item)
+                forwarder.begin_object(source, &header, length, Some(item))
             }
             TrackItem::ObjectPayload {
                 data_stream_id,
