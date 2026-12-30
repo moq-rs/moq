@@ -2,6 +2,7 @@
 //! starts, a `Peer`. Our side is a session of `moqt` in the test itself, so the test sees
 //! every object.
 
+mod namespaces;
 mod peer;
 #[path = "../../examples/examples/util/mod.rs"]
 mod sessions;
@@ -18,6 +19,7 @@ use anyhow::{Context, Result};
 use moqt::proto::Version;
 use moqt::{Config, MoQSession, Transport};
 
+pub use namespaces::Namespaces;
 pub use peer::Peer;
 pub use track::{
     Mode, Object, Published, Receiver, fetch_all, fetchable, publish, publish_and_pause,
