@@ -1685,8 +1685,7 @@ async fn our_relay_from_quiche_to_quiche(
     in_time(async {
         let relay = RelayServer::new(BOTH)?;
         let port = relay.port()?;
-        // The relay needs somebody who publishes the namespace. It is asked for the track, and says
-        // that it is there but empty.
+        // Until then, we have the track, and nothing in it.
         let holder = relay.connect().await?;
         let mut held = holder.publish(PublishRequest::new(track_name())).await?;
         let mut subscribers = Vec::new();
@@ -1831,9 +1830,10 @@ async fn our_relay_tells_quiche_of_namespaces(
         let request = SubscribeNamespace::new(namespace("live"));
         let mut namespaces = session.subscribe_namespace(request).await?;
         let args = ["--role=client", "--action=publish_namespace", "--ns=live/a"];
-        start(from, Mode::Spg, port, &args)?.succeed().await?;
-        // It has gone at once.
+        let mut publisher = start(from, Mode::Spg, port, &args)?;
+        // Read later, it would be left out: it goes at once.
         assert_eq!(namespaces.next().await?, came("live/a"));
+        publisher.succeed().await?;
         assert_eq!(namespaces.next().await?, went("live/a"));
         let wanted = [
             "SUBSCRIBE_NAMESPACE accepted",
@@ -1847,7 +1847,7 @@ async fn our_relay_tells_quiche_of_namespaces(
     .await
 }
 
-/// QUICHE learns that nobody has the track, and where it is if somebody has.
+/// QUICHE learns that nobody publishes the track, and what our publisher says about it.
 #[rstest]
 #[tokio::test]
 #[ignore = "needs raw_moqt"]
@@ -1862,12 +1862,20 @@ async fn our_relay_answers_quiche(
         peer.wait_for("sub: refused, code 16").await?;
 
         let publisher = relay.connect().await?;
-        let mut request = PublishRequest::new(track_name());
-        request.largest = Some(AbsoluteLocation::new(4, 2));
-        let _track = publisher.publish(request).await?;
+        let _track = publisher.publish(PublishRequest::new(track_name())).await?;
         let args = ["--role=client", "--action=track_status"];
         let mut peer = start(version, Mode::Spg, port, &args)?;
-        peer.wait_for("status: largest ").await?;
+        // Nobody has the track now, so the relay has to ask.
+        let Some(Request::TrackStatus(request)) = publisher.next_request().await? else {
+            anyhow::bail!("not a TRACK_STATUS");
+        };
+        let mut ok = TrackStatusOk::default();
+        ok.largest = Some(AbsoluteLocation::new(4, 2));
+        ok.track_properties = track_properties()?;
+        request.accept(ok)?;
+        let lines = peer.succeed().await?;
+        let wanted = "status: largest (4; 2), properties e=200".to_owned();
+        assert!(lines.contains(&wanted), "{lines:?}");
         Ok(())
     })
     .await
