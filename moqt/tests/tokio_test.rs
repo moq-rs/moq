@@ -196,14 +196,12 @@ async fn each_side_knows_the_address_of_the_other(client: Kind, server: Kind) {
     let mut here = None;
     let (mut is_there, mut is_here) = (false, false);
     let test = poll_fn(|cx| {
-        if here.is_none() {
-            if let Poll::Ready(connection) = server.poll_accept(cx) {
-                assert_eq!(
-                    connection.as_ref().unwrap().remote_addr(),
-                    Some(client_addr)
-                );
-                here = connection;
-            }
+        if here.is_none()
+            && let Poll::Ready(connection) = server.poll_accept(cx)
+        {
+            let remote_addr = connection.as_ref().unwrap().remote_addr();
+            assert_eq!(remote_addr, Some(client_addr));
+            here = connection;
         }
         // The first one has to go on until the other is connected, too.
         for (side, is_connected) in [
