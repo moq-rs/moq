@@ -29,18 +29,46 @@ jobs:
       - name: Run a session on smol
         run: cargo test -p moqt --features runtime-smol --test smol_test
 
-  quiche:
-    name: Test on Cloudflare's quiche
-    # It builds BoringSSL. That needs `cmake` and Clang, which are on this system.
+  quic:
+    name: Test over QUIC-Transports
+    # On both transports. The one on `quiche` builds BoringSSL. That needs `cmake` and Clang,
+    # which are on this system.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Without the default features, because `web-transport-quinn` is one of them.
+      - name: Run tests on `transport-quinn`
+        run: |
+          cargo test -p moqt --no-default-features --features transport-quinn,runtime-tokio,runtime-smol \
+            --lib --test transport_quinn --test tokio_test --test relay_test --test smol_test
       # `quiche` reads the clock itself, so this takes real time. How late important data is
       # depends too much on the load of this computer: run `priority_tests` on your own.
-      - name: Run tests
+      - name: Run tests on `transport-quiche`
         run: |
           cargo test -p moqt --features transport-quiche,runtime-smol \
             --lib --test transport_quiche --test tokio_test --test relay_test --test smol_test -- --skip priority_tests
+
+  web_transport:
+    name: Test over Web-Transports
+    # On both transports for QUIC. The one on `quiche` builds BoringSSL.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests on `web-transport-quinn`
+        run: |
+          cargo test -p moqt --features web-transport-quinn,web-transport-quiche,runtime-smol \
+            --lib --test web_transport_quinn --test tokio_test --test relay_test --test smol_test
+      # It takes real time as well.
+      - name: Run tests on `web-transport-quiche`
+        run: |
+          cargo test -p moqt --features web-transport-quiche \
+            --test web_transport_quiche -- --skip priority_tests
+      # Here, because all features need BoringSSL. A broken link or a public item without
+      # documentation fails.
+      - name: Build the documentation
+        run: cargo doc --workspace --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   bench:
     name: Benchmarks
@@ -53,28 +81,6 @@ jobs:
         run: cargo bench -p moqp --bench session
       - name: All transports over loopback
         run: cargo bench -p moqt --all-features --bench throughput
-
-  web_transport:
-    name: Test over WebTransport
-    # On both transports for QUIC. The one on `quiche` builds BoringSSL.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Run tests
-        run: |
-          cargo test -p moqt --features web-transport-quinn,web-transport-quiche,runtime-smol \
-            --lib --test web_transport_quinn --test tokio_test --test relay_test --test smol_test
-      # It takes real time as well.
-      - name: Run tests on `quiche`
-        run: |
-          cargo test -p moqt --features web-transport-quiche \
-            --test web_transport_quiche -- --skip priority_tests
-      # Here, because all features need BoringSSL. A broken link or a public item without
-      # documentation fails.
-      - name: Build the documentation
-        run: cargo doc --workspace --all-features --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
 
   msrv:
     name: MSRV
