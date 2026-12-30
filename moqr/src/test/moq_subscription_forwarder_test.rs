@@ -175,12 +175,13 @@ impl Test {
 
     /// Everything, and there is always room.
     fn read(&mut self, id: SubscriberId) {
-        while self.step(id) {
-            let streams: Vec<_> = self.received.keys().copied().collect();
-            for (subscriber, stream) in streams {
-                if subscriber == id {
-                    self.unblock(id, stream);
-                }
+        loop {
+            let streams = self.received.keys().filter(|(of, _)| *of == id);
+            for (_, stream) in streams.copied().collect::<Vec<_>>() {
+                self.unblock(id, stream);
+            }
+            if !self.step(id) {
+                return;
             }
         }
     }
@@ -455,8 +456,10 @@ fn a_reset_of_the_source_reaches_those_who_know_the_stream() {
 /// The oldest subgroup goes, and only for those who wait for it.
 #[test]
 fn who_is_too_far_behind_loses_the_oldest_subgroup() {
-    let mut settings = ForwarderSettings::default();
-    settings.max_bytes = 5_000;
+    let settings = ForwarderSettings {
+        max_bytes: 5_000,
+        ..ForwarderSettings::default()
+    };
     let forwarder = MoQSubscriptionForwarder::new(name()).with_settings(settings);
     let mut test = Test::with(forwarder);
     let (fast, slow, stuck) = (test.subscriber(), test.subscriber(), test.subscriber());
@@ -578,8 +581,10 @@ fn the_first_object_can_change_the_timeouts() {
 
 #[test]
 fn datagrams_wait_only_for_a_while() {
-    let mut settings = ForwarderSettings::default();
-    settings.max_datagrams = 3;
+    let settings = ForwarderSettings {
+        max_datagrams: 3,
+        ..ForwarderSettings::default()
+    };
     let forwarder = MoQSubscriptionForwarder::new(name()).with_settings(settings);
     let mut test = Test::with(forwarder);
     let id = test.subscriber();
@@ -736,8 +741,10 @@ fn random_steps_leave_nothing_behind() {
             random ^= random << 17;
             random % count
         };
-        let mut settings = ForwarderSettings::default();
-        settings.max_bytes = 2_000;
+        let settings = ForwarderSettings {
+            max_bytes: 2_000,
+            ..ForwarderSettings::default()
+        };
         let mut test = with_timeout(property::OBJECT_DELIVERY_TIMEOUT, ms(50));
         test.forwarder = test.forwarder.with_settings(settings);
         let mut subscribers = Vec::new();
