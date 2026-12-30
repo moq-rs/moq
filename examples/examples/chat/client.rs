@@ -12,6 +12,7 @@ mod chat;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::pin;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
@@ -120,6 +121,8 @@ async fn main() -> Result<()> {
     }
     let transport = listen(&args)?;
     let mut lines = lines();
+    // A new one in each round would miss a signal between two rounds.
+    let mut ctrl_c = pin!(tokio::signal::ctrl_c());
     loop {
         let next_connection = async {
             match &transport {
@@ -153,7 +156,7 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
             }
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut ctrl_c => break,
         }
     }
     chat.leave()?;

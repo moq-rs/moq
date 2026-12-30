@@ -7,11 +7,11 @@ mod chat;
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as sync;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use moqr::{ForwarderSettings, MoQSubscriptionForwarder};
@@ -559,8 +559,20 @@ impl Program {
         writeln!(self.input, "{line}").unwrap();
     }
 
+    /// Until it ends by itself.
+    fn end(&mut self) -> ExitStatus {
+        let end = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < end, "it does not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn succeed(mut self) {
-        assert!(self.child.wait().unwrap().success());
+        assert!(self.end().success());
     }
 }
 
@@ -704,7 +716,7 @@ fn the_relay_tells_the_time() {
         let args = ["--connect-url", &uri, "--ca", cert, "--objects", "2"];
         // The PUBLISH may come after the first of them, who asks again then.
         let first = std::iter::repeat_with(|| Program::run("moq_text_client", &args));
-        let is_there = |mut client: Program| client.child.wait().unwrap().success();
+        let is_there = |mut client: Program| client.end().success();
         assert!(first.take(50).any(is_there));
         let versions = ["18", "22", "22,18"];
         let clients = versions.map(|versions| {
@@ -724,7 +736,7 @@ fn the_relay_has_only_one_endpoint() {
     let args = ["--ca", pem.0.to_str().unwrap(), "--connect-url"];
     let mut lost = Program::start("alice", &[&args[..], &[&uri]].concat());
     relay.wait_for("nothing is at Some(\"/moq-relay\")");
-    assert!(!lost.child.wait().unwrap().success());
+    assert!(!lost.end().success());
     let uri = uri.replace("/moq-relay", "/chat");
     let mut alice = Program::start("alice", &[&args[..], &[&uri]].concat());
     alice.wait_for("connected with");

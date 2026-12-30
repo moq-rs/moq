@@ -13,6 +13,7 @@ mod util;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::pin;
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Parser};
@@ -127,6 +128,8 @@ async fn main() -> Result<()> {
     let relay = Relay::new(util::runtime()?, args.settings());
     let transport = args.listen()?;
     let mut sessions = JoinSet::new();
+    // A new one in each round would miss a signal between two rounds.
+    let mut ctrl_c = pin!(tokio::signal::ctrl_c());
     loop {
         tokio::select! {
             connection = transport.accept() => {
@@ -139,7 +142,7 @@ async fn main() -> Result<()> {
                 log::info!("GOAWAY to {} sessions", sessions.len());
                 relay.goaway(&Goaway::default());
             }
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut ctrl_c => break,
         }
     }
     transport.close();
