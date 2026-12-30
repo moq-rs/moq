@@ -50,7 +50,7 @@ fn with_two_gaps(mut header: ObjectHeader, nests: bool) -> ObjectHeader {
     let mut second = gap.clone();
     if nests {
         let nested = encode_properties([gap.clone()]).unwrap();
-        let nested = PropertyValue::Bytes(nested.into());
+        let nested = PropertyValue::Bytes(nested);
         second = (property::IMMUTABLE_PROPERTIES, nested);
     }
     header.extensions = encode_properties([gap, second]).unwrap();
