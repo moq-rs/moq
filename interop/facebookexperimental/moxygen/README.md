@@ -1,11 +1,9 @@
 # Interop with moxygen
 
-| File | What it is |
-| --- | --- |
-| `REVISION` | the commit of moxygen. It names the commits of folly, fizz, wangle, mvfst and proxygen |
-| `build.sh` | builds the programs into `target/interop/moxygen` |
-| `chat.patch` | what it changes in `moqchatclient` before that |
-| `moxygen_test.rs` | the tests |
+These tests run `moqt` against [moxygen](https://github.com/facebookexperimental/moxygen), at drafts 18 and 22, over
+QUIC and WebTransport. [How to run them](../../README.md#how-to-run-them) is the same for all peers.
+
+## The programs
 
 | Program | What the tests use it for |
 | --- | --- |
@@ -26,17 +24,36 @@ property of its own, which decides whether the relay offers it.
 moxygen itself has all these programs, over QUIC and over WebTransport. So there is none of ours here, unlike
 for QUICHE.
 
+## Build
+
 `build.sh` needs git, CMake, Ninja, a C++20 compiler and some libraries. moxygen has a script that
 installs them, for Linux and macOS:
 
-    interop/facebookexperimental/moxygen/build.sh fetch
-    target/interop/src/moxygen/standalone/install-system-deps.sh
-    interop/facebookexperimental/moxygen/build.sh
+```bash
+interop/facebookexperimental/moxygen/build.sh fetch
+```
+
+```bash
+target/interop/src/moxygen/standalone/install-system-deps.sh
+```
+
+```bash
+interop/facebookexperimental/moxygen/build.sh
+```
+
+| File | What it is |
+| --- | --- |
+| `REVISION` | the commit of moxygen. It names the commits of folly, fizz, wangle, mvfst and proxygen |
+| `build.sh` | builds the programs into `target/interop/moxygen` |
+| `chat.patch` | what it changes in `moqchatclient` before that |
+| `moxygen_test.rs` | the tests |
 
 Built with GCC 11, `moqchatclient` crashes right after its first request has been answered. The likely
 cause is a fault of GCC, which destroys some temporary values of a coroutine twice, among them structs with
 strings (GCC bugs 98401 and 107288). `chat.patch` makes these values outside of the coroutines, and
 changes nothing else. Built with Clang, the program does not crash.
+
+## Differences
 
 Where moxygen does something else than we expect, the tests go around it:
 
@@ -51,7 +68,6 @@ Where moxygen does something else than we expect, the tests go around it:
 | At draft 18, moxygen puts a length in front of TRACK_NAMESPACE_PREFIX. The draft and QUICHE do not, and nor do we | the prefix changes only at draft 22 |
 | Over WebTransport, `moqchatclient` stops our control stream before it closes the session, and we say that this is against the draft | a test expects that |
 | With `--publish`, `moqtextclient` does not end before the session does | we close the session |
-
 | moxygen's interface for the objects of a FETCH has no priority, so each of them says 128 | a filter on the priority of such objects goes by that |
 
 moxygen does not have PUBLISH_STATE_NOTIFY, and no range filters: it does not send MAX_FILTER_RANGES.
