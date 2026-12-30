@@ -6,9 +6,14 @@
 mod events;
 mod fetch_handle;
 mod fetch_publisher;
+mod namespace_request;
+mod publish_namespace_handle;
+mod reports;
 mod request;
 pub(crate) mod state;
 mod stream_publisher;
+mod subscribe_namespace_handle;
+mod subscribe_tracks_handle;
 mod subscription_handle;
 mod track_publisher;
 
@@ -17,9 +22,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use moqp::{
-    Command, ControlMessage, Event, Fetch, Goaway, MoQSettings, PublishRequest, RequestId,
-    ResetStreamErrorCode, Role, SessionCloseErrorCode, Setup, SubscribeRequest, TrackStatus,
-    TrackStatusOk, TransportType, Version,
+    Command, ControlMessage, Event, Fetch, Goaway, MoQSettings, PublishNamespace, PublishRequest,
+    RequestId, ResetStreamErrorCode, Role, SessionCloseErrorCode, Setup, SubscribeNamespace,
+    SubscribeRequest, SubscribeTracks, TrackStatus, TrackStatusOk, TransportType, Version,
 };
 
 use self::state::{Handle, MoQSessionRef, State};
@@ -30,8 +35,13 @@ use crate::{Error, MoQUri};
 
 pub use self::fetch_handle::FetchHandle;
 pub use self::fetch_publisher::{FetchPublisher, FetchStreamPublisher};
+pub use self::publish_namespace_handle::{PublishNamespaceHandle, PublishedNamespace};
 pub use self::request::{IncomingRequest, Request};
 pub use self::stream_publisher::StreamPublisher;
+pub use self::subscribe_namespace_handle::{
+    NamespaceEvent, NamespacePublishHandle, SubscribeNamespaceHandle,
+};
+pub use self::subscribe_tracks_handle::{SubscribeTracksHandle, TracksPublishHandle};
 pub use self::subscription_handle::SubscriptionHandle;
 pub use self::track_publisher::TrackPublisher;
 
@@ -113,6 +123,12 @@ const _: () = {
     assert_send::<FetchHandle>();
     assert_send::<FetchPublisher>();
     assert_send::<FetchStreamPublisher>();
+    assert_send::<PublishNamespaceHandle>();
+    assert_send::<PublishedNamespace>();
+    assert_send::<SubscribeNamespaceHandle>();
+    assert_send::<NamespacePublishHandle>();
+    assert_send::<SubscribeTracksHandle>();
+    assert_send::<TracksPublishHandle>();
     assert_send::<Error>();
 };
 
@@ -273,6 +289,50 @@ impl MoQSession {
             ControlMessage::TrackStatusOk(ok) => Ok(ok),
             _ => Ok(TrackStatusOk::default()), // The core gives no other answer.
         }
+    }
+
+    /// Tells the peer that we have tracks in a namespace. Returns when it has accepted. If the
+    /// future is dropped, the request is cancelled.
+    pub async fn publish_namespace(
+        &self,
+        publish_namespace: PublishNamespace,
+    ) -> Result<PublishNamespaceHandle, Error> {
+        let message = ControlMessage::PublishNamespace(publish_namespace);
+        let request_id = self.handle.with(|state| state.request(message))?;
+        let mut namespace = PublishNamespaceHandle::new(self.handle.clone(), request_id);
+        namespace.wait_for_ok().await?;
+        Ok(namespace)
+    }
+
+    /// Asks which namespaces there are, also from now on. Returns when the publisher has
+    /// accepted. If the future is dropped, the request is cancelled.
+    ///
+    /// The prefix must not overlap with that of another one that is open.
+    pub async fn subscribe_namespace(
+        &self,
+        subscribe_namespace: SubscribeNamespace,
+    ) -> Result<SubscribeNamespaceHandle, Error> {
+        let message = ControlMessage::SubscribeNamespace(subscribe_namespace);
+        let request_id = self.handle.with(|state| state.request(message))?;
+        let mut subscription = SubscribeNamespaceHandle::new(self.handle.clone(), request_id);
+        subscription.wait_for_ok().await?;
+        Ok(subscription)
+    }
+
+    /// Asks for every track in some namespaces, also from now on. Returns when the publisher has
+    /// accepted. If the future is dropped, the request is cancelled.
+    ///
+    /// Each track comes as a `Request::Publish` of `next_request`. It may be there before this
+    /// returns. The prefix must not overlap with that of another one that is open.
+    pub async fn subscribe_tracks(
+        &self,
+        subscribe_tracks: SubscribeTracks,
+    ) -> Result<SubscribeTracksHandle, Error> {
+        let message = ControlMessage::SubscribeTracks(subscribe_tracks);
+        let request_id = self.handle.with(|state| state.request(message))?;
+        let mut subscription = SubscribeTracksHandle::new(self.handle.clone(), request_id);
+        subscription.wait_for_ok().await?;
+        Ok(subscription)
     }
 
     /// The next request of the peer. `None`: the session has ended without an error.

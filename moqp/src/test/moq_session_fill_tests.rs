@@ -791,7 +791,7 @@ fn joining_fetches_that_are_refused() {
     let refused_with = |solo: &Solo| solo.refused_with(FETCH, FrameType::Fetch);
     // The stream of the SUBSCRIBE is there, but it is no subscription.
     let mut solo = Solo::connected(Draft18, Server);
-    solo.bidi(SUBSCRIBE, &unbuilt_request(Draft18, 0), true);
+    solo.bidi(SUBSCRIBE, &refused_request(Draft18, 0), true);
     solo.bidi(FETCH, &joining_fetch(2, 0, start), true);
     let code = RequestErrorCode::INVALID_JOINING_REQUEST_ID;
     assert_eq!(refused_with(&solo), code);

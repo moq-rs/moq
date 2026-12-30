@@ -71,8 +71,10 @@ pub enum TransportInput {
     },
     /// Bytes of the stream that the transport has accepted so far. An adapter has
     /// to report this for data streams: the session hands over only a little of
-    /// each at a time, and waits for it. Report bytes when they leave the buffer
-    /// of the adapter, so that little waits where it can no longer time out.
+    /// each at a time, and waits for it. It has to do so for request streams as
+    /// well: if too much waits there, the request ends. Report bytes when they
+    /// leave the buffer of the adapter, so that little waits where it can no
+    /// longer time out.
     Written {
         stream_id: StreamId,
         total: u64,

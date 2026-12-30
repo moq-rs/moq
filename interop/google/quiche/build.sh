@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds raw_moqt from QUICHE, at the commit in REVISION, into target/interop/quiche.
+# Builds raw_moqt and QUICHE's own relay and chat, at the commit in REVISION, into
+# target/interop/quiche.
 # It needs git, a C++20 compiler and Bazelisk (or the Bazel of QUICHE's .bazelversion).
 #
 #   QUICHE_REVISION   another commit, tag or branch
@@ -25,6 +26,9 @@ if [ "$(uname)" = Darwin ]; then
   sdk=$(xcrun --show-sdk-path)
   export BAZEL_CXXOPTS="-std=c++20:-idirafter$sdk" BAZEL_CONLYOPTS="-idirafter$sdk"
 fi
-"${BAZEL:-bazel}" build //quiche:raw_moqt
-install -m 755 bazel-bin/quiche/raw_moqt "$target/quiche/raw_moqt"
-echo "built $target/quiche/raw_moqt"
+programs=(raw_moqt moqt_relay moq_chat)
+"${BAZEL:-bazel}" build "${programs[@]/#///quiche:}"
+for program in "${programs[@]}"; do
+  install -m 755 "bazel-bin/quiche/$program" "$target/quiche/$program"
+done
+echo "built ${programs[*]} in $target/quiche"

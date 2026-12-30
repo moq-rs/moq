@@ -291,7 +291,7 @@ impl MoQSession {
     pub(super) fn publisher(&mut self, request_id: RequestId) -> Option<&mut TrackPublisher> {
         match &mut self.requests.get_mut(&request_id)?.track {
             Track::Publisher(publisher) => Some(publisher),
-            Track::Subscriber(_) | Track::Fetch(_) | Track::Status => None,
+            Track::Subscriber(_) | Track::Fetch(_) | Track::Status | Track::Namespaces(_) => None,
         }
     }
 

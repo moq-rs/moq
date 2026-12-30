@@ -1,7 +1,8 @@
-//! REQUEST_UPDATE and its answers (9.5), for subscriptions and for a FETCH.
+//! REQUEST_UPDATE and its answers (9.5), for every request but TRACK_STATUS.
 
 use super::bidi_stream_control::{Request, Track, check_our_tokens};
 use super::fetch_stream::ExpectedFetch;
+use super::namespaces::check_requested_namespace;
 use super::{MoQSession, api_error};
 use crate::compat18::{fills_are_fetches, has_max_request_updates};
 use crate::moq_framer::Frame;
@@ -9,7 +10,7 @@ use crate::{
     AbsoluteLocation, ControlMessage, Error, Event, FillParameters, LocationFilter, MoQStatsEvent,
     PublishDone, PublishDoneStatusCode, RangeFilter, RequestError, RequestErrorCode, RequestId,
     RequestUpdate, RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode,
-    SessionCloseErrorCode, to_subscribe_range,
+    SessionCloseErrorCode, TrackNamespace, to_subscribe_range,
 };
 
 /// We wait for the answer.
@@ -21,6 +22,10 @@ pub(super) struct SentUpdate {
 }
 
 impl SentUpdate {
+    pub(super) fn prefix(&self) -> Option<&TrackNamespace> {
+        self.params.track_namespace_prefix.as_ref()
+    }
+
     /// The publisher may have applied it already, so an object that only the new
     /// filter selects is no surprise.
     pub(super) fn may_select(&self, location: AbsoluteLocation) -> bool {
@@ -41,6 +46,12 @@ pub(super) struct ReceivedUpdate {
     wire_id: u64,
     params: RequestUpdateParameters,
     answer: Option<Result<RequestUpdateOk, RequestError>>,
+}
+
+impl ReceivedUpdate {
+    pub(super) fn prefix(&self) -> Option<&TrackNamespace> {
+        self.params.track_namespace_prefix.as_ref()
+    }
 }
 
 /// We sent no MAX_FILTER_RANGES, so the peer may send none. We refuse them without asking the
@@ -77,10 +88,8 @@ impl MoQSession {
         params: RequestUpdateParameters,
     ) -> Result<(), Error> {
         let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
-        if !request.is_ours && request.is_publisher() {
-            return Err(api_error(
-                "only the subscriber changes a SUBSCRIBE or a FETCH",
-            ));
+        if !request.may_be_updated(true) {
+            return Err(api_error("only the other side changes this request"));
         }
         if !request.accepted || request.is_ending() || request.send_ended {
             return Err(api_error("the request is not established"));
@@ -97,6 +106,9 @@ impl MoQSession {
         let in_fill = params.fill.iter().flat_map(|fill| &fill.range_filters);
         if params.range_filters.iter().chain(in_fill).next().is_some() {
             return Err(Error::NotSupported("range filters are not built yet"));
+        }
+        if let Some(prefix) = &params.track_namespace_prefix {
+            self.check_our_prefix(request.request, prefix, Some(request_id))?;
         }
         let wire_id = self.next_request_id;
         let frame = Frame::RequestUpdate {
@@ -188,6 +200,15 @@ impl MoQSession {
             return;
         }
         let update_id = self.next_peer_request();
+        let Some(request) = self.requests.get(&request_id) else {
+            return;
+        };
+        let prefix = params.track_namespace_prefix.as_ref();
+        let refused_prefix = prefix.and_then(|prefix| {
+            check_requested_namespace(prefix)
+                .and_then(|()| self.check_peer_prefix(request.request, prefix, Some(request_id)))
+                .err()
+        });
         let Some(request) = self.requests.get_mut(&request_id) else {
             return;
         };
@@ -204,6 +225,7 @@ impl MoQSession {
         }
         let refused = check_range_filters(&params.range_filters).err();
         let refused = refused.or_else(|| check_fill(params.fill.as_ref()).err());
+        let refused = refused.or(refused_prefix);
         let is_refused = refused.is_some();
         request.received_updates.push_back(ReceivedUpdate {
             request_id: update_id,
@@ -301,6 +323,9 @@ impl MoQSession {
         params: &RequestUpdateParameters,
         largest: Option<AbsoluteLocation>,
     ) {
+        if let Some(prefix) = &params.track_namespace_prefix {
+            self.set_prefix(request_id, prefix);
+        }
         if let Some(request) = self.requests.get_mut(&request_id) {
             let old_priority = request.settings.priority;
             let was_paused = !request.settings.forward;
@@ -315,13 +340,14 @@ impl MoQSession {
         }
     }
 
-    /// The publisher must end the request, whoever has sent the update.
+    /// The publisher must end the request, whoever has sent the update. If it is about
+    /// namespaces, the side that has got it must.
     fn end_after_failed_update(&mut self, request_id: RequestId) {
         let Some(request) = self.requests.get(&request_id) else {
             return;
         };
-        if !request.is_publisher() {
-            return; // Its PUBLISH_DONE is on the way.
+        if !request.is_served_by_us() {
+            return; // Its PUBLISH_DONE or its FIN is on the way.
         }
         let is_subscription = request.is_subscription();
         self.cancel_data_streams(request_id, ResetStreamErrorCode::CANCELLED);
@@ -330,7 +356,7 @@ impl MoQSession {
             .get(&request_id)
             .is_some_and(Request::is_ending);
         if !is_subscription {
-            // A FETCH has no PUBLISH_DONE. The reset of its data says it.
+            // The others have no PUBLISH_DONE. The reset of the data says it for a FETCH.
             if !is_ending {
                 self.emit_cancel(request_id, ResetStreamErrorCode::CANCELLED);
             }

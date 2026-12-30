@@ -40,6 +40,10 @@ struct Counts {
     statuses: usize,
     notifications: usize,
     goaways: usize,
+    namespaces: usize,
+    namespaces_done: usize,
+    blocked_tracks: usize,
+    finished: usize,
 }
 
 struct Random {
@@ -171,11 +175,17 @@ impl Random {
         track(["a", "b", "c"][self.choices.next(3)])
     }
 
+    /// Few of them, so that they often overlap.
+    fn namespace(&mut self) -> TrackNamespace {
+        let fields = (0..self.choices.next(3)).map(|_| ["a", "b"][self.choices.next(2)]);
+        TrackNamespace::new(fields.collect::<Vec<_>>())
+    }
+
     /// One thing that an application does. Much of it is wrong, and then it has
     /// no effect.
     fn act(&mut self, role: Role) {
         let open = self.pair.end(role).open();
-        match self.choices.next(40) {
+        match self.choices.next(44) {
             0 => {
                 let mut subscribe = SubscribeRequest::new(self.track());
                 subscribe.params.filter = self.filter();
@@ -206,7 +216,12 @@ impl Random {
             }
             8 if self.choices.next(3) == 0 => {
                 if let Some((id, _)) = self.pick(&open) {
-                    let _ = self.pair.cancel(role, id);
+                    let code = (self.choices.next(3) > 0).then_some(CANCELLED);
+                    let cancel = Command::Cancel {
+                        request_id: id,
+                        code,
+                    };
+                    let _ = self.pair.command(role, cancel);
                 }
             }
             9 | 10 => {
@@ -225,6 +240,10 @@ impl Random {
                     }
                     params.object_delivery_timeout = self.timeout();
                     params.subgroup_delivery_timeout = self.timeout();
+                    if self.choices.next(3) == 0 {
+                        params = RequestUpdateParameters::default();
+                        params.track_namespace_prefix = Some(self.namespace());
+                    }
                     let update = RequestUpdate::new(existing, params);
                     let id = RequestId::Local(self.new_id());
                     let _ = self.pair.control(role, id, Message::RequestUpdate(update));
@@ -281,6 +300,43 @@ impl Random {
                     let _ = self.pair.control(role, id, Message::Goaway(goaway));
                 }
             }
+            19 => {
+                let namespace = self.namespace();
+                let message = match self.choices.next(3) {
+                    0 => Message::PublishNamespace(PublishNamespace::new(namespace)),
+                    1 => Message::SubscribeNamespace(SubscribeNamespace::new(namespace)),
+                    _ => Message::SubscribeTracks(SubscribeTracks::new(namespace)),
+                };
+                let id = RequestId::Local(self.new_id());
+                let _ = self.pair.control(role, id, message);
+            }
+            20..23 => {
+                let is_about_namespaces =
+                    |kind| matches!(kind, Kind::SubscribeNamespace | Kind::SubscribeTracks);
+                let open = open
+                    .into_iter()
+                    .filter(|(_, kind)| is_about_namespaces(*kind));
+                if let Some((id, _)) = self.pick(&open.collect::<Vec<_>>()) {
+                    let suffix = self.namespace();
+                    for message in [
+                        Message::Namespace(Namespace::new(suffix.clone())),
+                        Message::NamespaceDone(NamespaceDone::new(suffix.clone())),
+                        Message::PublishBlocked(PublishBlocked::new(suffix, "a")),
+                    ] {
+                        // The second one mostly takes back what is there.
+                        if self.choices.next(2) == 0 {
+                            let _ = self.pair.control(role, id, message);
+                        }
+                    }
+                    if self.choices.next(8) == 0 {
+                        let end = Command::Cancel {
+                            request_id: id,
+                            code: None,
+                        };
+                        let _ = self.pair.command(role, end);
+                    }
+                }
+            }
             _ => self.write(role, &open),
         }
     }
@@ -318,6 +374,11 @@ impl Random {
                 ok.largest = largest;
                 Message::TrackStatusOk(ok)
             }
+            Kind::PublishNamespace => Message::PublishNamespaceOk(PublishNamespaceOk::default()),
+            Kind::SubscribeNamespace => {
+                Message::SubscribeNamespaceOk(SubscribeNamespaceOk::default())
+            }
+            Kind::SubscribeTracks => Message::SubscribeTracksOk(SubscribeTracksOk::default()),
         }
     }
 
@@ -508,12 +569,16 @@ impl Random {
                 match event {
                     Event::Control { message, .. } => match message {
                         Message::RequestError(_) => counts.errors += 1,
+                        Message::Namespace(_) => counts.namespaces += 1,
+                        Message::NamespaceDone(_) => counts.namespaces_done += 1,
+                        Message::PublishBlocked(_) => counts.blocked_tracks += 1,
                         Message::RequestUpdateOk(_) => counts.updates += 1,
                         Message::TrackStatusOk(_) => counts.statuses += 1,
                         Message::PublishStateNotify(_) => counts.notifications += 1,
                         Message::Goaway(_) => counts.goaways += 1,
                         _ => {}
                     },
+                    Event::Cancel { code: None, .. } => counts.finished += 1,
                     Event::Cancel { .. } => counts.cancelled += 1,
                     Event::DeliveryCancelled { code, .. }
                         if *code == ResetStreamErrorCode::DELIVERY_TIMEOUT =>
@@ -618,6 +683,10 @@ fn random_applications(
         statuses,
         notifications,
         goaways,
+        namespaces,
+        namespaces_done,
+        blocked_tracks,
+        finished,
     } = counts;
     let rounds = rounds as usize;
     let all = [
@@ -637,6 +706,10 @@ fn random_applications(
         failed_fetches,
         statuses,
         goaways,
+        namespaces,
+        namespaces_done,
+        blocked_tracks,
+        finished,
     ];
     assert_eq!(notifications > rounds / 20, version == Draft22);
     assert!(all.iter().all(|count| *count > rounds / 20), "{all:?}");

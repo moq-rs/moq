@@ -4,12 +4,16 @@ mod fetch_stream;
 mod fill;
 mod goaway;
 pub(crate) mod joining_fetch;
+mod namespaces;
 mod publish;
+mod publish_namespace;
 mod request_update;
 pub(crate) mod setup;
 pub(crate) mod stream_publisher;
 pub(crate) mod streams;
 mod subscribe;
+mod subscribe_namespace;
+mod subscribe_tracks;
 mod track_publisher;
 pub(crate) mod track_receive_state;
 mod track_status;
@@ -34,7 +38,7 @@ use crate::timers::{TimerId, Timers};
 use crate::uni_stream_queue::UniStreamQueue;
 use crate::{
     Command, ControlMessage, DataStreamId, Direction, Error, Event, MoQPublishError, RequestId,
-    ResetStreamErrorCode, SessionCloseErrorCode, Setup, StreamId, Timed, TrackData,
+    ResetStreamErrorCode, SessionCloseErrorCode, Setup, StreamId, Timed, TrackData, TrackNamespace,
     TransportAction, TransportInput, Version,
 };
 
@@ -91,6 +95,10 @@ pub struct MoQSettings {
     pub max_publish_done_timeout: Duration,
     /// Draft 18: how long a joining FETCH waits for its subscription.
     pub joining_fetch_timeout: Duration,
+    /// Of one SUBSCRIBE_NAMESPACE: bytes of the namespaces that the peer has reported, with what
+    /// it takes to keep them, and of the reports that the peer has not read. If there are more,
+    /// the request ends.
+    pub max_namespace_bytes: usize,
 }
 
 impl Default for MoQSettings {
@@ -104,6 +112,7 @@ impl Default for MoQSettings {
             publish_done_stream_count_timeout: Duration::from_secs(2),
             max_publish_done_timeout: Duration::from_secs(30),
             joining_fetch_timeout: Duration::from_secs(2),
+            max_namespace_bytes: 4 << 20,
         }
     }
 }
@@ -336,6 +345,12 @@ impl MoQSession {
         self.role
     }
 
+    /// What `Namespace`, `NamespaceDone` and `PublishBlocked` of this request are relative to
+    /// now, or the namespace of a PUBLISH_NAMESPACE. A REQUEST_UPDATE changes the prefix.
+    pub fn track_namespace_prefix(&self, request_id: RequestId) -> Option<&TrackNamespace> {
+        self.namespace_prefix(request_id)
+    }
+
     /// What the session still remembers of its requests. For tests: nothing may
     /// be left when all have ended.
     #[cfg(test)]
@@ -502,25 +517,32 @@ impl MoQSession {
             ControlMessage::Publish(publish) => self.publish(request_id, publish),
             ControlMessage::Fetch(fetch) => self.fetch(request_id, fetch),
             ControlMessage::TrackStatus(status) => self.track_status(request_id, status),
-            message if message.is_request() => {
-                self.check_new_request(request_id)?;
-                Err(Error::NotSupported("this request is not built yet"))
+            ControlMessage::PublishNamespace(publish_namespace) => {
+                self.publish_namespace(request_id, publish_namespace)
+            }
+            ControlMessage::SubscribeNamespace(subscribe_namespace) => {
+                self.subscribe_namespace(request_id, subscribe_namespace)
+            }
+            ControlMessage::SubscribeTracks(subscribe_tracks) => {
+                self.subscribe_tracks(request_id, subscribe_tracks)
             }
             ControlMessage::RequestUpdate(update) => self.request_update(request_id, update),
             ControlMessage::SubscribeOk(ok) => self.subscribe_ok(request_id, ok),
             ControlMessage::PublishOk(ok) => self.publish_ok(request_id, ok),
             ControlMessage::FetchOk(ok) => self.fetch_ok(request_id, ok),
             ControlMessage::TrackStatusOk(ok) => self.track_status_ok(request_id, ok),
+            ControlMessage::PublishNamespaceOk(ok) => self.publish_namespace_ok(request_id, ok),
+            ControlMessage::SubscribeNamespaceOk(ok) => self.subscribe_namespace_ok(request_id, ok),
+            ControlMessage::SubscribeTracksOk(ok) => self.subscribe_tracks_ok(request_id, ok),
+            ControlMessage::Namespace(namespace) => self.namespace(request_id, namespace),
+            ControlMessage::NamespaceDone(done) => self.namespace_done(request_id, done),
+            ControlMessage::PublishBlocked(blocked) => self.publish_blocked(request_id, blocked),
             ControlMessage::RequestUpdateOk(ok) => self.answer_request_update(request_id, Ok(ok)),
             ControlMessage::RequestError(error) => self.request_error(request_id, error),
             ControlMessage::PublishStateNotify(notify) => {
                 self.publish_state_notify(request_id, notify)
             }
             ControlMessage::Goaway(goaway) => self.request_goaway(request_id, goaway),
-            _ => {
-                self.check_open(request_id)?;
-                Err(api_error("the message does not fit its request"))
-            }
         }
     }
 

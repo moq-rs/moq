@@ -776,6 +776,12 @@ fn namespace_length(namespace: &TrackNamespace) -> usize {
     namespace.0.iter().map(Bytes::len).sum()
 }
 
+/// 8.7, 2.4.1. `track_name`: its length.
+pub(crate) fn is_name_too_long(namespace: &TrackNamespace, track_name: usize) -> bool {
+    namespace.0.len() > MAX_NAMESPACE_FIELDS
+        || namespace_length(namespace) + track_name > MAX_FULL_TRACK_NAME_LENGTH
+}
+
 fn write_track_namespace(buf: &mut BytesMut, namespace: &TrackNamespace) -> WriteResult {
     let fields = &namespace.0;
     if fields.len() > MAX_NAMESPACE_FIELDS
@@ -1018,6 +1024,29 @@ impl Frame {
                 (FrameType::SubscribeNamespace, request_id)
             }
             Frame::SubscribeTracks { request_id, .. } => (FrameType::SubscribeTracks, request_id),
+            _ => return None,
+        })
+    }
+
+    /// What a request is about. `None`: it is no request, or it names another one.
+    pub(crate) fn track_namespace(&self) -> Option<&TrackNamespace> {
+        Some(match self {
+            Frame::Subscribe { subscribe, .. } => &subscribe.full_track_name.track_namespace,
+            Frame::Publish { publish, .. } => &publish.full_track_name.track_namespace,
+            Frame::Fetch { fetch, .. } => &fetch.full_track_name.track_namespace,
+            Frame::TrackStatus { track_status, .. } => {
+                &track_status.full_track_name.track_namespace
+            }
+            Frame::PublishNamespace {
+                publish_namespace, ..
+            } => &publish_namespace.track_namespace,
+            Frame::SubscribeNamespace {
+                subscribe_namespace,
+                ..
+            } => &subscribe_namespace.track_namespace_prefix,
+            Frame::SubscribeTracks {
+                subscribe_tracks, ..
+            } => &subscribe_tracks.track_namespace_prefix,
             _ => return None,
         })
     }

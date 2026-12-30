@@ -2,6 +2,7 @@
 
 use super::MoQSession;
 use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
+use super::namespaces::check_published_namespace;
 use super::track_publisher::TrackPublisher;
 use super::track_receive_state::SubscribeTrackReceiveState;
 use crate::compat18::{
@@ -27,6 +28,7 @@ impl MoQSession {
     ) -> Result<(), Error> {
         self.check_new_request(request_id)?;
         check_our_tokens(&publish.params.auth_tokens)?;
+        check_published_namespace(&publish.full_track_name.track_namespace)?;
         if self.is_duplicate(&publish.full_track_name, true) {
             return Err(Error::NotSupported("a second subscription to a track"));
         }

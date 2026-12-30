@@ -5,6 +5,7 @@
 mod fetch_tests;
 mod handle_tests;
 pub mod live;
+mod namespace_tests;
 #[allow(dead_code)]
 pub mod network;
 pub mod priority_tests;

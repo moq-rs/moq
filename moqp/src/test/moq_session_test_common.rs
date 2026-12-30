@@ -39,9 +39,10 @@ pub(super) fn track(name: &str) -> FullTrackName {
     FullTrackName::new(TrackNamespace::new(["a"]), name.to_owned())
 }
 
-/// A request that the session refuses, because it is not built yet.
-pub(super) fn unbuilt_request(version: Version, request_id: u64) -> Bytes {
-    let subscribe_namespace = SubscribeNamespace::new(TrackNamespace::new(["a"]));
+/// A request that the session refuses, without asking the application: nothing may have this
+/// name (2.4.3).
+pub(super) fn refused_request(version: Version, request_id: u64) -> Bytes {
+    let subscribe_namespace = SubscribeNamespace::new(TrackNamespace::new(["."]));
     encoded(
         version,
         Frame::SubscribeNamespace {
@@ -309,8 +310,11 @@ pub(super) enum Kind {
     Fetch,
     /// The peer asked.
     ServedFetch,
-    /// From either side.
+    /// From either side, as are those that follow.
     TrackStatus,
+    PublishNamespace,
+    SubscribeNamespace,
+    SubscribeTracks,
 }
 
 impl Invariants {
@@ -368,6 +372,15 @@ impl Invariants {
                 ControlMessage::RequestUpdate(_) => self.start(*request_id, Kind::Update),
                 ControlMessage::Fetch(_) => self.start(*request_id, Kind::Fetch),
                 ControlMessage::TrackStatus(_) => self.start(*request_id, Kind::TrackStatus),
+                ControlMessage::PublishNamespace(_) => {
+                    self.start(*request_id, Kind::PublishNamespace);
+                }
+                ControlMessage::SubscribeNamespace(_) => {
+                    self.start(*request_id, Kind::SubscribeNamespace);
+                }
+                ControlMessage::SubscribeTracks(_) => {
+                    self.start(*request_id, Kind::SubscribeTracks);
+                }
                 ControlMessage::FetchOk(_) => self.answer_fetch(*request_id),
                 ControlMessage::RequestUpdateOk(_) | ControlMessage::TrackStatusOk(_) => {
                     self.end(*request_id);
@@ -394,6 +407,15 @@ impl Invariants {
                 }
                 ControlMessage::Fetch(_) => self.start(*request_id, Kind::ServedFetch),
                 ControlMessage::TrackStatus(_) => self.start(*request_id, Kind::TrackStatus),
+                ControlMessage::PublishNamespace(_) => {
+                    self.start(*request_id, Kind::PublishNamespace);
+                }
+                ControlMessage::SubscribeNamespace(_) => {
+                    self.start(*request_id, Kind::SubscribeNamespace);
+                }
+                ControlMessage::SubscribeTracks(_) => {
+                    self.start(*request_id, Kind::SubscribeTracks);
+                }
                 ControlMessage::FetchOk(_) => self.answer_fetch(*request_id),
                 ControlMessage::RequestUpdateOk(_) | ControlMessage::TrackStatusOk(_) => {
                     self.end(*request_id);

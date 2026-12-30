@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use super::MoQSession;
 use super::joining_fetch::JoiningFetch;
-use super::request_update::check_range_filters;
+use super::namespaces::check_requested_namespace;
 use super::track_receive_state::{DataHeader, DataStream};
 use crate::moq_codec::{MoQControlCodec, MoQObjectStreamCodec, ObjectStreamItem};
 use crate::moq_framer::{
@@ -339,12 +339,17 @@ impl MoQSession {
             let error = RequestError::new(RequestErrorCode::GOING_AWAY, "the session is ending");
             return self.reject_request(stream_id, request, error, fin);
         }
-        let error = match frame {
+        if let Some(namespace) = frame.track_namespace()
+            && let Err(error) = check_requested_namespace(namespace)
+        {
+            return self.reject_request(stream_id, request, error, fin);
+        }
+        match frame {
             Frame::Subscribe { subscribe, .. } => {
-                return self.on_subscribe(stream_id, wire_id, codec, fin, subscribe);
+                self.on_subscribe(stream_id, wire_id, codec, fin, subscribe);
             }
             Frame::Fetch { fetch, .. } => {
-                return self.on_fetch(stream_id, wire_id, codec, fin, fetch);
+                self.on_fetch(stream_id, wire_id, codec, fin, fetch);
             }
             Frame::JoiningFetch {
                 joining_request_id,
@@ -361,25 +366,30 @@ impl MoQSession {
                     fin,
                     paused: false,
                 };
-                return self.on_joining_fetch(stream_id, joining);
+                self.on_joining_fetch(stream_id, joining);
             }
             Frame::TrackStatus { track_status, .. } => {
-                return self.on_track_status(stream_id, wire_id, codec, fin, track_status);
+                self.on_track_status(stream_id, wire_id, codec, fin, track_status);
             }
             Frame::Publish {
                 track_alias,
                 publish,
                 ..
             } => {
-                return self.on_publish(stream_id, wire_id, codec, fin, track_alias, publish);
+                self.on_publish(stream_id, wire_id, codec, fin, track_alias, publish);
             }
+            Frame::PublishNamespace {
+                publish_namespace, ..
+            } => self.on_publish_namespace(stream_id, wire_id, codec, fin, publish_namespace),
+            Frame::SubscribeNamespace {
+                subscribe_namespace,
+                ..
+            } => self.on_subscribe_namespace(stream_id, wire_id, codec, fin, subscribe_namespace),
             Frame::SubscribeTracks {
                 subscribe_tracks, ..
-            } => check_range_filters(&subscribe_tracks.params.range_filters).err(),
-            _ => None,
-        };
-        let not_supported = RequestError::new(RequestErrorCode::NOT_SUPPORTED, "not supported");
-        self.reject_request(stream_id, request, error.unwrap_or(not_supported), fin);
+            } => self.on_subscribe_tracks(stream_id, wire_id, codec, fin, subscribe_tracks),
+            _ => {} // `Frame::request` knows no others.
+        }
     }
 
     /// `false`: the session is closed.

@@ -29,20 +29,20 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install what QUICHE needs
         run: sudo apt-get update && sudo apt-get install -y libicu-dev
-      - name: Look for raw_moqt in the cache
+      - name: Look for the programs in the cache
         id: cache
         uses: actions/cache/restore@v4
         with:
           path: target/interop/quiche
           key: interop-quiche-ubuntu-24.04-${{ hashFiles('interop/google/quiche/REVISION', 'interop/google/quiche/build.sh', 'interop/google/quiche/BUILD.patch', 'interop/google/quiche/raw_moqt_bin.cc') }}
-      - name: Build raw_moqt
+      - name: Build the programs
         if: steps.cache.outputs.cache-hit != 'true'
         env:
           BAZEL: bazelisk
           CC: clang
         run: interop/google/quiche/build.sh
       # Before the tests, so that it is there even if they fail.
-      - name: Save raw_moqt
+      - name: Save the programs
         if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:

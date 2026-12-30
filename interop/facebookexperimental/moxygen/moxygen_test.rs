@@ -5,18 +5,19 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use moq_interop::{
-    Certificate, IS_WEB_TRANSPORT, Mode, Object, Peer, Receiver, Server, connect, drafts,
-    fetch_all, fetchable, free_port, in_time, programs, publish, publish_and_pause, serve_fetch,
-    test_track, track_name, write_range,
+    Certificate, IS_WEB_TRANSPORT, Mode, Namespaces, Object, Peer, Receiver, Server, connect,
+    drafts, fetch_all, fetchable, free_port, in_time, programs, publish, publish_and_pause,
+    serve_fetch, test_track, track_name, write_range,
 };
 use moqt::proto::{
     AbsoluteLocation, Event, Extensions, Fetch, FillParameters, FullTrackName, Goaway, GroupOrder,
     LocationFilter, ObjectStatus, Properties, PropertyValue, PublishDone, PublishDoneStatusCode,
-    PublishOk, PublishRequest, RequestErrorCode, RequestUpdateOk, RequestUpdateParameters,
-    SessionCloseErrorCode, SubscribeOk, SubscribeRequest, TrackNamespace, TrackStatus, Version,
+    PublishNamespace, PublishOk, PublishRequest, RequestErrorCode, RequestUpdateOk,
+    RequestUpdateParameters, SessionCloseErrorCode, SubscribeNamespace, SubscribeOk,
+    SubscribeRequest, SubscribeTracks, SubscribeTracksOk, TrackNamespace, TrackStatus, Version,
     encode_properties, property, to_fetch_range,
 };
-use moqt::{Error, MoQSession, Request, SubscriptionHandle};
+use moqt::{Error, MoQSession, NamespaceEvent, Request, SubscriptionHandle};
 use rstest::rstest;
 
 /// The best one first.
@@ -1521,6 +1522,227 @@ async fn between_transports(
                 assert_printed(&client.succeed().await?, &objects);
             }
         }
+        Ok(())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Namespaces
+
+/// `"a/b"` has two fields.
+fn namespace(text: &str) -> TrackNamespace {
+    TrackNamespace::new(text.split('/').map(str::to_owned))
+}
+
+fn came(text: &str) -> Option<NamespaceEvent> {
+    Some(NamespaceEvent::Namespace(namespace(text)))
+}
+
+fn went(text: &str) -> Option<NamespaceEvent> {
+    Some(NamespaceEvent::NamespaceDone(namespace(text)))
+}
+
+/// At draft 18, moxygen wants a length in front of the new prefix, which the draft does not have,
+/// and closes the session.
+fn can_change_prefix(version: Version) -> bool {
+    version != Version::Draft18
+}
+
+fn new_prefix(text: &str) -> RequestUpdateParameters {
+    let mut params = RequestUpdateParameters::default();
+    params.track_namespace_prefix = Some(namespace(text));
+    params
+}
+
+/// Both sides are ours. The relay says when a namespace comes, when it is withdrawn, and when
+/// the session of its publisher ends.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn relay_tells_of_namespaces(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let relay = TheirServer::relay(BOTH)?;
+        // The two sides do not have to have the same draft.
+        let publisher = relay.connect(RELAY_PATH).await?;
+        let subscriber = relay.connect_with(RELAY_PATH, &[version]).await?;
+        let publish = async |text| {
+            let request = PublishNamespace::new(namespace(text));
+            publisher.publish_namespace(request).await
+        };
+        let first = publish("live/a").await?;
+        let _other = publish("other").await?;
+        let request = SubscribeNamespace::new(namespace("live"));
+        let mut namespaces = subscriber.subscribe_namespace(request).await?;
+        assert_eq!(namespaces.next().await?, came("live/a"));
+        let second = publish("live/b/c").await?;
+        assert_eq!(namespaces.next().await?, came("live/b/c"));
+        first.publish_namespace_done();
+        assert_eq!(namespaces.next().await?, went("live/a"));
+        let again = publish("live/a").await?;
+        assert_eq!(namespaces.next().await?, came("live/a"));
+
+        // What has the old and the new prefix is not reported again, but it still ends.
+        if can_change_prefix(version) {
+            namespaces.request_update(new_prefix("live/b")).await?;
+            again.publish_namespace_done();
+        } else {
+            again.publish_namespace_done();
+            assert_eq!(namespaces.next().await?, went("live/a"));
+        }
+        second.publish_namespace_done();
+        assert_eq!(namespaces.next().await?, went("live/b/c"));
+        let _third = publish("live/b").await?;
+        assert_eq!(namespaces.next().await?, came("live/b"));
+        publisher.close().await;
+        assert_eq!(namespaces.next().await?, went("live/b"));
+
+        // The session is as good as before.
+        drop(namespaces);
+        let request = SubscribeNamespace::new(namespace("live"));
+        let _namespaces = subscriber.subscribe_namespace(request).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// SUBSCRIBE_TRACKS: the relay offers us the tracks that it has, and those that come later.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn relay_offers_all_tracks(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[values(Mode::Spg, Mode::Spo, Mode::Datagram)] mode: Mode,
+) -> Result<()> {
+    in_time(async {
+        let relay = TheirServer::relay(&[version])?;
+        let publisher = relay.connect(RELAY_PATH).await?;
+        let subscriber = relay.connect(RELAY_PATH).await?;
+        let name = |text, name: &'static str| FullTrackName::new(namespace(text), name);
+        let objects = test_track(mode, GROUPS, 0);
+        let first = publisher
+            .publish(PublishRequest::new(name("live/a", "one")))
+            .await?;
+        let _other = publisher
+            .publish(PublishRequest::new(name("other", "one")))
+            .await?;
+
+        let request = SubscribeTracks::new(namespace("live"));
+        let mut tracks = subscriber.subscribe_tracks(request).await?;
+        let next = async |wanted: FullTrackName| {
+            let Some(Request::Publish(request)) = subscriber.next_request().await? else {
+                anyhow::bail!("not a PUBLISH");
+            };
+            ensure!(request.full_track_name == wanted, "{request:?}");
+            Ok(Receiver::new(request.accept(PublishOk::default())?))
+        };
+        let mut received = vec![next(name("live/a", "one")).await?];
+        let request = PublishRequest::new(name("live/b", "two"));
+        let (second, receiver) =
+            tokio::join!(publisher.publish(request), next(name("live/b", "two")));
+        received.push(receiver?);
+
+        // Another prefix concerns only the tracks to come.
+        let late = if can_change_prefix(version) {
+            tracks.request_update(new_prefix("late")).await?;
+            "late"
+        } else {
+            "live/late"
+        };
+        let request = PublishRequest::new(name(late, "three"));
+        let (third, receiver) = tokio::join!(publisher.publish(request), next(name(late, "three")));
+        received.push(receiver?);
+        // And so does the end.
+        drop(tracks);
+
+        let publish = |track| publish(track, objects.clone(), FORWARD, INTERVAL);
+        let (first, second, third) =
+            tokio::join!(publish(first), publish(second?), publish(third?));
+        for published in [first?, second?, third?] {
+            assert_eq!(published.sent, objects);
+        }
+        for receiver in &mut received {
+            assert_eq!(receiver.rest().await?, objects);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// moxygen's client asks us for all tracks of a namespace, and prints what we offer.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn moxygen_subscribes_to_tracks(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[values(Mode::Spg, Mode::Spo, Mode::Datagram)] mode: Mode,
+) -> Result<()> {
+    in_time(async {
+        let server = Server::new(&[version])?;
+        let port = server.port()?;
+        let mut client = text_client_with(&[version], port, IS_WEB_TRANSPORT, &["--publish"])?;
+        let session = server.accept().await?;
+        let request = session.next_request().await?;
+        let Some(Request::SubscribeTracks(request)) = request else {
+            anyhow::bail!("not a SUBSCRIBE_TRACKS: {request:?}");
+        };
+        assert_eq!(request.track_namespace_prefix, track_name().track_namespace);
+        let mut tracks = request.accept(SubscribeTracksOk::default())?;
+        let mut skipped = track_name();
+        skipped.track_name = "skipped".into();
+        tracks.publish_blocked(&skipped)?;
+        let track = session.publish(PublishRequest::new(track_name())).await?;
+        let objects = test_track(mode, GROUPS, 0);
+        publish(track, objects.clone(), true, INTERVAL).await?;
+        // It does not end before the session does.
+        client.wait_for("exit run").await?;
+        session.close().await;
+        assert_printed(&client.succeed().await?, &objects);
+        Ok(())
+    })
+    .await
+}
+
+/// moxygen's own interop tests, with us as the relay. In the last one, moxygen subscribes to the
+/// namespaces of two publishers, and to those that were there before.
+#[rstest]
+#[case("announce-only")]
+#[case("publish-namespace-done")]
+#[case("publish-namespace-multi-publisher-retention")]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn we_relay_namespaces(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[case] test: &str,
+) -> Result<()> {
+    in_time(async {
+        let server = Server::new(&[version])?;
+        let scheme = if IS_WEB_TRANSPORT { "https" } else { "moqt" };
+        let relay = format!(
+            "--relay={scheme}://127.0.0.1:{}{RELAY_PATH}",
+            server.port()?
+        );
+        let test = format!("--test={test}");
+        let args = [relay.as_str(), &test, "--tls_disable_verify"];
+        let mut client = start("moq_interop_client", &[version], &args)?;
+        let namespaces = Namespaces::default();
+        let serve = async {
+            loop {
+                let session = server.accept().await?;
+                let namespaces = namespaces.clone();
+                tokio::spawn(async move { namespaces.serve(session).await });
+            }
+        };
+        let lines = tokio::select! {
+            lines = client.succeed() => lines?,
+            error = serve => return error,
+        };
+        assert!(
+            lines.iter().any(|line| line.starts_with("ok 1 ")),
+            "{lines:?}"
+        );
         Ok(())
     })
     .await
