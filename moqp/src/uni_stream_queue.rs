@@ -107,6 +107,10 @@ impl UniStreamQueue {
         popped.flatten().is_some()
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         let streams = self.lanes.values().map(|waiting| waiting.streams.len());

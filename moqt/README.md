@@ -158,6 +158,14 @@ datagrams of a connection. So it also works on a QUIC transport of yours, one wi
 `QuicTransport` and `QuicConnection`. It opens one session per connection, and serves nothing else
 over HTTP/3.
 
+## Speed
+
+MOQT costs little next to QUIC: over loopback, plain `quinn` is at most about a tenth faster. What a
+server with many clients can send depends mostly on how the system takes packets. macOS takes them one by
+one, and there a runtime with one or two threads sends more than one with a thread for each processor,
+since these get in each other's way at the socket. `cargo bench -p moqt --bench throughput` measures it on
+your computer, and `TOKIO_WORKER_THREADS` sets the number of threads for it.
+
 ## Complete programs
 
 | Program | What it shows |

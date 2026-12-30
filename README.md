@@ -134,6 +134,17 @@ cargo test -p moqt --features transport-quiche,web-transport-quiche,runtime-smol
 The [interop tests](interop) run against other implementations, on all four transports. CI does all of
 this for every pull request.
 
+Two benchmarks show what it costs: the core by itself, and all transports over loopback next to plain
+`quinn`. Both take a filter, for example `quinn/4` for four clients.
+
+```bash
+cargo bench -p moqp --bench session
+```
+
+```bash
+cargo bench -p moqt --all-features --bench throughput
+```
+
 The oldest Rust that works is 1.89.
 
 ## License

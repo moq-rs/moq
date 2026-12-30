@@ -42,6 +42,18 @@ jobs:
           cargo test -p moqt --features transport-quiche,runtime-smol \
             --lib --test transport_quiche --test tokio_test --test relay_test --test smol_test -- --skip priority_tests
 
+  bench:
+    name: Benchmarks
+    # Other computers have other numbers. These show that the benchmarks run, and how the
+    # transports compare on Linux.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The core without a network
+        run: cargo bench -p moqp --bench session
+      - name: All transports over loopback
+        run: cargo bench -p moqt --all-features --bench throughput
+
   web_transport:
     name: Test over WebTransport
     # On both transports for QUIC. The one on `quiche` builds BoringSSL.
