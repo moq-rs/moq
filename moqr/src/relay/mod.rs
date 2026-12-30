@@ -73,6 +73,9 @@ pub struct RelaySettings {
     /// Of one FETCH, or one fill, that waits for its subscriber. If there is more, the publisher
     /// has to wait.
     pub max_fetch_bytes: usize,
+    /// Ranges in the filters of all SUBSCRIBE_TRACKS together, because every new track is compared
+    /// with all of them. Whoever wants more is refused (7.5).
+    pub max_tracks_filter_ranges: usize,
 }
 
 impl Default for RelaySettings {
@@ -83,6 +86,7 @@ impl Default for RelaySettings {
             allowed_namespace_prefix: TrackNamespace::default(),
             max_rendezvous_timeout: Duration::from_secs(30),
             max_fetch_bytes: 256 << 10,
+            max_tracks_filter_ranges: 4_096,
         }
     }
 }
@@ -119,10 +123,7 @@ enum Request {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StatusFor {
-    Request {
-        request: RequestKey,
-        include_properties: bool,
-    },
+    Request(RequestKey),
     Fetch(FetchId),
 }
 

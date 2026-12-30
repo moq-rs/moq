@@ -1,5 +1,7 @@
 // An application has to write it this way: the types of `moqp` are `non_exhaustive`.
 #![allow(clippy::field_reassign_with_default)]
+// One range is not the numbers in it.
+#![allow(clippy::single_range_in_vec_init)]
 
 mod cache_test;
 mod location_ranges_test;

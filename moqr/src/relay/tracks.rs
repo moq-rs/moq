@@ -318,16 +318,13 @@ impl MoQRelay {
             return;
         };
         let params = &request.params;
-        let (id, mut ok) = match forwarder.add_subscriber(request) {
+        let (id, ok) = match forwarder.add_subscriber(request) {
             Ok(added) => added,
             Err(error) => {
                 self.remove_request(key);
                 return self.answer(key, ControlMessage::RequestError(error));
             }
         };
-        if params.include_properties == Some(false) {
-            ok.extensions = Extensions::new();
-        }
         let largest = ok.largest;
         let subscriber = Subscriber {
             key,
@@ -463,7 +460,7 @@ impl MoQRelay {
         subscriber: &TracksSubscriber,
     ) {
         let session_id = for_request.0;
-        let is_usable = self.is_usable(session_id);
+        let is_usable = self.is_usable(session_id) && self.selects(subscriber, track_id);
         let Some(track) = self.tracks.get_mut(&track_id) else {
             return;
         };
@@ -491,9 +488,6 @@ impl MoQRelay {
         };
         if !subscriber.forward {
             request.params.forward = Some(false);
-        }
-        if !subscriber.include_properties {
-            request.extensions = Extensions::new();
         }
         let what = Request::Subscriber(track_id, id);
         let request_id = self.send_request(session_id, what, ControlMessage::Publish(request));
@@ -766,7 +760,7 @@ impl MoQRelay {
         }
         let track_id = self.open_track(&name);
         let proposed = request.params.forward.unwrap_or(true);
-        let is_offered = self.is_wanted_by_prefix(&name, key.0);
+        let is_offered = self.is_wanted_by_prefix(&name, &request.extensions, key.0);
         let Some(track) = self.tracks.get_mut(&track_id) else {
             return;
         };
@@ -797,7 +791,7 @@ impl MoQRelay {
         self.establish(track_id, request.largest, request.extensions);
         // First those who have asked for this track, so that they do not get it twice.
         self.serve_waiting(track_id);
-        self.offer_track(track_id, &name);
+        self.offer_track(track_id);
         self.after_track(track_id);
     }
 
@@ -1098,23 +1092,17 @@ impl MoQRelay {
     // --- TRACK_STATUS
 
     pub(super) fn on_track_status(&mut self, key: RequestKey, request: TrackStatus) {
-        let include_properties = request.params.include_properties.unwrap_or(true);
         if let Some((_, track)) = self.track_named(&request.full_track_name)
             && track.is_live()
             && let Some(forwarder) = &track.forwarder
         {
             let mut ok = TrackStatusOk::default();
             ok.largest = forwarder.largest();
-            if include_properties {
-                ok.track_properties = forwarder.extensions().clone();
-            }
+            ok.track_properties = forwarder.extensions().clone();
             return self.answer(key, ControlMessage::TrackStatusOk(ok));
         }
         self.set_request(key, Request::TrackStatus);
-        let status = StatusFor::Request {
-            request: key,
-            include_properties,
-        };
+        let status = StatusFor::Request(key);
         if !self.ask_status(&request.full_track_name, key.0, status) {
             self.remove_request(key);
             let reason = "nobody publishes this track";
@@ -1170,19 +1158,10 @@ impl MoQRelay {
         answer: Result<TrackStatusOk, RequestError>,
     ) {
         match status {
-            StatusFor::Request {
-                request,
-                include_properties,
-            } => {
+            StatusFor::Request(request) => {
                 if self.remove_request(request) != Some(Request::TrackStatus) {
                     return; // It has gone.
                 }
-                let answer = answer.map(|mut ok| {
-                    if !include_properties {
-                        ok.track_properties = Extensions::new();
-                    }
-                    ok
-                });
                 let answer =
                     answer.map_or_else(ControlMessage::RequestError, ControlMessage::TrackStatusOk);
                 self.answer(request, answer);
@@ -1192,10 +1171,15 @@ impl MoQRelay {
     }
 
     /// Whether a PUBLISH of this track goes to somebody who wants data.
-    fn is_wanted_by_prefix(&self, name: &FullTrackName, publisher: SessionId) -> bool {
+    fn is_wanted_by_prefix(
+        &self,
+        name: &FullTrackName,
+        extensions: &Extensions,
+        publisher: SessionId,
+    ) -> bool {
         let mut subscribers = self.tracks_subscribers.iter();
         subscribers.any(|((session_id, _), subscriber)| {
-            *session_id != publisher && subscriber.forward && subscriber.matches(name)
+            *session_id != publisher && subscriber.forward && subscriber.selects(name, extensions)
         })
     }
 

@@ -1391,3 +1391,230 @@ fn a_slow_fetch_holds_up_its_publisher(#[values(Draft18, Draft22)] version: Vers
     assert_eq!(objects.count(), 100);
     net.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Range filters (7.4). The relay takes everything, and each session sends what its peer wants.
+
+const LEVEL: u64 = 0x100;
+
+fn ids(start: u64, end: u64) -> RangeFilter {
+    RangeFilter::object_id(0, [start..=end]).unwrap()
+}
+
+fn level(level: u64) -> RangeFilter {
+    RangeFilter::track_property(0, LEVEL, [level..=level]).unwrap()
+}
+
+fn with_filters(filters: &[RangeFilter]) -> RequestUpdateParameters {
+    let mut params = RequestUpdateParameters::default();
+    params.range_filters = filters.to_vec();
+    params
+}
+
+impl Net {
+    fn subscribe_filtered_tracks(&mut self, link: usize, filters: &[RangeFilter]) -> RequestId {
+        let mut request = SubscribeTracks::new(namespace("a"));
+        request.params.range_filters = filters.to_vec();
+        self.request(link, M::SubscribeTracks(request))
+    }
+
+    #[track_caller]
+    fn published_with_level(&mut self, link: usize, track: &str, value: u64) -> RequestId {
+        let mut request = PublishRequest::new(name(track));
+        request.extensions = properties(LEVEL, value);
+        self.published_as(link, request)
+    }
+}
+
+/// The publisher need not know of filters, and one with filters takes nothing from the others.
+#[rstest]
+fn each_subscriber_has_its_own_filters(#[values(Draft18, Draft22)] version: Version) {
+    let mut net = Net::new();
+    let publisher = net.publisher(version, "a");
+    let picky = net.connect(Draft22);
+    let mut request = subscribe("a/t");
+    request.params.range_filters = vec![ids(1, 2)];
+    let one = net.request(picky, M::Subscribe(request));
+    let (track, request) = net.incoming_subscribe(publisher);
+    assert_eq!(request.params.range_filters, []);
+    net.send(publisher, track, subscribe_ok(None));
+    net.subscribe_ok(picky, one);
+    let other = net.connect(version);
+    let (two, _) = net.subscribed(other, subscribe("a/t"));
+    net.group(publisher, track, 0, &["a", "b", "c", "d"]);
+    // Nothing of this one is for the first one.
+    net.group(publisher, track, 1, &["e"]);
+    assert_eq!(net.received(picky, one), ["0: 1=b 2=c end"]);
+    let all = ["0: 0=a 1=b 2=c 3=d end", "1: 0=e end"];
+    assert_eq!(net.received(other, two), all);
+
+    net.update(picky, one, with_filters(&[ids(0, 0)]));
+    net.messages(picky);
+    net.group(publisher, track, 2, &["f", "g"]);
+    assert_eq!(net.received(picky, one)[1..], ["2: 0=f end"]);
+    assert!(net.is_quiet(publisher));
+
+    // The cache has everything, whoever has asked for it.
+    let with_filters = |filters: &[RangeFilter]| {
+        let mut request = Fetch::new(name("a/t"));
+        request.params.filter = Some(LocationFilter::None);
+        request.params.range_filters = filters.to_vec();
+        M::Fetch(request)
+    };
+    let expected = "fetch: 0.1=b 0.2=c 2.1=g end";
+    let three = net.request(picky, with_filters(&[ids(1, 2)]));
+    assert_eq!(net.received(picky, three), [expected]);
+    let four = net.request(other, with_filters(&[]));
+    let expected = "fetch: 0.0=a 0.1=b 0.2=c 0.3=d 1.0=e 2.0=f 2.1=g end";
+    assert_eq!(net.received(other, four), [expected]);
+    assert!(net.is_quiet(publisher));
+    net.end(publisher, track, TRACK_ENDED);
+    assert_eq!(net.received(picky, one).last().unwrap(), "TRACK_ENDED");
+    net.finish();
+}
+
+/// It fetches all, so that the next one can have it from the cache.
+#[rstest]
+fn a_fetch_with_filters_fills_the_cache(#[values(Draft18, Draft22)] version: Version) {
+    let mut net = Net::new();
+    let publisher = net.publisher(version, "a");
+    let subscriber = net.connect(Draft22);
+    let mut request = Fetch::new(name("a/t"));
+    request.params.filter = Some(objects(at(4, 0), at(4, 3)));
+    request.params.range_filters = vec![ids(1, 1)];
+    let one = net.request(subscriber, M::Fetch(request));
+    let (id, request) = net.incoming_fetch(publisher);
+    assert_eq!(request.params.range_filters, []);
+    let all = [(4, 0), (4, 1), (4, 2), (4, 3)];
+    net.answer_fetch(publisher, id, at(4, 3), &all);
+    assert_eq!(net.received(subscriber, one), ["fetch: 4.1=x end"]);
+    let two = net.request(subscriber, fetch("a/t", objects(at(4, 0), at(4, 3))));
+    let expected = ["fetch: 4.0=x 4.1=x 4.2=x 4.3=x end"];
+    assert_eq!(net.received(subscriber, two), expected);
+    assert!(net.is_quiet(publisher));
+    net.finish();
+}
+
+#[test]
+fn a_fill_has_the_filters_of_its_subscription() {
+    let mut net = Net::new();
+    let (publisher, track, _, _) = net.pair(Draft22, Draft22);
+    net.group(publisher, track, 0, &["a", "b", "c"]);
+    let subscriber = net.connect(Draft22);
+    let mut request = subscribe("a/t");
+    request.params.range_filters = vec![ids(1, 1)];
+    let mut fill = FillParameters::default();
+    fill.filter = Some(LocationFilter::None);
+    request.params.fill = Some(fill);
+    let one = net.request(subscriber, M::Subscribe(request));
+    net.group(publisher, track, 1, &["d", "e", "f"]);
+    let received = net.received(subscriber, one);
+    assert_eq!(received, ["fill: 0.1=b end", "1: 1=e end"]);
+    net.finish();
+}
+
+/// It is about the properties of the track, whether the subscriber gets to see them or not.
+#[rstest]
+fn only_tracks_that_pass_are_offered(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(None, Some(false))] include_properties: Option<bool>,
+) {
+    let mut net = Net::new();
+    let publisher = net.connect(version);
+    let subscriber = net.connect(Draft22);
+    let is_there = net.published_with_level(publisher, "a/early", 1);
+    // Nobody wants it, and that stays so.
+    net.published_with_level(publisher, "a/other", 2);
+    let mut request = SubscribeTracks::new(namespace("a"));
+    request.params.range_filters = vec![level(1), ids(1, 1)];
+    request.params.include_properties = include_properties;
+    net.request(subscriber, M::SubscribeTracks(request));
+    assert_eq!(net.incoming_update(publisher).params, forward(true));
+    assert!(net.is_quiet(publisher));
+    let (one, publish) = net.incoming_publish(subscriber);
+    assert_eq!(publish.full_track_name, name("a/early"));
+    let expected = match include_properties {
+        None => properties(LEVEL, 1),
+        Some(_) => Extensions::new(),
+    };
+    assert_eq!(publish.extensions, expected);
+    net.send(subscriber, one, M::PublishOk(PublishOk::default()));
+    net.group(publisher, is_there, 0, &["a", "b", "c"]);
+    assert_eq!(net.received(subscriber, one), ["0: 1=b end"]);
+
+    net.published_with_level(publisher, "a/late", 3);
+    net.published(publisher, "a/plain");
+    assert!(net.is_quiet(subscriber), "not even a PUBLISH_SKIPPED");
+    net.published_with_level(publisher, "a/late too", 1);
+    let (_, publish) = net.incoming_publish(subscriber);
+    assert_eq!(publish.full_track_name, name("a/late too"));
+    net.finish();
+}
+
+/// What was there stays (9.5.2), and only tracks that did not pass before are new.
+#[test]
+fn an_update_of_the_filters_for_tracks() {
+    let mut net = Net::new();
+    let publisher = net.connect(Draft22);
+    let subscriber = net.connect(Draft22);
+    let tracks = net.subscribe_filtered_tracks(subscriber, &[level(1)]);
+    net.messages(subscriber);
+    let one = net.published_with_level(publisher, "a/one", 1);
+    let (first, _) = net.incoming_publish(subscriber);
+    net.send(subscriber, first, M::PublishOk(PublishOk::default()));
+    net.published_with_level(publisher, "a/two", 2);
+    assert!(net.is_quiet(subscriber));
+
+    net.update(subscriber, tracks, with_filters(&[level(2)]));
+    net.answer_updates(publisher);
+    let (second, publish) = net.incoming_publish(subscriber);
+    assert_eq!(publish.full_track_name, name("a/two"));
+    let error = RequestError::new(RequestErrorCode::UNINTERESTED, "no");
+    net.send(subscriber, second, M::RequestError(error));
+    net.group(publisher, one, 0, &["a"]);
+    assert_eq!(net.received(subscriber, first), ["0: 0=a end"]);
+
+    // Without filters, everything passes. It has declined the second one.
+    net.answer_updates(publisher);
+    net.published(publisher, "a/plain");
+    let remove = RangeFilter::remove(RangeFilterType::TrackProperty);
+    net.update(subscriber, tracks, with_filters(&[remove]));
+    net.answer_updates(publisher);
+    let (_, publish) = net.incoming_publish(subscriber);
+    assert_eq!(publish.full_track_name, name("a/plain"));
+    net.finish();
+}
+
+/// 7.5: all subscribers together cannot make the relay compare for ever.
+#[test]
+fn there_are_not_too_many_filters_for_tracks() {
+    let mut settings = RelaySettings::default();
+    settings.max_tracks_filter_ranges = 3;
+    let mut net = Net::with(settings);
+    let is_ok = |message: &M| matches!(message, M::SubscribeTracksOk(_));
+    let two = [level(1), ids(0, 1)];
+    let first = net.connect(Draft22);
+    let one = net.subscribe_filtered_tracks(first, &two);
+    assert!(net.take(first, one, is_ok).is_some());
+    let second = net.connect(Draft22);
+    net.subscribe_filtered_tracks(second, &two);
+    assert_eq!(net.error(second), RequestErrorCode::CONFLICTING_FILTERS);
+    // Those without filters cost nothing, and one more range is fine.
+    for filters in [&[][..], &two[..1]] {
+        let link = net.connect(Draft22);
+        let id = net.subscribe_filtered_tracks(link, filters);
+        assert!(net.take(link, id, is_ok).is_some());
+    }
+    // An update counts instead of what was there.
+    let is_ok = |message: &M| matches!(message, M::RequestUpdateOk(_));
+    let same = net.update(first, one, with_filters(&[level(5)]));
+    assert!(net.take(first, same, is_ok).is_some());
+    let more = [RangeFilter::track_property(0, LEVEL, [1..=1, 3..=3]).unwrap()];
+    net.update(first, one, with_filters(&more));
+    assert_eq!(net.error(first), RequestErrorCode::CONFLICTING_FILTERS);
+    // Its request has ended with that, so there is room again.
+    let id = net.subscribe_filtered_tracks(second, &two);
+    let is_ok = |message: &M| matches!(message, M::SubscribeTracksOk(_));
+    assert!(net.take(second, id, is_ok).is_some());
+    net.finish();
+}
