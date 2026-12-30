@@ -354,6 +354,12 @@ impl MoQSession {
         self.role
     }
 
+    /// The session has ended. Nothing more comes in, but events and data may still wait to be
+    /// polled, with `Event::Closed` behind them.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     /// What `Namespace`, `NamespaceDone` and `PublishBlocked` of this request are relative to
     /// now, or the namespace of a PUBLISH_NAMESPACE. A REQUEST_UPDATE changes the prefix.
     pub fn track_namespace_prefix(&self, request_id: RequestId) -> Option<&TrackNamespace> {

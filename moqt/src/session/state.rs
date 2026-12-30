@@ -164,10 +164,11 @@ pub(crate) struct State {
     raw: Option<Raw>,
 }
 
-/// For the reader of a `MoQRelaySession`. The rest waits in the core.
+/// For the reader of a `MoQRelaySession`.
 #[derive(Debug, Default)]
 struct Raw {
-    next: Option<SessionOutput>,
+    /// As long as the session goes on, only one, and the rest waits in the core.
+    next: VecDeque<SessionOutput>,
     has_room: bool,
 }
 
@@ -366,26 +367,28 @@ impl State {
     /// Gives everybody what they wait for. Events come first, so that an answer is there
     /// before the data that follows it.
     fn sort(&mut self) {
-        while self.raw.as_ref().is_none_or(|raw| raw.next.is_none())
-            && let Some(core) = &mut self.core
-        {
+        while let Some(core) = &mut self.core {
+            // Behind the rest comes the end, for which others wait than those who read this.
+            if self.raw.as_ref().is_some_and(|raw| !raw.next.is_empty()) && !core.is_closed() {
+                break;
+            }
             if let Some(event) = core.poll_event() {
                 match (&mut self.raw, event.message) {
                     // These two are for the whole session.
                     (_, event @ (Event::Setup(_) | Event::Closed { .. })) => self.on_event(event),
-                    (Some(raw), event) => raw.next = Some(SessionOutput::Event(event)),
+                    (Some(raw), event) => raw.next.push_back(SessionOutput::Event(event)),
                     (None, event) => self.on_event(event),
                 }
             } else if let Some(data) = core.poll_read() {
                 match &mut self.raw {
-                    Some(raw) => raw.next = Some(SessionOutput::Data(data.message)),
+                    Some(raw) => raw.next.push_back(SessionOutput::Data(data.message)),
                     None => self.on_data(data.message),
                 }
             } else {
                 break;
             }
         }
-        if self.raw.as_ref().is_some_and(|raw| raw.next.is_some()) {
+        if self.raw.as_ref().is_some_and(|raw| !raw.next.is_empty()) {
             self.shared.event_received.notify_waiters();
         }
     }
@@ -398,7 +401,7 @@ impl State {
 
     pub(super) fn take_output(&mut self) -> Option<SessionOutput> {
         let raw = self.raw.as_mut()?;
-        let Some(next) = raw.next.take() else {
+        let Some(next) = raw.next.pop_front() else {
             let has_room = std::mem::take(&mut raw.has_room);
             return has_room.then_some(SessionOutput::HasRoom);
         };
@@ -644,10 +647,12 @@ impl State {
     pub(super) fn drop_session(&mut self) {
         self.sessions -= 1;
         // From now on, the rest is refused as in any other session.
-        match self.raw.take().and_then(|raw| raw.next) {
-            Some(SessionOutput::Event(event)) => self.on_event(event),
-            Some(SessionOutput::Data(data)) => self.on_data(data),
-            _ => {}
+        for output in self.raw.take().into_iter().flat_map(|raw| raw.next) {
+            match output {
+                SessionOutput::Event(event) => self.on_event(event),
+                SessionOutput::Data(data) => self.on_data(data),
+                SessionOutput::HasRoom => {}
+            }
         }
         self.refuse_if_alone();
         self.sort();

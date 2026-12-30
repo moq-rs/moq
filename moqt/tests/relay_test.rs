@@ -22,8 +22,9 @@ use moqt::proto::{
     AbsoluteLocation, BeginSubgroupOptions, Event, Fetch, FullTrackName, Goaway, LocationFilter,
     ObjectHeader, PropertyValue, PublishDone, PublishDoneStatusCode, PublishNamespace, PublishOk,
     PublishRequest, RangeFilter, ReceivedItem, RequestErrorCode, RequestUpdateOk,
-    ResetStreamErrorCode, SubgroupIdFormat, SubscribeNamespace, SubscribeOk, SubscribeRequest,
-    SubscribeTracks, TrackItem, TrackNamespace, TrackStatus, Version, encode_properties,
+    ResetStreamErrorCode, SessionCloseErrorCode, SubgroupIdFormat, SubscribeNamespace, SubscribeOk,
+    SubscribeRequest, SubscribeTracks, TrackItem, TrackNamespace, TrackStatus, Version,
+    encode_properties,
 };
 use moqt::{
     Config, Error, MoQRelaySession, MoQSession, NamespaceEvent, PublishNamespaceHandle, Request,
@@ -134,6 +135,7 @@ on_all_transports! {
     a_subscriber_waits_for_its_publisher,
     a_publisher_that_goes_away,
     everybody_hears_a_goaway,
+    a_client_that_is_turned_away,
 }
 
 /// Several clients at both versions, which come at different times. Each of them gets each object
@@ -610,6 +612,41 @@ async fn everybody_hears_a_goaway(client: Kind, server: Kind) {
         }
         net.relay.close().await;
         net.finish().await;
+    };
+    timeout(LIMIT, test).await.expect("this takes too long");
+}
+
+/// Its first requests are there before the server knows that it does not want this client.
+async fn a_client_that_is_turned_away(client: Kind, server: Kind) {
+    let test = async {
+        let certificate = Certificate::new();
+        let server = certificate.server(server, runtime());
+        for version in [Draft18, Draft22] {
+            let client = certificate.client(client, runtime(), version);
+            let addr = server.local_addr().unwrap();
+            let turn_away = async {
+                let connection = poll_fn(|cx| server.poll_accept(cx)).await.unwrap();
+                let config = Config::default();
+                let session = MoQRelaySession::accept(runtime(), connection, config).await;
+                let session = session.unwrap();
+                sleep(Duration::from_millis(100)).await;
+                let code = SessionCloseErrorCode::INVALID_PATH;
+                session.close_with(code, "not here").await;
+            };
+            let ask = async {
+                let uri = format!("moqt://{addr}");
+                let config = Config::default();
+                let session = MoQSession::connect(runtime(), &*client, addr, &uri, config).await;
+                let request = SubscribeNamespace::new(live());
+                session.unwrap().subscribe_namespace(request).await
+            };
+            let ((), answer) = tokio::join!(turn_away, ask);
+            let Err(Error::Closed { code, by_peer }) = answer else {
+                panic!("{answer:?}");
+            };
+            assert_eq!((code, by_peer), (SessionCloseErrorCode::INVALID_PATH, true));
+        }
+        server.close();
     };
     timeout(LIMIT, test).await.expect("this takes too long");
 }

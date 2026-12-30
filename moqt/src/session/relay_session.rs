@@ -24,7 +24,8 @@ pub enum SessionOutput {
 /// from `next`, and commands and data go in as `moqp` takes them. A relay has to look at
 /// everything anyway, and passes it on by the ID of its request.
 ///
-/// What nobody has fetched waits in the core, which has limits, so the peer has to wait then.
+/// What nobody has fetched waits in the core, which has limits, so the peer has to wait then. When
+/// the session has ended, `next` still has what came before that.
 ///
 /// When it is dropped, the session closes in the background.
 #[derive(Debug)]
