@@ -1,3 +1,5 @@
+//! The socket of `quiche`, and the connections on it.
+
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
@@ -41,8 +43,7 @@ const MIN_CLIENT_ID_LENGTH: usize = 8;
 /// CONNECTION_REFUSED of RFC 9000, 20.1.
 const REFUSED: u64 = 2;
 
-/// QUIC on one UDP socket. A client and a server can share it, and any number of
-/// connections.
+/// QUIC on one UDP socket, for any number of connections. A client and a server can share it.
 ///
 /// A task in the background takes the packets that arrive. It goes on after the transport is
 /// dropped, until the last connection has ended.
@@ -52,8 +53,13 @@ pub struct QuicheTransport {
 }
 
 impl QuicheTransport {
-    /// For clients, on this address. Port 0 is any free one. `config` comes from
-    /// `transport::quic::quiche::client_config`.
+    /// Creates a transport for clients on this local address. Port 0 is any free port.
+    ///
+    /// `config` comes from [`client_config`](super::client_config).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the socket cannot be bound.
     pub fn client(
         runtime: Arc<dyn Runtime>,
         local: SocketAddr,
@@ -63,8 +69,14 @@ impl QuicheTransport {
         Self::new(runtime, socket, Some(config), None)
     }
 
-    /// For a server, on this address. `config` comes from `transport::quic::quiche::server_config`,
-    /// and has a certificate.
+    /// Creates a transport for a server on this local address.
+    ///
+    /// `config` comes from [`server_config`](super::server_config), and has a certificate. With
+    /// [`set_client_config`](Self::set_client_config), the transport can also connect.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the socket cannot be bound.
     pub fn server(
         runtime: Arc<dyn Runtime>,
         local: SocketAddr,
@@ -74,8 +86,8 @@ impl QuicheTransport {
         Self::new(runtime, socket, None, Some(config))
     }
 
-    /// With a socket that is there already. With `client`, it can connect. With `server`, it
-    /// can accept.
+    /// Creates a transport on a socket that is bound already. With a configuration in `client`, it
+    /// can connect. With one in `server`, it can accept.
     pub fn new(
         runtime: Arc<dyn Runtime>,
         socket: Arc<dyn AsyncUdpSocket>,
@@ -109,20 +121,24 @@ impl QuicheTransport {
         Ok(Self { endpoint })
     }
 
-    /// From now on it can connect, too.
+    /// Sets the configuration for new connections to servers. From now on, the transport can
+    /// connect.
     pub fn set_client_config(&self, config: Config) {
         let config = fit(config, &*self.endpoint.socket);
         self.endpoint.lock().client = Some(config);
     }
 
-    /// How many clients may be connected. More are refused before their handshake. Those
-    /// that nobody has accepted yet count too. The default is 1024.
+    /// Sets how many clients may be connected at the same time. The default is 1024.
+    ///
+    /// More of them are refused before their handshake. Those that nobody has accepted yet count
+    /// too.
     pub fn set_max_connections(&self, max_connections: usize) {
         self.endpoint.lock().max_connections = max_connections;
     }
 
-    /// The same as `Transport::connect`, for a layer on top of QUIC. `server_name` is what
-    /// the certificate must be for: a name, or an address.
+    /// Begins to connect, for a layer on top of QUIC. An application uses [`Transport::connect`].
+    ///
+    /// The certificate must be for `server_name`, which is a name or an IP address.
     pub fn open(
         &self,
         remote: SocketAddr,
@@ -140,7 +156,8 @@ impl QuicheTransport {
         Ok(QuicheConnection::new(self.endpoint.clone(), carrier, None))
     }
 
-    /// The same as `Transport::poll_accept`, for a layer on top of QUIC.
+    /// Returns the next connection that a client has opened, for a layer on top of QUIC. An
+    /// application uses [`accept`](Self::accept).
     pub fn poll_incoming(&self, cx: &mut Context<'_>) -> Poll<Option<QuicheConnection>> {
         let accepted = self.endpoint.poll_accept(cx);
         accepted.map(|accepted| {
@@ -150,8 +167,11 @@ impl QuicheTransport {
         })
     }
 
-    /// The next connection of a client, before its handshake. `None`: there will be no
-    /// more. If the future is dropped, no connection is lost.
+    /// Waits for the next connection of a client. It has not begun its handshake yet:
+    /// [`MoQSession::accept`](crate::MoQSession::accept) does that. Returns `None` when there will
+    /// be no more.
+    ///
+    /// If the future is dropped, no connection is lost.
     pub async fn accept(&self) -> Option<Box<dyn Connection>> {
         poll_fn(|cx| self.poll_accept(cx)).await
     }

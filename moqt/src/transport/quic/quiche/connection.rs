@@ -1,3 +1,5 @@
+//! One connection of `quiche`.
+
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -15,7 +17,9 @@ use crate::{AsyncTimer, TransportError};
 /// If the socket takes no packets, the peer will not be told.
 const GIVE_UP: Duration = Duration::from_secs(1);
 
-/// A connection of a `QuicheTransport`. It sends its packets itself, and keeps its time.
+/// A connection of a [`QuicheTransport`](super::QuicheTransport).
+///
+/// It sends its packets itself, and keeps its time.
 #[derive(Debug)]
 pub struct QuicheConnection {
     endpoint: Arc<EndpointRef>,
@@ -39,24 +43,31 @@ const ROUNDS: usize = 16;
 /// NO_APPLICATION_PROTOCOL of TLS, in RFC 9001, 8.1.
 const NO_APPLICATION_PROTOCOL: u64 = 0x178;
 
-/// Why a connection has ended: the source of its `TransportError`. That is a `quiche::Error`
-/// if the peer broke the rules or has a wrong certificate, and an `io::Error` if the socket
-/// has failed.
+/// Why a connection has ended: the source of its [`TransportError`].
+///
+/// The source is a `quiche::Error` instead if the peer broke the rules or has a wrong certificate,
+/// and an [`io::Error`](std::io::Error) if the socket has failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConnectionError {
+    /// The peer has closed the connection.
     #[error("the peer closed it with the code {code:#x} of {} ({reason:?})", if *.is_app { "the application" } else { "QUIC" })]
     ClosedByPeer {
-        /// By the application, not by QUIC. `code` belongs to that one: MOQT, or HTTP/3 below
-        /// WebTransport.
+        /// Whether the application has closed it, and not QUIC. Then `code` belongs to MOQT, or to
+        /// HTTP/3 below WebTransport.
         is_app: bool,
+        /// The code of the peer.
         code: u64,
+        /// The reason of the peer, which may be empty.
         reason: String,
     },
+    /// Nothing has come from the peer for too long.
     #[error("nothing came from the peer for too long")]
     TimedOut,
+    /// The two sides have no version of MOQT in common.
     #[error("both sides have no version of MOQT in common")]
     NoCommonVersion,
+    /// The connection has ended, and nobody has said why.
     #[error("it has ended without a reason")]
     Ended,
 }
@@ -98,7 +109,7 @@ impl QuicheConnection {
         }
     }
 
-    /// For statistics.
+    /// Returns the connection of `quiche`, for example for its statistics.
     pub fn quiche(&self) -> Option<&quiche::Connection> {
         self.carrier.as_ref().map(|carrier| &carrier.quiche)
     }

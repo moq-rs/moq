@@ -1,3 +1,5 @@
+//! MOQT on the async streams of `quinn`.
+
 use std::fmt;
 use std::pin::pin;
 use std::task::{Context, Poll, ready};

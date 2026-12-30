@@ -27,8 +27,12 @@ const INCOMING_BUFFER: u64 = 64 << 10;
 /// The same for all of them together.
 const INCOMING_BUFFERS: u64 = 16 << 20;
 
-/// The settings of `quinn` that suit MOQT. Change them before they go into
-/// `client_config` or `server_config`. `send_window` has no effect.
+/// Returns the settings of `quinn` that suit MOQT, to be passed to [`client_config`] or
+/// [`server_config`].
+///
+/// A connection sends a sign of life every 10 seconds, and ends after 30 seconds without an answer.
+/// The peer may have 1024 streams of each kind open. Change what does not suit you. Only
+/// `send_window` has no effect.
 pub fn transport_config() -> TransportConfig {
     let mut config = TransportConfig::default();
     config
@@ -47,7 +51,14 @@ pub(in crate::transport) fn alpn(versions: &[Version]) -> Vec<Vec<u8>> {
     names.map(|name| name.as_bytes().to_vec()).collect()
 }
 
-/// Offers these versions, by ALPN. The server chooses.
+/// Creates the configuration of a client that offers these versions, by ALPN. The server chooses.
+///
+/// This sets the ALPN protocols of `tls`.
+///
+/// # Errors
+///
+/// Fails if the crypto provider of `tls` lacks the cipher suite that every QUIC handshake begins
+/// with.
 pub fn client_config(
     tls: rustls::ClientConfig,
     versions: &[Version],
@@ -68,8 +79,15 @@ pub(in crate::transport) fn client_config_for(
     Ok(config)
 }
 
-/// Accepts these versions, by ALPN. If the client offers several, the first one
-/// here wins.
+/// Creates the configuration of a server that accepts these versions, by ALPN. If a client offers
+/// several of them, the first one here wins.
+///
+/// This sets the ALPN protocols of `tls`.
+///
+/// # Errors
+///
+/// Fails if the crypto provider of `tls` lacks the cipher suite that every QUIC handshake begins
+/// with.
 pub fn server_config(
     tls: rustls::ServerConfig,
     versions: &[Version],

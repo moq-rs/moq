@@ -1,3 +1,5 @@
+//! The streams of one connection of `quiche`, and whose data goes first.
+
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 

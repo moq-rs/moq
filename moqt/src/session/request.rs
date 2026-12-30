@@ -1,3 +1,5 @@
+//! What the peer asks for, and our answers.
+
 use std::fmt::Debug;
 use std::ops::Deref;
 
@@ -15,7 +17,10 @@ use super::{
 };
 use crate::Error;
 
-/// A request of the peer.
+/// A request of the peer, from [`MoQSession::next_request`](super::MoQSession::next_request).
+///
+/// Each variant has an [`IncomingRequest`], with a method `accept` that returns the right handle.
+/// Dropping it refuses the request.
 #[derive(Debug)]
 #[non_exhaustive]
 #[must_use = "a request that is dropped is refused"]
@@ -24,7 +29,7 @@ pub enum Request {
     Subscribe(IncomingRequest<SubscribeRequest>),
     /// The peer offers a track.
     Publish(IncomingRequest<PublishRequest>),
-    /// The peer wants to have objects that were published already.
+    /// The peer wants to have objects that are already published.
     Fetch(IncomingRequest<Fetch>),
     /// The peer wants to know how far a track is.
     TrackStatus(IncomingRequest<TrackStatus>),
@@ -77,6 +82,7 @@ impl Request {
         })
     }
 
+    /// Refuses the request, whatever it is.
     pub fn reject(self, error: RequestError) -> Result<(), Error> {
         match self {
             Self::Subscribe(request) => request.reject(error),
@@ -90,11 +96,13 @@ impl Request {
     }
 }
 
-/// A message of the peer that waits for an answer: `accept` or `reject`. If it is
-/// dropped, it is rejected.
+/// A message of the peer that waits for an answer.
 ///
-/// If the peer does not wait any more, answering is no error. What `accept` returns then
-/// has ended already.
+/// It dereferences to the message itself. Answer it with `accept` or [`reject`](Self::reject).
+/// Dropping it refuses it.
+///
+/// If the peer does not wait any more, answering is not an error. What `accept` returns has ended
+/// already then.
 #[derive(Debug)]
 #[must_use = "a request that is dropped is refused"]
 pub struct IncomingRequest<R: RequestMessage + Debug> {
@@ -124,11 +132,13 @@ impl<R: RequestMessage + Debug> IncomingRequest<R> {
         }
     }
 
-    /// As in the events of `MoQSession::next_event`.
+    /// Returns the ID that this request has in the events of
+    /// [`MoQSession::next_event`](super::MoQSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }
 
+    /// Refuses the request, and tells the peer why.
     pub fn reject(mut self, error: RequestError) -> Result<(), Error> {
         let reply = ReplyContext::new(self.request_id, &self.message);
         self.answer(reply.error(error))?;
@@ -157,6 +167,9 @@ impl<R: RequestMessage + Debug> IncomingRequest<R> {
 }
 
 impl IncomingRequest<SubscribeRequest> {
+    /// Accepts the subscription, and returns the track to write the objects to.
+    ///
+    /// `ok` says what the subscriber should know of the track, like its Largest Object.
     pub fn accept(mut self, ok: SubscribeOk) -> Result<TrackPublisher, Error> {
         self.accept_with(ok)?;
         Ok(TrackPublisher::accepted(
@@ -167,6 +180,7 @@ impl IncomingRequest<SubscribeRequest> {
 }
 
 impl IncomingRequest<PublishRequest> {
+    /// Accepts the track, and returns it for reading.
     pub fn accept(mut self, ok: PublishOk) -> Result<SubscriptionHandle, Error> {
         self.accept_with(ok)?;
         Ok(SubscriptionHandle::new(
@@ -177,7 +191,10 @@ impl IncomingRequest<PublishRequest> {
 }
 
 impl IncomingRequest<Fetch> {
-    /// `ok` says where the objects end, so we have to know that.
+    /// Accepts the FETCH, and returns the handle for its objects.
+    ///
+    /// `ok` says where the objects end, so that has to be known already. Otherwise, use
+    /// [`accept_later`](Self::accept_later).
     pub fn accept(mut self, ok: FetchOk) -> Result<FetchPublisher, Error> {
         self.accept_with(ok)?;
         Ok(FetchPublisher::new(
@@ -187,9 +204,11 @@ impl IncomingRequest<Fetch> {
         ))
     }
 
-    /// The objects can go out before the answer, which is `FetchPublisher::fetch_ok` then.
-    /// Until it is there, each of them needs a priority in its header, because the answer says
-    /// what the one of the track is.
+    /// Accepts the FETCH with an answer that comes later, from
+    /// [`FetchPublisher::fetch_ok`].
+    ///
+    /// Until then, each object needs a priority in its header, because the answer says which one
+    /// the track has.
     pub fn accept_later(mut self) -> FetchPublisher {
         self.refusal = None;
         FetchPublisher::new(self.handle.clone(), self.request_id, false)
@@ -197,6 +216,7 @@ impl IncomingRequest<Fetch> {
 }
 
 impl IncomingRequest<TrackStatus> {
+    /// Answers what we know of the track.
     pub fn accept(mut self, ok: TrackStatusOk) -> Result<(), Error> {
         self.accept_with(ok)?;
         self.forget();
@@ -205,6 +225,7 @@ impl IncomingRequest<TrackStatus> {
 }
 
 impl IncomingRequest<PublishNamespace> {
+    /// Accepts the namespace. The handle says when it is withdrawn.
     pub fn accept(mut self, ok: PublishNamespaceOk) -> Result<PublishedNamespace, Error> {
         self.accept_with(ok)?;
         let handle = self.handle.clone();
@@ -213,6 +234,9 @@ impl IncomingRequest<PublishNamespace> {
 }
 
 impl IncomingRequest<SubscribeNamespace> {
+    /// Accepts the request, and returns the handle for our reports.
+    ///
+    /// Report all namespaces that are there already, too.
     pub fn accept(mut self, ok: SubscribeNamespaceOk) -> Result<NamespacePublishHandle, Error> {
         self.accept_with(ok)?;
         let handle = self.handle.clone();
@@ -221,8 +245,10 @@ impl IncomingRequest<SubscribeNamespace> {
 }
 
 impl IncomingRequest<SubscribeTracks> {
-    /// After this, offer each track with `MoQSession::publish`, as the parameters say: they have
-    /// the order of the groups, and whether the objects have to wait.
+    /// Accepts the request.
+    ///
+    /// After this, offer each track with [`MoQSession::publish`](super::MoQSession::publish), as the parameters
+    /// of the request say: they have the order of the groups, and whether the objects have to wait.
     pub fn accept(mut self, ok: SubscribeTracksOk) -> Result<TracksPublishHandle, Error> {
         self.accept_with(ok)?;
         let handle = self.handle.clone();
@@ -237,7 +263,7 @@ impl IncomingRequest<RequestUpdate> {
         Self::new(handle, request_id, update, error)
     }
 
-    /// From now on, the update holds.
+    /// Accepts the update, which holds from now on.
     pub fn accept(mut self, ok: RequestUpdateOk) -> Result<(), Error> {
         self.accept_with(ok)
     }

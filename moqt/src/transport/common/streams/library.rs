@@ -1,3 +1,5 @@
+//! What a QUIC library with async streams has to offer.
+
 use std::fmt::Debug;
 use std::pin::Pin;
 use std::task::{Context, Poll};

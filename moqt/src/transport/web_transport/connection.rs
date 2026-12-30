@@ -1,3 +1,5 @@
+//! One connection with a session of WebTransport, or with a native one.
+
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -15,10 +17,9 @@ use crate::{AsyncTimer, Runtime, TransportError};
 /// How often a method goes on before it lets other tasks run.
 const ROUNDS: usize = 64;
 
-/// A connection of a `WebTransport`, for one session.
+/// A connection of a [`WebTransport`](super::WebTransport), for one session.
 ///
-/// It begins as QUIC. A client that wants it native stays there. For the others, HTTP/3 comes
-/// between QUIC and the session. That has no I/O and no tasks: QUIC below does all of it.
+/// If a client has chosen native QUIC, there is no HTTP/3 in it.
 #[derive(Debug)]
 pub struct WebTransportConnection<C: QuicConnection> {
     runtime: Arc<dyn Runtime>,
@@ -44,7 +45,7 @@ impl<C: QuicConnection> WebTransportConnection<C> {
         }
     }
 
-    /// The one below, for statistics.
+    /// Returns the connection of QUIC below, for example for its statistics.
     pub fn quic(&self) -> &C {
         &self.quic
     }

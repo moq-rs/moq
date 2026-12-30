@@ -1,7 +1,8 @@
 //! WebTransport on Cloudflare's `quiche`.
 //!
-//! What [`transport::quic::quiche`](crate::transport::quic::quiche) says of it is true here,
-//! too, except for the versions of MOQT: over WebTransport, the server chooses.
+//! See [`transport::quic::quiche`](crate::transport::quic::quiche) for the transport below. What it
+//! says is true here too, except for the versions of MOQT: over WebTransport, the server chooses.
+//! The configurations have to come from this module: they are for HTTP/3.
 
 use std::io;
 use std::net::SocketAddr;
@@ -17,28 +18,31 @@ use crate::transport::quic::quiche::config::{
 };
 use crate::transport::quic::quiche::{QuicheConnection, QuicheTransport};
 
-/// WebTransport on a `QuicheTransport`.
+/// WebTransport on a [`QuicheTransport`].
 pub type QuicheWebTransport = WebTransport<QuicheTransport>;
 
-/// A connection of a `QuicheWebTransport`.
+/// A connection of a [`QuicheWebTransport`].
 pub type QuicheWebTransportConnection = WebTransportConnection<QuicheConnection>;
 
-/// For clients. The rest is as in [`transport::quic::quiche::client_config`].
+/// Creates the configuration of a client. The rest is as in
+/// [`transport::quic::quiche::client_config`].
 ///
 /// [`transport::quic::quiche::client_config`]: crate::transport::quic::quiche::client_config
 pub fn client_config() -> quiche::Result<Config> {
     client_config_for(&[ALPN])
 }
 
-/// For a server that takes clients over WebTransport, and also those over native QUIC with
-/// one of these versions. If a client can do both, it gets what it names first. With no
-/// versions, only WebTransport is left. It still needs a certificate and its key.
+/// Creates the configuration of a server that takes clients over WebTransport, and also over native
+/// QUIC with one of the versions in `native`.
+///
+/// If a client can do both, it gets what it names first. If `native` is empty, only WebTransport is
+/// left. It still needs a certificate and its key.
 pub fn server_config(native: &[Version]) -> quiche::Result<Config> {
     server_config_for(&protocols(native))
 }
 
-/// The same settings for a `Config` that is there already: see
-/// [`transport::quic::quiche::configure`]. A client has no native versions.
+/// Changes the settings of a `Config` in the same way: see [`transport::quic::quiche::configure`].
+/// For a client, `native` is empty.
 ///
 /// [`transport::quic::quiche::configure`]: crate::transport::quic::quiche::configure
 pub fn configure(config: &mut Config, native: &[Version]) -> quiche::Result<()> {
@@ -52,7 +56,14 @@ fn protocols(native: &[Version]) -> Vec<&'static [u8]> {
 }
 
 impl WebTransport<QuicheTransport> {
-    /// For clients, on this address. It offers these versions, and the server chooses.
+    /// Creates a transport for clients on this local address. It offers these versions, and the
+    /// server chooses.
+    ///
+    /// `config` comes from [`client_config`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the socket cannot be bound.
     pub fn client(
         runtime: Arc<dyn Runtime>,
         local: SocketAddr,
@@ -63,8 +74,14 @@ impl WebTransport<QuicheTransport> {
         Ok(Self::new(runtime, quic, versions))
     }
 
-    /// For a server, on this address. If a client offers several of these versions, the
-    /// first one here wins.
+    /// Creates a transport for a server on this local address. If a client offers several of these
+    /// versions, the first one here wins.
+    ///
+    /// `config` comes from [`server_config`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the socket cannot be bound.
     pub fn server(
         runtime: Arc<dyn Runtime>,
         local: SocketAddr,

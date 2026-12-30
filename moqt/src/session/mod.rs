@@ -1,7 +1,7 @@
 //! The async API: a session, and handles for everything in it.
 //!
-//! Each method calls the core directly, under a lock, and wakes the driver. The driver
-//! wakes whoever waits for what has come.
+//! Each method calls the core directly, under a lock, and wakes the driver. The driver wakes
+//! whoever waits for what has come.
 
 mod events;
 mod fetch_handle;
@@ -47,17 +47,34 @@ pub use self::subscribe_tracks_handle::{SubscribeTracksHandle, TracksPublishHand
 pub use self::subscription_handle::SubscriptionHandle;
 pub use self::track_publisher::TrackPublisher;
 
-/// How a session begins.
+/// How a session begins, and which limits it has.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use moqt::Config;
+///
+/// let mut config = Config::default();
+/// config.settings.setup_timeout = Duration::from_secs(10);
+/// config.setup.moqt_implementation = Some("player/1.0".into());
+/// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Config {
-    /// What our SETUP says. Over QUIC, a client also sends the path and the authority of
-    /// its URI, unless they are set here.
+    /// What the SETUP of this side says.
+    ///
+    /// Over native QUIC, a client also sends the path and the authority of its URI, unless they are
+    /// set here.
     pub setup: Setup,
+    /// The limits and timeouts of the session.
     pub settings: MoQSettings,
-    /// Bytes of one subscription that wait in its `SubscriptionHandle`, or of a FETCH in its
-    /// `FetchHandle`. When there are more, they wait in the core, which has limits of its own, and then the peer has to
-    /// wait. When the session ends, everything that the core has comes at once.
+    /// How many bytes may wait in the handle of a subscription or a FETCH. The default is 256 KiB.
+    ///
+    /// What does not fit there waits in the core, which has limits of its own in
+    /// [`settings`](Self::settings), and then the peer has to wait. When the session ends, the
+    /// handles get everything that the core still has.
     pub subscription_receive: usize,
 }
 
@@ -72,6 +89,7 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Creates a configuration from its two main parts.
     pub fn new(setup: Setup, settings: MoQSettings) -> Self {
         Self {
             setup,
@@ -103,17 +121,39 @@ impl Config {
     }
 }
 
-/// One session with one peer. It can publish and subscribe, whoever has connected.
+/// One session with one peer.
 ///
-/// A task in the background moves the messages and keeps the time, also while the
-/// application is busy. Everything here can be cloned or sent to other tasks, so that
-/// each request can have its own.
+/// There is only this type for clients and servers, and both sides can publish and subscribe. Each
+/// request returns a handle:
 ///
-/// The session lives as long as there is a clone of this or any other handle. After that,
-/// it sends what is left, and closes in the background. `close` also waits until the peer
-/// has been told, which a program should do before it ends.
+/// | Method | Returns |
+/// | --- | --- |
+/// | [`subscribe`](Self::subscribe) | [`SubscriptionHandle`], to read a track |
+/// | [`publish`](Self::publish) | [`TrackPublisher`], to write a track |
+/// | [`fetch`](Self::fetch) | [`FetchHandle`], to read objects of the past |
+/// | [`track_status`](Self::track_status) | what the publisher knows of a track |
+/// | [`publish_namespace`](Self::publish_namespace) | [`PublishNamespaceHandle`], for as long as we have tracks there |
+/// | [`subscribe_namespace`](Self::subscribe_namespace) | [`SubscribeNamespaceHandle`], which reports namespaces |
+/// | [`subscribe_tracks`](Self::subscribe_tracks) | [`SubscribeTracksHandle`], for as long as tracks should come |
+/// | [`next_request`](Self::next_request) | [`Request`], what the peer wants |
 ///
-/// Futures can be dropped at any time. Nothing is lost then, and nothing sent twice.
+/// # Tasks
+///
+/// A task in the background moves the messages and keeps the time, also while the application is
+/// busy. A session can be cloned, and all handles can go to other tasks, so that each request can
+/// have its own.
+///
+/// # The end
+///
+/// The session lives as long as there is a clone of it or any other handle. After that, it sends
+/// what is left, and closes in the background. [`close`](Self::close) also waits until the peer has
+/// been told, which a program should do before it exits.
+///
+/// # Cancel safety
+///
+/// Any future can be dropped at any time, for example in a `select!`. Nothing is lost then, and
+/// nothing is sent twice. If a future waits for the answer to a request, dropping it cancels the
+/// request.
 #[derive(Debug)]
 pub struct MoQSession {
     pub(crate) handle: Handle,
@@ -162,11 +202,18 @@ impl Drop for MoQSession {
 impl MoQSession {
     // --- The begin
 
-    /// Connects to the server at `addr`. Returns when the server has sent its SETUP.
+    /// Connects to a server. Returns when the server has sent its SETUP.
     ///
-    /// `uri` begins with `moqt://`. Its host is the one that the certificate must be for,
-    /// and its path is what we want there. Looking up the address is up to the
-    /// application, as each runtime has its own way.
+    /// `addr` is where the packets go. `uri` begins with `moqt://`: the certificate must be for its
+    /// host, and its path says what we want there. Looking up the address of the host is up to the
+    /// application, because each runtime has its own way.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidUri`] if `uri` is not the URI of a MOQT server.
+    /// - [`Error::Api`] if `config` has something that a client must not send.
+    /// - [`Error::Transport`] if there is no connection.
+    /// - [`Error::Closed`] if the two sides cannot agree.
     pub async fn connect(
         runtime: Arc<dyn Runtime>,
         transport: &dyn Transport,
@@ -201,8 +248,18 @@ impl MoQSession {
         Ok((transport.connect(addr, &uri)?, config))
     }
 
-    /// Takes a connection of `Transport::accept`. Returns when the client has sent its
-    /// SETUP.
+    /// Begins a session on a connection that a client has opened. Returns when the client has sent
+    /// its SETUP.
+    ///
+    /// The connection comes from `Transport::accept`. Call this in a task of its own, so that one
+    /// slow client does not hold up the next one. The [crate documentation](crate#a-server) has an
+    /// example.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Api`] if `config` has something that a server must not send.
+    /// - [`Error::Transport`] if the handshake fails.
+    /// - [`Error::Closed`] if the two sides cannot agree.
     pub async fn accept(
         runtime: Arc<dyn Runtime>,
         connection: Box<dyn Connection>,
@@ -238,21 +295,27 @@ impl MoQSession {
         })
     }
 
-    /// The version of MOQT that the two sides have agreed on.
+    /// Returns the version of the protocol that the two sides have agreed on.
     pub fn version(&self) -> Version {
         self.version
     }
 
-    /// The SETUP of the peer. That of a client has the path and the authority that it
-    /// wants, also if it was WebTransport that has brought them. If a server does not have them, it uses `close_with`.
+    /// Returns the SETUP of the peer.
+    ///
+    /// That of a client has the path and the authority that it wants, even if it was WebTransport
+    /// that has brought them. A server that does not have them uses
+    /// [`close_with`](Self::close_with).
     pub fn peer_setup(&self) -> &Setup {
         &self.setup
     }
 
     // --- Requests
 
-    /// Returns when the publisher has accepted. If the future is dropped, the request is
-    /// cancelled.
+    /// Asks for the objects of a track, and waits until the publisher has accepted.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Request`] if the publisher refuses.
     pub async fn subscribe(&self, request: SubscribeRequest) -> Result<SubscriptionHandle, Error> {
         let message = ControlMessage::Subscribe(request);
         let request_id = self.handle.with(|state| state.request(message))?;
@@ -261,8 +324,11 @@ impl MoQSession {
         Ok(subscription)
     }
 
-    /// Offers a track. Returns when the subscriber has accepted. If the future is
-    /// dropped, the request is cancelled.
+    /// Offers a track, and waits until the subscriber has accepted.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Request`] if the subscriber refuses.
     pub async fn publish(&self, request: PublishRequest) -> Result<TrackPublisher, Error> {
         let message = ControlMessage::Publish(request);
         let request_id = self.handle.with(|state| state.request(message))?;
@@ -271,19 +337,25 @@ impl MoQSession {
         Ok(publisher)
     }
 
-    /// Asks for objects that were published already. This does not wait for the publisher:
-    /// `FetchHandle::fetch_ok` does, and `FetchHandle::next` has the objects.
+    /// Asks for objects that are already published.
     ///
-    /// For those before a new subscription, use `fill` in the parameters of `subscribe`. It
-    /// leaves no gap between the two.
+    /// This does not wait for the publisher: [`FetchHandle::fetch_ok`] does, and
+    /// [`FetchHandle::next`] returns the objects.
+    ///
+    /// To get the objects from before a new subscription, set
+    /// [`fill`](moqp::SubscribeParameters::fill) in the parameters of
+    /// [`subscribe`](Self::subscribe) instead. That leaves no gap between the past and the present.
     pub fn fetch(&self, fetch: Fetch) -> Result<FetchHandle, Error> {
         let message = ControlMessage::Fetch(fetch);
         let request_id = self.handle.with(|state| state.request(message))?;
         Ok(FetchHandle::new(self.handle.clone(), request_id))
     }
 
-    /// Asks how far a track is, without subscribing. If the future is dropped, the request is
-    /// cancelled.
+    /// Asks what the publisher knows of a track, without subscribing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Request`] if the publisher refuses, for example because it does not have the track.
     pub async fn track_status(&self, track_status: TrackStatus) -> Result<TrackStatusOk, Error> {
         struct Waiting<'a>(&'a Handle, RequestId);
         impl Drop for Waiting<'_> {
@@ -304,8 +376,11 @@ impl MoQSession {
         }
     }
 
-    /// Tells the peer that we have tracks in a namespace. Returns when it has accepted. If the
-    /// future is dropped, the request is cancelled.
+    /// Tells the peer that we have tracks in a namespace, and waits until it has accepted.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Request`] if the peer refuses.
     pub async fn publish_namespace(
         &self,
         publish_namespace: PublishNamespace,
@@ -317,10 +392,14 @@ impl MoQSession {
         Ok(namespace)
     }
 
-    /// Asks which namespaces there are, also from now on. Returns when the publisher has
-    /// accepted. If the future is dropped, the request is cancelled.
+    /// Asks which namespaces there are below a prefix, now and later, and waits until the publisher
+    /// has accepted.
     ///
-    /// The prefix must not overlap with that of another one that is open.
+    /// The prefix must not overlap with that of another such request that is open.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Request`] if the publisher refuses.
     pub async fn subscribe_namespace(
         &self,
         subscribe_namespace: SubscribeNamespace,
@@ -332,11 +411,16 @@ impl MoQSession {
         Ok(subscription)
     }
 
-    /// Asks for every track in some namespaces, also from now on. Returns when the publisher has
-    /// accepted. If the future is dropped, the request is cancelled.
+    /// Asks for every track below a prefix, now and later, and waits until the publisher has
+    /// accepted.
     ///
-    /// Each track comes as a `Request::Publish` of `next_request`. It may be there before this
-    /// returns. The prefix must not overlap with that of another one that is open.
+    /// Each track comes as a [`Request::Publish`] out of [`next_request`](Self::next_request),
+    /// maybe even before this returns. The prefix must not overlap with that of another such
+    /// request that is open.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Request`] if the publisher refuses.
     pub async fn subscribe_tracks(
         &self,
         subscribe_tracks: SubscribeTracks,
@@ -348,7 +432,11 @@ impl MoQSession {
         Ok(subscription)
     }
 
-    /// The next request of the peer. `None`: the session has ended without an error.
+    /// Waits for the next request of the peer. Returns `None` when the session has ended without an
+    /// error.
+    ///
+    /// An application that serves nothing need not call this. The requests then wait without an
+    /// answer.
     pub async fn next_request(&self) -> Result<Option<Request>, Error> {
         loop {
             let next = self
@@ -366,50 +454,59 @@ impl MoQSession {
 
     // --- The whole session
 
-    /// What concerns the whole session: `Event::Goaway`, and the optional events that
-    /// `Config::settings` turns on. `None`: the session has ended without an error.
+    /// Waits for the next event that concerns the whole session. Returns `None` when the session
+    /// has ended without an error.
     ///
-    /// Two messages about a single request come here as well, so that whoever reads a track
-    /// does not have to stop for them. They are `Event::Control` with the `request_id` of the
-    /// handle: `PublishStateNotify` says that a publisher has changed our subscription, and
-    /// `Goaway` that we should make this request again, somewhere else, and drop the handle.
+    /// These are [`Event::Goaway`] and the optional events that [`Config::settings`] turns on.
     ///
-    /// Nobody has to call this. If too many optional events wait, the oldest ones go, and
-    /// `Event::Lost` counts them.
+    /// Two messages about a single request come here as well, so that whoever reads a track does
+    /// not have to stop for them. They are an [`Event::Control`] with the `request_id` of the
+    /// handle:
+    ///
+    /// - `PublishStateNotify`: a publisher has changed our subscription.
+    /// - `Goaway`: we should make this request again somewhere else, and drop the handle.
+    ///
+    /// Nobody has to call this. If too many optional events wait, the oldest ones are thrown away,
+    /// and [`Event::Lost`] counts them.
     pub async fn next_event(&self) -> Result<Option<Event>, Error> {
         self.handle
             .wait(&self.handle.shared.event_received, State::poll_event)
             .await
     }
 
-    /// Asks the peer to go, and waits until it has. New requests are refused, and the
-    /// session closes when the open ones have ended. If `Goaway::timeout` is over before,
-    /// it closes with GOAWAY_TIMEOUT, which is an error here.
+    /// Asks the peer to go, and waits until it has.
     ///
-    /// This also goes on if the future is dropped.
+    /// New requests are refused, and the session closes when the open ones have ended. This goes on
+    /// even if the future is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Closed`] with [`GOAWAY_TIMEOUT`](moqp::SessionCloseErrorCode::GOAWAY_TIMEOUT) if
+    /// requests are still open after [`Goaway::timeout`].
     pub async fn goaway(&self, goaway: Goaway) -> Result<(), Error> {
         self.handle
             .with(|state| state.command(Command::Goaway(goaway)))?;
         self.wait_until_over().await
     }
 
-    /// Makes no new requests and refuses those of the peer, and waits until the open ones have ended
-    /// and the peer has everything. Then the session closes. The peer is not asked to go, so if it
-    /// has requests that do not end, neither does this.
+    /// Waits until all open requests have ended and the peer has received everything, and closes
+    /// the session then.
     ///
-    /// This also goes on if the future is dropped.
+    /// New requests are refused, ours and those of the peer. The peer is not asked to go, so if it
+    /// has requests that do not end, neither does this. It goes on even if the future is dropped.
     pub async fn drain(&self) -> Result<(), Error> {
         self.handle.with(|state| state.command(Command::Drain))?;
         self.wait_until_over().await
     }
 
-    /// Ends the session at once, and waits until the peer has been told. What has not
-    /// arrived yet is lost.
+    /// Closes the session at once, and waits until the peer has been told. What has not arrived yet
+    /// is lost.
     pub async fn close(&self) {
         self.close_with(SessionCloseErrorCode::NO_ERROR, "").await;
     }
 
-    /// The same, with a reason for the peer.
+    /// Closes the session at once with a code and a reason for the peer, and waits until it has
+    /// been told.
     pub async fn close_with(&self, code: SessionCloseErrorCode, reason: impl Into<String>) {
         let reason = reason.into();
         // An error: it has ended already. A client may be gone before it has the code.

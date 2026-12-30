@@ -8,33 +8,36 @@ use moqp::{Command, Event, Goaway, Role, SessionCloseErrorCode, Setup, TrackData
 use super::{Config, MoQSession};
 use crate::{Connection, Error, Runtime, Transport};
 
-/// What a [`MoQRelaySession`] has to say.
+/// What comes out of a [`MoQRelaySession`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum SessionOutput {
-    /// Never `Event::Closed`: `next` has other ways to say that.
+    /// An event, but never [`Event::Closed`]: [`MoQRelaySession::next`] has other ways to say that.
     Event(Event),
+    /// A piece of a track.
     Data(TrackData),
-    /// `handle_write` has refused to begin a stream, because too much was waiting. There may be
-    /// room now.
+    /// There may be room again, after [`MoQRelaySession::handle_write`] has refused to begin a
+    /// stream.
     HasRoom,
 }
 
-/// One session with one peer, without handles for its requests: all that the peer sends comes
-/// from `next`, and commands and data go in as `moqp` takes them. A relay has to look at
-/// everything anyway, and passes it on by the ID of its request.
+/// One session with one peer, without handles for its requests.
 ///
-/// What nobody has fetched waits in the core, which has limits, so the peer has to wait then. When
-/// the session has ended, `next` still has what came before that.
+/// Everything that the peer sends comes out of [`next`](Self::next), and commands and data go in as
+/// the core takes them. That suits a relay, which has to look at everything anyway and passes it on
+/// by the ID of its request.
 ///
-/// When it is dropped, the session closes in the background.
+/// What nobody has fetched waits in the core. That has limits, so the peer has to wait then. When
+/// the session has ended, `next` still returns what came before the end.
+///
+/// Dropping it closes the session in the background.
 #[derive(Debug)]
 pub struct MoQRelaySession {
     pub(crate) session: MoQSession,
 }
 
 impl MoQRelaySession {
-    /// Like [`MoQSession::connect`].
+    /// Connects to a server, as [`MoQSession::connect`] does.
     pub async fn connect(
         runtime: Arc<dyn Runtime>,
         transport: &dyn Transport,
@@ -47,7 +50,7 @@ impl MoQRelaySession {
         Ok(Self { session })
     }
 
-    /// Like [`MoQSession::accept`].
+    /// Begins a session on a connection that a client has opened, as [`MoQSession::accept`] does.
     pub async fn accept(
         runtime: Arc<dyn Runtime>,
         connection: Box<dyn Connection>,
@@ -58,17 +61,19 @@ impl MoQRelaySession {
         Ok(Self { session })
     }
 
+    /// Returns the version of the protocol that the two sides have agreed on.
     pub fn version(&self) -> Version {
         self.session.version()
     }
 
-    /// See [`MoQSession::peer_setup`].
+    /// Returns the SETUP of the peer, as [`MoQSession::peer_setup`] does.
     pub fn peer_setup(&self) -> &Setup {
         self.session.peer_setup()
     }
 
-    /// Waits for what comes next. `None`: the session has ended without an error. Only one task
-    /// may call this.
+    /// Waits for what comes next. Returns `None` when the session has ended without an error.
+    ///
+    /// Only one task may call this.
     pub async fn next(&self) -> Result<Option<SessionOutput>, Error> {
         let handle = &self.session.handle;
         let event_received = &handle.shared.event_received;
@@ -77,36 +82,45 @@ impl MoQRelaySession {
             .await
     }
 
-    /// The same, if it is there already.
+    /// Returns what comes next if it is there already.
     pub fn try_next(&self) -> Option<SessionOutput> {
         self.session.handle.with(|state| state.take_output())
     }
 
-    /// Requests, answers and the rest of the control plane. The IDs of new requests are up to
-    /// the caller. `Error::Closed`: the session has ended.
+    /// Takes requests, answers and the rest of the control plane. The IDs of new requests are up to
+    /// the caller.
+    ///
+    /// # Errors
+    ///
+    /// [`Closed`](moqp::Error::Closed) if the session has ended. `next` says why.
     pub fn handle_event(&self, command: Command) -> Result<(), moqp::Error> {
         let result = self.session.handle.with(|state| state.command(command));
         result.map_err(to_core_error)
     }
 
-    /// Objects. After `TooFarBehind`, the item has to come again: when the stream is unblocked
-    /// (`Event::FlowControl`), or after `SessionOutput::HasRoom` if it was to begin a stream.
+    /// Takes objects.
+    ///
+    /// # Errors
+    ///
+    /// [`TooFarBehind`](moqp::MoQPublishError::TooFarBehind) if there is no room. The item has to
+    /// come again then: when the stream is unblocked, as [`Event::FlowControl`] says, or after
+    /// [`SessionOutput::HasRoom`] if it was to begin a stream.
     pub fn handle_write(&self, data: TrackData) -> Result<(), moqp::Error> {
         let result = self.session.handle.with(|state| state.write_raw(data));
         result.map_err(to_core_error)
     }
 
-    /// See [`MoQSession::goaway`].
+    /// Asks the peer to go, as [`MoQSession::goaway`] does.
     pub async fn goaway(&self, goaway: Goaway) -> Result<(), Error> {
         self.session.goaway(goaway).await
     }
 
-    /// See [`MoQSession::close`].
+    /// Closes the session, as [`MoQSession::close`] does.
     pub async fn close(&self) {
         self.session.close().await;
     }
 
-    /// See [`MoQSession::close_with`].
+    /// Closes the session with a code and a reason, as [`MoQSession::close_with`] does.
     pub async fn close_with(&self, code: SessionCloseErrorCode, reason: impl Into<String>) {
         self.session.close_with(code, reason).await;
     }

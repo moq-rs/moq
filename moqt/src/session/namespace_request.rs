@@ -1,3 +1,5 @@
+//! What all handles of requests about namespaces have in common.
+
 use std::future::poll_fn;
 
 use moqp::{

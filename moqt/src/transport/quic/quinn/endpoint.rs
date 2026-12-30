@@ -1,3 +1,5 @@
+//! An endpoint of `quinn` as a transport.
+
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::pin::Pin;
@@ -13,11 +15,10 @@ use crate::transport::quic::QuicTransport;
 use crate::transport::{Connection, Transport};
 use crate::{MoQUri, TransportError};
 
-/// QUIC on one UDP socket. A client and a server can share it, and any number of
-/// connections.
+/// QUIC on one UDP socket, for any number of connections. A client and a server can share it.
 ///
-/// `quinn` has a task for the socket and one for each connection. They go on after the
-/// transport is dropped, until the last connection has ended.
+/// `quinn` has a task for the socket and one for each connection. They go on after the transport is
+/// dropped, until the last connection has ended.
 #[derive(Debug)]
 pub struct QuinnTransport {
     runtime: Arc<dyn Runtime>,
@@ -32,8 +33,13 @@ pub struct QuinnTransport {
 }
 
 impl QuinnTransport {
-    /// For clients, on this address. Port 0 is any free one. `config` comes from
-    /// `client_config`.
+    /// Creates a transport for clients on this local address. Port 0 is any free port.
+    ///
+    /// `config` comes from [`client_config`](super::client_config).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the socket cannot be bound.
     pub fn client(
         runtime: Arc<dyn Runtime>,
         local: SocketAddr,
@@ -44,7 +50,14 @@ impl QuinnTransport {
         Ok(transport)
     }
 
-    /// For a server, on this address. `config` comes from `server_config`.
+    /// Creates a transport for a server on this local address.
+    ///
+    /// `config` comes from [`server_config`](super::server_config). With
+    /// [`set_client_config`](Self::set_client_config), it can also connect.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the socket cannot be bound.
     pub fn server(
         runtime: Arc<dyn Runtime>,
         local: SocketAddr,
@@ -64,9 +77,10 @@ impl QuinnTransport {
         Ok(Self::new(runtime, endpoint))
     }
 
-    /// With an endpoint that is there already, on the same runtime. If it has a client
-    /// configuration, it can connect. If it has one for a server, it can accept: then
-    /// nobody else should accept its connections.
+    /// Creates a transport from an endpoint, which has to be on the same runtime.
+    ///
+    /// It can connect if the endpoint has a client configuration, and accept if it has one for a
+    /// server. Nobody else should accept connections of the endpoint then.
     pub fn new(runtime: Arc<dyn Runtime>, endpoint: Endpoint) -> Self {
         Self {
             runtime,
@@ -80,26 +94,29 @@ impl QuinnTransport {
         }
     }
 
-    /// For statistics, and for what has no method here.
+    /// Returns the endpoint of `quinn`, for its statistics and for what has no method here.
     pub fn quinn(&self) -> &Endpoint {
         &self.endpoint
     }
 
-    /// From now on it can connect, too.
+    /// Sets the configuration for new connections to servers. From now on, the transport can
+    /// connect.
     pub fn set_client_config(&self, config: ClientConfig) {
         *lock(&self.client) = Some(config);
     }
 
-    /// How many clients may be connected. More are refused before their handshake, when
-    /// `accept` finds them. The default is 1024. How many wait for `accept` is up to
-    /// `ServerConfig::max_incoming`.
+    /// Sets how many clients may be connected at the same time. The default is 1024.
+    ///
+    /// More of them are refused before their handshake, when `accept` finds them. How many may wait
+    /// for `accept` is up to `ServerConfig::max_incoming`.
     pub fn set_max_connections(&self, max_connections: usize) {
         self.max_connections
             .store(max_connections, Ordering::Relaxed);
     }
 
-    /// The same as `Transport::connect`, for a layer on top of QUIC. `server_name` is
-    /// what the certificate must be for.
+    /// Begins to connect, for a layer on top of QUIC. An application uses [`Transport::connect`].
+    ///
+    /// The certificate must be for `server_name`.
     pub fn open(
         &self,
         remote: SocketAddr,
@@ -114,7 +131,8 @@ impl QuinnTransport {
         Ok(QuinnConnection::new(self.runtime.clone(), connecting, None))
     }
 
-    /// The same as `Transport::poll_accept`, for a layer on top of QUIC.
+    /// Returns the next connection that a client has opened, for a layer on top of QUIC. An
+    /// application uses [`accept`](Self::accept).
     pub fn poll_incoming(&self, cx: &mut Context<'_>) -> Poll<Option<QuinnConnection>> {
         loop {
             // Before the look at `is_closed`, or `close` could come between them.
@@ -149,8 +167,11 @@ impl QuinnTransport {
         lock(&self.accept).poll(&mut Context::from_waker(&waker))
     }
 
-    /// The next connection of a client, before its handshake. `None`: there will be no
-    /// more. If the future is dropped, no connection is lost.
+    /// Waits for the next connection of a client. It has not begun its handshake yet:
+    /// [`MoQSession::accept`](crate::MoQSession::accept) does that. Returns `None` when there will
+    /// be no more.
+    ///
+    /// If the future is dropped, no connection is lost.
     pub async fn accept(&self) -> Option<Box<dyn Connection>> {
         std::future::poll_fn(|cx| self.poll_accept(cx)).await
     }

@@ -1,3 +1,5 @@
+//! One connection of `quinn`.
+
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
@@ -13,7 +15,7 @@ use crate::transport::common::streams::{Library, Streams};
 use crate::transport::quic::QuicConnection;
 use crate::transport::{Connected, Connection};
 
-/// A connection of a `QuinnTransport`. `quinn` moves its packets and keeps its time.
+/// A connection of a [`QuinnTransport`](super::QuinnTransport).
 #[derive(Debug)]
 pub struct QuinnConnection {
     runtime: Arc<dyn Runtime>,
@@ -40,7 +42,8 @@ impl QuinnConnection {
         }
     }
 
-    /// For statistics. `None`: before the handshake.
+    /// Returns the connection of `quinn`, for example for its statistics. `None` before the
+    /// handshake is complete.
     pub fn quinn(&self) -> Option<&quinn::Connection> {
         self.streams
             .as_ref()

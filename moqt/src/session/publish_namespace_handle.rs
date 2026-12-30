@@ -1,3 +1,5 @@
+//! Namespaces that one side has told the other about, with PUBLISH_NAMESPACE.
+
 use moqp::{
     ControlMessage, Goaway, PublishNamespaceOk, RequestId, RequestUpdate, RequestUpdateOk,
     RequestUpdateParameters, ResetStreamErrorCode,
@@ -8,7 +10,25 @@ use super::namespace_request::NamespaceRequest;
 use super::state::Handle;
 use crate::Error;
 
-/// A namespace that we have told the peer about. If it is dropped, the namespace is withdrawn.
+/// A namespace that we have told the peer about, from
+/// [`MoQSession::publish_namespace`](super::MoQSession::publish_namespace).
+///
+/// Dropping it withdraws the namespace.
+///
+/// # Examples
+///
+/// ```no_run
+/// use moqt::proto::{PublishNamespace, TrackNamespace};
+/// use moqt::{Error, MoQSession};
+///
+/// async fn announce(session: &MoQSession) -> Result<(), Error> {
+///     let namespace = PublishNamespace::new(TrackNamespace::new(["clock"]));
+///     let mut namespace = session.publish_namespace(namespace).await?;
+///     // Subscribers now come as requests, until the peer does not want the namespace any more.
+///     namespace.closed().await?;
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "a namespace that is dropped is withdrawn"]
 pub struct PublishNamespaceHandle {
@@ -32,25 +52,27 @@ impl PublishNamespaceHandle {
         Ok(())
     }
 
+    /// Returns the answer of the subscriber.
     pub fn publish_namespace_ok(&self) -> &PublishNamespaceOk {
         &self.publish_namespace_ok
     }
 
-    /// As in the events of `MoQSession::next_event`.
+    /// Returns the ID that this request has in the events of
+    /// [`MoQSession::next_event`](super::MoQSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request.request_id
     }
 
-    /// Waits until the subscriber does not want the namespace any more. `None`: it has ended this
-    /// in good order.
+    /// Waits until the subscriber does not want the namespace any more. Returns its code, or `None`
+    /// if it has ended this in good order.
     pub async fn closed(&mut self) -> Result<Option<ResetStreamErrorCode>, Error> {
         self.request.closed().await
     }
 
-    /// Sends new tokens. Returns when the subscriber has agreed. If it does not, it also ends
-    /// this.
+    /// Sends new tokens, and waits until the subscriber has agreed. If it does not agree, it also
+    /// ends this.
     ///
-    /// The request goes out at once. If the future is dropped, only its answer is lost.
+    /// The request goes out at once. If the future is dropped, only the answer is lost.
     pub async fn request_update(
         &mut self,
         params: RequestUpdateParameters,
@@ -58,17 +80,21 @@ impl PublishNamespaceHandle {
         self.request.request_update(params).await
     }
 
-    /// Asks the subscriber to end this. See `SubscriptionHandle::goaway`.
+    /// Asks the subscriber to end this, as
+    /// [`SubscriptionHandle::goaway`](super::SubscriptionHandle::goaway) does for a subscription.
     pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
         self.request.goaway(goaway)
     }
 
-    /// The same as dropping it.
+    /// Withdraws the namespace, as dropping the handle does.
     pub fn publish_namespace_done(self) {}
 }
 
-/// A namespace that the peer has told us about, and that we have accepted. If it is dropped,
-/// the peer learns that something has failed: use `finish` or `publish_namespace_cancel`.
+/// A namespace that the peer has told us about, and that we have accepted.
+///
+/// End it with [`finish`](Self::finish) or
+/// [`publish_namespace_cancel`](Self::publish_namespace_cancel): dropping it tells the peer that
+/// something has failed.
 #[derive(Debug)]
 #[must_use = "a namespace that is dropped is refused after all"]
 pub struct PublishedNamespace {
@@ -81,33 +107,36 @@ impl PublishedNamespace {
         Self { request }
     }
 
-    /// As in the events of `MoQSession::next_event`.
+    /// Returns the ID that this request has in the events of
+    /// [`MoQSession::next_event`](super::MoQSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request.request_id
     }
 
-    /// Waits until the publisher has withdrawn the namespace. It does so with a code, mostly
-    /// CANCELLED.
+    /// Waits until the publisher has withdrawn the namespace. Returns its code, which is mostly
+    /// [`CANCELLED`](ResetStreamErrorCode::CANCELLED).
     pub async fn closed(&mut self) -> Result<Option<ResetStreamErrorCode>, Error> {
         self.request.closed().await
     }
 
-    /// The next REQUEST_UPDATE of the publisher. `None`: there will be no more.
+    /// Waits for the next update that the publisher asks for. Returns `None` when there will be no
+    /// more.
     pub async fn next_update(&mut self) -> Result<Option<IncomingRequest<RequestUpdate>>, Error> {
         self.request.next_update().await
     }
 
-    /// Asks the publisher to end this. See `SubscriptionHandle::goaway`.
+    /// Asks the publisher to end this, as
+    /// [`SubscriptionHandle::goaway`](super::SubscriptionHandle::goaway) does for a subscription.
     pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
         self.request.goaway(goaway)
     }
 
-    /// We do not need the namespace any more.
+    /// Says that we do not need the namespace any more.
     pub fn finish(self) -> Result<(), Error> {
         self.request.finish()
     }
 
-    /// The same, with a code.
+    /// Ends this with a code for the publisher.
     pub fn publish_namespace_cancel(self, code: ResetStreamErrorCode) {
         self.request.cancel(code);
     }
