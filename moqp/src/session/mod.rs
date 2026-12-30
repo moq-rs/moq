@@ -7,6 +7,7 @@ pub(crate) mod joining_fetch;
 mod namespaces;
 mod publish;
 mod publish_namespace;
+pub(crate) mod range_filters;
 mod request_update;
 pub(crate) mod setup;
 pub(crate) mod stream_publisher;
@@ -213,6 +214,9 @@ pub struct MoQSession {
     max_request_updates: usize,
     /// 0: no limit.
     peer_max_request_updates: u64,
+    /// In the filters of each request. 0: there may be none.
+    max_filter_ranges: usize,
+    peer_max_filter_ranges: u64,
 
     // Data that we send.
     next_track_alias: u64,
@@ -266,6 +270,8 @@ impl MoQSession {
     ///   crate, an empty text sends nothing.
     /// - `max_request_updates`: `None` sends a limit of our own. 0, which would
     ///   be no limit, is an error.
+    /// - `max_filter_ranges`: `None` sends a limit of our own. With 0, the peer cannot use range
+    ///   filters.
     /// - `path`, `authority`: only from a client over QUIC.
     /// - `auth_tokens`: by value only.
     pub fn new(
@@ -278,6 +284,7 @@ impl MoQSession {
     ) -> Result<Self, Error> {
         let setup = setup::check_our_setup(role, transport_type, setup)?;
         let max_request_updates = setup.max_request_updates.unwrap_or(u64::MAX);
+        let max_filter_ranges = setup.max_filter_ranges.unwrap_or(0);
         let mut session = Self {
             now,
             version,
@@ -311,6 +318,8 @@ impl MoQSession {
             waiting_requests: VecDeque::new(),
             max_request_updates: usize::try_from(max_request_updates).unwrap_or(usize::MAX),
             peer_max_request_updates: 0,
+            max_filter_ranges: usize::try_from(max_filter_ranges).unwrap_or(usize::MAX),
+            peer_max_filter_ranges: 0,
             next_track_alias: 0,
             data_streams: HashMap::new(),
             waiting_streams: UniStreamQueue::default(),
@@ -343,6 +352,12 @@ impl MoQSession {
 
     pub fn role(&self) -> Role {
         self.role
+    }
+
+    /// The session has ended. Nothing more comes in, but events and data may still wait to be
+    /// polled, with `Event::Closed` behind them.
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
 
     /// What `Namespace`, `NamespaceDone` and `PublishBlocked` of this request are relative to

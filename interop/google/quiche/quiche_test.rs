@@ -5,6 +5,7 @@
 //! a Location Filter looks different, so there the tests do without.
 
 use std::cmp::Reverse;
+use std::iter::once;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -13,19 +14,20 @@ use anyhow::{Context, Result, ensure};
 use interop::chat::forwarder::Forwarder;
 use interop::chat::{Chat, ChatEvent, Person};
 use interop::{
-    Certificate, IS_WEB_TRANSPORT, Mode, Object, Peer, Receiver, RelayServer, Server, connect,
-    drafts, fetch_all, fetchable, forward, free_port, in_time, programs, publish, publish_some,
-    serve_fetch, serve_next, test_track, track_name, write_range,
+    Certificate, Filtered, IS_WEB_TRANSPORT, Mode, Object, Peer, Receiver, RelayServer, Server,
+    connect, drafts, ensure_no_filters_go_to, fetch_all, fetch_filtered, fetchable, forward,
+    free_port, in_time, programs, publish, publish_some, serve_fetch, serve_next,
+    subscribe_filtered, test_track, track_name, write_range,
 };
 use moqr::MoQSubscriptionForwarder;
 use moqt::proto::{
     AbsoluteLocation, AuthToken, ControlMessage, Event, Extensions, Fetch, FillParameters,
     FullTrackName, Goaway, GroupOrder, LocationFilter, ObjectStatus, PropertyValue,
     PublishNamespace, PublishNamespaceOk, PublishOk, PublishRequest, PublishStateNotify,
-    RequestError, RequestErrorCode, RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode,
-    SessionCloseErrorCode, SubscribeNamespace, SubscribeNamespaceOk, SubscribeOk, SubscribeRequest,
-    SubscribeTracks, TrackNamespace, TrackStatus, TrackStatusOk, Version, encode_properties,
-    property, to_fetch_range,
+    RangeFilter, RequestError, RequestErrorCode, RequestUpdateOk, RequestUpdateParameters,
+    ResetStreamErrorCode, SessionCloseErrorCode, SubscribeNamespace, SubscribeNamespaceOk,
+    SubscribeOk, SubscribeRequest, SubscribeTracks, TrackNamespace, TrackStatus, TrackStatusOk,
+    Version, encode_properties, property, to_fetch_range,
 };
 use moqt::{Error, MoQSession, NamespaceEvent, NamespacePublishHandle, Request, TrackPublisher};
 use rstest::rstest;
@@ -1716,6 +1718,149 @@ async fn our_relay_from_quiche_to_quiche(
             assert_printed(&lines, &objects);
             assert!(lines.contains(&"sub: publish done".to_owned()));
         }
+        Ok(())
+    })
+    .await
+}
+
+/// Nobody else notices that some of our subscribers have Range Filters: neither QUICHE's publisher
+/// nor its subscriber.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn our_relay_filters_the_objects_of_quiche(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[values(Mode::Spg, Mode::Spo, Mode::Datagram)] mode: Mode,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let port = relay.port()?;
+        let holder = relay.connect().await?;
+        let mut held = holder.publish(PublishRequest::new(track_name())).await?;
+        let args = ["--role=client", "--action=subscribe"];
+        let mut subscriber = start(Version::Draft22, mode, port, &args)?;
+        let subscribe = async {
+            subscriber.wait_for("sub: accepted").await?;
+            let mut subscribers = Vec::new();
+            for filtered in [
+                Filtered::new(vec![RangeFilter::object_id(0, [1..=1, 3..=3])?], |object| {
+                    matches!(object.id, 1 | 3)
+                }),
+                Filtered::new(
+                    vec![
+                        RangeFilter::subgroup(0, once(2..=9))?,
+                        RangeFilter::object_id(1, once(0..=0))?,
+                    ],
+                    |object| object.id == 0 || object.subgroup.is_some_and(|id| id >= 2),
+                ),
+                Filtered::new(vec![RangeFilter::object_id(0, once(1000..=1000))?], |_| {
+                    false
+                }),
+            ] {
+                let filters = filtered.filters.clone();
+                let task = subscribe_filtered(&relay, track_name(), filters).await?;
+                subscribers.push((filtered, task));
+            }
+            anyhow::Ok(subscribers)
+        };
+        let hold = async {
+            loop {
+                let update = held.next_update().await?.context("no update")?;
+                update.accept(RequestUpdateOk::default())?;
+            }
+        };
+        let subscribers = tokio::select! {
+            result = subscribe => result?,
+            result = hold => return result,
+        };
+
+        let args = ["--role=client", "--action=publish"];
+        let mut publisher = start(from, mode, port, &args)?;
+        let objects = test_track(mode, GROUPS, 0);
+        let session = relay.connect_with(&[Version::Draft22]).await?;
+        // Nobody can say any more what is behind the last object with a payload.
+        let fetchable_objects = fetchable(&objects);
+        let last = fetchable_objects.last().context("no objects")?;
+        let whole = LocationFilter::AbsoluteRange {
+            start: AbsoluteLocation::new(0, 0),
+            end: last.location(),
+        };
+        for (filtered, task) in subscribers {
+            let wanted = filtered.of(&objects);
+            assert_eq!(task.await??, wanted);
+            let filters = filtered.filters;
+            let received = fetch_filtered(&session, track_name(), whole, filters).await?;
+            let ids = |objects: &[Object]| objects.iter().map(Object::location).collect::<Vec<_>>();
+            assert_eq!(ids(&received), ids(&fetchable(&wanted)));
+        }
+        publisher.succeed().await?;
+        assert_printed(&subscriber.succeed().await?, &objects);
+        Ok(())
+    })
+    .await
+}
+
+/// The track of QUICHE has no such property, so only somebody without the filter hears of it.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn our_relay_does_not_offer_a_track_of_quiche(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+) -> Result<()> {
+    const LEVEL: u64 = 0x100;
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let mut sessions = Vec::new();
+        for filters in [
+            vec![],
+            vec![RangeFilter::track_property(0, LEVEL, once(1..=1))?],
+        ] {
+            let session = relay.connect_with(&[Version::Draft22]).await?;
+            let mut request = SubscribeTracks::new(TrackNamespace::default());
+            request.params.range_filters = filters;
+            let tracks = session.subscribe_tracks(request).await?;
+            sessions.push((session, tracks));
+        }
+        let args = ["--role=client", "--action=publish"];
+        let mut publisher = start(from, Mode::Spg, relay.port()?, &args)?;
+        let Some(Request::Publish(request)) = sessions[0].0.next_request().await? else {
+            anyhow::bail!("not a PUBLISH");
+        };
+        assert_eq!(request.full_track_name, track_name());
+        let subscription = request.accept(PublishOk::default())?;
+        assert!(!Receiver::new(subscription).rest().await?.is_empty());
+        publisher.succeed().await?;
+
+        let ours = relay.connect().await?;
+        let mut request = PublishRequest::new(FullTrackName::new(namespace("live"), "ours"));
+        request.extensions = encode_properties([(LEVEL, PropertyValue::Integer(1))])?;
+        let _track = ours.publish(request).await?;
+        for (session, _) in &sessions {
+            let Some(Request::Publish(request)) = session.next_request().await? else {
+                anyhow::bail!("not a PUBLISH");
+            };
+            assert_eq!(request.full_track_name.track_namespace, namespace("live"));
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// QUICHE knows the parameters, but it does not say that it takes any.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn quiche_gets_no_filters(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let (mut peer, session) = serve(version, Mode::Spg, &[]).await?;
+        ensure_no_filters_go_to(&session).await?;
+        let subscription = session.subscribe(subscribe_request(version)).await?;
+        let received = Receiver::new(subscription).rest().await?;
+        assert_eq!(received, test_track(Mode::Spg, GROUPS, 0));
+        session.close().await;
+        peer.succeed().await?;
         Ok(())
     })
     .await

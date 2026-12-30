@@ -23,3 +23,6 @@
  Media over QUIC - Subscriber
 </p>
 
+This name is reserved, and the crate is empty. A server needs only
+[`moqt`](https://crates.io/crates/moqt), which has one type of session for clients, servers, publishers
+and subscribers. For a relay there is [`moqr`](https://crates.io/crates/moqr).

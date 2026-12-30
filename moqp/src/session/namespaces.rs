@@ -10,8 +10,8 @@ use super::{MoQSession, api_error};
 use crate::codec::MoQControlCodec;
 use crate::framer::{Frame, FrameType, StreamContext, is_name_too_long};
 use crate::{
-    ControlMessage, Error, Event, FetchParameters, FullTrackName, MoQStatsEvent, RequestError,
-    RequestErrorCode, RequestId, ResetStreamErrorCode, StreamId, TrackNamespace,
+    ControlMessage, Error, Event, FullTrackName, MoQStatsEvent, RequestError, RequestErrorCode,
+    RequestId, ResetStreamErrorCode, StreamId, TrackNamespace,
 };
 
 /// What a namespace takes in memory, next to its fields.
@@ -105,6 +105,7 @@ impl MoQSession {
         &self,
         request: FrameType,
         namespace: TrackNamespace,
+        settings: TrackSettings,
         codec: MoQControlCodec,
     ) -> Request {
         Request::new(
@@ -112,7 +113,7 @@ impl MoQSession {
             request,
             FullTrackName::new(namespace, ""),
             codec,
-            TrackSettings::from_fetch(&FetchParameters::default()), // There is no data.
+            settings,
             Track::Namespaces(Namespaces::default()),
         )
     }
@@ -123,10 +124,12 @@ impl MoQSession {
         request_id: RequestId,
         request: FrameType,
         namespace: TrackNamespace,
+        settings: TrackSettings,
         frame: Frame,
     ) -> Result<(), Error> {
         let message = self.encode(StreamContext::None, frame)?;
-        let request = self.new_namespace_request(request, namespace, MoQControlCodec::new());
+        let codec = MoQControlCodec::new();
+        let request = self.new_namespace_request(request, namespace, settings, codec);
         self.add_our_request(request_id, request, message);
         Ok(())
     }
@@ -140,10 +143,11 @@ impl MoQSession {
         fin: bool,
         request: FrameType,
         namespace: TrackNamespace,
+        settings: TrackSettings,
         message: ControlMessage,
     ) {
         let request = self
-            .new_namespace_request(request, namespace, codec)
+            .new_namespace_request(request, namespace, settings, codec)
             .on_stream(stream_id, wire_id, fin);
         self.add_peer_request(stream_id, request, message);
         if fin {

@@ -41,9 +41,7 @@ impl FetchId {
 /// Who gets the objects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Target {
-    Fetch {
-        include_properties: bool,
-    },
+    Fetch,
     Fill {
         track: TrackId,
         subscriber: SubscriberId,
@@ -191,12 +189,9 @@ impl MoQRelay {
             },
             None => self.cached_range(&name, filter),
         };
-        let target = Target::Fetch {
-            include_properties: params.include_properties.unwrap_or(true),
-        };
         let state = FetchState {
             key,
-            target,
+            target: Target::Fetch,
             name,
             filter,
             order,
@@ -338,7 +333,7 @@ impl MoQRelay {
             state.is_blocked = true;
             let data_stream_id = id.stream();
             let item = match state.target {
-                Target::Fetch { .. } => TrackItem::BeginFetch { data_stream_id },
+                Target::Fetch => TrackItem::BeginFetch { data_stream_id },
                 Target::Fill { update, .. } => TrackItem::BeginFill {
                     data_stream_id,
                     update,
@@ -361,7 +356,7 @@ impl MoQRelay {
         }
         if let TrackItem::EndOfFetch { .. } | TrackItem::Reset { .. } = &item {
             let target = self.fetches.get(&id).map(|state| state.target);
-            if let Some(Target::Fetch { .. }) = target {
+            if let Some(Target::Fetch) = target {
                 self.remove_request(key);
             }
             self.remove_fetch(id);
@@ -449,8 +444,7 @@ impl MoQRelay {
         let Some(state) = self.fetches.get_mut(&id) else {
             return;
         };
-        let (Some(cursor), Target::Fetch { include_properties }) = (&state.cursor, state.target)
-        else {
+        let (Some(cursor), Target::Fetch) = (&state.cursor, state.target) else {
             return;
         };
         if std::mem::replace(&mut state.is_answered, true) {
@@ -462,17 +456,15 @@ impl MoQRelay {
         let is_end = ok.is_some_and(|ok| ok.end_of_track && ok.end_location == end)
             || cache.is_some_and(|cache| cache.is_end_of_track(&name, end));
         let mut answer = FetchOk::new(end, is_end);
-        if include_properties {
-            let track = self.track_named(&name);
-            let forwarder = track.and_then(|(_, track)| track.forwarder.as_ref());
-            answer.extensions = match (ok, forwarder) {
-                (Some(ok), _) => ok.extensions.clone(),
-                (None, Some(forwarder)) => forwarder.extensions().clone(),
-                (None, None) => cache
-                    .map(|cache| cache.extensions(&name))
-                    .unwrap_or_default(),
-            };
-        }
+        let track = self.track_named(&name);
+        let forwarder = track.and_then(|(_, track)| track.forwarder.as_ref());
+        answer.extensions = match (ok, forwarder) {
+            (Some(ok), _) => ok.extensions.clone(),
+            (None, Some(forwarder)) => forwarder.extensions().clone(),
+            (None, None) => cache
+                .map(|cache| cache.extensions(&name))
+                .unwrap_or_default(),
+        };
         self.answer(key, ControlMessage::FetchOk(answer));
         self.mark_fetch(id);
     }

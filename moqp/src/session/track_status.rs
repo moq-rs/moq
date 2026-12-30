@@ -5,8 +5,8 @@ use super::{MoQSession, api_error};
 use crate::codec::MoQControlCodec;
 use crate::framer::{Frame, FrameType, StreamContext};
 use crate::{
-    ControlMessage, Error, Event, FetchParameters, MoQStatsEvent, RequestId, ResetStreamErrorCode,
-    StreamId, TrackProperties, TrackStatus, TrackStatusOk,
+    ControlMessage, Error, Event, MoQStatsEvent, RequestId, ResetStreamErrorCode, StreamId,
+    TrackProperties, TrackStatus, TrackStatusOk,
 };
 
 impl MoQSession {
@@ -16,7 +16,7 @@ impl MoQSession {
             FrameType::TrackStatus,
             track_status.full_track_name.clone(),
             codec,
-            TrackSettings::from_fetch(&FetchParameters::default()), // It has none.
+            TrackSettings::without_data().with_properties(track_status.params.include_properties),
             Track::Status,
         )
     }
@@ -61,10 +61,10 @@ impl MoQSession {
     pub(super) fn track_status_ok(
         &mut self,
         request_id: RequestId,
-        ok: TrackStatusOk,
+        mut ok: TrackStatusOk,
     ) -> Result<(), Error> {
         self.check_answer(request_id, FrameType::TrackStatus)?;
-        TrackProperties::try_from(&ok.track_properties)?;
+        self.answer_properties(request_id, &mut ok.track_properties)?;
         let message = self.encode_on_request(request_id, Frame::TrackStatusOk(ok))?;
         self.queue_on_request(request_id, message, true);
         self.stats(request_id, MoQStatsEvent::TrackStatus);

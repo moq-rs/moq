@@ -364,11 +364,6 @@ fn updates_that_are_refused(#[values(Draft18, Draft22)] version: Version) {
     assert_eq!(result, Err(Error::IdInUse));
     let result = pair.control(Server, Local(0), update(Peer(0), true));
     assert!(is_api_error(&result.unwrap_err()), "not the subscriber");
-    let mut params = RequestUpdateParameters::default();
-    params.range_filters = vec![RangeFilter::new(RangeFilterType::ObjectId, hex("00 01 02"))];
-    let filters = Message::RequestUpdate(RequestUpdate::new(Local(0), params));
-    let result = pair.control(Client, Local(1), filters);
-    assert!(matches!(result, Err(Error::NotSupported(_))));
     if version == Draft18 {
         // It has none, and there is nothing that could stand in for it.
         let mut params = RequestUpdateParameters::default();
@@ -388,7 +383,9 @@ fn updates_that_are_refused(#[values(Draft18, Draft22)] version: Version) {
     if version == Draft22 {
         // SET-16 again.
         let mut params = RequestUpdateParameters::default();
-        params.range_filters = vec![RangeFilter::new(RangeFilterType::ObjectId, hex("00 01 02"))];
+        // There is no Property Type 1 that holds a number.
+        let value = hex("00 01 02");
+        params.range_filters = vec![RangeFilter::new(RangeFilterType::ObjectProperty, value)];
         let mut solo = serving(version, Setup::default());
         let frame = Frame::RequestUpdate {
             request_id: 2,

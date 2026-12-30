@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::Extensions;
+use crate::{Extensions, RangeFilter};
 
 /// A request, as the application sees it. The number on the wire is another
 /// one, which only the core knows. The application names the requests it makes,
@@ -138,34 +138,6 @@ pub enum AuthToken {
     },
 }
 
-/// One of the five kinds of Range Filter (3.3.2). Draft 22 only.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub struct RangeFilter {
-    pub filter_type: RangeFilterType,
-    /// What follows the Length field, undecoded. Empty: remove the filter.
-    pub value: Bytes,
-}
-
-impl RangeFilter {
-    pub fn new(filter_type: RangeFilterType, value: impl Into<Bytes>) -> Self {
-        Self {
-            filter_type,
-            value: value.into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[non_exhaustive]
-pub enum RangeFilterType {
-    Subgroup,
-    ObjectId,
-    Priority,
-    ObjectProperty,
-    TrackProperty,
-}
-
 // The parameters of each message. `None` means that the parameter is absent, so
 // the default of the draft applies. In an update it means "unchanged".
 
@@ -185,7 +157,8 @@ pub struct SubscribeParameters {
     pub fill: Option<FillParameters>,
     /// The largest known Group ID plus 1, or 0.
     pub new_group_request: Option<u64>,
-    /// Whether the answer should have track properties. Ignored at draft 18.
+    /// Whether the answer should have track properties. Ignored at draft 18. The publisher does not
+    /// have to look at this: its session leaves them out, but still goes by them.
     pub include_properties: Option<bool>,
     pub range_filters: Vec<RangeFilter>,
     pub auth_tokens: Vec<AuthToken>,
@@ -227,7 +200,7 @@ pub struct FetchParameters {
     pub group_order: Option<GroupOrder>,
     /// How long a relay may wait for missing objects.
     pub fill_timeout: Option<Duration>,
-    /// Ignored at draft 18.
+    /// As in a SUBSCRIBE.
     pub include_properties: Option<bool>,
     pub range_filters: Vec<RangeFilter>,
     pub auth_tokens: Vec<AuthToken>,
@@ -237,7 +210,7 @@ pub struct FetchParameters {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TrackStatusParameters {
-    /// Ignored at draft 18.
+    /// As in a SUBSCRIBE.
     pub include_properties: Option<bool>,
     pub auth_tokens: Vec<AuthToken>,
 }
@@ -252,7 +225,7 @@ pub struct SubscribeTracksParameters {
     pub forward: Option<bool>,
     /// Receive only at draft 18.
     pub group_order: Option<GroupOrder>,
-    /// Ignored at draft 18.
+    /// Whether the PUBLISHes should have track properties, as in a SUBSCRIBE.
     pub include_properties: Option<bool>,
     pub range_filters: Vec<RangeFilter>,
     pub auth_tokens: Vec<AuthToken>,

@@ -24,7 +24,7 @@ impl MoQSession {
     pub(super) fn publish(
         &mut self,
         request_id: RequestId,
-        publish: PublishRequest,
+        mut publish: PublishRequest,
     ) -> Result<(), Error> {
         self.check_new_request(request_id)?;
         check_our_tokens(&publish.params.auth_tokens)?;
@@ -33,6 +33,12 @@ impl MoQSession {
             return Err(Error::NotSupported("a second subscription to a track"));
         }
         let properties = TrackProperties::try_from(&publish.extensions)?;
+        let namespace = &publish.full_track_name.track_namespace;
+        let (range_filters, include_properties) =
+            self.filters_for_our_publish(namespace, &publish.extensions)?;
+        if !include_properties {
+            publish.extensions = Extensions::new();
+        }
         let track_alias = self.next_track_alias;
         let largest = publish.largest;
         let request = Request::new(
@@ -40,7 +46,7 @@ impl MoQSession {
             FrameType::Publish,
             publish.full_track_name.clone(),
             MoQControlCodec::new(),
-            TrackSettings::from_publish(&publish.params, largest),
+            TrackSettings::from_publish(&publish.params, largest).with_range_filters(range_filters),
             Track::Publisher(TrackPublisher::new(track_alias, largest, &properties)),
         );
         let frame = Frame::Publish {
@@ -186,12 +192,15 @@ impl MoQSession {
         let mut subscriber = SubscribeTrackReceiveState::default();
         subscriber.set_properties(&properties);
         subscriber.largest = publish.largest;
+        let namespace = &publish.full_track_name.track_namespace;
+        let settings = TrackSettings::from_publish(&publish.params, publish.largest);
+        let settings = self.settings_for_peer_publish(settings, namespace, &publish.extensions);
         let request = Request::new(
             self.now,
             FrameType::Publish,
             publish.full_track_name.clone(),
             codec,
-            TrackSettings::from_publish(&publish.params, publish.largest),
+            settings,
             Track::Subscriber(subscriber),
         )
         .on_stream(stream_id, wire_id, fin);

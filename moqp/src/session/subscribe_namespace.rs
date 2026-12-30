@@ -1,6 +1,6 @@
 //! SUBSCRIBE_NAMESPACE, NAMESPACE and NAMESPACE_DONE (9.15 to 9.17), from both sides.
 
-use super::bidi_stream_control::{Track, check_our_tokens};
+use super::bidi_stream_control::{Track, TrackSettings, check_our_tokens};
 use super::namespaces::{Namespaces, check_published_namespace, join};
 use super::{MoQSession, api_error};
 use crate::codec::MoQControlCodec;
@@ -29,7 +29,8 @@ impl MoQSession {
             request_id: self.next_request_id,
             subscribe_namespace,
         };
-        self.send_namespace_request(request_id, KIND, prefix, frame)
+        let none = TrackSettings::without_data();
+        self.send_namespace_request(request_id, KIND, prefix, none, frame)
     }
 
     pub(super) fn on_subscribe_namespace_ok(
@@ -106,7 +107,8 @@ impl MoQSession {
             return self.reject_request(stream_id, KIND, error, fin);
         }
         let message = ControlMessage::SubscribeNamespace(subscribe_namespace);
-        self.add_namespace_request(stream_id, wire_id, codec, fin, KIND, prefix, message);
+        let none = TrackSettings::without_data();
+        self.add_namespace_request(stream_id, wire_id, codec, fin, KIND, prefix, none, message);
     }
 
     pub(super) fn subscribe_namespace_ok(

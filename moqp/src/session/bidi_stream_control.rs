@@ -19,9 +19,10 @@ use crate::timers::TimerId;
 use crate::{
     AbsoluteLocation, AuthToken, ControlMessage, Direction, Error, Event, FetchParameters,
     FullTrackName, GroupOrder, LocationFilter, PublishDone, PublishDoneStatusCode,
-    PublishOkParameters, PublishParameters, RequestError, RequestErrorCode, RequestId,
-    RequestUpdateParameters, ResetStreamErrorCode, SendPriority, SessionCloseErrorCode, StreamId,
-    SubscribeParameters, SubscribeRange, TrackNamespace, TransportAction, to_subscribe_range,
+    PublishOkParameters, PublishParameters, RangeFilters, RequestError, RequestErrorCode,
+    RequestId, RequestUpdateParameters, ResetStreamErrorCode, SendPriority, SessionCloseErrorCode,
+    StreamId, SubscribeParameters, SubscribeRange, TrackNamespace, TransportAction,
+    to_subscribe_range,
 };
 
 /// Bytes of messages that wait until we have answered what came before them.
@@ -188,12 +189,18 @@ pub(crate) struct TrackSettings {
     pub(crate) filter: LocationFilter,
     /// What `filter` selects.
     pub(crate) range: SubscribeRange,
+    /// Of a SUBSCRIBE_TRACKS: those for its tracks, too.
+    pub(crate) range_filters: RangeFilters,
+    /// Of a PUBLISH for us: the publisher may have others, so `range_filters` do not count.
+    pub(crate) has_unknown_filters: bool,
     pub(crate) forward: bool,
     pub(crate) priority: u8,
     /// `None`: the order of the track.
     pub(crate) group_order: Option<GroupOrder>,
     pub(crate) object_delivery_timeout: Option<Duration>,
     pub(crate) subgroup_delivery_timeout: Option<Duration>,
+    /// Whether the answer, or the PUBLISH, has the properties of the track.
+    pub(crate) include_properties: bool,
 }
 
 macro_rules! from_params {
@@ -203,11 +210,14 @@ macro_rules! from_params {
             Self {
                 filter,
                 range: to_subscribe_range(filter, largest),
+                range_filters: RangeFilters::default(), // The caller has checked them.
+                has_unknown_filters: false,
                 forward: params.forward.unwrap_or(true),
                 priority: params.priority.unwrap_or(DEFAULT_SUBSCRIBER_PRIORITY),
                 group_order: params.group_order,
                 object_delivery_timeout: params.object_delivery_timeout,
                 subgroup_delivery_timeout: params.subgroup_delivery_timeout,
+                include_properties: true,
             }
         }
     };
@@ -223,12 +233,31 @@ impl TrackSettings {
         Self {
             filter,
             range: to_subscribe_range(filter, None),
+            range_filters: RangeFilters::default(),
+            has_unknown_filters: false,
             forward: true,
             priority: params.priority.unwrap_or(DEFAULT_SUBSCRIBER_PRIORITY),
             group_order: params.group_order,
             object_delivery_timeout: None,
             subgroup_delivery_timeout: None,
+            include_properties: params.include_properties.unwrap_or(true),
         }
+    }
+
+    /// Of a request that has none.
+    pub(super) fn without_data() -> Self {
+        Self::from_fetch(&FetchParameters::default())
+    }
+
+    pub(super) fn with_range_filters(mut self, range_filters: RangeFilters) -> Self {
+        self.range_filters = range_filters;
+        self
+    }
+
+    /// `None`: they are there.
+    pub(super) fn with_properties(mut self, include_properties: Option<bool>) -> Self {
+        self.include_properties = include_properties.unwrap_or(true);
+        self
     }
 
     /// As the subscriber sets them.
@@ -239,16 +268,18 @@ impl TrackSettings {
         }
     }
 
-    /// What is absent stays as it is.
+    /// What is absent stays as it is. `range_filters`: all that there are after the update.
     pub(super) fn update(
         &mut self,
         params: &RequestUpdateParameters,
+        range_filters: &RangeFilters,
         largest: Option<AbsoluteLocation>,
     ) {
         if let Some(filter) = params.filter {
             self.filter = filter;
             self.range = to_subscribe_range(filter, largest);
         }
+        self.range_filters.clone_from(range_filters);
         self.forward = params.forward.unwrap_or(self.forward);
         self.priority = params.priority.unwrap_or(self.priority);
         self.object_delivery_timeout = params

@@ -8,21 +8,19 @@ use bytes::{Bytes, BytesMut};
 
 use super::bidi_stream_control::{Request, Track, TrackSettings};
 use super::fill::RequestedFill;
-use super::stream_publisher::{FetchStream, StreamPublisher, subgroup_id};
+use super::stream_publisher::{FetchStream, FilteredBegin, StreamPublisher, subgroup_id};
 use super::{MoQSession, api_error};
 use crate::codec::{EndOfRange, MoQObjectStreamWriter};
 use crate::compat18::has_timeouts_per_subgroup;
 use crate::delivery_timer::DeliveryTimeouts;
 use crate::framer::{SubgroupHeader, write_datagram};
+use crate::range_filters::DEFAULT_PUBLISHER_PRIORITY;
 use crate::uni_stream_queue::StreamRank;
 use crate::{
     AbsoluteLocation, DataStreamId, Error, Event, FillParameters, GroupOrder, MoQPublishError,
     MoQStatsEvent, ObjectHeader, ObjectStatus, PublishDone, RankInRequest, RequestId,
     ResetStreamErrorCode, SubscribeRange, TrackData, TrackItem, TrackProperties, TransportAction,
 };
-
-/// 10.4: of a track that does not say it.
-pub(super) const DEFAULT_PUBLISHER_PRIORITY: u8 = 128;
 
 /// More than any subgroup or object header has, without the properties.
 pub(super) const MAX_HEADER_BYTES: usize = 64;
@@ -335,6 +333,12 @@ impl MoQSession {
         let subgroup = subgroup_id(header.subgroup);
         let rank = publisher.rank(&request.settings, header.group, subgroup, header.priority);
         let timeouts = publisher.timeouts;
+        if !request.settings.range_filters.is_empty() {
+            let stream = StreamPublisher::not_begun(writer, header, timeouts, rank);
+            publisher.streams.insert(data_stream_id, stream);
+            self.wait_for_first_object(request_id, data_stream_id);
+            return Ok(());
+        }
         let stream = StreamPublisher::new(writer, &header, buf.freeze(), timeouts, rank);
         self.add_stream(request_id, data_stream_id, stream);
         Ok(())
@@ -368,6 +372,7 @@ impl MoQSession {
         let has_room = self.has_room_for(MAX_HEADER_BYTES);
         let request = self.requests.get_mut(&request_id).ok_or(Error::UnknownId)?;
         let wire_id = request.wire_id;
+        let range_filters = request.settings.range_filters.clone();
         let Track::Publisher(TrackPublisher {
             fetch: Some(fetch), ..
         }) = &mut request.track
@@ -391,7 +396,7 @@ impl MoQSession {
             priority: None,
             reset: None,
         };
-        let stream = StreamPublisher::for_fetch(writer, buf.freeze(), kind);
+        let stream = StreamPublisher::for_fetch(writer, buf.freeze(), kind, range_filters);
         self.add_stream(request_id, data_stream_id, stream);
         Ok(())
     }
@@ -415,10 +420,20 @@ impl MoQSession {
         if fetch.range.is_some_and(|range| !range.contains(end)) {
             return Err(api_error("the end is outside of what the subscriber wants"));
         }
-        self.check_room(request_id, data_stream_id, MAX_HEADER_BYTES)?;
+        self.check_room(request_id, data_stream_id, 2 * MAX_HEADER_BYTES)?;
         let mut buf = BytesMut::new();
         let stream = self.send_stream(request_id, data_stream_id)?;
-        stream.writer.write_end_of_range(&mut buf, kind, end)?;
+        let mut writer = stream.writer;
+        if let Some(filtered_out) = stream.filtered_out
+            && kind != EndOfRange::Unknown
+        {
+            // The range begins behind the last object that the subscriber gets. But the filters
+            // have left out some after that, and those exist.
+            writer.write_end_of_range(&mut buf, EndOfRange::Unknown, filtered_out)?;
+        }
+        writer.write_end_of_range(&mut buf, kind, end)?;
+        stream.writer = writer;
+        stream.filtered_out = None;
         self.push_unsent(request_id, data_stream_id, buf.freeze(), now);
         self.write_unsent(request_id, data_stream_id);
         Ok(())
@@ -464,13 +479,37 @@ impl MoQSession {
             }
         }
         let header = &*header;
-        let additional = MAX_HEADER_BYTES + header.extensions.len();
-        self.check_room(request_id, data_stream_id, additional)?;
-
-        let has_timeouts = has_timeouts_per_subgroup(self.version);
+        let (passes, is_filtered) = self.check_range_filters(request_id, data_stream_id, header)?;
+        let version = self.version;
+        let has_timeouts = has_timeouts_per_subgroup(version);
         let mut buf = BytesMut::new();
+        let mut begin = None;
+        if passes {
+            let stream = self.send_stream(request_id, data_stream_id)?;
+            let headers = if stream.not_begun.is_some() { 2 } else { 1 };
+            let additional = headers * MAX_HEADER_BYTES + header.extensions.len();
+            self.check_room(request_id, data_stream_id, additional)?;
+            let stream = self.send_stream(request_id, data_stream_id)?;
+            if let Some(subgroup) = stream.header_from_here(is_filtered) {
+                let mut encoded_header = BytesMut::new();
+                let mut writer =
+                    MoQObjectStreamWriter::subgroup(&mut encoded_header, version, subgroup);
+                writer.write_object(&mut buf, header, length)?;
+                begin = Some(FilteredBegin {
+                    writer,
+                    encoded_header: encoded_header.freeze(),
+                    contains_last_in_group: subgroup.options.contains_last_in_group,
+                });
+            } else {
+                stream.writer.write_object(&mut buf, header, length)?;
+            }
+        }
+        let has_begun = begin.is_some();
+        if let Some(begin) = begin {
+            self.begin_filtered(request_id, data_stream_id, begin);
+        }
         let stream = self.send_stream(request_id, data_stream_id)?;
-        stream.writer.write_object(&mut buf, header, length)?;
+        stream.filtered_out = (!passes).then_some(location);
         stream.missing_payload = length;
         stream.is_last = header.status != ObjectStatus::Normal;
         let is_first = stream.object_at.replace(at).is_none();
@@ -491,9 +530,36 @@ impl MoQSession {
             }
             self.on_object_sent(request_id, header);
         }
-        self.push_unsent(request_id, data_stream_id, buf.freeze(), at);
-        self.write_unsent(request_id, data_stream_id);
+        if passes {
+            self.push_unsent(request_id, data_stream_id, buf.freeze(), at);
+            if has_begun {
+                self.wait_for_credit(request_id, data_stream_id);
+                self.open_waiting_streams();
+            }
+            self.write_unsent(request_id, data_stream_id);
+        }
         Ok(())
+    }
+
+    /// Whether the object passes the range filters, and whether there are any.
+    fn check_range_filters(
+        &self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+        header: &ObjectHeader,
+    ) -> Result<(bool, bool), Error> {
+        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let Track::Publisher(publisher) = &request.track else {
+            return Err(Error::UnknownId);
+        };
+        let stream = publisher.streams.get(&data_stream_id);
+        let stream = stream.ok_or(Error::UnknownId)?;
+        let filters = match stream.fetch {
+            Some(_) => &stream.range_filters,
+            None => &request.settings.range_filters,
+        };
+        let passes = filters.passes_object(header, publisher.default_priority);
+        Ok((passes, !filters.is_empty()))
     }
 
     fn on_object_sent(&mut self, request_id: RequestId, header: &ObjectHeader) {
@@ -517,6 +583,10 @@ impl MoQSession {
         ) else {
             return Err(api_error("more payload than the object has"));
         };
+        if stream.filtered_out.is_some() {
+            stream.missing_payload = missing;
+            return Ok(());
+        }
         self.check_room(request_id, data_stream_id, len)?;
         self.send_stream(request_id, data_stream_id)?
             .missing_payload = missing;
@@ -538,6 +608,16 @@ impl MoQSession {
         }
         if stream.missing_payload > 0 {
             return Err(api_error("the last object is not complete"));
+        }
+        // Either nobody has heard of the stream, or its header has promised the last object of
+        // the group, and the filters that have come since have left that one out. With a FIN, the
+        // subscriber would take another one for the last (11.3.1).
+        let is_cut_off = stream.contains_last_in_group && stream.filtered_out.is_some();
+        if stream.not_begun.is_some() || is_cut_off {
+            self.reset_data_stream(request_id, data_stream_id, ResetStreamErrorCode::CANCELLED);
+            self.update_room();
+            self.on_data_stream_sent(request_id);
+            return Ok(());
         }
         stream.fin = true;
         stream.complete_at.get_or_insert(now);
@@ -676,6 +756,11 @@ impl MoQSession {
         let Track::Publisher(publisher) = &request.track else {
             return Err(Error::UnknownId);
         };
+        let filters = &request.settings.range_filters;
+        if !filters.passes_object(header, publisher.default_priority) {
+            self.on_object_sent(request_id, header);
+            return Ok(());
+        }
         let is_on_wire = request.stream_id.is_some();
         let timeouts = publisher.timeouts.effective(request.settings.timeouts());
         let deadline = timeouts.datagram_deadline(at);

@@ -7,10 +7,10 @@ use super::{MoQSession, api_error};
 use crate::compat18::{fills_are_fetches, has_max_request_updates};
 use crate::framer::Frame;
 use crate::{
-    AbsoluteLocation, ControlMessage, Error, Event, FillParameters, LocationFilter, MoQStatsEvent,
-    PublishDone, PublishDoneStatusCode, RangeFilter, RequestError, RequestErrorCode, RequestId,
-    RequestUpdate, RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode,
-    SessionCloseErrorCode, TrackNamespace, to_subscribe_range,
+    AbsoluteLocation, ControlMessage, Error, Event, LocationFilter, MoQStatsEvent, PublishDone,
+    PublishDoneStatusCode, RangeFilters, RequestError, RequestId, RequestUpdate, RequestUpdateOk,
+    RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode, TrackNamespace,
+    to_subscribe_range,
 };
 
 /// We wait for the answer.
@@ -19,6 +19,8 @@ pub(super) struct SentUpdate {
     /// `None`: the session sent it on its own, so nobody waits for the answer.
     pub(super) request_id: Option<RequestId>,
     params: RequestUpdateParameters,
+    /// All that there are after it.
+    pub(super) range_filters: RangeFilters,
 }
 
 impl SentUpdate {
@@ -26,15 +28,13 @@ impl SentUpdate {
         self.params.track_namespace_prefix.as_ref()
     }
 
-    /// The publisher may have applied it already, so an object that only the new
-    /// filter selects is no surprise.
-    pub(super) fn may_select(&self, location: AbsoluteLocation) -> bool {
-        match self.params.filter {
-            None => false,
+    /// Whether its location filter selects an object. `None`: it has none.
+    pub(super) fn may_select(&self, location: AbsoluteLocation) -> Option<bool> {
+        Some(match self.params.filter? {
             // Where it starts, only the answer tells.
-            Some(LocationFilter::NextObject | LocationFilter::RelativeStart(_)) => true,
-            Some(filter) => to_subscribe_range(filter, None).contains(location),
-        }
+            LocationFilter::NextObject | LocationFilter::RelativeStart(_) => true,
+            filter => to_subscribe_range(filter, None).contains(location),
+        })
     }
 }
 
@@ -45,6 +45,7 @@ pub(super) struct ReceivedUpdate {
     /// Its Request ID on the wire.
     wire_id: u64,
     params: RequestUpdateParameters,
+    range_filters: RangeFilters,
     answer: Option<Result<RequestUpdateOk, RequestError>>,
 }
 
@@ -52,20 +53,6 @@ impl ReceivedUpdate {
     pub(super) fn prefix(&self) -> Option<&TrackNamespace> {
         self.params.track_namespace_prefix.as_ref()
     }
-}
-
-/// We sent no MAX_FILTER_RANGES, so the peer may send none. We refuse them without asking the
-/// application.
-pub(super) fn check_range_filters(filters: &[RangeFilter]) -> Result<(), RequestError> {
-    if filters.is_empty() {
-        return Ok(());
-    }
-    let code = RequestErrorCode::INVALID_FILTER;
-    Err(RequestError::new(code, "too many ranges in a filter"))
-}
-
-pub(super) fn check_fill(fill: Option<&FillParameters>) -> Result<(), RequestError> {
-    fill.map_or(Ok(()), |fill| check_range_filters(&fill.range_filters))
 }
 
 impl MoQSession {
@@ -103,10 +90,10 @@ impl MoQSession {
         if params.fill.is_some() && fills_are_fetches(self.version) {
             return Err(Error::NotSupported("a fill of a running subscription"));
         }
-        let in_fill = params.fill.iter().flat_map(|fill| &fill.range_filters);
-        if params.range_filters.iter().chain(in_fill).next().is_some() {
-            return Err(Error::NotSupported("range filters are not built yet"));
-        }
+        let latest = request.sent_updates.back();
+        let latest = latest.map_or(&request.settings.range_filters, |sent| &sent.range_filters);
+        let range_filters =
+            self.check_our_range_filters(latest, &params.range_filters, params.fill.as_ref())?;
         if let Some(prefix) = &params.track_namespace_prefix {
             self.check_our_prefix(request.request, prefix, Some(request_id))?;
         }
@@ -129,6 +116,7 @@ impl MoQSession {
             request.sent_updates.push_back(SentUpdate {
                 request_id: update_id,
                 params,
+                range_filters,
             });
         }
         Ok(())
@@ -150,7 +138,12 @@ impl MoQSession {
         let Some(update) = self.next_sent_update(request_id) else {
             return self.violation("a REQUEST_OK without a REQUEST_UPDATE");
         };
-        self.update_settings(request_id, &update.params, ok.largest);
+        self.update_settings(
+            request_id,
+            &update.params,
+            &update.range_filters,
+            ok.largest,
+        );
         if update.params.fill.is_some() {
             self.forget_empty_fill(request_id, update.request_id, ok.largest);
         }
@@ -209,6 +202,10 @@ impl MoQSession {
                 .and_then(|()| self.check_peer_prefix(request.request, prefix, Some(request_id)))
                 .err()
         });
+        let latest = request.received_updates.back();
+        let latest = latest.map_or(&request.settings.range_filters, |last| &last.range_filters);
+        let checked_filters =
+            self.check_peer_range_filters(latest, &params.range_filters, params.fill.as_ref());
         let Some(request) = self.requests.get_mut(&request_id) else {
             return;
         };
@@ -223,14 +220,16 @@ impl MoQSession {
         if request.is_ending() {
             return; // PUBLISH_DONE will answer it.
         }
-        let refused = check_range_filters(&params.range_filters).err();
-        let refused = refused.or_else(|| check_fill(params.fill.as_ref()).err());
-        let refused = refused.or(refused_prefix);
+        let (range_filters, refused) = match checked_filters {
+            Ok(range_filters) => (range_filters, refused_prefix),
+            Err(error) => (RangeFilters::default(), Some(error)),
+        };
         let is_refused = refused.is_some();
         request.received_updates.push_back(ReceivedUpdate {
             request_id: update_id,
             wire_id,
             params: params.clone(),
+            range_filters,
             answer: refused.map(Err),
         });
         self.updates.insert(update_id, request_id);
@@ -288,15 +287,15 @@ impl MoQSession {
             let mut accepted = None;
             let frame = match answer {
                 Ok(ok) => {
-                    accepted = Some((update.params, ok.largest));
+                    accepted = Some((update.params, update.range_filters, ok.largest));
                     Frame::RequestUpdateOk(ok)
                 }
                 Err(error) => Frame::RequestError(error),
             };
             self.updates.remove(&update_id);
             self.send_on_request(request_id, frame, false);
-            if let Some((params, largest)) = accepted {
-                self.update_settings(request_id, &params, largest);
+            if let Some((params, range_filters, largest)) = accepted {
+                self.update_settings(request_id, &params, &range_filters, largest);
                 if let Some(fill) = &params.fill {
                     let known = self.publisher(request_id).and_then(|p| p.largest);
                     let largest = largest.or(known);
@@ -321,6 +320,7 @@ impl MoQSession {
         &mut self,
         request_id: RequestId,
         params: &RequestUpdateParameters,
+        range_filters: &RangeFilters,
         largest: Option<AbsoluteLocation>,
     ) {
         if let Some(prefix) = &params.track_namespace_prefix {
@@ -329,7 +329,7 @@ impl MoQSession {
         if let Some(request) = self.requests.get_mut(&request_id) {
             let old_priority = request.settings.priority;
             let was_paused = !request.settings.forward;
-            request.settings.update(params, largest);
+            request.settings.update(params, range_filters, largest);
             if was_paused
                 && request.settings.forward
                 && let Track::Publisher(publisher) = &mut request.track

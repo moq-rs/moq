@@ -19,3 +19,8 @@ pub use relay::{MoQRelay, RelayAction, RelaySettings, SessionId, SessionMessage}
 pub use subscription_forwarder::{
     ForwarderAt, ForwarderEvent, ForwarderSettings, MoQSubscriptionForwarder, SubscriberId,
 };
+
+/// The examples in the README have to work, too.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

@@ -44,4 +44,40 @@ CI does the same for every pull request (`.github/workflows/interop.yml`). Each 
 `REVISION` with the commit that we test. A change there makes CI build it again, else the programs
 come from the cache.
 
-Not covered: SUBSCRIBE_TRACKS with QUICHE, which does not have it yet.
+## What is tested
+
+| | moxygen | QUICHE |
+| --- | --- | --- |
+| Setup, and the choice of the draft | 18, 22 | 18, 22 |
+| Subscriptions, either side as the publisher | streams per group and per object, two streams per group, datagrams | streams per group and per object, datagrams |
+| FETCH | 18, 22 | 18 |
+| Fills, joining FETCH | both | our live track beside a fill |
+| TRACK_STATUS, namespaces, GOAWAY | yes | yes, GOAWAY only at 22 |
+| SUBSCRIBE_TRACKS | yes | QUICHE does not have it yet |
+| Range filters | behind our relay | behind our relay |
+| Their relay with us, our relay with them | yes | yes, theirs over WebTransport |
+| Chat | yes | over WebTransport |
+
+**Range filters.** Neither of the two has them so far. So the relay of ours stands in between: moxygen or
+QUICHE publishes, at draft 18 or 22, and several subscribers of ours each want another part of the track, live
+and from the cache. The publisher sees nothing of that. A subscriber of QUICHE beside them still gets
+everything, and moxygen's client later finds nothing missing in the cache. And if we are connected with
+one of them directly, a request with a filter fails on our side, and the session goes on.
+
+## Programs of theirs and of ours
+
+moxygen brings programs for nearly everything that we want to test, over QUIC and over WebTransport, so we
+write none. The programs of QUICHE speak only WebTransport, and do little more than subscribe. So
+[`raw_moqt_bin.cc`](google/quiche/raw_moqt_bin.cc) is a small one around QUICHE's session. The protocol in
+it is all QUICHE's.
+
+## The files
+
+| File | What it is |
+| --- | --- |
+| `*/*/*_test.rs` | the tests of one peer |
+| `util/peer.rs` | starts a program, reads what it prints, and ends it |
+| `util/track.rs` | the objects of a test track, how to publish them, and how to receive them |
+| `util/filters.rs` | our subscribers with range filters |
+| `util/relay_server.rs` | our relay, on a free port |
+| `util/transport/` | the four transports |

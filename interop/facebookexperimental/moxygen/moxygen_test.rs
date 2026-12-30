@@ -1,21 +1,23 @@
 //! `moqt` with the programs of moxygen, over plain QUIC or over WebTransport: its relay, its
 //! clients and its servers. README.md says how to build them.
 
+use std::iter::once;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use interop::chat::forwarder::Forwarder;
 use interop::chat::{Chat, ChatEvent, Person};
 use interop::{
-    Certificate, IS_WEB_TRANSPORT, Mode, Namespaces, Object, Peer, Receiver, RelayServer, Server,
-    connect, drafts, fetch_all, fetchable, forward, free_port, in_time, programs, publish,
-    publish_and_pause, publish_to, serve_fetch, serve_next, test_track, track_name, write_range,
+    Certificate, Filtered, IS_WEB_TRANSPORT, Mode, Namespaces, Object, Peer, Receiver, RelayServer,
+    Server, connect, drafts, ensure_no_filters_go_to, fetch_all, fetch_filtered, fetchable,
+    forward, free_port, in_time, programs, publish, publish_and_pause, publish_to, serve_fetch,
+    serve_next, subscribe_filtered, test_track, track_name, write_range,
 };
 use moqr::MoQSubscriptionForwarder;
 use moqt::proto::{
     AbsoluteLocation, Event, Extensions, Fetch, FillParameters, FullTrackName, Goaway, GroupOrder,
     LocationFilter, ObjectStatus, Properties, PropertyValue, PublishDone, PublishDoneStatusCode,
-    PublishNamespace, PublishNamespaceOk, PublishOk, PublishRequest, RequestErrorCode,
+    PublishNamespace, PublishNamespaceOk, PublishOk, PublishRequest, RangeFilter, RequestErrorCode,
     RequestUpdateOk, RequestUpdateParameters, SessionCloseErrorCode, SubscribeNamespace,
     SubscribeOk, SubscribeRequest, SubscribeTracks, SubscribeTracksOk, TrackNamespace, TrackStatus,
     Version, encode_properties, property, to_fetch_range,
@@ -613,6 +615,15 @@ async fn test_client(
 }
 
 fn test_publisher(track: &TestTrack, version: Version, port: u16) -> Result<Peer> {
+    test_publisher_with(track, version, port, &[])
+}
+
+fn test_publisher_with(
+    track: &TestTrack,
+    version: Version,
+    port: u16,
+    more: &[&str],
+) -> Result<Peer> {
     let name = track.name();
     let fields = name.track_namespace.0.iter();
     let fields: Vec<_> = fields.map(|field| String::from_utf8_lossy(field)).collect();
@@ -622,7 +633,11 @@ fn test_publisher(track: &TestTrack, version: Version, port: u16) -> Result<Peer
         format!("--track={}", fields.join("/")),
         "--connect_timeout=10000".to_owned(),
     ];
-    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let args: Vec<_> = args
+        .iter()
+        .map(String::as_str)
+        .chain(more.iter().copied())
+        .collect();
     start("moqtest_publisher", &[version], &args)
 }
 
@@ -2267,6 +2282,222 @@ async fn our_relay_lets_them_wait(
         for client in &clients {
             assert_seconds(client).await;
         }
+        Ok(())
+    })
+    .await
+}
+
+/// Each kind of filter that selects objects, and two sets of them.
+fn filters_for(track: &TestTrack) -> Vec<Filtered> {
+    let priority = |object: &Object| object.priority.unwrap_or(TRACK_PRIORITY);
+    // Its values are random.
+    let property = 2 * u64::try_from(track.extensions.0).unwrap_or(500);
+    let filter = |filter: Result<RangeFilter, _>| filter.expect("a valid filter");
+    vec![
+        Filtered::new(vec![], |_| true),
+        Filtered::new(
+            vec![filter(RangeFilter::object_id(0, [2..=3, 8..=u64::MAX]))],
+            |object| matches!(object.id, 2 | 3 | 8..),
+        ),
+        Filtered::new(
+            vec![filter(RangeFilter::subgroup(0, once(1..=4)))],
+            |object| matches!(object.subgroup, Some(1..=4)),
+        ),
+        Filtered::new(
+            vec![filter(RangeFilter::priority(
+                0,
+                once(TRACK_PRIORITY + 1..=u8::MAX),
+            ))],
+            move |object| priority(object) > TRACK_PRIORITY,
+        ),
+        Filtered::new(
+            vec![filter(RangeFilter::object_property(
+                0,
+                property,
+                once(0..=u64::MAX),
+            ))],
+            move |object| types(&object.extensions).contains(&property),
+        ),
+        Filtered::new(
+            vec![
+                filter(RangeFilter::priority(3, once(0..=TRACK_PRIORITY))),
+                filter(RangeFilter::object_id(3, once(3..=3))),
+                filter(RangeFilter::object_id(7, once(6..=9))),
+            ],
+            move |object| match object.id {
+                3 => priority(object) <= TRACK_PRIORITY,
+                id => (6..=9).contains(&id),
+            },
+        ),
+    ]
+}
+
+/// moxygen has no Range Filters, but its tracks have all that they look at. The relay gives each of
+/// our subscribers what it wants, first live, and then from the cache.
+#[rstest]
+#[case::stream_per_group(SMALL_STREAM_PER_GROUP)]
+#[case::stream_per_object(STREAM_PER_OBJECT)]
+#[case::two_streams_and_gaps(TWO_STREAMS_AND_GAPS)]
+#[case::datagrams(DATAGRAMS)]
+#[case::ends_of_groups(ENDS_OF_GROUPS)]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn our_relay_filters_their_objects(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[case] track: TestTrack,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let mut subscribers = Vec::new();
+        for filtered in filters_for(&track) {
+            let filters = filtered.filters.clone();
+            let task = subscribe_filtered(&relay, track.name(), filters).await?;
+            subscribers.push((filtered, task));
+        }
+        let mut publisher = test_publisher(&track, from, relay.port()?)?;
+        let objects = track.objects();
+        let session = relay.connect_with(&[Version::Draft22]).await?;
+        // The publisher has gone by then, so this can only want what the cache knows.
+        let (first, last) = (track.first_object, fetchable(&objects));
+        let last = last.last().context("no objects")?.location();
+        let groups = (0..=track.last_group).step_by(track.group_increment as usize);
+        let ranges: Vec<_> = groups
+            .map(|group| LocationFilter::AbsoluteRange {
+                start: AbsoluteLocation::new(group, first),
+                end: AbsoluteLocation::new(group, last.object),
+            })
+            .collect();
+        for (filtered, task) in subscribers {
+            let wanted = filtered.of(&objects);
+            assert_same(&task.await??, &wanted, TRACK_PRIORITY);
+            let filters = filtered.filters;
+            let mut received = Vec::new();
+            for range in &ranges {
+                let part = fetch_filtered(&session, track.name(), *range, filters.clone());
+                received.extend(part.await?);
+            }
+            assert_fetched(&received, &fetchable(&wanted));
+        }
+        publisher.succeed().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Our FETCH wants a few objects of moxygen's server. The relay gets all of them, and moxygen's
+/// client finds nothing missing in the cache.
+#[rstest]
+#[case::stream_per_group(MEDIUM_STREAM_PER_GROUP)]
+#[case::stream_per_object(STREAM_PER_OBJECT)]
+#[case::two_streams_and_gaps(TWO_STREAMS_AND_GAPS)]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn our_relay_filters_what_it_fetches_from_them(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[case] track: TestTrack,
+) -> Result<()> {
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let port = relay.port()?;
+        let relay_url = format!("--relay_url=https://127.0.0.1:{port}{RELAY_PATH}");
+        let transport = format!("--transport={}", transport_name());
+        let args = [
+            relay_url.as_str(),
+            &transport,
+            "--relay_connect_timeout=10000",
+        ];
+        let _server = TheirServer::start("moqtest_server", &[from], &args)?;
+        let session = relay.connect_with(&[Version::Draft22]).await?;
+        let request = SubscribeNamespace::new(TrackNamespace::default());
+        let mut namespaces = session.subscribe_namespace(request).await?;
+        let event = namespaces.next().await?;
+        ensure!(
+            matches!(event, Some(NamespaceEvent::Namespace(_))),
+            "{event:?}"
+        );
+        let mut objects = track.objects();
+        for object in &mut objects {
+            // moxygen has no way to say a priority for a FETCH, and writes its default.
+            object.priority = Some(128);
+        }
+        let range = LocationFilter::AbsoluteRange {
+            start: RANGE.0,
+            end: RANGE.1,
+        };
+        for filtered in filters_for(&track).into_iter().rev() {
+            let filters = filtered.filters.clone();
+            let received = fetch_filtered(&session, track.name(), range, filters).await?;
+            assert_fetched(&received, &in_range(&filtered.of(&objects)));
+        }
+        let args = vec!["--request=fetch".to_owned()];
+        assert_success(&mut test_client_for(&track, Version::Draft22, port, args)?).await
+    })
+    .await
+}
+
+/// Track filters look at the properties in moxygen's PUBLISH. With timestamps, it has one: how many of
+/// them make a second.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn our_relay_offers_their_track_if_it_passes(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[values(false, true)] passes: bool,
+) -> Result<()> {
+    const TIMESCALE: u64 = 0x2C7A_51E0;
+    const MICROSECONDS: u64 = 1_000_000;
+    in_time(async {
+        let relay = RelayServer::new(BOTH)?;
+        let track = SMALL_STREAM_PER_GROUP;
+        let subscriber = relay.connect_with(&[Version::Draft22]).await?;
+        let wanted = if passes { MICROSECONDS } else { 1000 };
+        let mut request = SubscribeTracks::new(TrackNamespace::default());
+        request.params.range_filters = vec![
+            RangeFilter::track_property(0, TIMESCALE, once(wanted..=wanted))?,
+            RangeFilter::object_id(0, once(4..=4))?,
+        ];
+        let _tracks = subscriber.subscribe_tracks(request).await?;
+        let port = relay.port()?;
+        let args = ["--include_timestamp_extension"];
+        let mut publisher = test_publisher_with(&track, from, port, &args)?;
+        relay.wait_until(|relay| relay.num_tracks() == 1).await;
+        // It comes later than the one of moxygen, and it always passes.
+        let ours = relay.connect().await?;
+        let mut request = PublishRequest::new(track_name());
+        request.extensions = encode_properties([(TIMESCALE, PropertyValue::Integer(wanted))])?;
+        let _ours = ours.publish(request).await?;
+        let Some(Request::Publish(request)) = subscriber.next_request().await? else {
+            anyhow::bail!("not a PUBLISH");
+        };
+        if !passes {
+            assert_eq!(request.full_track_name, track_name());
+            return Ok(());
+        }
+        assert_eq!(request.full_track_name, track.name());
+        let subscription = request.accept(PublishOk::default())?;
+        let received = Receiver::new(subscription).rest().await?;
+        let mut wanted = track.objects();
+        wanted.retain(|object| object.id == 4);
+        assert_same(&received, &wanted, TRACK_PRIORITY);
+        publisher.succeed().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// moxygen's relay does not say that it takes filters, so it gets none, and the session goes on.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn they_get_no_filters(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let relay = TheirServer::relay(&[version])?;
+        let session = relay.connect(RELAY_PATH).await?;
+        ensure_no_filters_go_to(&session).await?;
+        let result = session.subscribe(next_object(track_name())).await;
+        ensure!(matches!(result, Err(Error::Request(_))), "{result:?}");
         Ok(())
     })
     .await

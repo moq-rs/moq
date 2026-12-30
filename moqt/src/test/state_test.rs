@@ -818,6 +818,51 @@ fn a_relay_gets_everything_as_it_comes(
     assert_eq!(error, Err(moqp::Error::Closed));
 }
 
+/// The end of a session does not wait for somebody who reads what came before it.
+#[rstest]
+fn a_relay_that_does_not_read_can_close(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[values(false, true)] by_peer: bool,
+) {
+    let (mut pair, client, relay) = raw_pair(version, &Config::default());
+    let wakes = Arc::new(Wakes::default());
+    let names = ["a", "b", "c"];
+    let mut waiting = names.map(|name| Box::pin(client.subscribe(wants(name))));
+    for subscribe in &mut waiting {
+        assert!(wakes.poll(subscribe.as_mut()).is_pending());
+    }
+    pair.run();
+    let mut close = pin!(async {
+        if by_peer {
+            client.close().await;
+        } else {
+            relay.close().await;
+        }
+    });
+    assert!(wakes.poll(close.as_mut()).is_pending());
+    pair.run();
+    for side in [CLIENT, SERVER] {
+        let has_ended = pair.sides[side].inner.with(|state| state.has_ended());
+        assert!(has_ended, "{side}");
+        // The driver has done its work.
+        pair.lose_driver(side);
+    }
+    assert!(wakes.poll(close.as_mut()).is_ready());
+    // What was there is not lost.
+    let mut names = names.iter();
+    while let Some(output) = now_or_never(relay.next()).unwrap() {
+        if let SessionOutput::Event(Event::Control { message, .. }) = output {
+            let ControlMessage::Subscribe(subscribe) = message else {
+                panic!("{message:?}");
+            };
+            let name = names.next().expect("there were three");
+            assert_eq!(subscribe.full_track_name, wants(name).full_track_name);
+        }
+    }
+    assert_eq!(names.next(), None);
+    assert_eq!(now_or_never(relay.next()).unwrap(), None);
+}
+
 /// Nothing but one item is outside of the core, so the limits of the core count.
 #[test]
 fn a_relay_that_does_not_read_holds_up_the_peer() {

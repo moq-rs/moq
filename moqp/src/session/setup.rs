@@ -2,6 +2,7 @@
 
 use std::net::Ipv6Addr;
 
+use super::range_filters::DEFAULT_MAX_FILTER_RANGES;
 use super::{MoQSession, Role, TransportType, api_error};
 use crate::error::ParseError;
 use crate::timers::TimerId;
@@ -42,14 +43,14 @@ pub(super) fn check_our_setup(
     if setup.max_auth_token_cache_size.is_some_and(|size| size > 0) {
         return Err(Error::NotSupported("a cache for tokens is not built yet"));
     }
-    if setup.max_filter_ranges.is_some_and(|ranges| ranges > 0) {
-        return Err(Error::NotSupported("range filters are not built yet"));
-    }
     match setup.max_request_updates {
         None => setup.max_request_updates = Some(DEFAULT_MAX_REQUEST_UPDATES),
         Some(0) => return Err(api_error("MAX_REQUEST_UPDATES of 0 would be no limit")),
         Some(_) => {}
     }
+    setup
+        .max_filter_ranges
+        .get_or_insert(DEFAULT_MAX_FILTER_RANGES);
     match setup.moqt_implementation.as_deref() {
         None => setup.moqt_implementation = Some(MOQT_IMPLEMENTATION.into()),
         Some("") => setup.moqt_implementation = None,
@@ -135,6 +136,7 @@ impl MoQSession {
             Ok(setup) => {
                 self.peer_setup_received = true;
                 self.peer_max_request_updates = setup.max_request_updates.unwrap_or(0);
+                self.peer_max_filter_ranges = setup.max_filter_ranges.unwrap_or(0);
                 self.emit(Event::Setup(setup));
                 self.check_setup_complete();
             }

@@ -45,7 +45,7 @@ bench = false
 
 [[example]]
 name = "moq_text_client"
-path = "examples/text_client/moq_text_client.rs"
+path = "examples/text/moq_text_client.rs"
 bench = false
 
 [[example]]

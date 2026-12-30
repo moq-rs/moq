@@ -87,6 +87,7 @@ struct Subscribed {
     /// It has not been paused, and wants all.
     is_complete: bool,
     fill: Option<(LocationFilter, GroupOrder)>,
+    filters: RangeFilters,
 }
 
 struct Fetching {
@@ -94,10 +95,18 @@ struct Fetching {
     filter: LocationFilter,
     order: GroupOrder,
     end: Option<AbsoluteLocation>,
+    filters: RangeFilters,
+}
+
+fn passes(filters: &RangeFilters, at: AbsoluteLocation) -> bool {
+    filters.passes_object(&header(at), None)
 }
 
 #[derive(Default)]
 struct Client {
+    has_filters: bool,
+    /// Of its SUBSCRIBE_TRACKS, one after the other.
+    for_tracks: Vec<RangeFilters>,
     is_gone: bool,
     /// Requests of the relay that wait for an answer.
     todo: Vec<(RequestId, M)>,
@@ -156,7 +165,10 @@ impl World {
     fn connect(&mut self) {
         let version = [Draft18, Draft22][self.random.below(2) as usize];
         self.net.connect(version);
-        self.clients.push(Client::default());
+        self.clients.push(Client {
+            has_filters: version == Draft22,
+            ..Client::default()
+        });
         let link = self.clients.len() - 1;
         if link == 0 || self.random.below(3) > 0 {
             let namespace = TrackNamespace::new(["a".to_owned()]);
@@ -424,6 +436,22 @@ impl World {
         }
     }
 
+    /// Of objects. Half of the requests have none.
+    fn some_range_filters(&mut self, link: usize) -> Vec<RangeFilter> {
+        if !self.clients[link].has_filters || self.random.below(2) == 0 {
+            return Vec::new();
+        }
+        let start = self.random.below(4);
+        let one = RangeFilter::object_id(0, [start..=start, start + 2..=start + 2]);
+        let mut filters = vec![one.unwrap()];
+        if self.random.below(3) == 0 {
+            let start = self.random.below(5);
+            let other = RangeFilter::object_id(1, [start..=start + 1, 100..=u64::MAX]);
+            filters.push(other.unwrap());
+        }
+        filters
+    }
+
     fn some_order(&mut self) -> GroupOrder {
         [GroupOrder::OldestFirst, GroupOrder::NewestFirst][self.random.below(2) as usize]
     }
@@ -443,6 +471,9 @@ impl World {
         if self.random.below(2) == 0 {
             request.params.rendezvous_timeout = Some(Duration::from_millis(300));
         }
+        let range_filters = self.some_range_filters(link);
+        let filters = RangeFilters::try_from(&range_filters[..]).unwrap();
+        request.params.range_filters = range_filters;
         let mut fill = None;
         if self.random.below(2) == 0 && !is_paused {
             let (filter, order) = (self.some_filter(track), self.some_order());
@@ -458,6 +489,7 @@ impl World {
             after: None,
             is_complete: !is_paused,
             fill,
+            filters,
         };
         if let Some(id) = self.try_request(link, M::Subscribe(request)) {
             self.clients[link].subscribed.insert(id, subscribed);
@@ -471,11 +503,15 @@ impl World {
         request.params.filter = Some(filter);
         request.params.group_order = Some(order);
         request.params.fill_timeout = self.some_timeout();
+        let range_filters = self.some_range_filters(link);
+        let filters = RangeFilters::try_from(&range_filters[..]).unwrap();
+        request.params.range_filters = range_filters;
         let fetching = Fetching {
             track,
             filter,
             order,
             end: None,
+            filters,
         };
         if let Some(id) = self.try_request(link, M::Fetch(request)) {
             self.clients[link].fetching.insert(id, fetching);
@@ -531,11 +567,15 @@ impl World {
                     client.todo.push((request_id, message));
                 }
                 M::Publish(request) => {
+                    // After a new SUBSCRIBE_TRACKS, it may still be for the old one.
+                    let filters = client.for_tracks.last().unwrap().clone();
+                    let is_known = client.for_tracks.iter().all(|other| *other == filters);
                     let subscribed = Subscribed {
                         track: track_of(&request.full_track_name),
                         after: Some(request.largest),
-                        is_complete: request.params.forward != Some(false),
+                        is_complete: request.params.forward != Some(false) && is_known,
                         fill: None,
+                        filters,
                     };
                     client.subscribed.insert(request_id, subscribed);
                     client.todo.push((request_id, M::Publish(request)));
@@ -613,8 +653,17 @@ impl World {
             }
             20 => {
                 let namespace = TrackNamespace::new(["a".to_owned()]);
-                let request = SubscribeTracks::new(namespace);
-                let _ = self.try_request(link, M::SubscribeTracks(request));
+                let mut request = SubscribeTracks::new(namespace);
+                let range_filters = self.some_range_filters(link);
+                let filters = RangeFilters::try_from(&range_filters[..]).unwrap();
+                request.params.range_filters = range_filters;
+                if self
+                    .try_request(link, M::SubscribeTracks(request))
+                    .is_some()
+                {
+                    self.clients[link].for_tracks.push(filters);
+                    self.look(link);
+                }
             }
             21 => {
                 // A pause, or its end.
@@ -623,6 +672,7 @@ impl World {
                     let id = ids[self.random.below(ids.len() as u64) as usize];
                     let mut params = RequestUpdateParameters::default();
                     params.forward = Some(self.random.below(2) == 0);
+                    params.range_filters = self.some_range_filters(link);
                     let update = M::RequestUpdate(RequestUpdate::new(id, params));
                     let update_id = self.net.next_request(link);
                     if self.net.try_send(link, update_id, update).is_ok() {
@@ -727,7 +777,8 @@ impl World {
                 let (_, items) = items
                     .next()
                     .unwrap_or_else(|| panic!("no data: {link} {id:?}"));
-                self.check_fetch(fetching.track, range, fetching.order, items);
+                let filters = &fetching.filters;
+                self.check_fetch(fetching.track, range, fetching.order, filters, items);
             }
             for (id, subscribed) in &client.subscribed {
                 let mut seen = BTreeSet::new();
@@ -738,7 +789,8 @@ impl World {
                         let (filter, order) = subscribed.fill.unwrap();
                         match to_fetch_range(filter, subscribed.after.unwrap()) {
                             Some(range) => {
-                                self.check_fetch(subscribed.track, range, order, items);
+                                let filters = &subscribed.filters;
+                                self.check_fetch(subscribed.track, range, order, filters, items);
                             }
                             // At draft 18, it is a FETCH of whole groups, so there may be a stream
                             // without objects.
@@ -769,7 +821,7 @@ impl World {
                 if self.is_calm && subscribed.is_complete {
                     let all = range(AbsoluteLocation::new(0, 0), head);
                     let mut expected = all_in(subscribed.track, all, GroupOrder::OldestFirst);
-                    expected.retain(|at| Some(*at) > after);
+                    expected.retain(|at| Some(*at) > after && passes(&subscribed.filters, *at));
                     assert!(
                         expected.iter().eq(&seen),
                         "{link} {id:?}: {expected:?} {seen:?}"
@@ -779,12 +831,14 @@ impl World {
         }
     }
 
-    /// All objects of the range are there, or it says which it does not know.
+    /// All objects of the range that pass are there, or it says which it does not know. A gap
+    /// may have some that do not pass, but not if it says that they do not exist.
     fn check_fetch(
         &self,
         track: u64,
         range: SubscribeRange,
         order: GroupOrder,
+        filters: &RangeFilters,
         items: &[&TrackItem],
     ) {
         let is_reset = matches!(items.last(), Some(TrackItem::Reset { .. }));
@@ -799,6 +853,9 @@ impl World {
             match item {
                 TrackItem::BeginObject { header, .. } => {
                     let at = AbsoluteLocation::new(header.group, header.id);
+                    while expected.front().is_some_and(|at| !passes(filters, *at)) {
+                        expected.pop_front();
+                    }
                     assert_eq!(
                         expected.pop_front(),
                         Some(at),
@@ -810,12 +867,18 @@ impl World {
                 }
                 TrackItem::EndOfUnknownRange { end, .. }
                 | TrackItem::EndOfTimedOutRange { end, .. } => {
-                    assert!(!self.is_calm, "{items:?}");
+                    assert!(!self.is_calm || !filters.is_empty(), "{items:?}");
                     while expected.front().is_some_and(|at| is_up_to(at, end)) {
-                        expected.pop_front();
+                        let at = expected.pop_front().unwrap();
+                        assert!(!self.is_calm || !passes(filters, at), "{at:?} {items:?}");
                     }
                 }
-                TrackItem::EndOfFetch { .. } => assert!(expected.is_empty(), "{expected:?}"),
+                TrackItem::EndOfFetch { .. } => {
+                    assert!(
+                        expected.iter().all(|at| !passes(filters, *at)),
+                        "{expected:?}"
+                    );
+                }
                 _ => {}
             }
         }

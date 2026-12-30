@@ -1,5 +1,7 @@
 // An application has to write it this way: the types are `non_exhaustive`.
 #![allow(clippy::field_reassign_with_default)]
+// One range is not the numbers in it.
+#![allow(clippy::single_range_in_vec_init)]
 
 mod fuzz_test;
 mod known_namespaces_test;
@@ -16,6 +18,7 @@ mod moq_session_namespace_tests;
 mod moq_session_object_delivery_tests;
 mod moq_session_publish_tests;
 mod moq_session_random_tests;
+mod moq_session_range_filter_tests;
 mod moq_session_request_update_tests;
 mod moq_session_subscribe_tests;
 mod moq_session_test_common;
@@ -26,6 +29,7 @@ mod moq_types_test;
 mod moq_varint_test;
 mod object_receiver_test;
 mod peer_request_ids_test;
+mod range_filters_test;
 mod uni_stream_queue_test;
 
 use bytes::{BufMut, Bytes, BytesMut};

@@ -1,6 +1,7 @@
 # Interop with Google's QUICHE
 
-QUICHE's own programs speak MoQT only over WebTransport, and do little of it. So `raw_moqt_bin.cc` is
+QUICHE's own programs speak MoQT only over WebTransport, and do little of it. Without another one, there
+would be no test at all over plain QUIC, and none of datagrams, FETCH or TRACK_STATUS. So `raw_moqt_bin.cc` is
 a small program around its `MoqtSession`. Over plain QUIC it uses `QuicGenericSession`, and with
 `--web_transport` QUICHE's `MoqtServer` and `MoqtClient`. It is a server or a client, and each can
 publish and subscribe, tracks and namespaces: `raw_moqt --help`.
@@ -10,7 +11,8 @@ ours, and `moq_chat`, which chats with our example, directly and through both re
 ours.
 
 Our relay also stands between two of the small programs, at the same draft or at different ones:
-tracks in all modes, namespaces, TRACK_STATUS, and FETCH from the publisher and from the cache.
+tracks in all modes, namespaces, TRACK_STATUS, and FETCH from the publisher and from the cache. Subscribers of
+ours with range filters get only a part of QUICHE's track there, while QUICHE's own subscriber gets all of it.
 
 | File | What it is |
 | --- | --- |
@@ -43,5 +45,6 @@ Where QUICHE does something else than we expect, the tests go around it:
 | What | Where |
 | --- | --- |
 | It does not have SUBSCRIBE_TRACKS yet | a test sees the refusal |
+| It knows the parameters of range filters, but does not say that it takes any | we send none, and a test sees that |
 | Its application does not learn that we have ended our namespaces with a FIN, only that we have reset them | we reset them there. The FIN is tested the other way round |
 | Over plain QUIC, it writes the codes of resets as WebTransport does it in HTTP/3 | the tests expect that |

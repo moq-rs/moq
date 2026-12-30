@@ -12,17 +12,17 @@ use bytes::Bytes;
 
 use super::MoQSession;
 use super::bidi_stream_control::Track;
-use super::track_publisher::DEFAULT_PUBLISHER_PRIORITY;
 use crate::codec::MoQObjectStreamWriter;
 use crate::delivery_timer::DeliveryTimeouts;
 use crate::egress_ack_tracker::SentStream;
 use crate::framer::SubgroupHeader;
+use crate::range_filters::DEFAULT_PUBLISHER_PRIORITY;
 use crate::timers::TimerId;
 use crate::uni_stream_queue::{Lane, StreamRank, UniStreamQueue};
 use crate::{
-    DataStreamId, Error, Event, FlowControlState, GroupOrder, MoQPublishError, MoQStatsEvent,
-    RankInRequest, RequestId, ResetStreamErrorCode, SendPriority, StreamId, SubgroupIdFormat,
-    SubscribeRange, Timed, TransportAction,
+    AbsoluteLocation, DataStreamId, Error, Event, FlowControlState, GroupOrder, MoQPublishError,
+    MoQStatsEvent, RangeFilters, RankInRequest, RequestId, ResetStreamErrorCode, SendPriority,
+    StreamId, SubgroupIdFormat, SubscribeRange, Timed, TransportAction,
 };
 
 /// Bytes of one stream that wait in the transport, until it reports `Written`.
@@ -41,6 +41,15 @@ pub(super) struct FetchStream {
     pub(super) priority: Option<u8>,
     /// The fill has failed, but the subscriber has to see that there was one (3.4.1).
     pub(super) reset: Option<ResetStreamErrorCode>,
+}
+
+/// How a subgroup goes out that has waited for an object that passes.
+#[derive(Debug)]
+pub(super) struct FilteredBegin {
+    /// It has written the header and the object.
+    pub(super) writer: MoQObjectStreamWriter,
+    pub(super) encoded_header: Bytes,
+    pub(super) contains_last_in_group: bool,
 }
 
 /// A stream that we write.
@@ -78,6 +87,14 @@ pub(super) struct StreamPublisher {
     pub(super) complete_at: Option<Instant>,
     /// `None`: a subgroup.
     pub(super) fetch: Option<FetchStream>,
+    /// Of `fetch`. A subgroup has those of its subscription.
+    pub(super) range_filters: RangeFilters,
+    /// For range filters: the header of the subgroup, until an object passes.
+    pub(super) not_begun: Option<SubgroupHeader>,
+    /// We have told the subscriber that the stream has the last object of its group.
+    pub(super) contains_last_in_group: bool,
+    /// The latest object, if it did not pass. Its payload is `missing_payload` too.
+    pub(super) filtered_out: Option<AbsoluteLocation>,
     flow: Flow,
 }
 
@@ -179,7 +196,28 @@ impl StreamPublisher {
             timeouts,
             complete_at: None,
             fetch: None,
+            range_filters: RangeFilters::default(),
+            not_begun: None,
+            contains_last_in_group: header.options.contains_last_in_group,
+            filtered_out: None,
             flow: Flow::WaitsForCredit,
+        }
+    }
+
+    /// Without a header, until an object passes the range filters. The subscriber may never hear
+    /// of it. Must go into `SendRoom::waiting`: the application may write as soon as there is
+    /// room.
+    pub(super) fn not_begun(
+        writer: MoQObjectStreamWriter,
+        header: SubgroupHeader,
+        timeouts: DeliveryTimeouts,
+        rank: StreamRank,
+    ) -> Self {
+        Self {
+            unsent: VecDeque::new(),
+            not_begun: Some(header),
+            flow: Flow::WaitsForRoom,
+            ..Self::new(writer, &header, Bytes::new(), timeouts, rank)
         }
     }
 
@@ -188,6 +226,7 @@ impl StreamPublisher {
         writer: MoQObjectStreamWriter,
         encoded_header: Bytes,
         fetch: FetchStream,
+        range_filters: RangeFilters,
     ) -> Self {
         let first = fetch.range.map(|range| match fetch.group_order {
             GroupOrder::NewestFirst => range.end.group,
@@ -220,8 +259,30 @@ impl StreamPublisher {
             timeouts: DeliveryTimeouts::default(),
             complete_at: None,
             fetch: Some(fetch),
+            range_filters,
+            not_begun: None,
+            contains_last_in_group: false,
+            filtered_out: None,
             flow: Flow::WaitsForCredit,
         }
+    }
+
+    /// The header with which the stream begins now, if it has not begun. `is_filtered`: the
+    /// objects that are still to come may be left out too.
+    pub(super) fn header_from_here(&self, is_filtered: bool) -> Option<SubgroupHeader> {
+        let mut header = self.not_begun?;
+        if self.object_at.is_some() {
+            // The first object was left out.
+            header.options.begins_with_first_object = false;
+            if let (SubgroupIdFormat::FirstObject, Some(id)) = (header.subgroup, self.subgroup) {
+                header.subgroup = SubgroupIdFormat::Present(id);
+            }
+        }
+        if is_filtered {
+            // The subscriber would take the last object that it gets for that of the group.
+            header.options.contains_last_in_group = false;
+        }
+        Some(header)
     }
 
     pub(super) fn is_fill(&self) -> bool {
@@ -316,10 +377,57 @@ impl MoQSession {
         if request.is_some_and(|request| request.stream_id.is_some())
             && let Some(stream) = self.stream(request_id, data_stream_id)
             && stream.stream_id.is_none()
+            && stream.not_begun.is_none()
         {
             let rank = stream.rank;
             self.waiting_streams
                 .push(lane, subscriber, rank, data_stream_id);
+        }
+    }
+
+    /// It gets no credit yet, but the application may write as soon as there is room.
+    pub(super) fn wait_for_first_object(
+        &mut self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+    ) {
+        let (lane, subscriber) = self.lane_of(request_id, data_stream_id);
+        if let Some(stream) = self.stream(request_id, data_stream_id) {
+            let rank = stream.rank;
+            self.send_room
+                .waiting
+                .push(lane, subscriber, rank, data_stream_id);
+        }
+        self.update_room();
+    }
+
+    /// The first object passes. Must be followed by that object, and `wait_for_credit`.
+    pub(super) fn begin_filtered(
+        &mut self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+        begin: FilteredBegin,
+    ) {
+        let (lane, _) = self.lane_of(request_id, data_stream_id);
+        let Some(stream) = self.stream(request_id, data_stream_id) else {
+            return;
+        };
+        let len = begin.encoded_header.len();
+        stream.not_begun = None;
+        stream.writer = begin.writer;
+        stream.contains_last_in_group = begin.contains_last_in_group;
+        stream.unsent_bytes += len;
+        stream.unsent.push_back(Unsent {
+            data: begin.encoded_header,
+            at: None,
+        });
+        let was_unblocked = stream.flow == Flow::Unblocked;
+        stream.flow = Flow::WaitsForCredit;
+        let rank = stream.rank;
+        self.unsent_bytes += len;
+        self.leave_room(lane, rank, data_stream_id);
+        if was_unblocked {
+            self.emit_flow((request_id, data_stream_id), FlowControlState::Blocked);
         }
     }
 

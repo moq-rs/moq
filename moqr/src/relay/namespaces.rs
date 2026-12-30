@@ -3,9 +3,10 @@
 use std::collections::BTreeSet;
 
 use moqp::{
-    ControlMessage, FullTrackName, Namespace, NamespaceDone, PublishBlocked, PublishNamespace,
-    PublishNamespaceOk, RequestErrorCode, RequestUpdateOk, RequestUpdateParameters,
-    SubscribeNamespace, SubscribeNamespaceOk, SubscribeTracks, SubscribeTracksOk, TrackNamespace,
+    ControlMessage, Extensions, FullTrackName, Namespace, NamespaceDone, PublishBlocked,
+    PublishNamespace, PublishNamespaceOk, RangeFilters, RequestError, RequestErrorCode,
+    RequestUpdateOk, RequestUpdateParameters, SubscribeNamespace, SubscribeNamespaceOk,
+    SubscribeTracks, SubscribeTracksOk, TrackNamespace,
 };
 
 use super::{MoQRelay, Request, RequestKey, SessionId, TrackId};
@@ -23,12 +24,15 @@ pub(super) struct NamespaceSubscriber {
 pub(super) struct TracksSubscriber {
     prefix: TrackNamespace,
     pub(super) forward: bool,
-    pub(super) include_properties: bool,
+    /// The session has checked them.
+    range_filters: RangeFilters,
 }
 
 impl TracksSubscriber {
-    pub(super) fn matches(&self, name: &FullTrackName) -> bool {
+    /// The filters for objects are for its session.
+    pub(super) fn selects(&self, name: &FullTrackName, extensions: &Extensions) -> bool {
         name.track_namespace.starts_with(&self.prefix)
+            && self.range_filters.for_track(extensions).is_some()
     }
 }
 
@@ -173,10 +177,16 @@ impl MoQRelay {
     // --- SUBSCRIBE_TRACKS
 
     pub(super) fn on_subscribe_tracks(&mut self, key: RequestKey, request: SubscribeTracks) {
+        let filters = RangeFilters::try_from(&request.params.range_filters[..]);
+        let filters = filters.map_err(RequestError::from);
+        let range_filters = match filters.and_then(|filters| self.check_filters(key, filters)) {
+            Ok(range_filters) => range_filters,
+            Err(error) => return self.answer(key, ControlMessage::RequestError(error)),
+        };
         let subscriber = TracksSubscriber {
             prefix: request.track_namespace_prefix,
             forward: request.params.forward.unwrap_or(true),
-            include_properties: request.params.include_properties.unwrap_or(true),
+            range_filters,
         };
         self.answer(
             key,
@@ -193,30 +203,67 @@ impl MoQRelay {
         key: RequestKey,
         params: RequestUpdateParameters,
     ) {
+        let Some(old) = self.tracks_subscribers.get(&key).cloned() else {
+            return;
+        };
+        let mut range_filters = old.range_filters.clone();
+        let updated = range_filters.update(&params.range_filters);
+        let updated = updated.map_err(RequestError::from);
+        let range_filters = match updated.and_then(|()| self.check_filters(key, range_filters)) {
+            Ok(range_filters) => range_filters,
+            // The session ends the request then.
+            Err(error) => return self.answer(update, ControlMessage::RequestError(error)),
+        };
         self.answer(
             update,
             ControlMessage::RequestUpdateOk(RequestUpdateOk::default()),
         );
-        let Some(subscriber) = self.tracks_subscribers.get_mut(&key) else {
-            return;
-        };
         // For the tracks that come from now on.
-        subscriber.forward = params.forward.unwrap_or(subscriber.forward);
-        if let Some(prefix) = params.track_namespace_prefix {
-            let old = std::mem::replace(&mut subscriber.prefix, prefix);
-            self.offer_all(key, Some(&old));
-        }
+        let new = TracksSubscriber {
+            prefix: params.track_namespace_prefix.unwrap_or(old.prefix.clone()),
+            forward: params.forward.unwrap_or(old.forward),
+            range_filters,
+        };
+        self.tracks_subscribers.insert(key, new);
+        self.offer_all(key, Some(&old));
     }
 
-    /// The tracks that are there already, but not those that were offered under the old prefix:
-    /// it may have declined them.
-    fn offer_all(&mut self, key: RequestKey, old: Option<&TrackNamespace>) {
+    /// Whether there is room for those of one more SUBSCRIBE_TRACKS, or for new ones of `key`.
+    fn check_filters(
+        &self,
+        key: RequestKey,
+        filters: RangeFilters,
+    ) -> Result<RangeFilters, RequestError> {
+        let others = self.tracks_subscribers.iter();
+        let others = others.filter(|(other, _)| **other != key);
+        let others = others.map(|(_, subscriber)| subscriber.range_filters.range_count());
+        let new = filters.range_count();
+        if new > 0 && new + others.sum::<usize>() > self.settings.max_tracks_filter_ranges {
+            let reason = "too many filters for tracks here";
+            return Err(RequestError::new(
+                RequestErrorCode::CONFLICTING_FILTERS,
+                reason,
+            ));
+        }
+        Ok(filters)
+    }
+
+    pub(super) fn selects(&self, subscriber: &TracksSubscriber, track_id: TrackId) -> bool {
+        let Some(track) = self.tracks.get(&track_id) else {
+            return false;
+        };
+        let extensions = track.forwarder.as_ref().map(|it| it.extensions());
+        extensions.is_some_and(|extensions| subscriber.selects(&track.name, extensions))
+    }
+
+    /// The tracks that are there already, but not those that were offered before the update: it
+    /// may have declined them.
+    fn offer_all(&mut self, key: RequestKey, old: Option<&TracksSubscriber>) {
         let Some(subscriber) = self.tracks_subscribers.get(&key).cloned() else {
             return;
         };
-        let tracks = self.names.iter().filter(|(name, _)| {
-            let namespace = &name.track_namespace;
-            subscriber.matches(name) && old.is_none_or(|old| !namespace.starts_with(old))
+        let tracks = self.names.iter().filter(|(_, track)| {
+            self.selects(&subscriber, **track) && old.is_none_or(|old| !self.selects(old, **track))
         });
         let mut tracks: Vec<_> = tracks.map(|(_, track)| *track).collect();
         tracks.sort_unstable();
@@ -227,9 +274,9 @@ impl MoQRelay {
     }
 
     /// A new PUBLISH, for all who want it. The caller has to call `after_track`.
-    pub(super) fn offer_track(&mut self, track: TrackId, name: &FullTrackName) {
+    pub(super) fn offer_track(&mut self, track: TrackId) {
         let subscribers = self.tracks_subscribers.iter();
-        let subscribers = subscribers.filter(|(_, subscriber)| subscriber.matches(name));
+        let subscribers = subscribers.filter(|(_, subscriber)| self.selects(subscriber, track));
         let subscribers = subscribers.map(|(key, subscriber)| (*key, subscriber.clone()));
         for (key, subscriber) in subscribers.collect::<Vec<_>>() {
             self.offer(track, key, &subscriber);

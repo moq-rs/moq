@@ -7,7 +7,6 @@ use std::time::Instant;
 
 use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
 use super::fetch_stream::ExpectedFetch;
-use super::request_update::check_range_filters;
 use super::track_publisher::{FetchResponse, TrackPublisher};
 use super::{MoQSession, api_error};
 use crate::codec::MoQControlCodec;
@@ -15,8 +14,8 @@ use crate::framer::{Frame, FrameType, StreamContext};
 use crate::timers::TimerId;
 use crate::{
     ControlMessage, DataStreamId, Error, Event, Fetch, FetchOk, LocationFilter, MoQStatsEvent,
-    RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, StreamId, SubscribeRange,
-    TrackItem, TrackProperties, to_subscribe_range,
+    RangeFilters, RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, StreamId,
+    SubscribeRange, TrackItem, to_subscribe_range,
 };
 
 /// A FETCH that we made.
@@ -64,9 +63,10 @@ impl MoQSession {
 
     pub(super) fn fetch(&mut self, request_id: RequestId, fetch: Fetch) -> Result<(), Error> {
         self.check_new_request(request_id)?;
-        if !fetch.params.range_filters.is_empty() {
-            return Err(Error::NotSupported("range filters are not built yet"));
-        }
+        // The publisher applies them. They cannot change, so there is nothing to do when the data
+        // comes.
+        let filters = &fetch.params.range_filters;
+        self.check_our_range_filters(&RangeFilters::default(), filters, None)?;
         if !may_select(fetch.params.filter.unwrap_or(LocationFilter::None)) {
             return Err(api_error("the filter of this FETCH selects nothing"));
         }
@@ -291,14 +291,20 @@ impl MoQSession {
             return;
         }
         let filter = fetch.params.filter.unwrap_or(LocationFilter::None);
-        let refused = check_range_filters(&fetch.params.range_filters).err();
-        let refused = refused.or_else(|| {
-            let code = RequestErrorCode::INVALID_RANGE;
-            (!may_select(filter)).then(|| RequestError::new(code, "the range is empty"))
-        });
-        if let Some(error) = refused {
-            return self.reject_request(stream_id, FrameType::Fetch, error, fin);
-        }
+        let none = RangeFilters::default();
+        let checked = self
+            .check_peer_range_filters(&none, &fetch.params.range_filters, None)
+            .and_then(|filters| {
+                if !may_select(filter) {
+                    let code = RequestErrorCode::INVALID_RANGE;
+                    return Err(RequestError::new(code, "the range is empty"));
+                }
+                Ok(filters)
+            });
+        let range_filters = match checked {
+            Ok(range_filters) => range_filters,
+            Err(error) => return self.reject_request(stream_id, FrameType::Fetch, error, fin),
+        };
         let response = FetchResponse::new(
             fetch.params.group_order.unwrap_or_default(),
             absolute_range(filter),
@@ -308,16 +314,16 @@ impl MoQSession {
             FrameType::Fetch,
             fetch.full_track_name.clone(),
             codec,
-            TrackSettings::from_fetch(&fetch.params),
+            TrackSettings::from_fetch(&fetch.params).with_range_filters(range_filters),
             Track::Publisher(TrackPublisher::for_fetch(response)),
         )
         .on_stream(stream_id, wire_id, fin);
         self.add_peer_request(stream_id, request, ControlMessage::Fetch(fetch));
     }
 
-    pub(super) fn fetch_ok(&mut self, request_id: RequestId, ok: FetchOk) -> Result<(), Error> {
+    pub(super) fn fetch_ok(&mut self, request_id: RequestId, mut ok: FetchOk) -> Result<(), Error> {
         self.check_answer(request_id, FrameType::Fetch)?;
-        let properties = TrackProperties::try_from(&ok.extensions)?;
+        let properties = self.answer_properties(request_id, &mut ok.extensions)?;
         if let Some(publisher) = self.publisher(request_id)
             && let Some(FetchResponse {
                 range: Some(range), ..

@@ -1,7 +1,7 @@
 # Conformance table
 
 Which rules of [draft 18](rfc/draft-ietf-moq-transport-18.txt) and [draft 22](rfc/draft-ietf-moq-transport-22.txt) the library follows,
-and which test shows it. Each phase of the work adds the rules of its own area. So far: setup, GOAWAY and closing, framing, the encoding of messages, streams and datagrams, subscriptions with their data, priorities, and delivery timeouts.
+and which test shows it. Each phase of the work adds the rules of its own area. So far: setup, GOAWAY and closing, framing, the encoding of messages, streams and datagrams, subscriptions with their data, priorities, delivery timeouts, and range filters.
 
 - **Rule** is a summary in our own words. The text of the draft decides.
 - **Level**: `MUST` and `SHOULD` stand also for their negative forms. Where a draft states a format or an action without such a word, it is `MUST`. A `MAY` is listed only if we have to cope with a peer that uses it.
@@ -95,7 +95,7 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | SET-13 | A server that gets a token with DELETE or USE_ALIAS in SETUP: close PROTOCOL_VIOLATION | MUST | 10.2.2 | 9.1.4 | 2 | tokens_in_setup |
 | SET-14 | A token that cannot be decoded: close KEY_VALUE_FORMATTING_ERROR | MUST | 10.2.2 | 8.9 | 1 | auth_tokens, bad_parameters |
 | SET-15 | MOQT_IMPLEMENTATION is sent with name and version, unless it is turned off | SHOULD | 10.3.1.5 | 9.1.5 | 2 | the_control_stream_comes_first_with_our_setup, options_that_we_cannot_send_are_refused |
-| SET-16 | No MAX_FILTER_RANGES means 0: the peer may not send range filters, and a request with one gets REQUEST_ERROR with INVALID_FILTER. We do not send it until phase 12 | MUST | - | 9.1.6 | 3 | requests_that_are_refused, updates_that_are_refused |
+| SET-16 | No MAX_FILTER_RANGES means 0: the peer may not send range filters, and a request with one gets REQUEST_ERROR with INVALID_FILTER. We send 64, unless the application says something else | MUST | - | 9.1.6 | 3, 12 | the_control_stream_comes_first_with_our_setup, what_the_peer_may_ask_for |
 | SET-17 | MAX_REQUEST_UPDATES: missing and 0 both mean no limit. We send a value above 0 (see note 2) | MUST | - | 9.1.7 | 2 | the_control_stream_comes_first_with_our_setup, options_that_we_cannot_send_are_refused |
 | SET-18 | We keep to the peer's MAX_REQUEST_UPDATES on each request stream | MUST | - | 9.1.7 | 3 | too_many_updates |
 | SET-19 | More updates than we allow on one stream: close TOO_MANY_REQUEST_UPDATES | MUST | - | 9.1.7 | 3 | too_many_updates |
@@ -183,6 +183,26 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | DEL-5 | A stream that is reset in the middle of an object is no error, but a FIN there is: close PROTOCOL_VIOLATION | SHOULD | 11.4 | 11.3 | 3 | a_reset_in_an_object |
 | DEL-6 | A relay changes no field of an object | MUST | 9.7 | 7.8 | 3 | every_field_gets_through (the core; the relay in phase 11) |
 
+## Range filters
+
+| ID | Rule | Level | 18 | 22 | Phase | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| RNG-1 | Ranges are coded as differences, include both ends, and the last one may have no end | MUST | - | 8.6 | 12 | ranges_have_the_encoding_of_the_draft, ranges_include_both_ends |
+| RNG-2 | A difference that would pass 2^64 - 1: REQUEST_ERROR with INVALID_FILTER | MUST | - | 8.6 | 12 | values_that_the_draft_does_not_allow_are_refused, what_the_peer_may_ask_for |
+| RNG-3 | An object passes a filter if one of its ranges has it, a set if it passes all of its filters, and all of them if it passes one set | MUST | - | 3.3.2 | 12 | sets_are_alternatives, all_combinations_agree_with_the_definition |
+| RNG-4 | The same type, SetID and Property Type twice in a message: REQUEST_ERROR with INVALID_FILTER | MUST | - | 3.3.2 | 12 | no_filter_may_be_there_twice, what_the_peer_may_ask_for |
+| RNG-5 | A priority above 255, or a filter for a property that is no number: REQUEST_ERROR with INVALID_FILTER | MUST | - | 9.20.12 to 9.20.14 | 12 | values_that_the_draft_does_not_allow_are_refused |
+| RNG-6 | More ranges than MAX_FILTER_RANGES for one subscription or FETCH: REQUEST_ERROR with INVALID_FILTER | MUST | - | 3.3.2, 9.1.6 | 12 | the_limit_counts_what_is_there, what_the_peer_may_ask_for |
+| RNG-7 | We keep to the peer's MAX_FILTER_RANGES | MUST | - | 9.1.6 | 12 | what_the_application_may_ask_for |
+| RNG-8 | In REQUEST_UPDATE, a filter replaces the old one, an empty one removes it, and one that is left out does not change (see note 11) | MUST | - | 3.3.2 | 12 | an_update_replaces_all_filters_of_its_types, an_update_changes_the_filters |
+| RNG-9 | Only objects that pass all filters are sent: Forward, Location Filter and range filters | MUST | - | 3.3.3 | 12 | only_objects_that_pass_are_sent, what_does_not_pass_is_not_on_the_wire, the_priority_of_the_track_counts |
+| RNG-10 | If subscriptions share an alias, or an update is under way, the subscriber gets only what its own filters select | MUST | - | 3.1, 3.3.2 | 12 | subscriptions_with_the_same_alias, an_update_at_any_time, the_subscriber_takes_only_what_passes |
+| RNG-11 | In a FETCH with filters, a gap means "unknown" and not "does not exist" | MUST | - | 3.2.2 | 12 | a_fetch_with_filters |
+| RNG-12 | A fill has the filters of its subscription, unless it brings its own | MUST | - | 3.4, 9.20.15 | 12 | a_fill_inherits_filters |
+| RNG-13 | SUBSCRIBE_TRACKS: tracks whose properties do not pass are not offered | MUST | - | 3.3.2, 3.6.1 | 12 | a_track_has_to_pass_too, only_tracks_that_pass_are_offered, an_update_of_the_filters_for_tracks |
+| RNG-14 | A relay may refuse SUBSCRIBE_TRACKS with CONFLICTING_FILTERS if there are too many filters | MAY | - | 7.5 | 12 | there_are_not_too_many_filters_for_tracks |
+| RNG-15 | A relay puts filters together and passes them on to the publisher | SHOULD | - | 7.5 | - | Not done (see note 12) |
+
 ## Priorities
 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
@@ -253,3 +273,8 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
    a shared alias, nobody can tell which streams PUBLISH_DONE counts, so there the time alone decides.
 10. **Equal priorities.** The drafts leave the order open. We let such requests take turns, for credit of the peer and for the room in our
     buffers. How the transport shares its bandwidth among them is up to the transport.
+11. **Updates of range filters.** The draft leaves open what "it" is that a parameter replaces or removes. A parameter without a value
+    has no SetID, so it can only mean all filters of its type. We take the other case in the same way: the new filters of a type
+    replace all old ones of that type, in every set.
+12. **Filters towards the publisher.** The relay asks for all objects, and filters on the way to the subscriber. So its cache has no holes,
+    and one subscription serves everybody. It does not save traffic between the relay and the publisher.
