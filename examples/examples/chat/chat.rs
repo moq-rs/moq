@@ -13,9 +13,9 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use moqr::MoQSubscriptionForwarder;
 use moqt::proto::{
-    BeginSubgroupOptions, DataStreamId, FullTrackName, Goaway, LocationFilter, ObjectHeader,
-    ObjectStatus, PublishDone, PublishDoneStatusCode, PublishNamespace, PublishNamespaceOk,
-    ReceivedItem, RequestError, RequestErrorCode, RequestId, SubgroupIdFormat, SubscribeNamespace,
+    BeginSubgroupOptions, DataStreamId, FullTrackName, LocationFilter, ObjectHeader, ObjectStatus,
+    PublishDone, PublishDoneStatusCode, PublishNamespace, PublishNamespaceOk, ReceivedItem,
+    RequestError, RequestErrorCode, RequestId, SubgroupIdFormat, SubscribeNamespace,
     SubscribeNamespaceOk, SubscribeRequest, TrackConsumer, TrackItem, TrackNamespace,
 };
 use moqt::{Error, IncomingRequest, MoQSession, NamespaceEvent, NamespacePublishHandle, Request};
@@ -267,10 +267,10 @@ impl Chat {
             log::info!("somebody does not take our last words");
         }
         if result.is_ok() {
-            // Without it, a close would overtake them. An error: the time is over.
-            let mut goaway = Goaway::default();
-            goaway.timeout = Some(FAREWELL);
-            let _ = session.goaway(goaway).await;
+            // A close would overtake them.
+            if timeout(FAREWELL, session.drain()).await.is_err() {
+                session.close().await;
+            }
         }
         result
     }
