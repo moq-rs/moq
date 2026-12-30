@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as sync;
 use std::time::Duration;
 
@@ -489,13 +490,18 @@ struct Program {
 }
 
 impl Program {
+    /// Somebody who chats.
     fn start(user: &str, args: &[&str]) -> Self {
+        let user = ["--chat-id", "room", "--username", user];
+        Self::run("chat_client", &[&user, args].concat())
+    }
+
+    fn run(name: &str, args: &[&str]) -> Self {
         let test = std::env::current_exe().unwrap();
-        let file = format!("examples/chat_client{}", std::env::consts::EXE_SUFFIX);
+        let file = format!("examples/{name}{}", std::env::consts::EXE_SUFFIX);
         let mut programs = test.ancestors().map(|folder| folder.join(&file));
         let program = programs.find(|program| program.exists());
         let mut child = Command::new(program.expect("run `cargo build --examples` first"))
-            .args(["--chat-id", "room", "--username", user])
             .args(args)
             .env("RUST_LOG", "info")
             .stdin(Stdio::piped())
@@ -541,6 +547,14 @@ impl Program {
         }
     }
 
+    /// Where it listens.
+    fn address(&mut self) -> String {
+        let line = self.wait_for("listening on ");
+        let address = line.rsplit(' ').next().unwrap();
+        let address: SocketAddr = address.parse().unwrap();
+        format!("moqt://{address}")
+    }
+
     fn say(&mut self, line: &str) {
         writeln!(self.input, "{line}").unwrap();
     }
@@ -561,11 +575,12 @@ struct Pem(PathBuf, PathBuf);
 
 impl Pem {
     fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let made = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
         let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
-        let id = std::process::id();
-        let cert = folder.join(format!("chat-{id}.cert.pem"));
-        let key = folder.join(format!("chat-{id}.key.pem"));
+        let (id, next) = (std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let cert = folder.join(format!("chat-{id}-{next}.cert.pem"));
+        let key = folder.join(format!("chat-{id}-{next}.key.pem"));
         std::fs::write(&cert, made.cert.pem()).unwrap();
         std::fs::write(&key, made.signing_key.serialize_pem()).unwrap();
         Self(cert, key)
@@ -584,17 +599,11 @@ fn three_programs_chat() {
     let pem = Pem::new();
     let (cert, key) = (pem.0.to_str().unwrap(), pem.1.to_str().unwrap());
     let listen = ["--listen", "127.0.0.1:0", "--cert", cert, "--key", key];
-    let address = |program: &mut Program| {
-        let line = program.wait_for("listening on ");
-        let address = line.rsplit(' ').next().unwrap();
-        let address: SocketAddr = address.parse().unwrap();
-        format!("moqt://{address}")
-    };
     let mut alice = Program::start("alice", &listen);
-    let to_alice = address(&mut alice);
+    let to_alice = alice.address();
     let args = ["--ca", cert, "--versions", "18", "--connect-url", &to_alice];
     let mut bob = Program::start("bob", &[&args[..], &listen].concat());
-    let to_bob = address(&mut bob);
+    let to_bob = bob.address();
     let both = format!("{to_alice},{to_bob}");
     let mut carol = Program::start("carol", &["--ca", cert, "--connect-url", &both]);
     for program in [&mut alice, &mut bob, &mut carol] {
@@ -623,4 +632,126 @@ fn three_programs_chat() {
     bob.wait_for("* nobody hears you");
     bob.say("/leave");
     bob.succeed();
+}
+
+/// `moq_relay_server`, and where it is.
+fn relay(pem: &Pem, args: &[&str]) -> (Program, String) {
+    let (cert, key) = (pem.0.to_str().unwrap(), pem.1.to_str().unwrap());
+    let listen = ["--listen", "127.0.0.1:0", "--cert", cert, "--key", key];
+    let mut relay = Program::run("moq_relay_server", &[&listen, args].concat());
+    let address = relay.address();
+    (relay, address + "/moq-relay")
+}
+
+/// Alice speaks draft 18, bob draft 22, and carol chooses. Each of them only knows the relay.
+#[test]
+fn three_programs_chat_through_the_relay() {
+    let pem = Pem::new();
+    let (mut relay, uri) = relay(&pem, &[]);
+    let args = ["--ca", pem.0.to_str().unwrap(), "--connect-url", &uri];
+    let with = |versions| [&args[..], &["--versions", versions]].concat();
+    let mut alice = Program::start("alice", &with("18"));
+    alice.wait_for("connected with Draft18");
+    let mut bob = Program::start("bob", &with("22"));
+    let mut carol = Program::start("carol", &with("18,22"));
+    let names = ["alice", "bob", "carol"];
+    for (index, program) in [&mut alice, &mut bob, &mut carol].into_iter().enumerate() {
+        for name in names.iter().filter(|name| **name != names[index]) {
+            program.wait_for(&format!("* {name} (12345) is here"));
+        }
+    }
+    // Now everybody has subscribed at the relay, which subscribes once for all of them.
+    for program in [&mut alice, &mut bob, &mut carol] {
+        program.wait_for("a subscriber has come");
+    }
+    for line in 0..5 {
+        alice.say(&format!("line {line}"));
+    }
+    for line in 0..5 {
+        bob.wait_for(&format!("alice: line {line}"));
+        carol.wait_for(&format!("alice: line {line}"));
+    }
+    bob.say("hello from 22");
+    alice.wait_for("bob: hello from 22");
+    carol.wait_for("bob: hello from 22");
+    carol.say("bye");
+    carol.say("/leave");
+    alice.wait_for("carol: bye");
+    alice.wait_for("* carol (12345) has left");
+    bob.wait_for("carol: bye");
+    bob.wait_for("* carol (12345) has left");
+    carol.succeed();
+    alice.say("/leave");
+    alice.succeed();
+    bob.wait_for("* alice (12345) has left");
+    bob.say("/leave");
+    bob.succeed();
+    for _ in 0..3 {
+        relay.wait_for("a session has ended: Ok(Ok(()))");
+    }
+}
+
+/// The date server publishes to the relay, and four clients read it there.
+#[test]
+fn the_relay_tells_the_time() {
+    let pem = Pem::new();
+    let cert = pem.0.to_str().unwrap();
+    for version in ["18", "22"] {
+        let (mut relay, uri) = relay(&pem, &[]);
+        let args = ["--relay-url", &uri, "--ca", cert, "--versions", version];
+        let _date = Program::run("moq_date_server", &args);
+        relay.wait_for("a client with ");
+        let args = ["--connect-url", &uri, "--ca", cert, "--objects", "2"];
+        // The PUBLISH may come after the first of them, who asks again then.
+        let first = std::iter::repeat_with(|| Program::run("moq_text_client", &args));
+        let is_there = |mut client: Program| client.child.wait().unwrap().success();
+        assert!(first.take(50).any(is_there));
+        let versions = ["18", "22", "22,18"];
+        let clients = versions.map(|versions| {
+            let args = [&args[..], &["--versions", versions]].concat();
+            Program::run("moq_text_client", &args)
+        });
+        for client in clients {
+            client.succeed();
+        }
+    }
+}
+
+#[test]
+fn the_relay_has_only_one_endpoint() {
+    let pem = Pem::new();
+    let (mut relay, uri) = relay(&pem, &["--endpoint", "/chat"]);
+    let args = ["--ca", pem.0.to_str().unwrap(), "--connect-url"];
+    let mut lost = Program::start("alice", &[&args[..], &[&uri]].concat());
+    relay.wait_for("nothing is at Some(\"/moq-relay\")");
+    assert!(!lost.child.wait().unwrap().success());
+    let uri = uri.replace("/moq-relay", "/chat");
+    let mut alice = Program::start("alice", &[&args[..], &[&uri]].concat());
+    alice.wait_for("connected with");
+    alice.say("/leave");
+    alice.succeed();
+}
+
+/// SIGUSR1 and SIGINT.
+#[cfg(unix)]
+#[test]
+fn the_relay_goes_away() {
+    let pem = Pem::new();
+    let (mut relay, uri) = relay(&pem, &[]);
+    let args = ["--ca", pem.0.to_str().unwrap(), "--connect-url", &uri];
+    let mut alice = Program::start("alice", &args);
+    let mut bob = Program::start("bob", &args);
+    alice.wait_for("* bob (12345) is here");
+    bob.wait_for("* alice (12345) is here");
+    let id = relay.child.id().to_string();
+    let signal = |name: &str| {
+        let status = Command::new("kill").args([name, id.as_str()]).status();
+        assert!(status.unwrap().success());
+    };
+    signal("-USR1");
+    relay.wait_for("GOAWAY to 2 sessions");
+    signal("-INT");
+    relay.succeed();
+    alice.wait_for("* nobody is left");
+    alice.succeed();
 }
