@@ -49,7 +49,8 @@ use crate::{MoQUri, TransportError};
 ///
 /// - carry out the actions in their order, and ignore those after `CloseSession`;
 /// - throw away what it buffers for a stream on `ResetStream`;
-/// - report `Written` for data streams, or they stop after a few KiB;
+/// - report `Written` for data streams, or they stop after a few KiB, and for request streams, or
+///   those with many messages end;
 /// - report what concerns only one stream as a `TransportInput`, never as the end of the
 ///   connection.
 ///

@@ -656,6 +656,8 @@ impl<L: Library> Streams<L> {
             self.writable.on_written(&priority, written);
             if let Some(level) = level {
                 self.note_written(level);
+            }
+            if priority != SendPriority::Control {
                 self.inputs
                     .push_back(TransportInput::Written { stream_id, total });
             }
