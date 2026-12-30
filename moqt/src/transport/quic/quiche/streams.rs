@@ -418,6 +418,14 @@ impl Streams {
         }
     }
 
+    /// The peer may have acknowledged our side long ago, or in the same packet. `quiche` forgets
+    /// the stream only now, and there may be no other packet after which we would look.
+    fn after_read_end(&mut self, quiche: &mut Connection, stream_id: StreamId) {
+        if self.unacknowledged.contains(&stream_id) {
+            self.check_acknowledged(quiche);
+        }
+    }
+
     /// The connection is lost. The session still gets what has arrived.
     pub(super) fn read_the_rest(&mut self, quiche: &mut Connection) {
         self.update(quiche);
@@ -531,6 +539,7 @@ impl Streams {
             match quiche.stream_recv_buf(id, (&mut data).limit(max_length)) {
                 Ok((_, true)) => {
                     self.end_receive(stream_id);
+                    self.after_read_end(quiche, stream_id);
                     return Some(TransportInput::StreamData {
                         stream_id,
                         data: data.freeze(),
@@ -555,12 +564,14 @@ impl Streams {
                 Err(Error::Done) => {}
                 Err(Error::StreamReset(code)) => {
                     self.end_receive(stream_id);
+                    self.after_read_end(quiche, stream_id);
                     let code = ResetStreamErrorCode::new(code);
                     return Some(TransportInput::ResetStream { stream_id, code });
                 }
                 Err(error) => {
                     log::debug!("{stream_id:?} cannot be read: {error}");
                     self.end_receive(stream_id);
+                    self.after_read_end(quiche, stream_id);
                 }
             }
         }
@@ -735,6 +746,7 @@ impl Streams {
             TransportAction::StopSending { stream_id, code } => {
                 if let Some(id) = self.end_receive(stream_id) {
                     let _ = quiche.stream_shutdown(id, Shutdown::Read, code.0);
+                    self.after_read_end(quiche, stream_id);
                 }
             }
             TransportAction::SetReadable { stream_id, enabled } => {
