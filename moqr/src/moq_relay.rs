@@ -162,8 +162,9 @@ enum TimerId {
 /// the ID of the session in front (`SessionMessage`):
 ///
 /// - `handle_event` and `handle_read` take the events and the data that sessions give.
-/// - `poll_event` and `poll_write` give commands and data for sessions. Commands go first.
-///   `flush` does all that, and also what has to happen if a session refuses something.
+/// - `poll_event` and `poll_write` give commands and data for sessions. Commands go first, and
+///   `poll_write` can lead to more of them, also when it returns nothing. `flush` does all that,
+///   and also what has to happen if a session refuses something.
 ///
 /// For each track, there is one subscription to one publisher, however many subscribers there
 /// are, and whatever draft each of them speaks. If there are several publishers, the one that
@@ -616,11 +617,18 @@ impl MoQRelay {
     /// What some session has to do next. Commands go first, so that a request has its answer
     /// before its data.
     pub fn poll_action(&mut self) -> Option<(SessionId, RelayAction)> {
-        if let Some(command) = self.poll_command() {
-            return Some((command.session_id, RelayAction::Command(command.message)));
+        loop {
+            if let Some(command) = self.poll_command() {
+                return Some((command.session_id, RelayAction::Command(command.message)));
+            }
+            if let Some(data) = self.poll_data() {
+                return Some((data.session_id, RelayAction::Data(data.message)));
+            }
+            // Where the cache ends, looking for data leads to a FETCH.
+            if self.commands.is_empty() {
+                return None;
+            }
         }
-        let data = self.poll_data()?;
-        Some((data.session_id, RelayAction::Data(data.message)))
     }
 
     /// Lets the sessions do all that there is to do.

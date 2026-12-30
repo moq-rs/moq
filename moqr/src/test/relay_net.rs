@@ -268,6 +268,8 @@ impl Net {
                     }
                 }
             });
+            // Nobody may ever call it again.
+            assert_eq!(self.relay.poll_action(), None);
             if !has_moved {
                 return;
             }
