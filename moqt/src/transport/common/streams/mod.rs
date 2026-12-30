@@ -581,8 +581,10 @@ impl<L: Library> Streams<L> {
                 send.fin = false;
                 send.stream.finish();
                 self.writable.remove(stream_id, &priority);
-            } else {
-                self.write_chunk(stream_id, priority);
+            } else if self.write_chunk(stream_id, priority) && !self.inputs.is_empty() {
+                // The session may have more of it. If the others went on alone, they would get
+                // more than their share.
+                return;
             }
         }
         // It tells which streams can go on. With more room than that, they would be woken
@@ -590,7 +592,8 @@ impl<L: Library> Streams<L> {
         self.set_send_window(Self::window(&self.network, false));
     }
 
-    fn write_chunk(&mut self, stream_id: StreamId, priority: SendPriority) {
+    /// Returns whether the stream has nothing more to write, but has not ended.
+    fn write_chunk(&mut self, stream_id: StreamId, priority: SendPriority) -> bool {
         let level = match priority {
             SendPriority::Data {
                 subscriber,
@@ -608,7 +611,7 @@ impl<L: Library> Streams<L> {
             None => u64::MAX,
         });
         let Some(send) = self.send_half(stream_id) else {
-            return;
+            return false;
         };
         // Headers are small, so there are often several pieces.
         let mut room = CHUNK;
@@ -649,6 +652,7 @@ impl<L: Library> Streams<L> {
         }
         send.written += written as u64;
         let total = send.written;
+        let is_dry = written > 0 && send.buffer.is_empty() && !send.fin;
         if !send.has_work() {
             self.writable.remove(stream_id, &priority);
         }
@@ -662,6 +666,7 @@ impl<L: Library> Streams<L> {
                     .push_back(TransportInput::Written { stream_id, total });
             }
         }
+        is_dry
     }
 
     fn set_priority(&mut self, stream_id: StreamId, new: SendPriority) {

@@ -27,7 +27,7 @@ use bytes::{Bytes, BytesMut};
 use self::bidi_stream_control::Request;
 pub(crate) use self::bidi_stream_control::TrackSettings;
 use self::fetch_stream::ExpectedFetch;
-use self::stream_publisher::SendRoom;
+use self::stream_publisher::{SendRoom, UnsentBytes};
 use self::streams::{EarlyStreams, PeerStream};
 use self::track_receive_state::{HeldDatagrams, PausedData, QueuedData, TrackAliases};
 use crate::egress_ack_tracker::EgressAckTracker;
@@ -234,7 +234,7 @@ pub struct MoQSession {
     waiting_streams: UniStreamQueue,
     /// Of all data streams: accepted from the application, but not yet by the
     /// transport.
-    unsent_bytes: usize,
+    unsent_bytes: UnsentBytes,
     send_room: SendRoom,
     /// The application has not polled the event that says so.
     cancelled_streams: HashSet<(RequestId, DataStreamId)>,
@@ -334,7 +334,7 @@ impl MoQSession {
             next_track_alias: 0,
             data_streams: HashMap::new(),
             waiting_streams: UniStreamQueue::default(),
-            unsent_bytes: 0,
+            unsent_bytes: UnsentBytes::default(),
             send_room: SendRoom::default(),
             cancelled_streams: HashSet::new(),
             next_data_stream_id: 0,
@@ -390,7 +390,8 @@ impl MoQSession {
             ("data streams", self.data_streams.len()),
             ("waiting streams", self.waiting_streams.len()),
             ("streams that wait for room", self.send_room.waiting.len()),
-            ("unsent bytes", self.unsent_bytes),
+            ("privileged streams", self.send_room.leftovers()),
+            ("unsent bytes", self.unsent_bytes.total()),
             ("cancelled streams", self.cancelled_streams.len()),
             ("aliases", self.aliases.len()),
             ("held streams", self.held_streams.len()),
@@ -407,7 +408,7 @@ impl MoQSession {
 
     #[cfg(test)]
     pub(crate) fn buffered_bytes(&self) -> (usize, usize) {
-        (self.unsent_bytes, self.received_bytes)
+        (self.unsent_bytes.total(), self.received_bytes)
     }
 
     #[cfg(test)]
@@ -432,7 +433,7 @@ impl MoQSession {
     fn emit_buffered(&mut self) {
         if self.settings.events.stats && !self.closed {
             let event = Event::Buffered {
-                send: self.unsent_bytes,
+                send: self.unsent_bytes.total(),
                 receive: self.received_bytes,
             };
             self.events.push_optional(Timed::new(self.now, event));
@@ -534,7 +535,8 @@ impl MoQSession {
         self.paused_streams.clear();
         self.unread_streams.clear();
         self.egress = EgressAckTracker::default();
-        self.unsent_bytes = 0;
+        self.unsent_bytes = UnsentBytes::default();
+        self.send_room = SendRoom::default();
         self.closing = Some(Timed::new(self.now, Event::Closed { code, by_peer }));
     }
 
@@ -644,6 +646,9 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
 
     /// To the transport.
     fn poll_write(&mut self) -> Option<Timed<TransportAction>> {
+        if std::mem::take(&mut self.send_room.may_open) {
+            self.open_waiting_streams();
+        }
         self.actions.pop_front()
     }
 

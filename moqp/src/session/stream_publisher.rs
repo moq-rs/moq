@@ -5,7 +5,8 @@
 //! important can still overtake the others, and data that has become too old is
 //! never sent.
 
-use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -27,6 +28,9 @@ use crate::{
 
 /// Bytes of one stream that wait in the transport, until it reports `Written`.
 pub(crate) const MAX_IN_TRANSPORT: usize = 16 << 10;
+
+/// A lane may open so many streams that wait for the network, however little credit there is.
+const MIN_BUSY_STREAMS: usize = 16;
 
 /// What a stream with a FETCH_HEADER has more than a subgroup.
 #[derive(Debug, Clone, Copy)]
@@ -96,6 +100,8 @@ pub(super) struct StreamPublisher {
     /// The latest object, if it did not pass. Its payload is `missing_payload` too.
     pub(super) filtered_out: Option<AbsoluteLocation>,
     flow: Flow,
+    /// It counts in `SendRoom::busy`.
+    is_busy: bool,
 }
 
 #[derive(Debug)]
@@ -125,13 +131,103 @@ pub(super) struct SendRoom {
     pub(super) waiting: UniStreamQueue,
     /// The one that was unblocked although there is little room.
     granted: Option<(RequestId, DataStreamId)>,
+    /// The same for those that were because their lane has less than its share.
+    shared: HashMap<Lane, DataStreamId>,
+    /// Lanes that may have become entitled to that.
+    to_check: BTreeSet<Lane>,
+    /// Streams that are open and have data that the transport has not accepted yet.
+    busy: HashMap<Lane, usize>,
+    /// One of them is not busy any more, so its lane may open another one.
+    pub(super) may_open: bool,
+}
+
+impl SendRoom {
+    fn wait(&mut self, lane: Lane, subscriber: u8, rank: StreamRank, data_stream_id: DataStreamId) {
+        self.waiting.push(lane, subscriber, rank, data_stream_id);
+        self.to_check.insert(lane);
+    }
+
+    /// A stream has data to send, or has it no more.
+    fn set_busy(&mut self, lane: Lane, was_busy: bool, is_busy: bool) {
+        if is_busy && !was_busy {
+            *self.busy.entry(lane).or_default() += 1;
+        } else if was_busy && !is_busy {
+            self.may_open = true;
+            if let Entry::Occupied(mut entry) = self.busy.entry(lane) {
+                *entry.get_mut() -= 1;
+                if *entry.get() == 0 {
+                    entry.remove();
+                }
+            }
+        }
+    }
+
+    /// But for `waiting`.
+    #[cfg(test)]
+    pub(super) fn leftovers(&self) -> usize {
+        self.shared.len() + self.busy.len() + usize::from(self.granted.is_some())
+    }
+}
+
+/// How much waits in our buffers and in the transport, of all streams that we write.
+#[derive(Debug, Default)]
+pub(super) struct UnsentBytes {
+    total: usize,
+    /// Without those that have none.
+    lanes: HashMap<Lane, LaneBytes>,
+}
+
+#[derive(Debug)]
+struct LaneBytes {
+    bytes: usize,
+    /// Of the most important stream that has been among them.
+    first: StreamRank,
+}
+
+impl UnsentBytes {
+    pub(super) fn total(&self) -> usize {
+        self.total
+    }
+
+    fn of(&self, lane: Lane) -> usize {
+        self.lanes.get(&lane).map_or(0, |lane| lane.bytes)
+    }
+
+    /// Nothing of the lane comes before this stream.
+    fn is_first(&self, lane: Lane, rank: StreamRank) -> bool {
+        self.lanes.get(&lane).is_none_or(|lane| rank <= lane.first)
+    }
+
+    pub(super) fn add(&mut self, lane: Lane, rank: StreamRank, bytes: usize) {
+        if bytes > 0 {
+            self.total += bytes;
+            let lane = self.lanes.entry(lane);
+            let lane = lane.or_insert(LaneBytes {
+                bytes: 0,
+                first: rank,
+            });
+            lane.bytes += bytes;
+            lane.first = lane.first.min(rank);
+        }
+    }
+
+    fn remove(&mut self, lane: Lane, bytes: usize) {
+        self.total -= bytes;
+        if let Entry::Occupied(mut entry) = self.lanes.entry(lane) {
+            entry.get_mut().bytes -= bytes;
+            if entry.get().bytes == 0 {
+                entry.remove();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Level {
     #[default]
     Open,
-    /// More than half is in use. The rest is for the most important stream.
+    /// More than half is in use. The rest is for the most important stream, and for lanes that
+    /// have little.
     Reserve,
     /// Nobody gets anything.
     Full,
@@ -201,6 +297,7 @@ impl StreamPublisher {
             contains_last_in_group: header.options.contains_last_in_group,
             filtered_out: None,
             flow: Flow::WaitsForCredit,
+            is_busy: false,
         }
     }
 
@@ -264,6 +361,7 @@ impl StreamPublisher {
             contains_last_in_group: false,
             filtered_out: None,
             flow: Flow::WaitsForCredit,
+            is_busy: false,
         }
     }
 
@@ -294,7 +392,7 @@ impl StreamPublisher {
         self.fetch.and_then(|fetch| fetch.priority)
     }
 
-    fn lane(&self, request_id: RequestId, data_stream_id: DataStreamId) -> Lane {
+    pub(super) fn lane(&self, request_id: RequestId, data_stream_id: DataStreamId) -> Lane {
         (request_id, self.own_priority().map(|_| data_stream_id))
     }
 
@@ -394,9 +492,7 @@ impl MoQSession {
         let (lane, subscriber) = self.lane_of(request_id, data_stream_id);
         if let Some(stream) = self.stream(request_id, data_stream_id) {
             let rank = stream.rank;
-            self.send_room
-                .waiting
-                .push(lane, subscriber, rank, data_stream_id);
+            self.send_room.wait(lane, subscriber, rank, data_stream_id);
         }
         self.update_room();
     }
@@ -424,7 +520,7 @@ impl MoQSession {
         let was_unblocked = stream.flow == Flow::Unblocked;
         stream.flow = Flow::WaitsForCredit;
         let rank = stream.rank;
-        self.unsent_bytes += len;
+        self.unsent_bytes.add(lane, rank, len);
         self.leave_room(lane, rank, data_stream_id);
         if was_unblocked {
             self.emit_flow((request_id, data_stream_id), FlowControlState::Blocked);
@@ -436,7 +532,15 @@ impl MoQSession {
     pub(super) fn open_waiting_streams(&mut self) {
         while self.control_stream.is_some()
             && self.uni_credit > 0
-            && let Some((request_id, data_stream_id)) = self.waiting_streams.pop()
+            && let Some((request_id, data_stream_id)) = {
+                // Streams that are open and wait for the network use up the credit, so others
+                // could not begin any. Who has more of them than there is credit has enough.
+                let limit = usize::try_from(self.uni_credit).unwrap_or(usize::MAX);
+                let limit = limit.max(MIN_BUSY_STREAMS);
+                let busy = &self.send_room.busy;
+                self.waiting_streams
+                    .pop_if(|lane| busy.get(&lane).is_none_or(|count| *count < limit))
+            }
         {
             // It may be too late already. Then it is never opened.
             if !self.check_deadline(request_id, data_stream_id) {
@@ -500,7 +604,11 @@ impl MoQSession {
         if !fits(stream.buffered(), additional, limits.per_stream_send) {
             return Err(MoQPublishError::TooFarBehind.into());
         }
-        if fits(self.unsent_bytes, additional, limits.per_session_send) {
+        if fits(
+            self.unsent_bytes.total(),
+            additional,
+            limits.per_session_send,
+        ) {
             return Ok(());
         }
         if is_unblocked {
@@ -513,7 +621,7 @@ impl MoQSession {
     /// Whether one more stream can wait for credit.
     pub(super) fn has_room_for(&self, header: usize) -> bool {
         let limit = self.settings.buffering_thresholds.per_session_send;
-        fits(self.unsent_bytes, header, limit)
+        fits(self.unsent_bytes.total(), header, limit)
     }
 
     /// `at`: when its object arrived. Must be followed by `write_unsent`.
@@ -530,7 +638,8 @@ impl MoQSession {
         {
             stream.unsent.push_back(Unsent { data, at: Some(at) });
             stream.unsent_bytes += len;
-            self.unsent_bytes += len;
+            let (lane, rank) = (stream.lane(request_id, data_stream_id), stream.rank);
+            self.unsent_bytes.add(lane, rank, len);
         }
     }
 
@@ -592,7 +701,11 @@ impl MoQSession {
             return;
         };
         // What the transport still holds counts on.
-        self.unsent_bytes += stream.in_transport();
+        let lane = stream.lane(request_id, data_stream_id);
+        self.unsent_bytes
+            .add(lane, stream.rank, stream.in_transport());
+        self.send_room
+            .set_busy(lane, false, stream.in_transport() > 0);
         let sent = SentStream {
             request_id,
             data_stream_id,
@@ -637,7 +750,8 @@ impl MoQSession {
             return false;
         }
         let bytes = stream.fail_later(code);
-        self.unsent_bytes -= bytes;
+        let lane = stream.lane(request_id, data_stream_id);
+        self.unsent_bytes.remove(lane, bytes);
         true
     }
 
@@ -649,8 +763,9 @@ impl MoQSession {
     ) -> Option<StreamPublisher> {
         let publisher = self.publisher(request_id)?;
         let stream = publisher.streams.remove(&data_stream_id)?;
-        self.unsent_bytes -= stream.buffered();
         let lane = stream.lane(request_id, data_stream_id);
+        self.unsent_bytes.remove(lane, stream.buffered());
+        self.send_room.set_busy(lane, stream.is_busy, false);
         self.waiting_streams
             .remove(lane, stream.rank, data_stream_id);
         self.leave_room(lane, stream.rank, data_stream_id);
@@ -665,11 +780,18 @@ impl MoQSession {
         if let Some(&(request_id, data_stream_id)) = self.data_streams.get(&stream_id) {
             if let Some(stream) = self.stream(request_id, data_stream_id) {
                 let written = accepted(stream.handed, &mut stream.written, total);
-                self.unsent_bytes -= written;
+                let lane = stream.lane(request_id, data_stream_id);
+                self.unsent_bytes.remove(lane, written);
+                self.send_room.to_check.insert(lane);
                 self.write_unsent(request_id, data_stream_id);
             }
         } else if let Some(sent) = self.egress.data_stream(stream_id) {
-            self.unsent_bytes -= accepted(sent.handed, &mut sent.written, total);
+            let was_busy = sent.is_busy();
+            let written = accepted(sent.handed, &mut sent.written, total);
+            let lane = sent.lane();
+            self.send_room.set_busy(lane, was_busy, sent.is_busy());
+            self.unsent_bytes.remove(lane, written);
+            self.send_room.to_check.insert(lane);
             self.update_room();
         } else if let Some(request_id) = self.request_streams.get(&stream_id)
             && let Some(request) = self.requests.get_mut(request_id)
@@ -710,7 +832,11 @@ impl MoQSession {
     fn release_sent(&mut self, stream_id: StreamId, stream: Option<SentStream>) {
         if let Some(stream) = stream {
             self.timers.cancel(TimerId::Delivery(stream_id));
-            self.unsent_bytes -= accepted(stream.handed, &mut { stream.written }, u64::MAX);
+            let written = accepted(stream.handed, &mut { stream.written }, u64::MAX);
+            self.unsent_bytes.remove(stream.lane(), written);
+            self.send_room
+                .set_busy(stream.lane(), stream.is_busy(), false);
+            self.send_room.to_check.insert(stream.lane());
             self.update_room();
         }
     }
@@ -806,13 +932,14 @@ impl MoQSession {
         let limit = self.settings.buffering_thresholds.per_stream_send;
         // First, because the stream itself may be what fills the session.
         self.update_level();
+        self.update_busy(request_id, data_stream_id);
         let (level, granted) = (self.send_room.level, self.send_room.granted);
+        let (lane, _) = self.lane_of(request_id, data_stream_id);
+        let this = (request_id, data_stream_id);
         let Some(stream) = self.stream(request_id, data_stream_id) else {
             return;
         };
         let (buffered, rank) = (stream.buffered(), stream.rank);
-        let lane = stream.lane(request_id, data_stream_id);
-        let this = (request_id, data_stream_id);
         if stream.fin {
             // The application does not write any more, so it needs no room.
             if stream.flow != Flow::WaitsForCredit {
@@ -823,22 +950,38 @@ impl MoQSession {
             stream.flow = Flow::Blocked;
             self.leave_room(lane, rank, data_stream_id);
             self.emit_flow(this, FlowControlState::Blocked);
-        } else if stream.flow == Flow::Unblocked && level != Level::Open && granted != Some(this) {
+        } else if stream.flow == Flow::Unblocked && level != Level::Open {
             let (_, subscriber) = self.lane_of(request_id, data_stream_id);
             let priority = to_send_priority(request_id, subscriber, rank);
-            if level == Level::Reserve && self.beats_granted(priority) {
+            let may_use_reserve = self.may_use_reserve(lane, rank);
+            let is_granted = granted == Some(this);
+            if may_use_reserve
+                && (is_granted || level == Level::Reserve && self.beats_granted(priority))
+            {
                 self.send_room.granted = Some(this);
+            } else if level == Level::Reserve
+                && self.unsent_bytes.of(lane) < self.share()
+                && self.beats_shared(lane, rank, data_stream_id)
+            {
+                self.send_room.shared.insert(lane, data_stream_id);
             } else {
                 self.wait_for_room(request_id, data_stream_id);
             }
         } else if stream.flow == Flow::Blocked && buffered <= low_water(limit) {
             stream.flow = Flow::WaitsForRoom;
             let (lane, subscriber) = self.lane_of(request_id, data_stream_id);
-            self.send_room
-                .waiting
-                .push(lane, subscriber, rank, data_stream_id);
+            self.send_room.wait(lane, subscriber, rank, data_stream_id);
         }
         self.update_room();
+    }
+
+    fn update_busy(&mut self, request_id: RequestId, data_stream_id: DataStreamId) {
+        if let Some(stream) = self.stream(request_id, data_stream_id) {
+            let is_busy = stream.stream_id.is_some() && stream.buffered() > 0;
+            let was_busy = std::mem::replace(&mut stream.is_busy, is_busy);
+            let lane = stream.lane(request_id, data_stream_id);
+            self.send_room.set_busy(lane, was_busy, is_busy);
+        }
     }
 
     /// An unblocked stream has to stop, because the session is full.
@@ -850,9 +993,7 @@ impl MoQSession {
         stream.flow = Flow::WaitsForRoom;
         let rank = stream.rank;
         self.leave_room(lane, rank, data_stream_id);
-        self.send_room
-            .waiting
-            .push(lane, subscriber, rank, data_stream_id);
+        self.send_room.wait(lane, subscriber, rank, data_stream_id);
         self.emit_flow((request_id, data_stream_id), FlowControlState::Blocked);
     }
 
@@ -860,6 +1001,66 @@ impl MoQSession {
         self.send_room.waiting.remove(lane, rank, data_stream_id);
         if self.send_room.granted == Some((lane.0, data_stream_id)) {
             self.send_room.granted = None;
+        }
+        if self.send_room.shared.get(&lane) == Some(&data_stream_id) {
+            self.send_room.shared.remove(&lane);
+        }
+        self.send_room.to_check.insert(lane);
+    }
+
+    /// How much more the whole session may have.
+    fn free(&self) -> usize {
+        let limit = self.settings.buffering_thresholds.per_session_send;
+        limit.saturating_sub(self.unsent_bytes.total())
+    }
+
+    /// A lane that has as much as is free gets nothing out of the reserve. Otherwise equal streams
+    /// would take turns until nothing is left of it, and then nobody could go on. But what comes
+    /// before the rest of its lane, like the newest group, must not wait for that rest.
+    fn may_use_reserve(&self, lane: Lane, rank: StreamRank) -> bool {
+        let limit = if self.unsent_bytes.is_first(lane, rank) {
+            self.free().saturating_mul(3)
+        } else {
+            self.free()
+        };
+        self.unsent_bytes.of(lane) < limit
+    }
+
+    /// What a lane may have while others fill the session. Otherwise one with a single stream,
+    /// which has a limit of its own, would get less of the network than one with many. It
+    /// becomes less when many lanes need it, and leaves something for the most important
+    /// stream.
+    fn share(&self) -> usize {
+        self.free() / 64
+    }
+
+    /// Whether a stream is the one that uses the share of its lane, or comes before it.
+    fn beats_shared(&mut self, lane: Lane, rank: StreamRank, data_stream_id: DataStreamId) -> bool {
+        let Some(&shared) = self.send_room.shared.get(&lane) else {
+            return true;
+        };
+        let stream = self.stream(lane.0, shared);
+        shared == data_stream_id || stream.is_none_or(|stream| rank < stream.rank)
+    }
+
+    /// Unblocks a stream of each lane that has little, although the session has much.
+    fn share_room(&mut self) {
+        for lane in std::mem::take(&mut self.send_room.to_check) {
+            if self.unsent_bytes.of(lane) <= self.share() / 2
+                && let Some((rank, data_stream_id)) = self.send_room.waiting.first_of(lane)
+                && self.beats_shared(lane, rank, data_stream_id)
+                && self.send_room.waiting.pop_first_of(lane)
+            {
+                self.send_room.shared.insert(lane, data_stream_id);
+                self.unblock((lane.0, data_stream_id));
+            }
+        }
+    }
+
+    fn unblock(&mut self, stream: (RequestId, DataStreamId)) {
+        if let Some(publisher) = self.stream(stream.0, stream.1) {
+            publisher.flow = Flow::Unblocked;
+            self.emit_flow(stream, FlowControlState::Unblocked);
         }
     }
 
@@ -877,7 +1078,7 @@ impl MoQSession {
 
     fn update_level(&mut self) {
         let limit = self.settings.buffering_thresholds.per_session_send;
-        let bytes = self.unsent_bytes;
+        let bytes = self.unsent_bytes.total();
         let before = self.send_room.level;
         let level = if bytes <= low_water(limit) {
             Level::Open
@@ -903,12 +1104,18 @@ impl MoQSession {
         self.update_level();
         if self.send_room.level == Level::Open {
             self.send_room.granted = None;
+            self.send_room.shared.clear();
         }
-        while let Some((subscriber, rank, request_id, _)) = self.send_room.waiting.peek() {
+        while let Some((subscriber, rank, request_id, data_stream_id)) =
+            self.send_room.waiting.peek()
+        {
             let priority = to_send_priority(request_id, subscriber, rank);
             let is_next = match self.send_room.level {
                 Level::Open => true,
-                Level::Reserve => self.beats_granted(priority),
+                Level::Reserve => {
+                    let (lane, _) = self.lane_of(request_id, data_stream_id);
+                    self.may_use_reserve(lane, rank) && self.beats_granted(priority)
+                }
                 Level::Full => false,
             };
             if !is_next {
@@ -920,10 +1127,12 @@ impl MoQSession {
             if self.send_room.level == Level::Reserve {
                 self.send_room.granted = Some(next);
             }
-            if let Some(stream) = self.stream(next.0, next.1) {
-                stream.flow = Flow::Unblocked;
-                self.emit_flow(next, FlowControlState::Unblocked);
-            }
+            self.unblock(next);
+        }
+        match self.send_room.level {
+            Level::Open => self.send_room.to_check.clear(),
+            Level::Reserve => self.share_room(),
+            Level::Full => {}
         }
     }
 

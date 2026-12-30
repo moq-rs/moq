@@ -353,8 +353,9 @@ impl MoQSession {
     ) {
         if let Some(publisher) = self.publisher(request_id) {
             let bytes = stream.buffered();
+            let (lane, rank) = (stream.lane(request_id, data_stream_id), stream.rank);
             publisher.streams.insert(data_stream_id, stream);
-            self.unsent_bytes += bytes;
+            self.unsent_bytes.add(lane, rank, bytes);
             // A FETCH has its place only now.
             self.update_rank(request_id, data_stream_id, false);
             self.wait_for_credit(request_id, data_stream_id);

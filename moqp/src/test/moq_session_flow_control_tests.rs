@@ -631,7 +631,7 @@ fn an_ended_stream_gives_its_room_away(#[values(Draft18, Draft22)] version: Vers
     }
     flow(&mut pair);
     fill(&mut pair, 0, A, 25_000);
-    fill(&mut pair, 1, C, 1);
+    fill(&mut pair, 1, C, 300); // More than its share.
     assert_eq!(flow(&mut pair), [(Peer(1), C, Blocked)]);
     pair.write(Server, Peer(0), end_of_subgroup(A)).unwrap();
     assert_eq!(flow(&mut pair), [(Peer(1), C, Unblocked)]);
@@ -648,8 +648,101 @@ fn the_room_is_free_again(#[values(Draft18, Draft22)] version: Version) {
     pair.window = 0;
     fill(&mut pair, 1, C, 1_100);
     assert_eq!(flow(&mut pair), []);
-    fill(&mut pair, 0, A, 1);
+    fill(&mut pair, 0, A, 100);
     assert_eq!(flow(&mut pair), [(Peer(0), A, Blocked)]);
+}
+
+/// Subscription 0 has a stream for each object, and subscription 1 has one for all. What each has
+/// in the transport or waits for it decides what the network can carry.
+#[rstest]
+fn a_track_with_little_goes_on(#[values(Draft18, Draft22)] version: Version) {
+    let mut pair = two_tracks(version, limits(64_000, 640_000, 1_000), [5, 5]);
+    pair.window = 0;
+    let now = pair.now;
+    let mut last = 0;
+    let publish = |pair: &mut Pair, id: u64| {
+        let stream = DataStreamId::new(100 + id);
+        pair.write(Server, Peer(0), begin(stream, id)).unwrap();
+        let unblocked = (Peer(0), stream, Unblocked);
+        let may_write = flow(pair).contains(&unblocked);
+        if may_write {
+            let object = object(stream, id, 0, 5_000, now);
+            pair.write(Server, Peer(0), object).unwrap();
+            fill(pair, 0, stream, 5_000);
+            pair.write(Server, Peer(0), end_of_subgroup(stream))
+                .unwrap();
+        }
+        may_write
+    };
+    while publish(&mut pair, last) {
+        last += 1;
+    }
+    // It has not used up what is left.
+    let full = unsent(&mut pair);
+    assert!((320_000..330_000).contains(&full), "{full}");
+    let long = object(C, 0, 0, 1_000_000, now);
+    pair.write(Server, Peer(1), begin(C, 0)).unwrap();
+    pair.write(Server, Peer(1), long).unwrap();
+    assert_eq!(flow(&mut pair), [(Peer(1), C, Unblocked)]);
+    fill(&mut pair, 1, C, 2_000);
+    assert_eq!(flow(&mut pair), []);
+    // Here the first ones come first, and there is room for them, but it is not their turn.
+    assert!(!publish(&mut pair, last + 1));
+}
+
+/// The newest group does not wait for all the older ones.
+#[rstest]
+fn the_first_stream_of_a_track_may_use_the_reserve(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(GroupOrder::OldestFirst, GroupOrder::NewestFirst)] order: GroupOrder,
+) {
+    let mut params = with_priority(5);
+    params.group_order = Some(order);
+    let mut pair = Pair::subscribed_with(version, limits(64_000, 640_000, 1_000), params);
+    pair.window = 0;
+    let now = pair.now;
+    for id in 0.. {
+        let stream = DataStreamId::new(100 + id);
+        pair.write(Server, Peer(0), begin(stream, id)).unwrap();
+        if !flow(&mut pair).contains(&(Peer(0), stream, Unblocked)) {
+            break;
+        }
+        let object = object(stream, id, 0, 5_000, now);
+        pair.write(Server, Peer(0), object).unwrap();
+        fill(&mut pair, 0, stream, 5_000);
+        pair.write(Server, Peer(0), end_of_subgroup(stream))
+            .unwrap();
+    }
+    // In both cases something is left for others.
+    let expected = match order {
+        GroupOrder::NewestFirst => 480_000..490_000,
+        _ => 320_000..330_000,
+    };
+    let full = unsent(&mut pair);
+    assert!(expected.contains(&full), "{full}");
+}
+
+/// Streams that wait for the network do not use up all the credit.
+#[rstest]
+fn a_track_leaves_credit_for_others(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values((20, 16), (100, 50))] credit_and_busy: (u64, usize),
+) {
+    let (credit, busy) = credit_and_busy;
+    let mut pair = two_tracks(version, limits(64_000, 640_000, credit), [5, 5]);
+    pair.window = 0;
+    let before = opened(&pair).len();
+    for id in 0..200 {
+        let stream = DataStreamId::new(100 + id);
+        pair.write(Server, Peer(0), begin(stream, id)).unwrap();
+    }
+    assert_eq!(opened(&pair).len() - before, busy);
+    pair.write(Server, Peer(1), begin(C, 0)).unwrap();
+    assert_eq!(opened(&pair).len() - before, busy + 1);
+    // What the network has taken does not count. The control stream has used one credit.
+    pair.window = u64::MAX;
+    pair.run(&mut Choices::default());
+    assert_eq!(opened(&pair).len() as u64, credit - 1);
 }
 
 /// The subscriber changes its mind while the streams wait for room.

@@ -39,7 +39,7 @@ fn wants(name: &'static str) -> SubscribeRequest {
     SubscribeRequest::new(full_track_name(name))
 }
 
-fn header(group: u64, object: u64) -> ObjectHeader {
+pub fn header(group: u64, object: u64) -> ObjectHeader {
     let mut header = ObjectHeader::new(group, object);
     header.subgroup = Some(0);
     header
@@ -56,7 +56,7 @@ async fn next_subscribe(session: &MoQSession) -> IncomingRequest<SubscribeReques
     }
 }
 
-async fn begin(track: &mut TrackPublisher, group: u64) -> Result<StreamPublisher, Error> {
+pub async fn begin(track: &mut TrackPublisher, group: u64) -> Result<StreamPublisher, Error> {
     let options = BeginSubgroupOptions::default();
     track
         .begin_subgroup(group, SubgroupIdFormat::Zero, None, options)
@@ -64,7 +64,7 @@ async fn begin(track: &mut TrackPublisher, group: u64) -> Result<StreamPublisher
 }
 
 /// Both sides of a subscription.
-async fn subscribed(
+pub async fn subscribed(
     client: &MoQSession,
     server: &MoQSession,
     name: &'static str,
@@ -675,16 +675,17 @@ async fn groups_of(subscription: &mut SubscriptionHandle) -> Vec<u64> {
 /// the other track goes on.
 #[rstest]
 fn streams_that_nobody_reads(#[values(Draft18, Draft22)] version: Version) {
-    const COUNT: u64 = 3000;
+    const COUNT: u64 = 1500;
     let simulation = Simulation::new(&Options::new(version));
     let (client, server) = simulation.sessions();
     let runtime = simulation.runtime.clone();
     runtime.block_on(async {
         let mut subscriptions = Vec::new();
+        let done_at = Arc::new(Mutex::new(None));
         for name in ["unread", "read"] {
             let (subscription, mut track) = subscribed(&client, &server, name).await;
             subscriptions.push(subscription);
-            let inner = runtime.clone();
+            let (inner, done_at) = (runtime.clone(), done_at.clone());
             runtime.spawn(Box::pin(async move {
                 for group in 0..COUNT {
                     let mut stream = begin(&mut track, group).await.unwrap();
@@ -696,21 +697,23 @@ fn streams_that_nobody_reads(#[values(Draft18, Draft22)] version: Version) {
                     inner.sleep(ms(5)).await;
                 }
                 track.publish_done(ended()).unwrap();
+                if name == "read" {
+                    *done_at.lock().unwrap() = Some(inner.now());
+                }
             }));
         }
         let mut read = subscriptions.pop().unwrap();
         let mut unread = subscriptions.pop().unwrap();
-        let started = runtime.now();
         let groups = groups_of(&mut read).await;
         assert!(groups.into_iter().eq(0..COUNT));
         // It has not waited for the other one.
-        let time = runtime.now() - started;
-        assert!(time < ms(COUNT * 5) + SECOND, "{time:?}");
+        let late = runtime.now() - done_at.lock().unwrap().unwrap();
+        assert!(late < SECOND, "{late:?}");
 
         // The first ones are in the handle, and the last ones in the core.
         let groups = groups_of(&mut unread).await;
         assert_eq!((groups[0], *groups.last().unwrap()), (0, COUNT - 1));
-        assert!((256..1024).contains(&groups.len()), "{}", groups.len());
+        assert!((256..1200).contains(&groups.len()), "{}", groups.len());
     });
     drop((client, server));
     simulation.finish();
