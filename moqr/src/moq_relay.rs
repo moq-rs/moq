@@ -252,7 +252,8 @@ impl MoQRelay {
         let forwarders = self.tracks.values().flat_map(|track| &track.forwarder);
         let tracks: usize = forwarders.map(|forwarder| forwarder.buffered_bytes()).sum();
         let fetches: usize = self.fetches.values().map(FetchState::queued_bytes).sum();
-        tracks + fetches
+        let held: usize = self.tracks.values().map(Track::held_bytes).sum();
+        tracks + fetches + held
     }
 
     /// What it still remembers. For tests: nothing may be left when all sessions have gone.

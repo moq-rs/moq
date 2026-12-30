@@ -656,6 +656,42 @@ fn a_track_can_be_published_before_anybody_wants_it(#[values(Draft18, Draft22)] 
     net.finish();
 }
 
+/// The first objects can overtake the answer that says where the track is. Nobody misses them. If
+/// there are too many, the subscriber gets its own answer without it.
+#[rstest]
+fn nothing_is_lost_when_the_publisher_begins_before_its_answer(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(false, true)] is_too_much: bool,
+) {
+    let mut net = Net::new();
+    let publisher = net.connect(version);
+    let track = net.published(publisher, "a/t");
+    let subscriber = net.connect(version);
+    let mut request = subscribe("a/t");
+    request.params.filter = Some(LocationFilter::RelativeStart(0));
+    let one = net.request(subscriber, M::Subscribe(request));
+    let (resume, M::RequestUpdate(_)) = net.message(publisher) else {
+        panic!("no update");
+    };
+    net.delay_answers(publisher, true);
+    net.send(
+        publisher,
+        resume,
+        M::RequestUpdateOk(RequestUpdateOk::default()),
+    );
+    let text = "a".repeat(if is_too_much { 100_000 } else { 10 });
+    net.group(publisher, track, 0, &[&text]);
+    assert_eq!(net.is_quiet_so_far(subscriber), !is_too_much);
+    net.delay_answers(publisher, false);
+    assert_eq!(net.subscribe_ok(subscriber, one).largest, None);
+    net.group(publisher, track, 1, &["b"]);
+    let received = net.received(subscriber, one);
+    assert_eq!(received.len(), 2);
+    assert!(received[0].starts_with("0: 0=") && received[0].ends_with(" end"));
+    assert_eq!(received[1], "1: 0=b end");
+    net.finish();
+}
+
 /// Its SUBSCRIBE has waited for the track, so there is no PUBLISH as well (7.4).
 #[test]
 fn nobody_gets_a_track_twice() {

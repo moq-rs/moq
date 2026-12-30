@@ -4,19 +4,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use moqp::{
-    Command, ControlMessage, Extensions, FillParameters, FullTrackName, LocationFilter,
-    MoQPublishError, PublishDone, PublishDoneStatusCode, PublishOk, PublishRequest, RequestError,
-    RequestErrorCode, RequestId, RequestUpdate, RequestUpdateOk, RequestUpdateParameters,
-    ResetStreamErrorCode, SubscribeOk, SubscribeRequest, TrackConsumer, TrackData, TrackItem,
-    TrackStatus, TrackStatusOk,
+    AbsoluteLocation, Command, ControlMessage, Extensions, FillParameters, FullTrackName,
+    LocationFilter, MoQPublishError, ObjectHeader, PublishDone, PublishDoneStatusCode, PublishOk,
+    PublishRequest, RequestError, RequestErrorCode, RequestId, RequestUpdate, RequestUpdateOk,
+    RequestUpdateParameters, ResetStreamErrorCode, SubscribeOk, SubscribeRequest, TrackConsumer,
+    TrackData, TrackItem, TrackStatus, TrackStatusOk,
 };
 
+use super::fetches::bytes_of;
 use super::namespaces::TracksSubscriber;
 use super::{
     MoQRelay, Reader, Request, RequestKey, SessionId, StatusFor, TimerId, TrackId, cancelled,
 };
 use crate::moq_cache::Verdict;
 use crate::{MoQSubscriptionForwarder, SubscriberId};
+
+/// Of the data that waits until the publisher has answered.
+const MAX_HELD_BYTES: usize = 64 << 10;
 
 #[derive(Debug)]
 pub(super) struct Track {
@@ -73,13 +77,20 @@ pub(super) struct Upstream {
     update: Option<(RequestId, bool)>,
     /// For the next update.
     new_group: Option<u64>,
+    /// Data that is here before the answer to the update which starts the subscription again. Only
+    /// the answer says where the track was then, so who waits for it begins with this data.
+    held: Vec<TrackItem>,
+    held_bytes: usize,
 }
 
 impl Upstream {
     /// The publisher sends, and what it says is new.
     pub(super) fn is_live(&self) -> bool {
-        let is_resuming = self.update.is_some_and(|(_, is_resuming)| is_resuming);
-        self.is_established && self.forward && !is_resuming
+        self.is_established && self.forward && !self.is_resuming()
+    }
+
+    fn is_resuming(&self) -> bool {
+        self.update.is_some_and(|(_, is_resuming)| is_resuming)
     }
 }
 
@@ -99,6 +110,10 @@ impl Track {
 
     pub(super) fn is_live(&self) -> bool {
         self.upstream.as_ref().is_some_and(Upstream::is_live)
+    }
+
+    pub(super) fn held_bytes(&self) -> usize {
+        self.upstream.as_ref().map_or(0, |it| it.held_bytes)
     }
 
     fn is_wanted(&self) -> bool {
@@ -139,6 +154,39 @@ fn is_final(code: PublishDoneStatusCode) -> bool {
             | PublishDoneStatusCode::EXPIRED
             | PublishDoneStatusCode::MALFORMED_TRACK
     )
+}
+
+/// The data up to the Largest Object, and what comes after it. Each stream keeps its order.
+fn split_at_largest(
+    items: Vec<TrackItem>,
+    largest: Option<AbsoluteLocation>,
+) -> (Vec<TrackItem>, Vec<TrackItem>) {
+    let is_old = |it: &ObjectHeader| Some(AbsoluteLocation::new(it.group, it.id)) <= largest;
+    let old_streams = items.iter().filter_map(|item| match item {
+        TrackItem::BeginObject {
+            data_stream_id,
+            header,
+            ..
+        } if is_old(header) => Some(*data_stream_id),
+        _ => None,
+    });
+    let old_streams: BTreeSet<_> = old_streams.collect();
+    let mut new_streams = BTreeSet::new();
+    items.into_iter().partition(|item| {
+        let begins = match item {
+            TrackItem::Datagram { header, .. } => return is_old(header),
+            TrackItem::BeginSubgroup { data_stream_id, .. } => {
+                !old_streams.contains(data_stream_id)
+            }
+            TrackItem::BeginObject { header, .. } => !is_old(header),
+            _ => false,
+        };
+        let stream = item.data_stream_id();
+        if begins {
+            new_streams.extend(stream);
+        }
+        stream.is_none_or(|stream| !new_streams.contains(&stream))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -375,7 +423,7 @@ impl MoQRelay {
         id: SubscriberId,
         update: Option<RequestId>,
         fill: &FillParameters,
-        largest: Option<moqp::AbsoluteLocation>,
+        largest: Option<AbsoluteLocation>,
     ) {
         let Some(track) = self.tracks.get(&track_id) else {
             return;
@@ -610,6 +658,8 @@ impl MoQRelay {
                 forward,
                 update: None,
                 new_group,
+                held: Vec::new(),
+                held_bytes: 0,
             });
         }
         true
@@ -635,7 +685,7 @@ impl MoQRelay {
     fn establish(
         &mut self,
         track_id: TrackId,
-        largest: Option<moqp::AbsoluteLocation>,
+        largest: Option<AbsoluteLocation>,
         extensions: Extensions,
     ) {
         let settings = self.settings.forwarder;
@@ -731,6 +781,8 @@ impl MoQRelay {
             forward,
             update: None,
             new_group: None,
+            held: Vec::new(),
+            held_bytes: 0,
         });
         if let Some(old) = old {
             self.remove_request(old.key);
@@ -910,16 +962,68 @@ impl MoQRelay {
         if let (Some(largest), Some(forwarder)) = (ok.largest, &mut track.forwarder) {
             forwarder.update_largest(largest);
         }
-        self.after_track(track_id);
+        self.release_held(track_id);
     }
 
     // --- The data
+
+    /// `true`: not now.
+    fn hold(&mut self, track_id: TrackId, key: RequestKey, item: &TrackItem) -> bool {
+        let track = self.tracks.get_mut(&track_id);
+        let Some(upstream) = track.and_then(|track| track.upstream.as_mut()) else {
+            return false;
+        };
+        if upstream.key != key || !upstream.is_resuming() {
+            return false;
+        }
+        upstream.held.push(item.clone());
+        upstream.held_bytes += bytes_of(item);
+        if upstream.held_bytes > MAX_HELD_BYTES {
+            // Then without the answer. What we know of the track may be old.
+            upstream.update = upstream.update.map(|(id, _)| (id, false));
+            self.release_held(track_id);
+        }
+        true
+    }
+
+    /// Whoever has waited becomes a subscriber, with the Largest Object that we know now. What it
+    /// covers comes before that: the publisher had sent it before the pause.
+    fn release_held(&mut self, track_id: TrackId) {
+        let mut held = Vec::new();
+        let (mut key, mut largest) = (None, None);
+        if let Some(track) = self.tracks.get_mut(&track_id)
+            && let Some(upstream) = &mut track.upstream
+        {
+            held = std::mem::take(&mut upstream.held);
+            upstream.held_bytes = 0;
+            key = Some(upstream.key);
+            largest = track.forwarder.as_ref().and_then(|it| it.largest());
+        }
+        let (old, new) = split_at_largest(held, largest);
+        self.replay(track_id, key, old);
+        self.after_track(track_id);
+        self.replay(track_id, key, new);
+    }
+
+    fn replay(&mut self, track_id: TrackId, key: Option<RequestKey>, items: Vec<TrackItem>) {
+        for item in items {
+            // It ends if the track turns out to be malformed.
+            if let Some(key) = key
+                && self.request(key) == Some(&Request::Upstream(track_id))
+            {
+                self.on_live_item(track_id, key, item);
+            }
+        }
+    }
 
     pub(super) fn on_live_item(&mut self, track_id: TrackId, key: RequestKey, item: TrackItem) {
         let now = self.now();
         if let TrackItem::PublishDone(done) = item {
             self.remove_request(key);
             return self.on_upstream_done(track_id, key, done);
+        }
+        if self.hold(track_id, key, &item) {
+            return;
         }
         let Some(track) = self.tracks.get_mut(&track_id) else {
             return;

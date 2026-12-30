@@ -141,7 +141,7 @@ impl FetchState {
     }
 }
 
-fn bytes_of(item: &TrackItem) -> usize {
+pub(super) fn bytes_of(item: &TrackItem) -> usize {
     ITEM_BYTES
         + match item {
             TrackItem::BeginObject { header, .. } => header.extensions.len(),

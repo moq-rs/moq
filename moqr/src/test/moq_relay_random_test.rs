@@ -269,7 +269,16 @@ impl World {
                 let mut ok = RequestUpdateOk::default();
                 if let Some(served) = served {
                     served.forward = update.params.forward.unwrap_or(served.forward);
-                    ok.largest = self.heads[served.track as usize];
+                    let track = served.track;
+                    ok.largest = self.heads[track as usize];
+                    let overtaking = self.random.below(8).saturating_sub(4);
+                    self.net.delay_answers(link, overtaking > 0);
+                    let _ = self.net.try_send(link, id, M::RequestUpdateOk(ok));
+                    for _ in 0..overtaking {
+                        self.publish_object(track);
+                    }
+                    self.net.delay_answers(link, false);
+                    return self.look(link);
                 }
                 let _ = self.net.try_send(link, id, M::RequestUpdateOk(ok));
                 return self.look(link);

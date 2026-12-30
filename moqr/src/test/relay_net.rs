@@ -21,6 +21,8 @@ struct Direction {
     paused: BTreeSet<StreamId>,
     /// Nobody reads data streams.
     is_stalled: bool,
+    /// Everything else overtakes the messages of the requests.
+    is_late: bool,
     is_closed: bool,
 }
 
@@ -101,7 +103,10 @@ fn transfer(
     }
     for stream_id in there.waiting.keys().copied().collect::<Vec<_>>() {
         let is_stalled = there.is_stalled && there.data_streams.contains(&stream_id);
-        if there.paused.contains(&stream_id) || is_stalled || there.is_closed {
+        let is_request =
+            stream_id != StreamId::Local(0) && !there.data_streams.contains(&stream_id);
+        let is_late = there.is_late && is_request;
+        if there.paused.contains(&stream_id) || is_stalled || is_late || there.is_closed {
             continue;
         }
         for (data, fin) in there.waiting.remove(&stream_id).unwrap_or_default() {
@@ -467,6 +472,12 @@ impl Net {
     /// Nobody reads the data streams that the relay sends to this client.
     pub(super) fn stall(&mut self, link: usize, is_stalled: bool) {
         self.links[link].to_client.is_stalled = is_stalled;
+        self.run();
+    }
+
+    /// The answers of this client are late, but not its data.
+    pub(super) fn delay_answers(&mut self, link: usize, is_late: bool) {
+        self.links[link].to_server.is_late = is_late;
         self.run();
     }
 
