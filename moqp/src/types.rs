@@ -504,7 +504,7 @@ pub struct RequestError {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Redirect {
-    /// Empty: the URI of this session.
+    /// Empty: the URI of this session. A client sends no other.
     pub connect_uri: String,
     pub full_track_name: FullTrackName,
 }

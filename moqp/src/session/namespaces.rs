@@ -100,6 +100,12 @@ pub(super) fn names_a_track(request: FrameType, error: &RequestError) -> bool {
         && redirect.is_some_and(|redirect| !redirect.full_track_name.track_name.is_empty())
 }
 
+/// 9.4.1: only a server knows of other servers.
+pub(super) fn has_uri(error: &RequestError) -> bool {
+    let redirect = error.redirect.as_ref();
+    redirect.is_some_and(|redirect| !redirect.connect_uri.is_empty())
+}
+
 impl MoQSession {
     fn new_namespace_request(
         &self,

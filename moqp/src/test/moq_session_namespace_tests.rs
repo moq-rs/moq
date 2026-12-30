@@ -981,6 +981,46 @@ fn a_redirect_that_names_a_track(
     }
 }
 
+/// A client is no place to go to (9.4.1).
+#[rstest]
+fn a_redirect_to_another_server(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(Client, Server)] who: Role,
+    #[values("", "moqt://other/")] uri: &str,
+) {
+    let asks = if who == Client { Server } else { Client };
+    let mut error = RequestError::new(RequestErrorCode::REDIRECT, "");
+    let full_track_name = FullTrackName::new(namespace("b"), "track");
+    error.redirect = Some(Box::new(Redirect::new(uri, full_track_name)));
+    let subscribe = SubscribeRequest::new(FullTrackName::new(namespace("a"), "track"));
+    let subscribe = Message::Subscribe(subscribe);
+    let message = Message::RequestError(error.clone());
+    let is_allowed = who == Server || uri.is_empty();
+
+    let mut pair = Pair::connected(version, Options::default());
+    pair.control(asks, Local(0), subscribe.clone()).unwrap();
+    pair.run(&mut Choices::default());
+    let result = pair.control(who, Peer(0), message.clone());
+    assert_eq!(result.is_ok(), is_allowed, "{result:?}");
+
+    // One that sends it all the same.
+    let mut solo = Solo::connected(version, asks);
+    solo.give_credit();
+    solo.take_actions();
+    solo.end.events.clear();
+    solo.control(Local(0), subscribe).unwrap();
+    let stream_id = created(&solo.actions);
+    let error = Frame::RequestError(error);
+    let error = encoded_on(version, FrameType::Subscribe, false, error);
+    solo.data(stream_id, &error, true);
+    if is_allowed {
+        assert_eq!(solo.end.events, [control(Local(0), message)]);
+        solo.assert_open();
+    } else {
+        assert_eq!(solo.closed_with(), Code::PROTOCOL_VIOLATION);
+    }
+}
+
 /// 2.4.3 and 6.5: applications publish nothing there. Other names with a period are theirs.
 #[rstest]
 fn reserved_namespaces(#[values(Draft18, Draft22)] version: Version) {
