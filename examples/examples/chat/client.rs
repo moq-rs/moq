@@ -82,6 +82,13 @@ fn print(event: ChatEvent) {
     }
 }
 
+/// What has happened before the last session ended.
+fn print_rest(happened: &mut mpsc::Receiver<ChatEvent>) {
+    while let Ok(event) = happened.try_recv() {
+        print(event);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     env_logger::init();
@@ -127,6 +134,7 @@ async fn main() -> Result<()> {
             Some(result) = sessions.join_next() => {
                 log::info!("a session has ended: {result:?}");
                 if sessions.is_empty() && transport.is_none() {
+                    print_rest(&mut happened);
                     result?.context("the session has ended")?;
                     println!("* nobody is left");
                     return Ok(());
@@ -141,8 +149,10 @@ async fn main() -> Result<()> {
     tokio::pin!(ended);
     loop {
         tokio::select! {
-            () = &mut ended => return Ok(()),
+            () = &mut ended => break,
             Some(event) = happened.recv() => print(event),
         }
     }
+    print_rest(&mut happened);
+    Ok(())
 }

@@ -414,6 +414,8 @@ impl Chat {
         let _ = events.send(ChatEvent::Joined(person.clone())).await;
         loop {
             let item = tokio::select! {
+                // First what is there. If the session has ended, these are their last words.
+                biased;
                 item = subscription.next_object() => item,
                 () = over.wait() => return,
             };
