@@ -1,4 +1,4 @@
-//! What a relay remembers of the tracks that go through it (7.1).
+//! What a relay remembers of the tracks that go through it (section 7.1).
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -22,13 +22,18 @@ const MAX_RANGES: usize = 1024;
 /// Where neither the publisher nor the track says something else (9.20.7).
 const DEFAULT_PRIORITY: u8 = 128;
 
+/// How much a [`MoQCache`] keeps.
+///
+/// Whatever is above a limit is thrown away, beginning with what was not used for the longest time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CacheSettings {
+    /// How many tracks to keep. The default is 100.
     pub max_cached_tracks: usize,
-    /// Whichever was not used for the longest time goes first, as for the other two.
+    /// How many groups of each track to keep. The default is 3.
     pub max_cached_groups_per_track: usize,
-    /// Of all tracks, with the objects that are still coming.
+    /// How many bytes to keep of all tracks together, with the objects that are still arriving. The
+    /// default is 16 MiB.
     pub max_cached_bytes: usize,
 }
 
@@ -42,12 +47,15 @@ impl Default for CacheSettings {
     }
 }
 
+/// An object in a [`MoQCache`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CachedObject {
+    /// The header of the object.
     pub header: ObjectHeader,
+    /// The whole payload.
     pub payload: Bytes,
-    /// When it has begun to arrive.
+    /// When the object has begun to arrive.
     pub at: Instant,
 }
 
@@ -80,8 +88,11 @@ enum Writer {
 
 /// The objects of many tracks, each one complete, and what is known to be missing.
 ///
-/// It also finds tracks that are malformed (12.1), as far as it remembers them. A track that is
-/// malformed has to be removed.
+/// The [`MoQRelay`](crate::MoQRelay) fills it from its subscriptions and FETCHes, and answers from
+/// it. From outside it can be looked at, with [`MoQRelay::cache`](crate::MoQRelay::cache).
+///
+/// It also finds tracks that are malformed (section 12.1), as far as it remembers them. The relay
+/// then ends such a track.
 #[derive(Debug)]
 pub struct MoQCache {
     settings: CacheSettings,
@@ -373,6 +384,7 @@ impl Track {
 // The cache
 
 impl MoQCache {
+    /// Creates an empty cache.
     pub fn new(settings: CacheSettings) -> Self {
         Self {
             settings,
@@ -385,16 +397,17 @@ impl MoQCache {
         }
     }
 
-    /// Of all objects, with those that are still coming.
+    /// Returns the size of all objects, with those that are still arriving.
     pub fn cached_bytes(&self) -> usize {
         self.bytes + self.partial_bytes
     }
 
+    /// Returns the number of tracks of which it knows anything.
     pub fn num_cached_tracks(&self) -> usize {
         self.tracks.len()
     }
 
-    /// Forgets the track.
+    /// Forgets a track.
     pub fn remove_track(&mut self, full_track_name: &FullTrackName) {
         if let Some(key) = self.names.remove(full_track_name)
             && let Some(track) = self.tracks.remove(&key)
@@ -409,11 +422,12 @@ impl MoQCache {
         }
     }
 
+    /// Forgets everything.
     pub fn clear(&mut self) {
         *self = Self::new(self.settings);
     }
 
-    /// Whether this object is there, and not too old.
+    /// Returns an object if it is there, complete, and not too old.
     pub fn get(
         &self,
         full_track_name: &FullTrackName,

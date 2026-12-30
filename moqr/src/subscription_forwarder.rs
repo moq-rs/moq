@@ -1,3 +1,5 @@
+//! One track for many subscribers.
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
@@ -14,19 +16,23 @@ const ITEM_BYTES: usize = 64;
 /// How many subgroups, and how many datagrams, it remembers in case they come again.
 const MAX_REMEMBERED: usize = 256;
 
-/// One of the subscribers of a forwarder, which gives them their IDs.
+/// One of the subscribers of a [`MoQSubscriptionForwarder`], which gives out these IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub struct SubscriberId(pub u64);
 
+/// How much a [`MoQSubscriptionForwarder`] keeps for subscribers that are behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ForwarderSettings {
-    /// Of all that waits for some subscriber. Each item counts once, however many wait for it.
-    /// If there is more, whoever is furthest behind loses the oldest subgroup that waits. So
-    /// nobody gets a larger object, unless it is read while it arrives.
+    /// How many bytes of the track may wait. The default is 16 MiB.
+    ///
+    /// Each item counts once, however many subscribers wait for it. If there is more, whoever is
+    /// furthest behind loses the oldest subgroup that waits. So a larger object arrives only at
+    /// those who read it while it comes in.
     pub max_bytes: usize,
-    /// That wait for one subscriber. If there are more, the oldest ones are dropped.
+    /// How many datagrams may wait for one subscriber. The default is 64. If there are more, the
+    /// oldest ones are dropped.
     pub max_datagrams: usize,
 }
 
@@ -39,6 +45,7 @@ impl Default for ForwarderSettings {
     }
 }
 
+/// What a [`MoQSubscriptionForwarder`] tells its source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ForwarderEvent {
@@ -50,19 +57,67 @@ pub enum ForwarderEvent {
 
 /// Gives one track to many subscribers.
 ///
-/// The items of the source go into `at(now)`, which is a `TrackConsumer`. For each subscriber,
-/// `poll_read` gives what it is to be sent. Its session says how that goes, and
-/// `flow_control` and `delivery_cancelled` pass it on.
+/// The items of the source go into [`at`](Self::at), which returns a [`TrackConsumer`]. For each
+/// subscriber, [`poll_read`](Self::poll_read) returns what to send. The session of the subscriber
+/// says how that goes, and [`flow_control`](Self::flow_control) and
+/// [`delivery_cancelled`](Self::delivery_cancelled) take that.
 ///
-/// Each subgroup is there once, with a position for each subscriber. An item is freed when the
-/// last one has read it, so a slow subscriber does not hold up the others, and costs no more than
-/// `ForwarderSettings::max_bytes`.
+/// # Memory
 ///
-/// The source may change (`change_source`), without the subscribers noticing more than a gap.
+/// Each subgroup is there once, with a position for each subscriber. An item is freed when the last
+/// one has read it. So a slow subscriber does not hold up the others, and costs no more than
+/// [`ForwarderSettings::max_bytes`].
 ///
-/// It has live data only. Who asks for a fill gets the live part here, and the rest from whoever
-/// keeps old objects. A stream of the source is a stream for each subscriber that wants all of
-/// it. Who comes later begins with the next object.
+/// # Live data only
+///
+/// Whoever comes late begins with the next object. A subscriber that asks for a fill gets the live
+/// part here, and the rest from whoever keeps old objects.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Instant;
+///
+/// use moqp::{
+///     BeginSubgroupOptions, DataStreamId, FlowControlState, FullTrackName, ObjectHeader,
+///     RequestId, SubgroupIdFormat, SubscribeRequest, TrackConsumer, TrackItem, TrackNamespace,
+/// };
+/// use moqr::MoQSubscriptionForwarder;
+///
+/// fn main() -> Result<(), Box<dyn std::error::Error>> {
+///     let now = Instant::now();
+///     let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
+///     let mut forwarder = MoQSubscriptionForwarder::new(track.clone());
+///
+///     // Two sessions have received a SUBSCRIBE for the track. Both get the answer `ok`.
+///     let request = SubscribeRequest::new(track);
+///     let (alice, ok) = forwarder.add_subscriber(&request).map_err(|e| e.reason_phrase)?;
+///     let (bob, _) = forwarder.add_subscriber(&request).map_err(|e| e.reason_phrase)?;
+///     assert_eq!(ok.largest, None);
+///
+///     // The source publishes one object. It is any `TrackConsumer` that writes to `at`.
+///     let (source, stream) = (RequestId::Local(0), DataStreamId::new(1));
+///     let mut header = ObjectHeader::new(0, 0);
+///     header.subgroup = Some(0);
+///     let options = BeginSubgroupOptions::default();
+///     let mut track = forwarder.at(now);
+///     track.begin_subgroup(source, stream, 0, SubgroupIdFormat::Zero, None, options)?;
+///     track.object(source, stream, header, "today".into(), now)?;
+///
+///     // Both get it, on a stream that has to have room first.
+///     for subscriber in [alice, bob] {
+///         let Some(TrackItem::BeginSubgroup { data_stream_id: stream, .. }) =
+///             forwarder.poll_read(subscriber)
+///         else {
+///             panic!("a stream comes first");
+///         };
+///         forwarder.flow_control(subscriber, stream, FlowControlState::Unblocked);
+///         let object = forwarder.poll_read(subscriber);
+///         assert!(matches!(object, Some(TrackItem::BeginObject { .. })));
+///     }
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug)]
 pub struct MoQSubscriptionForwarder {
     full_track_name: FullTrackName,
@@ -268,12 +323,14 @@ impl Subscriber {
 // The track
 
 impl MoQSubscriptionForwarder {
-    /// For a track of our own that has no objects yet.
+    /// Creates a forwarder for a track of our own that has no objects yet.
     pub fn new(full_track_name: FullTrackName) -> Self {
         Self::with_track(full_track_name, None, Extensions::new())
     }
 
-    /// `largest` and `extensions`: from the SUBSCRIBE_OK or the PUBLISH of the source.
+    /// Creates a forwarder for a track that has begun already.
+    ///
+    /// `largest` and `extensions` are those of the SUBSCRIBE_OK or of the PUBLISH of the source.
     pub fn with_track(
         full_track_name: FullTrackName,
         largest: Option<AbsoluteLocation>,
@@ -299,26 +356,29 @@ impl MoQSubscriptionForwarder {
         }
     }
 
+    /// Sets the limits.
     #[must_use]
     pub fn with_settings(mut self, settings: ForwarderSettings) -> Self {
         self.settings = settings;
         self
     }
 
+    /// Returns the name of the track.
     pub fn full_track_name(&self) -> &FullTrackName {
         &self.full_track_name
     }
 
+    /// Returns the extensions of the track.
     pub fn extensions(&self) -> &Extensions {
         &self.extensions
     }
 
-    /// The Largest Object that has come.
+    /// Returns the Largest Object that has come.
     pub fn largest(&self) -> Option<AbsoluteLocation> {
         self.largest
     }
 
-    /// The source has more than we have seen, for example because it was paused.
+    /// Says that the source has more than has come here, for example because it was paused.
     pub fn update_largest(&mut self, largest: AbsoluteLocation) {
         if self.largest.is_none_or(|known| known.group < largest.group) {
             self.new_group_request = None;
@@ -326,9 +386,12 @@ impl MoQSubscriptionForwarder {
         self.largest = self.largest.max(Some(largest));
     }
 
-    /// A subscriber asks for a new group: with the largest Group ID that it knows plus 1, or 0
-    /// (9.20.18). Says whether the source has to be asked. It does not if it cannot do that, if
-    /// there is such a group already, or if one that was asked for is still to come.
+    /// Takes the wish of a subscriber for a new group, and returns whether the source has to be
+    /// asked (section 9.20.18).
+    ///
+    /// `group` is the largest Group ID that the subscriber knows, plus 1, or 0. The source need not
+    /// be asked if it cannot begin groups on request, if there is such a group already, or if one
+    /// that was asked for is still to come.
     pub fn new_group_request(&mut self, group: u64) -> bool {
         let properties = TrackProperties::try_from(&self.extensions).unwrap_or_default();
         let is_there = self.largest.is_some_and(|largest| group <= largest.group);
@@ -340,21 +403,22 @@ impl MoQSubscriptionForwarder {
         true
     }
 
-    /// Of all that waits for some subscriber.
+    /// Returns the size of all that waits for some subscriber.
     pub fn buffered_bytes(&self) -> usize {
         self.bytes
     }
 
-    /// Whether there are no subscribers.
+    /// Returns whether there are no subscribers.
     pub fn is_empty(&self) -> bool {
         self.subscribers.is_empty()
     }
 
-    /// Whether any subscriber wants data now.
+    /// Returns whether any subscriber wants data now.
     pub fn is_forwarding(&self) -> bool {
         self.num_forwarding_subscribers() > 0
     }
 
+    /// Returns the number of subscribers that want data now.
     pub fn num_forwarding_subscribers(&self) -> usize {
         let subscribers = self.subscribers.values();
         let forwarding = subscribers.filter(|subscriber| subscriber.forward);
@@ -363,6 +427,7 @@ impl MoQSubscriptionForwarder {
             .count()
     }
 
+    /// Returns the next event for the source.
     pub fn poll_event(&mut self) -> Option<ForwarderEvent> {
         let forward = self.is_forwarding();
         if !self.is_done && forward != self.reported_forward {
@@ -372,13 +437,16 @@ impl MoQSubscriptionForwarder {
         std::mem::take(&mut self.is_empty_unreported).then_some(ForwarderEvent::Empty)
     }
 
-    /// The earliest time at which something goes stale that waits to be sent.
+    /// Returns when to call [`handle_timeout`](Self::handle_timeout): the earliest time at which
+    /// something that waits goes stale.
     pub fn poll_timeout(&self) -> Option<Instant> {
         self.deadlines.first().map(|(at, ..)| *at)
     }
 
-    /// Gives up the subgroups of which no object has been sent, and which are now older than the
-    /// delivery timeouts allow. Those that have begun are for the session to judge.
+    /// Gives up the subgroups that are older than the delivery timeouts allow, and of which nothing
+    /// was sent.
+    ///
+    /// Those that have begun are for the session of the subscriber to judge.
     pub fn handle_timeout(&mut self, now: Instant) {
         while let Some((at, id, stream)) = self.deadlines.first().copied()
             && at <= now
@@ -397,7 +465,12 @@ impl MoQSubscriptionForwarder {
 // The subscribers
 
 impl MoQSubscriptionForwarder {
-    /// For a SUBSCRIBE that asks for this track. Its answer comes with the ID.
+    /// Adds the subscriber of a SUBSCRIBE for this track. Returns its ID and the answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal for the subscriber if the track has ended, or if its filter ends before
+    /// it begins.
     pub fn add_subscriber(
         &mut self,
         request: &SubscribeRequest,
@@ -420,8 +493,11 @@ impl MoQSubscriptionForwarder {
         Ok((id, ok))
     }
 
-    /// For a subscriber that we offer the track to, with `publish_request`. Its session tells
-    /// what it answers, for `publish_ok`.
+    /// Adds a subscriber that the track is offered to with
+    /// [`publish_request`](Self::publish_request).
+    ///
+    /// `forward` is whether it gets objects before its answer. The answer goes to
+    /// [`publish_ok`](Self::publish_ok).
     pub fn add_publish_subscriber(&mut self, forward: bool) -> Result<SubscriberId, RequestError> {
         self.insert(Subscriber {
             forward,
@@ -429,7 +505,7 @@ impl MoQSubscriptionForwarder {
         })
     }
 
-    /// A PUBLISH for this track, as it is now.
+    /// Returns a PUBLISH for this track, as it is now.
     pub fn publish_request(&self) -> PublishRequest {
         let mut request = PublishRequest::new(self.full_track_name.clone());
         request.largest = self.largest;
@@ -472,8 +548,9 @@ impl MoQSubscriptionForwarder {
         Ok(range)
     }
 
-    /// What a subscriber says in its answer to our PUBLISH. At draft 22 that is nothing, and a
-    /// REQUEST_UPDATE follows.
+    /// Takes the answer of a subscriber to a PUBLISH.
+    ///
+    /// At draft 22 it says nothing, and a REQUEST_UPDATE follows.
     pub fn publish_ok(&mut self, id: SubscriberId, ok: &PublishOk) -> Result<(), RequestError> {
         let mut params = RequestUpdateParameters::default();
         params.filter = ok.params.filter;
@@ -483,8 +560,10 @@ impl MoQSubscriptionForwarder {
         self.request_update(id, &params).map(|_| ())
     }
 
-    /// For a REQUEST_UPDATE. The filter counts for the objects that come from now on. After an
-    /// error, nothing has changed.
+    /// Changes the subscription of a subscriber, for a REQUEST_UPDATE.
+    ///
+    /// The filter counts for the objects that come from now on. After an error, nothing has
+    /// changed.
     pub fn request_update(
         &mut self,
         id: SubscriberId,
@@ -521,7 +600,7 @@ impl MoQSubscriptionForwarder {
         Ok(ok)
     }
 
-    /// The subscriber has gone, or its session has. Nothing more comes for it.
+    /// Removes a subscriber that has gone, or whose session has. Nothing more comes for it.
     pub fn remove_subscriber(&mut self, id: SubscriberId) {
         let Some(subscriber) = self.subscribers.get(&id) else {
             return;
@@ -534,8 +613,10 @@ impl MoQSubscriptionForwarder {
         self.is_empty_unreported = self.subscribers.is_empty();
     }
 
-    /// Whether this stream can take more objects, as the session of the subscriber says. A new
-    /// stream is blocked until then. `poll_read` leaves out those that are blocked.
+    /// Says whether a stream can take more objects, as the session of the subscriber reports it.
+    ///
+    /// A new stream is blocked until then. [`poll_read`](Self::poll_read) leaves out those that are
+    /// blocked.
     pub fn flow_control(
         &mut self,
         id: SubscriberId,
@@ -550,9 +631,11 @@ impl MoQSubscriptionForwarder {
         }
     }
 
-    /// Who has begun to read this stream of the source. Their sessions need to know when its last
-    /// object has come (`Command::SubgroupComplete`): that starts a delivery timeout, also if
-    /// they are not that far yet.
+    /// Returns who has begun to read this stream of the source, and on which streams.
+    ///
+    /// Their sessions need to know when its last object has come, with
+    /// [`Command::SubgroupComplete`](moqp::Command::SubgroupComplete). That starts a delivery
+    /// timeout, even if they are not that far yet.
     pub fn readers_of(
         &self,
         request_id: RequestId,
@@ -569,14 +652,17 @@ impl MoQSubscriptionForwarder {
         readers.collect()
     }
 
-    /// When the last object of this stream has come. `None`: there may be more.
+    /// Returns when the last object of this stream has come, or `None` if there may be more.
     pub fn completed_at(&self, id: SubscriberId, stream: DataStreamId) -> Option<Instant> {
         let reader = self.subscribers.get(&id)?.streams.get(&stream)?;
         self.subgroups.get(&reader.subgroup)?.complete_at
     }
 
-    /// The session has ended this stream: a timeout, or the subscriber does not want it. It gets no
-    /// more of this subgroup, unless it asks with a REQUEST_UPDATE that has `forward`.
+    /// Says that the session has ended this stream, because of a timeout, or because the subscriber
+    /// does not want it.
+    ///
+    /// The subscriber gets no more of this subgroup, unless it asks with a REQUEST_UPDATE that has
+    /// `forward`.
     pub fn delivery_cancelled(&mut self, id: SubscriberId, stream: DataStreamId) {
         self.stop(id, stream, ResetStreamErrorCode::CANCELLED, true);
         if let Some(subscriber) = self.subscribers.get_mut(&id) {
@@ -584,9 +670,9 @@ impl MoQSubscriptionForwarder {
         }
     }
 
-    /// What the subscriber is to be sent next, on any stream that is not blocked.
+    /// Returns what to send to the subscriber next, on any stream that is not blocked.
     ///
-    /// After `PublishDone`, the subscriber is gone.
+    /// After [`TrackItem::PublishDone`], the subscriber is gone.
     pub fn poll_read(&mut self, id: SubscriberId) -> Option<TrackItem> {
         let subscriber = self.subscribers.get_mut(&id)?;
         if let Some((data_stream_id, code)) = subscriber.resets.pop_front() {
@@ -610,8 +696,10 @@ impl MoQSubscriptionForwarder {
         None
     }
 
-    /// The next item of one stream, also if it is blocked. For those who have a task for each
-    /// stream, which knows itself when there is room. `poll_read` tells which streams begin.
+    /// Returns the next item of one stream, even if it is blocked.
+    ///
+    /// This is for programs that have a task for each stream, which knows itself when there is
+    /// room. [`poll_read`](Self::poll_read) tells which streams begin.
     pub fn poll_stream(&mut self, id: SubscriberId, stream: DataStreamId) -> Option<TrackItem> {
         let subscriber = self.subscribers.get_mut(&id)?;
         let mut resets = subscriber.resets.iter();
@@ -743,7 +831,8 @@ impl MoQSubscriptionForwarder {
 // ---------------------------------------------------------------------------
 // The source
 
-/// A forwarder at one moment, which takes the items of the source.
+/// A [`MoQSubscriptionForwarder`] at one moment, from [`at`](MoQSubscriptionForwarder::at). It
+/// takes the items of the source.
 #[derive(Debug)]
 pub struct ForwarderAt<'a> {
     forwarder: &'a mut MoQSubscriptionForwarder,
@@ -751,6 +840,7 @@ pub struct ForwarderAt<'a> {
 }
 
 impl MoQSubscriptionForwarder {
+    /// Returns the side for the source, which takes items that come at `now`.
     pub fn at(&mut self, now: Instant) -> ForwarderAt<'_> {
         ForwarderAt {
             forwarder: self,
@@ -758,8 +848,10 @@ impl MoQSubscriptionForwarder {
         }
     }
 
-    /// Another source takes over, for example because the publisher has gone. The subscriptions
-    /// go on. Streams that are open are reset, and what the new source sends again is left out.
+    /// Lets another source take over, for example because the publisher has gone.
+    ///
+    /// The subscriptions go on. Streams that are open are reset, and what the new source sends
+    /// again is left out.
     pub fn change_source(&mut self) {
         for key in std::mem::take(&mut self.open).into_values() {
             self.reset_subgroup(key, ResetStreamErrorCode::CANCELLED);
@@ -1025,8 +1117,9 @@ impl MoQSubscriptionForwarder {
 }
 
 impl ForwarderAt<'_> {
-    /// Instead of a `BeginObject`: nobody gets this one, because it is known not to exist. Its
-    /// payload may follow as always.
+    /// Takes the header of an object that nobody gets, because it is known not to exist.
+    ///
+    /// This is instead of a [`TrackItem::BeginObject`]. The payload may follow as always.
     pub fn skip_object(
         &mut self,
         request_id: RequestId,
