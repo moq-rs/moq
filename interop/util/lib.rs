@@ -33,8 +33,8 @@ pub use namespaces::Namespaces;
 pub use peer::Peer;
 pub use relay_server::RelayServer;
 pub use track::{
-    Mode, Object, Published, Receiver, fetch_all, fetchable, forward, publish, publish_and_pause,
-    publish_some, publish_to, serve_fetch, test_track, track_name, write_range,
+    Mode, Object, Published, Receiver, fetch_all, fetchable, forward, many_streams, publish,
+    publish_and_pause, publish_some, publish_to, serve_fetch, test_track, track_name, write_range,
 };
 pub use transport::IS_WEB_TRANSPORT;
 
@@ -169,6 +169,14 @@ pub async fn serve_next(forwarder: &Forwarder, session: MoQSession) -> Result<()
     Ok(())
 }
 
+/// For a session that has a track which nobody reads: soon there is no room for it.
+pub fn little_room() -> Config {
+    let mut config = Config::default();
+    config.settings.buffering_thresholds.per_session_receive = 256 << 10;
+    config.subscription_receive = 64 << 10;
+    config
+}
+
 /// Our side, when the peer is the server. It may still be starting: QUIC tries again.
 pub async fn connect(
     port: u16,
@@ -176,9 +184,19 @@ pub async fn connect(
     certificate: &Certificate,
     versions: &[Version],
 ) -> Result<MoQSession> {
+    connect_with(port, path, certificate, versions, Config::default()).await
+}
+
+pub async fn connect_with(
+    port: u16,
+    path: &str,
+    certificate: &Certificate,
+    versions: &[Version],
+    config: Config,
+) -> Result<MoQSession> {
     let transport = transport::client(certificate, versions)?;
     let (runtime, addr) = (sessions::runtime()?, ([127, 0, 0, 1], port).into());
     let uri = format!("moqt://localhost:{port}{path}");
-    let session = MoQSession::connect(runtime, &*transport, addr, &uri, Config::default());
+    let session = MoQSession::connect(runtime, &*transport, addr, &uri, config);
     Ok(session.await?)
 }

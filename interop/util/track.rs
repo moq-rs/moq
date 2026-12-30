@@ -119,6 +119,16 @@ pub fn test_track(mode: Mode, groups: u64, big: usize) -> Vec<Object> {
     locations.map(object).collect()
 }
 
+/// So many streams with one object of 3,000 bytes each. If nobody reads them, they do not all fit
+/// into the buffers.
+pub fn many_streams(count: u64) -> Vec<Object> {
+    let objects = (0..count).map(|group| {
+        let payload = vec![b'0' + (group % 10) as u8; 3000];
+        Object::new(group, 0, Some(0), ObjectStatus::Normal, payload.into())
+    });
+    objects.collect()
+}
+
 /// What became of a track that we have published.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]

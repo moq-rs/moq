@@ -9,9 +9,10 @@ use interop::chat::forwarder::Forwarder;
 use interop::chat::{Chat, ChatEvent, Person};
 use interop::{
     Certificate, Filtered, IS_WEB_TRANSPORT, Mode, Namespaces, Object, Peer, Receiver, RelayServer,
-    Server, connect, drafts, ensure_no_filters_go_to, fetch_all, fetch_filtered, fetchable,
-    forward, free_port, in_time, programs, publish, publish_and_pause, publish_to, serve_fetch,
-    serve_next, subscribe_filtered, test_track, track_name, write_range,
+    Server, connect, connect_with, drafts, ensure_no_filters_go_to, fetch_all, fetch_filtered,
+    fetchable, forward, free_port, in_time, little_room, many_streams, programs, publish,
+    publish_and_pause, publish_to, serve_fetch, serve_next, subscribe_filtered, test_track,
+    track_name, write_range,
 };
 use moqr::MoQSubscriptionForwarder;
 use moqt::proto::{
@@ -870,6 +871,50 @@ async fn relay_with_two_tracks(
         let (second, again) = received?;
         assert_same(&second, &datagrams, DEFAULT_PRIORITY);
         assert!(!again.is_empty() && objects.ends_with(&again), "{again:?}");
+        Ok(())
+    })
+    .await
+}
+
+/// The relay may open 1,024 streams to us. One track needs more, and nobody reads it. The other
+/// one goes on, because our session gives up old streams.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn relay_with_a_track_that_nobody_reads(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let relay = TheirServer::relay(&[version])?;
+        let publisher = relay.connect(RELAY_PATH).await?;
+        let (port, certificate) = (relay.port, &relay.certificate);
+        let versions = [version];
+        let subscriber = connect_with(port, RELAY_PATH, certificate, &versions, little_room());
+        let subscriber = subscriber.await?;
+        let other = FullTrackName::new(TrackNamespace::new(["moq-date"]), "other");
+        let one = publisher.publish(PublishRequest::new(track_name())).await?;
+        let two = publisher
+            .publish(PublishRequest::new(other.clone()))
+            .await?;
+        let objects = many_streams(1500);
+        let interval = Duration::from_millis(5);
+        let publish_one = publish_and_pause(one, objects.clone(), FORWARD, interval);
+        let publish_two = publish_and_pause(two, objects.clone(), FORWARD, interval);
+        let subscribe = async {
+            let unread = subscribe_when_published(&subscriber).await?;
+            let read = subscriber.subscribe(next_object(other)).await?;
+            let read = Receiver::new(read).rest().await?;
+            let unread = Receiver::new(unread).rest().await?;
+            anyhow::Ok((read, unread))
+        };
+        let (one, two, received) = tokio::join!(publish_one, publish_two, subscribe);
+        one?;
+        two?;
+        let (read, unread) = received?;
+        assert!(read.len() > 1200, "{}", read.len());
+        assert!(objects.ends_with(&read), "some are missing");
+        // As much as we have room for, and what the relay sent at the end.
+        assert!((50..1000).contains(&unread.len()), "{}", unread.len());
         Ok(())
     })
     .await

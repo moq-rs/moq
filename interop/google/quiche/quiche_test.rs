@@ -15,9 +15,9 @@ use interop::chat::forwarder::Forwarder;
 use interop::chat::{Chat, ChatEvent, Person};
 use interop::{
     Certificate, Filtered, IS_WEB_TRANSPORT, Mode, Object, Peer, Receiver, RelayServer, Server,
-    connect, drafts, ensure_no_filters_go_to, fetch_all, fetch_filtered, fetchable, forward,
-    free_port, in_time, programs, publish, publish_some, serve_fetch, serve_next,
-    subscribe_filtered, test_track, track_name, write_range,
+    connect, connect_with, drafts, ensure_no_filters_go_to, fetch_all, fetch_filtered, fetchable,
+    forward, free_port, in_time, little_room, programs, publish, publish_some, serve_fetch,
+    serve_next, subscribe_filtered, test_track, track_name, write_range,
 };
 use moqr::MoQSubscriptionForwarder;
 use moqt::proto::{
@@ -247,6 +247,54 @@ async fn large_objects(
         peer.wait_for("sub: publish done").await?;
         session.close().await;
         assert_printed(&peer.succeed().await?, &objects);
+        Ok(())
+    })
+    .await
+}
+
+/// QUICHE publishes 1,200 streams while we read nothing, so our session stops a lot of them. QUICHE
+/// goes on until the end of its track, and we get what was not stopped.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn we_do_not_read(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        const GROUPS: u64 = 200;
+        const BIG: usize = 20_000;
+        let (port, certificate) = (free_port()?, Certificate::new()?);
+        let args = [
+            "--role=server".to_owned(),
+            format!("--certificate_file={}", certificate.cert.display()),
+            format!("--key_file={}", certificate.key.display()),
+            format!("--groups={GROUPS}"),
+            format!("--big={BIG}"),
+            "--interval=2".to_owned(),
+        ];
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let mut peer = start(version, Mode::Spo, port, &args)?;
+        peer.wait_for("server: listening").await?;
+        let mut config = little_room();
+        config.settings.max_unread_streams = 20;
+        config.settings.unread_stream_timeout = Duration::from_millis(200);
+        let session = connect_with(port, "/live", &certificate, &[version], config).await?;
+        let subscription = session.subscribe(subscribe_request(version)).await?;
+        peer.wait_for("track: ended").await?;
+
+        let received = Receiver::new(subscription).rest().await?;
+        let objects = test_track(Mode::Spo, GROUPS, BIG);
+        assert!((50..1100).contains(&received.len()), "{}", received.len());
+        assert_eq!(received[..5], objects[..5]);
+        let mut rest = objects.iter();
+        assert!(
+            received
+                .iter()
+                .all(|object| rest.any(|sent| sent == object))
+        );
+        session.close().await;
+        let lines = peer.succeed().await?;
+        assert!(!lines.contains(&"server: TIMEOUT".to_owned()), "{lines:?}");
         Ok(())
     })
     .await
