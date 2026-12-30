@@ -6,16 +6,16 @@
 #![deny(clippy::disallowed_methods)] // No clock is read here: see clippy.toml.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+mod cache;
 mod location_ranges;
-mod moq_cache;
-mod moq_relay;
-mod moq_subscription_forwarder;
+mod relay;
+mod subscription_forwarder;
 #[cfg(test)]
 mod test;
 mod timers;
 
-pub use moq_cache::{CacheSettings, CachedObject, MoQCache};
-pub use moq_relay::{MoQRelay, RelayAction, RelaySettings, SessionId, SessionMessage};
-pub use moq_subscription_forwarder::{
+pub use cache::{CacheSettings, CachedObject, MoQCache};
+pub use relay::{MoQRelay, RelayAction, RelaySettings, SessionId, SessionMessage};
+pub use subscription_forwarder::{
     ForwarderAt, ForwarderEvent, ForwarderSettings, MoQSubscriptionForwarder, SubscriberId,
 };

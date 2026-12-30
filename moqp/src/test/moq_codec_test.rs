@@ -3,9 +3,9 @@
 use bytes::{Bytes, BytesMut};
 
 use super::{code, hex, is_api_error};
+use crate::codec::*;
 use crate::error::ParseError;
-use crate::moq_codec::*;
-use crate::moq_framer::*;
+use crate::framer::*;
 use crate::*;
 
 const VIOLATION: SessionCloseErrorCode = SessionCloseErrorCode::PROTOCOL_VIOLATION;
@@ -176,7 +176,7 @@ fn stream_types() {
     let enough = "01 02 03 04 05";
     for stream_type in 0u64..=0xFF {
         let mut stream = BytesMut::new();
-        crate::moq_varint::write_varint(&mut stream, stream_type);
+        crate::varint::write_varint(&mut stream, stream_type);
         stream.extend_from_slice(&hex(enough));
         let mut codec = MoQObjectStreamCodec::new(Draft22);
         codec.push(stream.freeze());

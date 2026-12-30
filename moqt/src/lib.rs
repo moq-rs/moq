@@ -110,6 +110,8 @@
 mod driver;
 mod error;
 mod session;
+#[cfg(test)]
+mod test;
 pub mod transport;
 mod uri;
 

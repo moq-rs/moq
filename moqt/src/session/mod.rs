@@ -116,9 +116,9 @@ impl Config {
 /// Futures can be dropped at any time. Nothing is lost then, and nothing sent twice.
 #[derive(Debug)]
 pub struct MoQSession {
-    handle: Handle,
-    setup: Arc<Setup>,
-    version: Version,
+    pub(crate) handle: Handle,
+    pub(crate) setup: Arc<Setup>,
+    pub(crate) version: Version,
 }
 
 /// Fails to compile if a session or a part of it cannot move to another task.

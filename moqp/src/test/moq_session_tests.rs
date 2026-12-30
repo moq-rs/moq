@@ -7,9 +7,9 @@ use sansio::Protocol;
 use super::hex;
 use super::moq_session_test_common::*;
 use crate::event_queue::{MAX_OPTIONAL_BYTES, MAX_OPTIONAL_EVENTS};
-use crate::moq_framer::{Frame, FrameType, StreamContext, write_padding_stream};
-use crate::moq_session::setup::{DEFAULT_MAX_REQUEST_UPDATES, is_authority, is_path};
-use crate::moq_session::streams::MAX_EARLY_STREAMS;
+use crate::framer::{Frame, FrameType, StreamContext, write_padding_stream};
+use crate::session::setup::{DEFAULT_MAX_REQUEST_UPDATES, is_authority, is_path};
+use crate::session::streams::MAX_EARLY_STREAMS;
 use crate::*;
 
 use ControlMessage as Message;

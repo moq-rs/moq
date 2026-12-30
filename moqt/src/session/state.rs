@@ -22,11 +22,6 @@ use super::reports::{Report, Reports};
 use crate::{Error, TransportError};
 use crate::{MoQUri, Runtime};
 
-/// Next to the other tests that run a session without a transport.
-#[cfg(test)]
-#[path = "../driver/session_state_test.rs"]
-mod session_state_test;
-
 /// The session of the core, and who waits for what.
 pub(crate) struct MoQSessionRef {
     pub(crate) runtime: Arc<dyn Runtime>,
@@ -150,10 +145,10 @@ pub(crate) struct State {
     requests: VecDeque<(RequestId, ControlMessage)>,
     pub(super) events: Events,
     /// Our requests and updates that wait for an answer.
-    answers: BTreeMap<RequestId, Answer>,
+    pub(crate) answers: BTreeMap<RequestId, Answer>,
     /// Those with a handle.
-    tracks: BTreeMap<RequestId, Track>,
-    writers: BTreeMap<(RequestId, DataStreamId), Writer>,
+    pub(crate) tracks: BTreeMap<RequestId, Track>,
+    pub(crate) writers: BTreeMap<(RequestId, DataStreamId), Writer>,
 
     /// Why the connection was lost.
     lost: Option<TransportError>,
@@ -177,7 +172,7 @@ struct Raw {
 }
 
 #[derive(Debug, Default)]
-struct Answer {
+pub(crate) struct Answer {
     message: Option<ControlMessage>,
     waker: Option<Waker>,
     /// Nobody waits any more, but it still comes.
@@ -188,13 +183,13 @@ struct Answer {
 
 /// Any request with a handle, on either side.
 #[derive(Debug, Default)]
-struct Track {
+pub(crate) struct Track {
     /// We fetch it. Then it ends with its only stream.
     is_fetch: bool,
     items: VecDeque<TrackItem>,
-    bytes: usize,
+    pub(crate) bytes: usize,
     /// The core keeps the rest.
-    is_blocked: bool,
+    pub(crate) is_blocked: bool,
     /// The application has got the last item, or has sent the only stream of a FETCH.
     is_done: bool,
     reader: Option<Waker>,
@@ -214,11 +209,11 @@ struct Track {
 
 /// A stream that we write.
 #[derive(Debug, Default)]
-struct Writer {
+pub(crate) struct Writer {
     kind: StreamKind,
     is_unblocked: bool,
     /// The payload of an object whose header has gone already.
-    pending: Option<Bytes>,
+    pub(crate) pending: Option<Bytes>,
     /// The end follows `pending`. The application knows this stream no more.
     fin: bool,
     cancelled: Option<ResetStreamErrorCode>,
@@ -320,7 +315,7 @@ impl State {
         }
     }
 
-    pub(super) fn now(&self) -> Instant {
+    pub(crate) fn now(&self) -> Instant {
         self.now
     }
 
@@ -397,7 +392,7 @@ impl State {
 
     // --- For a `MoQRelaySession`
 
-    pub(super) fn set_raw(&mut self) {
+    pub(crate) fn set_raw(&mut self) {
         self.raw = Some(Raw::default());
     }
 
@@ -1165,7 +1160,7 @@ impl State {
     // --- The begin and the end
 
     /// See `Shared::phase_changed`.
-    pub(super) fn poll_begun(&self) -> Poll<Result<(Arc<Setup>, Version), Error>> {
+    pub(crate) fn poll_begun(&self) -> Poll<Result<(Arc<Setup>, Version), Error>> {
         if let Some(end) = &self.end {
             return Poll::Ready(Err(end.clone()));
         }

@@ -10,10 +10,8 @@ use bytes::{BufMut, Bytes, BytesMut};
 use sansio::Protocol;
 
 use super::hex;
-use crate::moq_framer::{
-    Frame, FrameType, StreamContext, parse_frame, parse_raw_frame, write_frame,
-};
-use crate::moq_varint::{Cursor, write_varint};
+use crate::framer::{Frame, FrameType, StreamContext, parse_frame, parse_raw_frame, write_frame};
+use crate::varint::{Cursor, write_varint};
 use crate::*;
 
 pub(super) const ROLES: [Role; 2] = [Role::Client, Role::Server];

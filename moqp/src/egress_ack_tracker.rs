@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use crate::moq_delivery_timer::DeliveryTimeouts;
+use crate::delivery_timer::DeliveryTimeouts;
 use crate::uni_stream_queue::StreamRank;
 use crate::{DataStreamId, RequestId, StreamId};
 

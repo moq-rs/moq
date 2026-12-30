@@ -29,7 +29,7 @@ pub enum SessionOutput {
 /// When it is dropped, the session closes in the background.
 #[derive(Debug)]
 pub struct MoQRelaySession {
-    pub(super) session: MoQSession,
+    pub(crate) session: MoQSession,
 }
 
 impl MoQRelaySession {

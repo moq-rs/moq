@@ -1,0 +1,249 @@
+//! SUBSCRIBE and SUBSCRIBE_OK (9.6, 9.7), from both sides.
+
+use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
+use super::namespaces::names_a_track;
+use super::request_update::{check_fill, check_range_filters};
+use super::track_publisher::TrackPublisher;
+use super::track_receive_state::SubscribeTrackReceiveState;
+use super::{MoQSession, api_error};
+use crate::codec::MoQControlCodec;
+use crate::compat18::allows_one_subscription_per_track;
+use crate::framer::{Frame, FrameType, StreamContext};
+use crate::{
+    ControlMessage, Error, Event, FullTrackName, MoQStatsEvent, RequestError, RequestErrorCode,
+    RequestId, ResetStreamErrorCode, StreamId, SubscribeOk, SubscribeRequest, TrackProperties,
+    to_subscribe_range,
+};
+
+impl MoQSession {
+    // --- We subscribe
+
+    pub(super) fn subscribe(
+        &mut self,
+        request_id: RequestId,
+        mut subscribe: SubscribeRequest,
+    ) -> Result<(), Error> {
+        self.check_new_request(request_id)?;
+        check_our_tokens(&subscribe.params.auth_tokens)?;
+        if !subscribe.params.range_filters.is_empty() {
+            return Err(Error::NotSupported("range filters are not built yet"));
+        }
+        if self.is_duplicate(&subscribe.full_track_name, false) {
+            return Err(Error::NotSupported("a second subscription to a track"));
+        }
+        let settings = TrackSettings::from_subscribe(&subscribe.params, None);
+        let filter = subscribe.params.filter;
+        let fill = self.plan_fill(&mut subscribe)?;
+        let request = Request::new(
+            self.now,
+            FrameType::Subscribe,
+            subscribe.full_track_name.clone(),
+            MoQControlCodec::new(),
+            settings,
+            Track::Subscriber(SubscribeTrackReceiveState::default()),
+        );
+        let wire_id = self.next_request_id;
+        let frame = Frame::Subscribe {
+            request_id: wire_id,
+            subscribe,
+        };
+        let message = self.encode(StreamContext::None, frame)?;
+        let joining = match &fill {
+            Some(fill) => self.encode_joining_fetch(fill)?,
+            None => None,
+        };
+        self.add_our_request(request_id, request, message);
+        self.note_filter(request_id, filter);
+        if let Some(fill) = fill {
+            self.start_fill(request_id, wire_id, fill, joining);
+        }
+        Ok(())
+    }
+
+    /// At draft 18, whether there is a subscription to the track already with us
+    /// in this role.
+    pub(super) fn is_duplicate(&self, full_track_name: &FullTrackName, as_publisher: bool) -> bool {
+        allows_one_subscription_per_track(self.version)
+            && self.requests.values().any(|request| {
+                request.is_subscription()
+                    && request.is_publisher() == as_publisher
+                    && !request.is_ending()
+                    && request.full_track_name == *full_track_name
+            })
+    }
+
+    pub(super) fn on_subscribe_ok(&mut self, request_id: RequestId, alias: u64, ok: SubscribeOk) {
+        let Some(request) = self.requests.get(&request_id) else {
+            return;
+        };
+        let full_track_name = request.full_track_name.clone();
+        if !self.check_alias(alias, &full_track_name) {
+            return;
+        }
+        let properties = match self.check_track_properties(&ok.extensions) {
+            Ok(properties) => properties,
+            Err(Some(error)) => {
+                // The publisher thinks that all is well, so it has to be told.
+                self.end_alias(alias);
+                self.stats_rejected(request_id, FrameType::Subscribe, error.error_code);
+                self.emit(Event::Control {
+                    request_id,
+                    message: ControlMessage::RequestError(error),
+                });
+                return self.abandon_request(request_id, ResetStreamErrorCode::CANCELLED);
+            }
+            Err(None) => return,
+        };
+        self.add_alias(request_id, alias);
+        let Some(request) = self.requests.get_mut(&request_id) else {
+            return;
+        };
+        request.accepted = true;
+        request.settings.range = to_subscribe_range(request.settings.filter, ok.largest);
+        if let Track::Subscriber(subscriber) = &mut request.track {
+            subscriber.set_properties(&properties);
+            subscriber.largest = ok.largest;
+        }
+        let latency = self.now.saturating_duration_since(request.since);
+        self.stats(request_id, MoQStatsEvent::SubscribeSuccess);
+        self.stats(request_id, MoQStatsEvent::SubscribeLatency(latency));
+        self.emit(Event::Control {
+            request_id,
+            message: ControlMessage::SubscribeOk(ok),
+        });
+        self.release_alias(alias);
+        self.release_fills(request_id);
+    }
+
+    // --- The peer subscribes
+
+    pub(super) fn on_subscribe(
+        &mut self,
+        stream_id: StreamId,
+        wire_id: u64,
+        codec: MoQControlCodec,
+        fin: bool,
+        subscribe: SubscribeRequest,
+    ) {
+        if !self.check_peer_tokens(&subscribe.params.auth_tokens) {
+            return;
+        }
+        let params = &subscribe.params;
+        let refused = check_range_filters(&params.range_filters).err();
+        let refused = refused.or_else(|| check_fill(params.fill.as_ref()).err());
+        let refused = refused.or_else(|| {
+            let is_duplicate = self.is_duplicate(&subscribe.full_track_name, true);
+            is_duplicate.then(|| {
+                let code = RequestErrorCode::DUPLICATE_SUBSCRIPTION;
+                RequestError::new(code, "there is a subscription to this track")
+            })
+        });
+        if let Some(error) = refused {
+            return self.reject_request(stream_id, FrameType::Subscribe, error, fin);
+        }
+        let request = Request::new(
+            self.now,
+            FrameType::Subscribe,
+            subscribe.full_track_name.clone(),
+            codec,
+            TrackSettings::from_subscribe(params, None),
+            Track::Publisher(TrackPublisher::unanswered(params.fill.clone())),
+        )
+        .on_stream(stream_id, wire_id, fin);
+        self.add_peer_request(stream_id, request, ControlMessage::Subscribe(subscribe));
+    }
+
+    pub(super) fn add_peer_request(
+        &mut self,
+        stream_id: StreamId,
+        request: Request,
+        message: ControlMessage,
+    ) -> RequestId {
+        let request_id = self.next_peer_request();
+        self.requests.insert(request_id, request);
+        self.request_streams.insert(stream_id, request_id);
+        self.emit(Event::Control {
+            request_id,
+            message,
+        });
+        request_id
+    }
+
+    pub(super) fn subscribe_ok(
+        &mut self,
+        request_id: RequestId,
+        ok: SubscribeOk,
+    ) -> Result<(), Error> {
+        self.check_answer(request_id, FrameType::Subscribe)?;
+        let properties = TrackProperties::try_from(&ok.extensions)?;
+        let largest = ok.largest;
+        let track_alias = self.next_track_alias;
+        let frame = Frame::SubscribeOk {
+            track_alias,
+            subscribe_ok: ok,
+        };
+        let message = self.encode_on_request(request_id, frame)?;
+        self.next_track_alias += 1;
+        self.queue_on_request(request_id, message, false);
+        if let Some(request) = self.requests.get_mut(&request_id) {
+            let settings = &mut request.settings;
+            settings.range = to_subscribe_range(settings.filter, largest);
+            let wire_id = request.wire_id;
+            let publisher = TrackPublisher::new(track_alias, largest, &properties);
+            let old = std::mem::replace(&mut request.track, Track::Publisher(publisher));
+            if let Track::Publisher(TrackPublisher {
+                fill: Some(fill), ..
+            }) = old
+            {
+                self.note_requested_fill(request_id, None, wire_id, &fill, largest);
+            }
+        }
+        self.stats(request_id, MoQStatsEvent::SubscribeSuccess);
+        self.accept(request_id);
+        Ok(())
+    }
+
+    /// Reads what has waited for the answer.
+    pub(super) fn accept(&mut self, request_id: RequestId) {
+        if let Some(request) = self.requests.get_mut(&request_id) {
+            request.accepted = true;
+            if let Some(stream_id) = request.stream_id {
+                self.read_request_stream(stream_id, false);
+            }
+        }
+        self.check_joining_fetches();
+    }
+
+    /// Whether the peer waits for this answer from us.
+    pub(super) fn check_answer(&self, request_id: RequestId, kind: FrameType) -> Result<(), Error> {
+        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        if request.is_ours || request.accepted || request.request != kind {
+            return Err(api_error("the answer does not fit its request"));
+        }
+        Ok(())
+    }
+
+    /// REQUEST_ERROR from the application, to a request or to an update.
+    pub(super) fn request_error(
+        &mut self,
+        request_id: RequestId,
+        error: RequestError,
+    ) -> Result<(), Error> {
+        if self.updates.contains_key(&request_id) {
+            return self.answer_request_update(request_id, Err(error));
+        }
+        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let kind = request.request;
+        self.check_answer(request_id, kind)?;
+        if names_a_track(kind, &error) {
+            return Err(api_error("a REDIRECT of a namespace names no track"));
+        }
+        let code = error.error_code;
+        let message = self.encode_on_request(request_id, Frame::RequestError(error))?;
+        self.queue_on_request(request_id, message, true);
+        self.stats_rejected(request_id, kind, code);
+        self.remove_request(request_id, ResetStreamErrorCode::CANCELLED);
+        self.check_for_close_on_drain();
+        Ok(())
+    }
+}

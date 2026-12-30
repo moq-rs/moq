@@ -10,8 +10,8 @@ use rstest::rstest;
 use super::is_api_error;
 use super::moq_session_test_common::*;
 use crate::compat18::JoiningStart;
-use crate::moq_framer::{Frame, FrameType, StreamContext};
-use crate::moq_session::joining_fetch::MAX_JOINING_FETCHES;
+use crate::framer::{Frame, FrameType, StreamContext};
+use crate::session::joining_fetch::MAX_JOINING_FETCHES;
 use crate::*;
 
 use ControlMessage as Message;

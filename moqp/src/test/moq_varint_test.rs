@@ -2,7 +2,7 @@ use bytes::BytesMut;
 
 use super::hex;
 use crate::error::ParseError;
-use crate::moq_varint::{Cursor, write_varint};
+use crate::varint::{Cursor, write_varint};
 
 /// The examples of both drafts, table "Example Integer Encodings".
 const EXAMPLES: [(&str, u64); 8] = [

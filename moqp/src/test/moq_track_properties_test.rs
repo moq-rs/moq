@@ -3,7 +3,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::{code, hex, is_api_error};
-use crate::moq_track_properties::check_properties;
+use crate::track_properties::check_properties;
 use crate::*;
 
 const VIOLATION: SessionCloseErrorCode = SessionCloseErrorCode::PROTOCOL_VIOLATION;

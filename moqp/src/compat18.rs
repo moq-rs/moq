@@ -1,7 +1,7 @@
 //! What only draft 18 has. Section numbers are those of draft 18.
 
-use crate::moq_framer::FrameType;
-use crate::moq_session::TrackSettings;
+use crate::framer::FrameType;
+use crate::session::TrackSettings;
 use crate::{
     AbsoluteLocation, Error, LocationFilter, PublishDoneStatusCode, PublishOkParameters,
     RequestUpdateParameters, Version,
