@@ -1,6 +1,9 @@
 //! That sessions also work on `smol`, with real sockets and the real clock. The other
 //! tests with real sockets are on `tokio`.
 
+#[allow(dead_code)]
+#[path = "../../examples/examples/util/relay.rs"]
+mod relay;
 #[path = "common/sockets.rs"]
 mod sockets;
 
@@ -9,13 +12,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use moqr::RelaySettings;
 use moqt::proto::{
     BeginSubgroupOptions, FullTrackName, ObjectHeader, PublishDone, PublishDoneStatusCode,
-    SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackItem, TrackNamespace, Version,
+    PublishNamespace, SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackItem, TrackNamespace,
+    Version,
 };
-use moqt::{Config, Error, MoQSession, Request, Runtime, SmolRuntime, Transport, default_runtime};
+use moqt::{
+    Config, Error, MoQRelaySession, MoQSession, Request, Runtime, SmolRuntime, Transport,
+    default_runtime,
+};
 use rstest::rstest;
 
+use relay::Relay;
 use sockets::{Certificate, Kind};
 
 const SIZE: usize = 3_000_000;
@@ -107,5 +116,60 @@ fn session(kind: Kind, version: Version) {
         assert_eq!(received, SIZE);
         session.close().await;
         publish.await.unwrap();
+    });
+}
+
+/// The publisher speaks the other draft. Nobody has published the track when the subscriber
+/// comes, so the relay waits, which needs a timer.
+#[rstest]
+#[timeout(Duration::from_secs(20))]
+fn a_relay_on_smol(#[values(Version::Draft18, Version::Draft22)] version: Version) {
+    let certificate = Certificate::new();
+    let server = certificate.server(Kind::Quinn, runtime());
+    let address = server.local_addr().unwrap();
+    let uri = format!("moqt://{address}");
+    let relay = Relay::new(runtime(), RelaySettings::default());
+    let connect = async |version| {
+        let client = certificate.client(Kind::Quinn, runtime(), version);
+        let config = Config::default();
+        let session = MoQSession::connect(runtime(), &*client, address, &uri, config).await;
+        session.unwrap()
+    };
+    smol::block_on(async {
+        smol::spawn(async move {
+            while let Some(connection) = poll_fn(|cx| server.poll_accept(cx)).await {
+                let relay = relay.clone();
+                let session = MoQRelaySession::accept(runtime(), connection, Config::default());
+                smol::spawn(async move { relay.run(session.await?).await }).detach();
+            }
+        })
+        .detach();
+        let subscriber = connect(version).await;
+        let track = FullTrackName::new(TrackNamespace::new(["live"]), "one");
+        let mut request = SubscribeRequest::new(track.clone());
+        request.params.rendezvous_timeout = Some(Duration::from_millis(50));
+        let result = subscriber.subscribe(request.clone()).await;
+        assert!(matches!(result, Err(Error::Request(_))), "{result:?}");
+
+        request.params.rendezvous_timeout = Some(Duration::from_secs(10));
+        let publish = async {
+            let other = [Version::Draft18, Version::Draft22];
+            let other = other.into_iter().find(|other| *other != version).unwrap();
+            let publisher = connect(other).await;
+            let namespace = PublishNamespace::new(TrackNamespace::new(["live"]));
+            let namespace = publisher.publish_namespace(namespace).await.unwrap();
+            let Some(Request::Subscribe(request)) = publisher.next_request().await.unwrap() else {
+                panic!("no subscription");
+            };
+            assert_eq!(request.full_track_name, track);
+            let done = PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "");
+            let track = request.accept(SubscribeOk::default()).unwrap();
+            track.publish_done(done).unwrap();
+            (publisher, namespace)
+        };
+        let (subscription, _publisher) =
+            smol::future::zip(subscriber.subscribe(request), publish).await;
+        let done = subscription.unwrap().next().await.unwrap();
+        assert!(matches!(done, Some(TrackItem::PublishDone(_))), "{done:?}");
     });
 }

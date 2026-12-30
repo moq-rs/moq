@@ -1,0 +1,510 @@
+//! `MoQRelaySession` under a real relay, on `tokio`, with real sockets and the real clock. The
+//! clients are sessions as any application has them.
+
+#[path = "../../examples/examples/util/relay.rs"]
+mod relay;
+#[macro_use]
+#[path = "common/sockets.rs"]
+mod sockets;
+#[path = "common/stock.rs"]
+mod stock;
+
+use std::future::poll_fn;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use moqr::{CacheSettings, RelaySettings};
+use moqt::proto::{
+    AbsoluteLocation, BeginSubgroupOptions, Event, Fetch, FullTrackName, Goaway, LocationFilter,
+    ObjectHeader, PublishDone, PublishDoneStatusCode, PublishNamespace, PublishOk, PublishRequest,
+    ReceivedItem, RequestErrorCode, RequestUpdateOk, ResetStreamErrorCode, SubgroupIdFormat,
+    SubscribeNamespace, SubscribeOk, SubscribeRequest, SubscribeTracks, TrackItem, TrackNamespace,
+    TrackStatus, Version,
+};
+use moqt::{
+    Config, Error, MoQRelaySession, MoQSession, NamespaceEvent, PublishNamespaceHandle, Request,
+    Runtime, SubscriptionHandle, TokioRuntime, TrackPublisher, Transport,
+};
+use tokio::time::{sleep, timeout};
+
+use Version::{Draft18, Draft22};
+
+use relay::Relay;
+use sockets::{Certificate, Kind};
+use stock::{Collector, Stock, collect, from_the_past};
+
+const LIMIT: Duration = Duration::from_secs(20);
+const SECOND: Duration = Duration::from_secs(1);
+
+fn runtime() -> Arc<dyn Runtime> {
+    Arc::new(TokioRuntime)
+}
+
+fn full_track_name(name: &'static str) -> FullTrackName {
+    FullTrackName::new(TrackNamespace::new(["live"]), name)
+}
+
+fn live() -> TrackNamespace {
+    TrackNamespace::new(["live"])
+}
+
+/// A relay that listens.
+struct Net {
+    relay: Relay,
+    certificate: Certificate,
+    server: Arc<dyn Transport>,
+    client: Kind,
+}
+
+impl Net {
+    fn new(client: Kind, server: Kind) -> Self {
+        Self::with(client, server, RelaySettings::default(), Config::default())
+    }
+
+    fn with(client: Kind, server: Kind, settings: RelaySettings, config: Config) -> Self {
+        let certificate = Certificate::new();
+        let server = certificate.server(server, runtime());
+        let relay = Relay::new(runtime(), settings);
+        let (transport, everybody) = (server.clone(), relay.clone());
+        tokio::spawn(async move {
+            while let Some(connection) = poll_fn(|cx| transport.poll_accept(cx)).await {
+                let (relay, config) = (everybody.clone(), config.clone());
+                tokio::spawn(async move {
+                    let session = MoQRelaySession::accept(runtime(), connection, config).await?;
+                    relay.run(session).await
+                });
+            }
+        });
+        Self {
+            relay,
+            certificate,
+            server,
+            client,
+        }
+    }
+
+    async fn connect(&self, version: Version) -> MoQSession {
+        self.connect_with(version, Config::default()).await
+    }
+
+    async fn connect_with(&self, version: Version, config: Config) -> MoQSession {
+        let client = self.certificate.client(self.client, runtime(), version);
+        let addr = self.server.local_addr().unwrap();
+        let uri = format!("moqt://{addr}");
+        let session = MoQSession::connect(runtime(), &*client, addr, &uri, config).await;
+        let session = session.unwrap();
+        assert_eq!(session.version(), version);
+        session
+    }
+
+    /// Everybody has gone, and then the relay keeps nothing but its cache.
+    async fn finish(self) {
+        self.server.close();
+        while self.relay.with(|relay| relay.num_tracks()) > 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(self.relay.with(|relay| relay.buffered_bytes()), 0);
+    }
+}
+
+async fn publish_live(session: &MoQSession) -> PublishNamespaceHandle {
+    let request = PublishNamespace::new(live());
+    session.publish_namespace(request).await.unwrap()
+}
+
+/// With each version for the publisher.
+async fn with_versions(test: impl AsyncFn(Version)) {
+    for version in [Draft18, Draft22] {
+        let test = timeout(LIMIT, test(version));
+        test.await.expect("this takes too long");
+    }
+}
+
+on_all_transports! {
+    late_subscribers_miss_nothing,
+    old_objects_come_from_the_cache_or_the_publisher,
+    a_track_that_is_offered,
+    a_slow_subscriber_does_not_delay_the_others,
+    a_subscriber_waits_for_its_publisher,
+    a_publisher_that_goes_away,
+    everybody_hears_a_goaway,
+}
+
+/// Several clients at both versions, which come at different times. Each of them gets each object
+/// once, whatever the relay still has.
+async fn late_subscribers_miss_nothing(client: Kind, server: Kind) {
+    with_versions(async |version| {
+        let mut settings = RelaySettings::default();
+        let mut cache = CacheSettings::default();
+        cache.max_cached_groups_per_track = 2;
+        settings.cache = Some(cache);
+        let net = Net::with(client, server, settings, Config::default());
+        let publisher = net.connect(version).await;
+        let stock = Arc::new(Stock::default());
+        tokio::spawn(stock.clone().serve(runtime(), publisher.clone()));
+        let namespace = publish_live(&publisher).await;
+        let publish = async {
+            for number in 0..100 {
+                stock.push(number / 10, number % 10, vec![number as u8; 5000]);
+                sleep(Duration::from_millis(5)).await;
+            }
+            stock.finish();
+        };
+        let subscribe = async |number: usize| {
+            sleep(Duration::from_millis(60 * number as u64)).await;
+            let version = [Draft18, Draft22][number % 2];
+            let session = net.connect(version).await;
+            let request = from_the_past(full_track_name("a"), LocationFilter::None);
+            let mut subscription = session.subscribe(request).await.unwrap();
+            let received = collect(&mut subscription).await.unwrap();
+            let missing: Vec<_> = stock
+                .objects()
+                .into_iter()
+                .filter(|(at, payload)| received.objects.get(at) != Some(payload))
+                .map(|(at, _)| at)
+                .collect();
+            let others = &received.others;
+            assert!(missing.is_empty(), "{version:?} {missing:?} {others:?}");
+            assert_eq!(received.objects.len(), 100);
+            session.close().await;
+        };
+        tokio::join!(
+            publish,
+            subscribe(0),
+            subscribe(1),
+            subscribe(2),
+            subscribe(3),
+            subscribe(4),
+            subscribe(5),
+        );
+        namespace.publish_namespace_done();
+        publisher.close().await;
+        net.finish().await;
+    })
+    .await;
+}
+
+async fn fetch(session: &MoQSession, filter: LocationFilter) -> Collector {
+    let mut fetch = Fetch::new(full_track_name("a"));
+    fetch.params.filter = Some(filter);
+    let mut fetch = session.fetch(fetch).unwrap();
+    let mut collector = Collector::default();
+    while let Some(item) = fetch.next().await.unwrap() {
+        collector.take(item);
+    }
+    collector
+}
+
+/// FETCH and TRACK_STATUS, with nobody else, and beside a live subscription.
+async fn old_objects_come_from_the_cache_or_the_publisher(client: Kind, server: Kind) {
+    with_versions(async |version| {
+        let net = Net::new(client, server);
+        let publisher = net.connect(version).await;
+        let stock = Arc::new(Stock::default());
+        tokio::spawn(stock.clone().serve(runtime(), publisher.clone()));
+        let _namespace = publish_live(&publisher).await;
+        for number in 0..50 {
+            stock.push(number / 10, number % 10, vec![number as u8; 5000]);
+        }
+        let largest = AbsoluteLocation::new(4, 9);
+        for version in [Draft18, Draft22] {
+            let session = net.connect(version).await;
+            let status = TrackStatus::new(full_track_name("a"));
+            let status = session.track_status(status).await.unwrap();
+            assert_eq!(status.largest, Some(largest));
+            // The second time, some of them are in the cache.
+            for _ in 0..2 {
+                let all = fetch(&session, LocationFilter::None).await;
+                assert_eq!(all.objects, stock.objects());
+            }
+            let group = LocationFilter::AbsoluteStartGroupEnd {
+                start: AbsoluteLocation::new(2, 3),
+                end_group: 2,
+            };
+            let (one, two) = tokio::join!(fetch(&session, group), fetch(&session, group));
+            assert_eq!(one.objects, two.objects);
+            let mut some = stock.objects();
+            some.retain(|at, _| at.group == 2 && at.object >= 3);
+            assert_eq!(one.objects, some);
+            session.close().await;
+        }
+        publisher.close().await;
+        net.finish().await;
+    })
+    .await;
+}
+
+async fn next_publish(session: &MoQSession) -> SubscriptionHandle {
+    match session.next_request().await.unwrap().unwrap() {
+        Request::Publish(request) => {
+            assert_eq!(request.full_track_name, full_track_name("a"));
+            request.accept(PublishOk::default()).unwrap()
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// One group with one object.
+async fn publish_object(track: &mut TrackPublisher, group: u64, size: usize) -> Result<(), Error> {
+    let mut options = BeginSubgroupOptions::default();
+    options.begins_with_first_object = true;
+    let stream = track.begin_subgroup(group, SubgroupIdFormat::Zero, None, options);
+    let mut stream = stream.await?;
+    let mut header = ObjectHeader::new(group, 0);
+    header.subgroup = Some(0);
+    let payload = Bytes::from(vec![group as u8; size]);
+    stream.object(header, payload).await?;
+    stream.end_of_subgroup()
+}
+
+fn track_ended() -> PublishDone {
+    PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "")
+}
+
+/// PUBLISH, for those who have sent SUBSCRIBE_TRACKS before, and after.
+async fn a_track_that_is_offered(client: Kind, server: Kind) {
+    with_versions(async |version| {
+        let net = Net::new(client, server);
+        let mut subscribers = Vec::new();
+        for version in [Draft18, Draft22] {
+            let session = net.connect(version).await;
+            let request = SubscribeTracks::new(live());
+            let tracks = session.subscribe_tracks(request).await.unwrap();
+            subscribers.push((session, tracks));
+        }
+        let publisher = net.connect(version).await;
+        let request = PublishRequest::new(full_track_name("a"));
+        let mut track = publisher.publish(request).await.unwrap();
+        let mut subscriptions = Vec::new();
+        for (session, _) in &subscribers {
+            subscriptions.push(next_publish(session).await);
+        }
+        // Until somebody wants it.
+        let ok = track.publish_ok().unwrap();
+        let mut forward = ok.params.forward.unwrap_or(true);
+        while !forward {
+            let update = track.next_update().await.unwrap().unwrap();
+            forward = update.params.forward.unwrap_or(forward);
+            update.accept(RequestUpdateOk::default()).unwrap();
+        }
+        for group in 0..20 {
+            publish_object(&mut track, group, 3000).await.unwrap();
+        }
+        track.publish_done(track_ended()).unwrap();
+        for mut subscription in subscriptions {
+            let received = collect(&mut subscription).await.unwrap();
+            let groups = received.objects.keys().map(|at| at.group);
+            // The first ones may have been faster than PUBLISH_OK.
+            let groups: Vec<_> = groups.collect();
+            let expected: Vec<_> = (20 - groups.len() as u64..20).collect();
+            assert_eq!(groups, expected);
+            assert!(!groups.is_empty());
+        }
+        for (session, tracks) in subscribers {
+            drop(tracks);
+            session.close().await;
+        }
+        publisher.close().await;
+        net.finish().await;
+    })
+    .await;
+}
+
+/// The publisher makes the next object only when the fast subscriber has the last one. The slow
+/// one reads nothing until the end. A group is more than a stream may have under way, so the
+/// relay gives up those that it would have to keep for the slow one, and goes on with the next.
+async fn a_slow_subscriber_does_not_delay_the_others(client: Kind, server: Kind) {
+    const GROUPS: u64 = 3;
+    const OBJECTS: u64 = 50;
+    const SIZE: usize = 50_000;
+    const MAX_BYTES: usize = 500_000;
+    with_versions(async |version| {
+        let slow_version = version;
+        let fast_version = if version == Draft18 { Draft22 } else { Draft18 };
+        let mut settings = RelaySettings::default();
+        settings.forwarder.max_bytes = MAX_BYTES;
+        let mut config = Config::default();
+        config.settings.buffering_thresholds.per_session_send = 100_000;
+        let net = Net::with(client, server, settings, config);
+        let publisher = net.connect(version).await;
+        let _namespace = publish_live(&publisher).await;
+
+        let fast = net.connect(fast_version).await;
+        let slow = net.connect(slow_version).await;
+        let request = || SubscribeRequest::new(full_track_name("a"));
+        let accept = async {
+            match publisher.next_request().await.unwrap().unwrap() {
+                Request::Subscribe(request) => request.accept(SubscribeOk::default()).unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (mut track, reading) = tokio::join!(accept, fast.subscribe(request()));
+        let mut reading = reading.unwrap();
+        let mut paused = slow.subscribe(request()).await.unwrap();
+
+        // The last group has only one object.
+        for group in 0..=GROUPS {
+            let options = BeginSubgroupOptions::default();
+            let stream = track.begin_subgroup(group, SubgroupIdFormat::Zero, None, options);
+            let mut stream = stream.await.unwrap();
+            for id in 0..if group < GROUPS { OBJECTS } else { 1 } {
+                let mut header = ObjectHeader::new(group, id);
+                header.subgroup = Some(0);
+                let payload = Bytes::from(vec![id as u8; SIZE]);
+                stream.object(header, payload.clone()).await.unwrap();
+                loop {
+                    match reading.next_object().await.unwrap().unwrap() {
+                        ReceivedItem::Object(object) => {
+                            assert_eq!((object.header.group, object.header.id), (group, id));
+                            assert_eq!(object.payload, payload);
+                            break;
+                        }
+                        ReceivedItem::Other(TrackItem::Reset { .. }) => {
+                            panic!("it was fast enough")
+                        }
+                        _ => {}
+                    }
+                }
+                let buffered = net.relay.with(|relay| relay.buffered_bytes());
+                assert!(buffered <= MAX_BYTES, "{buffered}");
+            }
+            stream.end_of_subgroup().unwrap();
+        }
+        track.publish_done(track_ended()).unwrap();
+        while reading.next_object().await.unwrap().is_some() {}
+
+        let (mut objects, mut resets) = (vec![0; GROUPS as usize + 1], 0);
+        while let Some(item) = paused.next_object().await.unwrap() {
+            match item {
+                ReceivedItem::Object(object) => {
+                    let count = &mut objects[object.header.group as usize];
+                    // Until the stream ends, nothing is missing.
+                    assert_eq!(object.header.id, *count);
+                    *count += 1;
+                }
+                ReceivedItem::Other(TrackItem::Reset { code, .. }) => {
+                    assert_eq!(code, ResetStreamErrorCode::TOO_FAR_BEHIND);
+                    resets += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(resets, GROUPS, "{objects:?}");
+        assert!(
+            objects[..GROUPS as usize]
+                .iter()
+                .all(|count| *count < OBJECTS)
+        );
+        assert_eq!(objects.last(), Some(&1), "{objects:?}");
+        for session in [fast, slow, publisher] {
+            session.close().await;
+        }
+        net.finish().await;
+    })
+    .await;
+}
+
+/// It says how long. The relay has a clock only through its driver.
+async fn a_subscriber_waits_for_its_publisher(client: Kind, server: Kind) {
+    with_versions(async |version| {
+        let net = Net::new(client, server);
+        let subscriber = net.connect(Draft22).await;
+        let mut request = SubscribeRequest::new(full_track_name("a"));
+        request.params.rendezvous_timeout = Some(Duration::from_millis(50));
+        match subscriber.subscribe(request.clone()).await {
+            Err(Error::Request(error)) => assert_eq!(error.error_code, RequestErrorCode::TIMEOUT),
+            other => panic!("{other:?}"),
+        }
+        request.params.rendezvous_timeout = Some(LIMIT);
+        let publish = async {
+            sleep(Duration::from_millis(50)).await;
+            let publisher = net.connect(version).await;
+            let stock = Arc::new(Stock::default());
+            tokio::spawn(stock.clone().serve(runtime(), publisher.clone()));
+            let namespace = publish_live(&publisher).await;
+            (publisher, stock, namespace)
+        };
+        let (subscription, published) = tokio::join!(subscriber.subscribe(request), publish);
+        let (publisher, stock, _namespace) = published;
+        stock.push(0, 0, "hello");
+        stock.finish();
+        let received = collect(&mut subscription.unwrap()).await.unwrap();
+        assert_eq!(received.objects, stock.objects());
+        subscriber.close().await;
+        publisher.close().await;
+        net.finish().await;
+    })
+    .await;
+}
+
+/// Its session is gone without a word. The others learn that its namespace and its track are too.
+async fn a_publisher_that_goes_away(client: Kind, server: Kind) {
+    with_versions(async |version| {
+        let net = Net::new(client, server);
+        let mut watchers = Vec::new();
+        for version in [Draft18, Draft22] {
+            let session = net.connect(version).await;
+            let request = SubscribeNamespace::new(TrackNamespace::default());
+            let namespaces = session.subscribe_namespace(request).await.unwrap();
+            watchers.push((session, namespaces));
+        }
+        let publisher = net.connect(version).await;
+        let stock = Arc::new(Stock::default());
+        let serve = tokio::spawn(stock.clone().serve(runtime(), publisher.clone()));
+        let namespace = publish_live(&publisher).await;
+        let mut subscriptions = Vec::new();
+        for (session, namespaces) in &mut watchers {
+            let event = namespaces.next().await.unwrap();
+            assert_eq!(event, Some(NamespaceEvent::Namespace(live())));
+            let request = SubscribeRequest::new(full_track_name("a"));
+            subscriptions.push(session.subscribe(request).await.unwrap());
+        }
+        publisher.close().await;
+        drop(namespace);
+        let _ = serve.await.unwrap();
+        for ((session, mut namespaces), mut subscription) in watchers.into_iter().zip(subscriptions)
+        {
+            let event = namespaces.next().await.unwrap();
+            assert_eq!(event, Some(NamespaceEvent::NamespaceDone(live())));
+            let received = collect(&mut subscription).await.unwrap();
+            assert!(received.objects.is_empty());
+            // Nobody else has it.
+            let request = SubscribeRequest::new(full_track_name("a"));
+            match session.subscribe(request).await {
+                Err(Error::Request(error)) => {
+                    assert_eq!(error.error_code, RequestErrorCode::DOES_NOT_EXIST);
+                }
+                other => panic!("{other:?}"),
+            }
+            session.close().await;
+        }
+        net.finish().await;
+    })
+    .await;
+}
+
+async fn everybody_hears_a_goaway(client: Kind, server: Kind) {
+    let test = async {
+        let net = Net::new(client, server);
+        let sessions = [net.connect(Draft18).await, net.connect(Draft22).await];
+        // They are guests when they have their first answer.
+        for session in &sessions {
+            let request = SubscribeNamespace::new(live());
+            drop(session.subscribe_namespace(request).await.unwrap());
+        }
+        let mut goaway = Goaway::default();
+        goaway.timeout = Some(SECOND);
+        net.relay.goaway(&goaway);
+        for session in sessions {
+            match session.next_event().await.unwrap() {
+                Some(Event::Goaway(goaway)) => log::debug!("{goaway:?}"),
+                other => panic!("{other:?}"),
+            }
+            session.close().await;
+        }
+        net.relay.close().await;
+        net.finish().await;
+    };
+    timeout(LIMIT, test).await.expect("this takes too long");
+}

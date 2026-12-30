@@ -1,0 +1,150 @@
+//! A relay, as moxygen's `moqrelayserver` is one. Clients of both drafts can use it, and talk to
+//! each other through it, over QUIC or over WebTransport, on the same port.
+//!
+//! Whoever wants to be found publishes his namespace or his tracks. The others can subscribe to
+//! those, fetch them, and ask what there is.
+//!
+//! SIGUSR1 sends GOAWAY to all clients.
+
+#[path = "../util/relay.rs"]
+mod relay;
+#[path = "../util/mod.rs"]
+mod util;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use clap::{ArgAction, Parser};
+use moqr::{CacheSettings, RelaySettings};
+use moqt::proto::{Goaway, SessionCloseErrorCode, TrackNamespace, Version};
+use moqt::transport::quic::quinn::transport_config;
+use moqt::transport::web_transport::quinn::{QuinnWebTransport, server_config};
+use moqt::{Config, Connection, MoQRelaySession, Transport};
+use tokio::task::JoinSet;
+
+use relay::Relay;
+
+#[derive(Parser)]
+struct Args {
+    /// The certificate, as PEM
+    #[arg(long)]
+    cert: PathBuf,
+    /// The key, as PEM
+    #[arg(long)]
+    key: PathBuf,
+    /// The path that clients have to ask for
+    #[arg(long, default_value = "/moq-relay")]
+    endpoint: String,
+    /// Where it listens
+    #[arg(long, default_value = "[::]:9668")]
+    listen: SocketAddr,
+    /// Versions of the draft, the best one first
+    #[arg(long, value_delimiter = ',', default_value = "22,18", value_parser = util::parse_versions)]
+    versions: Vec<Version>,
+    /// Only namespaces that begin with these fields: a/b/c
+    #[arg(long, value_delimiter = '/')]
+    allowed_ns: Vec<String>,
+    /// Keep objects, for those who fetch them
+    #[arg(long, default_value_t = true, action = ArgAction::Set)]
+    enable_cache: bool,
+    /// 0: no cache
+    #[arg(long, default_value_t = 100)]
+    max_cached_tracks: usize,
+    /// Older groups go first
+    #[arg(long, default_value_t = 3)]
+    max_cached_groups_per_track: usize,
+}
+
+impl Args {
+    fn settings(&self) -> RelaySettings {
+        let mut cache = CacheSettings::default();
+        cache.max_cached_tracks = self.max_cached_tracks;
+        cache.max_cached_groups_per_track = self.max_cached_groups_per_track;
+        let has_cache = self.enable_cache && self.max_cached_tracks > 0;
+        let mut settings = RelaySettings::default();
+        settings.cache = has_cache.then_some(cache);
+        settings.allowed_namespace_prefix = TrackNamespace::new(self.allowed_ns.clone());
+        settings
+    }
+
+    fn listen(&self) -> Result<QuinnWebTransport> {
+        let tls = util::server_tls(&self.cert, &self.key)?;
+        let quic = server_config(tls, &self.versions, transport_config())?;
+        let runtime = util::runtime()?;
+        let transport = QuinnWebTransport::server(runtime, self.listen, quic, &self.versions)?;
+        log::info!("listening on {}", transport.local_addr()?);
+        Ok(transport)
+    }
+}
+
+async fn serve_session(
+    relay: Relay,
+    endpoint: String,
+    connection: Box<dyn Connection>,
+) -> Result<()> {
+    let config = Config::default();
+    let session = MoQRelaySession::accept(util::runtime()?, connection, config).await?;
+    let (version, setup) = (session.version(), session.peer_setup());
+    log::info!("a client with {version:?}: {setup:?}");
+    if setup.path.as_deref() != Some(&endpoint) {
+        let path = setup.path.clone();
+        let code = SessionCloseErrorCode::INVALID_PATH;
+        session.close_with(code, "no such endpoint").await;
+        bail!("nothing is at {path:?}");
+    }
+    Ok(relay.run(session).await?)
+}
+
+/// SIGUSR1. Only Unix has it.
+struct GoawaySignal(#[cfg(unix)] tokio::signal::unix::Signal);
+
+impl GoawaySignal {
+    fn new() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(Self(signal(SignalKind::user_defined1())?))
+        }
+        #[cfg(not(unix))]
+        Ok(Self())
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        if self.0.recv().await.is_some() {
+            return;
+        }
+        std::future::pending().await
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    env_logger::init();
+    let args = Args::parse();
+    let mut goaway = GoawaySignal::new()?;
+    let relay = Relay::new(util::runtime()?, args.settings());
+    let transport = args.listen()?;
+    let mut sessions = JoinSet::new();
+    loop {
+        tokio::select! {
+            connection = transport.accept() => {
+                let connection = connection.context("the socket has failed")?;
+                let session = serve_session(relay.clone(), args.endpoint.clone(), connection);
+                sessions.spawn(session);
+            }
+            Some(result) = sessions.join_next() => log::info!("a session has ended: {result:?}"),
+            () = goaway.recv() => {
+                log::info!("GOAWAY to {} sessions", sessions.len());
+                relay.goaway(&Goaway::default());
+            }
+            _ = tokio::signal::ctrl_c() => break,
+        }
+    }
+    transport.close();
+    // Every client learns of the end.
+    relay.close().await;
+    sessions.shutdown().await;
+    Ok(())
+}
