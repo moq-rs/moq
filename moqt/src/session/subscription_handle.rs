@@ -1,8 +1,9 @@
 use std::future::poll_fn;
 
 use moqp::{
-    Command, ControlMessage, Goaway, RequestId, RequestUpdate, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, SubscribeOk, TrackItem,
+    Command, ControlMessage, Goaway, ObjectReceiver, ReceivedItem, RequestId, RequestUpdate,
+    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, SubscribeOk, TrackConsumer,
+    TrackItem,
 };
 
 use super::IncomingRequest;
@@ -21,6 +22,7 @@ pub struct SubscriptionHandle {
     handle: Handle,
     request_id: RequestId,
     subscribe_ok: Option<SubscribeOk>,
+    receiver: ObjectReceiver,
 }
 
 impl SubscriptionHandle {
@@ -29,6 +31,7 @@ impl SubscriptionHandle {
             handle,
             request_id,
             subscribe_ok: None,
+            receiver: ObjectReceiver::default(),
         }
     }
 
@@ -62,6 +65,24 @@ impl SubscriptionHandle {
     pub async fn next(&mut self) -> Result<Option<TrackItem>, Error> {
         let request_id = self.request_id;
         poll_fn(|cx| self.handle.with(|state| state.poll_item(request_id, cx))).await
+    }
+
+    /// The next whole object, or what else happens in the track. It puts together what `next`
+    /// gives in pieces, so use either this or `next`.
+    ///
+    /// The last item is `Other` with `PublishDone`, and then comes `None`. An object above 64 MiB is
+    /// left out, as `TooLarge` says. For another limit, use an `ObjectReceiver` with `next`.
+    pub async fn next_object(&mut self) -> Result<Option<ReceivedItem>, Error> {
+        loop {
+            if let Some(item) = self.receiver.poll_read() {
+                return Ok(Some(item));
+            }
+            let Some(item) = self.next().await? else {
+                return Ok(None);
+            };
+            // An error: a piece of what `next` has begun.
+            let _ = self.receiver.consume(self.request_id, item);
+        }
     }
 
     /// Changes the subscription. Returns when the publisher has agreed. If it does not,

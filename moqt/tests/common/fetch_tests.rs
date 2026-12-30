@@ -7,9 +7,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use moqt::proto::{
     AbsoluteLocation, ControlMessage, Event, Fetch, FetchOk, FillParameters, Goaway, GroupOrder,
-    LocationFilter, ObjectHeader, PublishDoneStatusCode, PublishStateNotify, RequestError,
-    RequestErrorCode, RequestId, RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode,
-    SubscribeOk, SubscribeRequest, TrackItem, TrackStatus, TrackStatusOk, Version,
+    LocationFilter, ObjectHeader, ObjectOrigin, PublishDoneStatusCode, PublishStateNotify,
+    ReceivedItem, RequestError, RequestErrorCode, RequestId, RequestUpdateOk,
+    RequestUpdateParameters, ResetStreamErrorCode, SubscribeOk, SubscribeRequest, TrackItem,
+    TrackStatus, TrackStatusOk, Version,
 };
 use moqt::{
     Error, FetchHandle, FetchPublisher, IncomingRequest, MoQSession, Request, SubscriptionHandle,
@@ -604,6 +605,73 @@ fn a_late_subscriber_misses_nothing(
             received.others.last(),
             Some(TrackItem::PublishDone(_))
         ));
+        client.close().await;
+    });
+}
+
+/// The same track in whole objects, from a subscription and from a FETCH.
+#[rstest]
+fn whole_objects_of_the_past_and_the_present(#[values(Draft18, Draft22)] version: Version) {
+    let mut options = Options::new(version);
+    // Each object is larger than what may wait, so it always comes in pieces.
+    options.client.subscription_receive = 5_000;
+    with_sessions(&options, async |simulation, client, server| {
+        let stock = Arc::new(Stock::default());
+        let runtime = simulation.dyn_runtime();
+        let serve = stock.clone().serve(runtime.clone(), server.clone());
+        runtime.spawn(Box::pin(async {
+            let _ = serve.await;
+        }));
+        let push = |number: u64| {
+            let payload = vec![u8::try_from(number).unwrap(); 20_000];
+            stock.push(number / 3, number % 3, payload);
+        };
+        (0..5).for_each(push);
+        let request = from_the_past(full_track_name("a"), LocationFilter::None);
+        let mut subscription = client.subscribe(request).await.unwrap();
+        (5..9).for_each(push);
+        stock.finish();
+
+        let (mut past, mut live, mut last) = (BTreeMap::new(), BTreeMap::new(), None);
+        while let Some(item) = subscription.next_object().await.unwrap() {
+            if let ReceivedItem::Object(object) = &item {
+                let objects = match object.origin {
+                    ObjectOrigin::Fill => &mut past,
+                    ObjectOrigin::Live => &mut live,
+                    origin => panic!("{origin:?}"),
+                };
+                let location = at(object.header.group, object.header.id);
+                objects.insert(location, object.payload.clone());
+            }
+            last = Some(item);
+        }
+        assert!(matches!(
+            last,
+            Some(ReceivedItem::Other(TrackItem::PublishDone(_)))
+        ));
+        let mut expected = stock.objects();
+        assert!(past.keys().eq(expected.keys().take(5)), "{:?}", past.keys());
+        assert!(live.keys().eq(expected.keys().skip(5)), "{:?}", live.keys());
+        past.append(&mut live);
+        assert!(past == expected);
+
+        let mut fetch = client.fetch(groups(1, 2)).unwrap();
+        let mut fetched = BTreeMap::new();
+        while let Some(item) = fetch.next_object().await.unwrap() {
+            match item {
+                ReceivedItem::Object(object) => {
+                    assert_eq!(object.origin, ObjectOrigin::Fetch);
+                    let location = at(object.header.group, object.header.id);
+                    fetched.insert(location, object.payload);
+                }
+                ReceivedItem::Other(
+                    TrackItem::BeginFetch { .. } | TrackItem::EndOfFetch { .. },
+                ) => {}
+                item => panic!("{item:?}"),
+            }
+        }
+        expected.retain(|location, _| location.group > 0);
+        assert!(fetched == expected);
         client.close().await;
     });
 }
