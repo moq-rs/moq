@@ -4,16 +4,16 @@
 </h1>
 <p align="center">
  <a href="https://github.com/moq-rs/moq/actions">
-  <img src="https://github.com/moq-rs/moq/workflows/cargo/badge.svg">
+  <img src="https://github.com/moq-rs/moq/workflows/cargo/badge.svg" alt="Build status">
  </a>
  <a href="https://deps.rs/repo/github/moq-rs/moq">
-  <img src="https://deps.rs/repo/github/moq-rs/moq/status.svg">
+  <img src="https://deps.rs/repo/github/moq-rs/moq/status.svg" alt="Dependency status">
  </a>
  <a href="https://crates.io/crates/moqt">
-  <img src="https://img.shields.io/crates/v/moqt.svg">
+  <img src="https://img.shields.io/crates/v/moqt.svg" alt="crates.io">
  </a>
  <a href="https://docs.rs/moqt">
-  <img src="https://docs.rs/moqt/badge.svg">
+  <img src="https://docs.rs/moqt/badge.svg" alt="Documentation">
  </a>
  <a href="https://doc.rust-lang.org/1.6.0/complement-project-faq.html#why-dual-mitasl2-license">
   <img src="https://img.shields.io/badge/license-MIT%2FApache--2.0-blue" alt="License: MIT/Apache 2.0">
@@ -23,39 +23,67 @@
  Media over QUIC - Transport
 </p>
 
-`moqt` is the async layer of MoQ Transport, for drafts 18 and 22. It connects the Sans-IO protocol in
-[`moqp`](https://crates.io/crates/moqp) with two things, each behind a trait:
+`moqt` is an async library for [Media over QUIC Transport][draft] (MOQT), drafts 18 and 22. It publishes and
+subscribes to live media, or to any other data, over QUIC and WebTransport.
 
-- **An async runtime**, like `tokio` or `smol`. The trait and both implementations are
-  those of `quinn`.
-- **A transport**, like QUIC or WebTransport, on `quinn` or on Cloudflare's `quiche`.
+- **One type for a session,** `MoQSession`, for clients and servers. Both sides can publish and subscribe.
+- **Any runtime.** `tokio` and `smol` are ready to use, and others need one trait.
+- **Four transports:** QUIC and WebTransport, each on `quinn` or on Cloudflare's `quiche`. WebTransport and
+  native QUIC can share a port.
+- **Safe to cancel.** Any future can be dropped at any time, so all of them can be in a `select!`.
+- **Limits everywhere.** Writing waits for room, and a track that nobody reads does not hold up the
+  others.
+- **Tested against others:** [Google's QUICHE and Meta's moxygen][interop].
 
-## A session
+The protocol itself is in [`moqp`](https://crates.io/crates/moqp), without I/O, and here as `moqt::proto`.
 
-There is one type for a session, `MoQSession`, for clients and servers. `connect` and
-`accept` make one, and then both sides can publish and subscribe. A task in the background
-does the work, so an application only awaits what it wants, in as many tasks as it likes:
+## Installation
+
+```toml
+[dependencies]
+moqt = "0.0.1"
+tokio = { version = "1", features = ["full"] }
+```
+
+## A client
+
+This program subscribes to the track of the
+[date server](https://github.com/moq-rs/moq/tree/master/examples#the-time) and prints its objects. It trusts the
+certificate in `cert.pem`, and nothing else.
 
 ```rust,no_run
-use std::net::SocketAddr;
+use std::error::Error;
 use std::sync::Arc;
 
-use moqt::proto::{FullTrackName, SubscribeRequest, TrackItem, TrackNamespace};
-use moqt::{Config, Error, MoQSession, Runtime, Transport};
+use moqt::proto::{FullTrackName, ReceivedItem, SubscribeRequest, TrackNamespace, Version};
+use moqt::transport::quic::quinn::{QuinnTransport, client_config, rustls, transport_config};
+use moqt::{Config, MoQSession, TokioRuntime};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 
-async fn watch(
-    runtime: Arc<dyn Runtime>,
-    transport: &dyn Transport,
-    addr: SocketAddr,
-) -> Result<(), Error> {
-    let uri = "moqt://relay.example.com:4433/live";
-    let config = Config::default();
-    let session = MoQSession::connect(runtime, transport, addr, uri, config).await?;
-    let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    // The transport: QUIC, from any free port.
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_file("cert.pem")?)?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let quic = client_config(tls, Version::ALL, transport_config())?;
+    let runtime = Arc::new(TokioRuntime);
+    let transport = QuinnTransport::client(runtime.clone(), "127.0.0.1:0".parse()?, quic)?;
+
+    // The session.
+    let (addr, uri) = ("127.0.0.1:9667".parse()?, "moqt://localhost:9667");
+    let session = MoQSession::connect(runtime, &transport, addr, uri, Config::default()).await?;
+
+    // The track.
+    let track = FullTrackName::new(TrackNamespace::new(["moq-date"]), "date");
     let mut subscription = session.subscribe(SubscribeRequest::new(track)).await?;
-    while let Some(item) = subscription.next().await? {
-        if let TrackItem::ObjectPayload { payload, .. } = item {
-            println!("{} bytes", payload.len());
+    while let Some(item) = subscription.next_object().await? {
+        if let ReceivedItem::Object(object) = item {
+            println!("{}", String::from_utf8_lossy(&object.payload));
         }
     }
     session.close().await;
@@ -63,12 +91,18 @@ async fn watch(
 }
 ```
 
-Each connection of a server has a session of its own, and any number of them run at once:
+## A server
+
+Each connection has a session of its own, in a task of its own. The requests of the client come out of
+`next_request`, and wait for an answer:
 
 ```rust,no_run
 use std::sync::Arc;
 
-use moqt::proto::{RequestError, RequestErrorCode, SubscribeOk};
+use moqt::proto::{
+    BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, RequestError,
+    RequestErrorCode, SubgroupIdFormat, SubscribeOk,
+};
 use moqt::{Config, Error, MoQSession, Request, Runtime, TrackPublisher, Transport};
 
 async fn serve(runtime: Arc<dyn Runtime>, transport: &dyn Transport) {
@@ -86,14 +120,31 @@ async fn serve_session(session: Result<MoQSession, Error>) -> Result<(), Error> 
     let session = session?;
     while let Some(request) = session.next_request().await? {
         match request {
-            Request::Subscribe(request) => publish(request.accept(SubscribeOk::default())?).await?,
+            Request::Subscribe(request) => {
+                publish(request.accept(SubscribeOk::default())?).await?;
+            }
             other => other.reject(RequestError::new(RequestErrorCode::NOT_SUPPORTED, ""))?,
         }
     }
     Ok(())
 }
-# async fn publish(_: TrackPublisher) -> Result<(), Error> { Ok(()) }
+
+/// Sends one group with one object, and ends the track.
+async fn publish(mut track: TrackPublisher) -> Result<(), Error> {
+    let options = BeginSubgroupOptions::default();
+    let mut stream = track.begin_subgroup(0, SubgroupIdFormat::Zero, None, options).await?;
+    let mut header = ObjectHeader::new(0, 0);
+    header.subgroup = Some(0);
+    stream.object(header, "hello".into()).await?;
+    stream.end_of_subgroup()?;
+    track.publish_done(PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, ""))
+}
 ```
+
+The transport of a server is `QuinnTransport::server` with a `server_config`, or one of the
+[others](#features).
+
+## What a session can do
 
 | Method | What it gives |
 | --- | --- |
@@ -105,9 +156,8 @@ async fn serve_session(session: Result<MoQSession, Error>) -> Result<(), Error> 
 | `next_request` | what the peer wants, to be accepted or rejected |
 | `goaway`, `drain`, `close` | ways to end the session |
 
-Whoever drops a handle ends what it stands for. A future that is dropped loses nothing, so all of them
-can be in a `select!`. `MoQRelaySession` is a session for a relay, like the one of
-[`moqr`](https://crates.io/crates/moqr).
+Whoever drops a handle ends what it stands for: a subscription is cancelled, a request is refused, a
+stream is reset.
 
 ## Only a part of a track
 
@@ -131,8 +181,8 @@ async fn thumbnails(session: &MoQSession, track: FullTrackName) -> Result<Subscr
 ```
 
 They are parameters like all others: in SUBSCRIBE, FETCH, SUBSCRIBE_TRACKS, and in an update of a
-subscription. A peer has to say that it takes them. If it has not, the call returns an error at once, and
-the session goes on.
+subscription. If the peer does not take filters, the call returns an error at once, and the session goes
+on.
 
 ## Features
 
@@ -140,39 +190,70 @@ the session goes on.
 | --- | --- | --- |
 | `runtime-tokio` | yes | `TokioRuntime` |
 | `runtime-smol` | | `SmolRuntime` |
-| `transport-quinn` | yes | `QuinnTransport`, QUIC on `quinn` |
-| `web-transport-quinn` | yes | `QuinnWebTransport`. It has `transport-quinn` in it |
-| `transport-quiche` | | `QuicheTransport`, QUIC on Cloudflare's `quiche` |
-| `web-transport-quiche` | | `QuicheWebTransport`. It has `transport-quiche` in it |
+| `transport-quinn` | yes | `QuinnTransport`: QUIC on `quinn` |
+| `web-transport-quinn` | yes | `QuinnWebTransport`: WebTransport on `quinn`. Includes `transport-quinn` |
+| `transport-quiche` | | `QuicheTransport`: QUIC on Cloudflare's `quiche` |
+| `web-transport-quiche` | | `QuicheWebTransport`: WebTransport on `quiche`. Includes `transport-quiche` |
 
-The two on `quiche` build BoringSSL, so they need `cmake` and a C++ compiler. All of them use the same
-`Runtime` for their tasks, sockets and timers.
+Every runtime works with every transport. The two on `quiche` build BoringSSL, so they need `cmake` and a
+C++ compiler. For `smol` in place of `tokio`:
+
+```toml
+[dependencies]
+moqt = { version = "0.0.1", default-features = false, features = ["runtime-smol", "transport-quinn"] }
+```
+
+For another runtime or transport, implement the trait `Runtime` or `Transport`.
 
 ## WebTransport
 
-A session is the same over WebTransport, also its URI, `moqt://host:port/path`. A server for
-WebTransport can take native QUIC on the same port: the client says in the handshake what it wants.
+A session over WebTransport is the same, and so is its URI, `moqt://host:port/path`. Only the transport is
+another one. A server for WebTransport can take native QUIC on the same port: the client says in the
+handshake what it wants.
 
-HTTP/3 and WebTransport are a layer of `moqt` itself, without I/O, which needs only the streams and
-datagrams of a connection. So it also works on a QUIC transport of yours, one with the traits
-`QuicTransport` and `QuicConnection`. It opens one session per connection, and serves nothing else
-over HTTP/3.
+HTTP/3 and WebTransport are a layer of `moqt` itself, without I/O. It also works on a QUIC transport of
+yours, one with the traits `QuicTransport` and `QuicConnection`. It has one session per connection, and serves
+nothing else over HTTP/3.
 
-## Speed
+## Performance
 
 MOQT costs little next to QUIC: over loopback, plain `quinn` is at most about a tenth faster. What a
 server with many clients can send depends mostly on how the system takes packets. macOS takes them one by
-one, and there a runtime with one or two threads sends more than one with a thread for each processor,
-since these get in each other's way at the socket. `cargo bench -p moqt --bench throughput` measures it on
-your computer, and `TOKIO_WORKER_THREADS` sets the number of threads for it.
+one, and there a runtime with one or two threads sends more than one with a thread for each processor.
+To measure it on your computer:
 
-## Complete programs
+```bash
+cargo bench -p moqt --bench throughput
+```
+
+`TOKIO_WORKER_THREADS` sets the number of threads.
+
+## Examples
 
 | Program | What it shows |
 | --- | --- |
 | [`moq_date_server`](https://github.com/moq-rs/moq/tree/master/examples/examples/date/moq_date_server.rs) | publishes a track, as a server or to a relay |
 | [`moq_text_client`](https://github.com/moq-rs/moq/tree/master/examples/examples/text/moq_text_client.rs) | subscribes to a track |
 | [`chat_client`](https://github.com/moq-rs/moq/tree/master/examples/examples/chat/client.rs) | several peers that publish and subscribe |
-| [`moq_relay_server`](https://github.com/moq-rs/moq/tree/master/examples/examples/relay/moq_relay_server.rs) | stands between them |
+| [`moq_relay_server`](https://github.com/moq-rs/moq/tree/master/examples/examples/relay/moq_relay_server.rs) | stands between them, with [`moqr`](https://crates.io/crates/moqr) |
 
 [How to run them](https://github.com/moq-rs/moq/tree/master/examples)
+
+## Documentation
+
+- [API documentation](https://docs.rs/moqt), with a guide
+- [Conformance table](https://github.com/moq-rs/moq/blob/master/docs/conformance.md): the rules of both
+  drafts, and the tests that show them
+- [Interop tests][interop]
+
+## Minimum supported Rust version
+
+Rust 1.89.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](https://github.com/moq-rs/moq/blob/master/LICENSE-APACHE)
+or [MIT license](https://github.com/moq-rs/moq/blob/master/LICENSE-MIT) at your option.
+
+[draft]: https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.txt
+[interop]: https://github.com/moq-rs/moq/tree/master/interop

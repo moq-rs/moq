@@ -24,31 +24,42 @@ pub enum ObjectOrigin {
     Fetch,
 }
 
+/// A whole object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReceivedObject {
+    /// How it has come.
     pub origin: ObjectOrigin,
-    /// `None`: it was a datagram.
+    /// The stream that it was on, or `None` for a datagram.
     pub data_stream_id: Option<DataStreamId>,
-    /// With `header.status`: an end of a group or a track is an object without a payload.
+    /// All about the object but its payload.
+    ///
+    /// Look at [`ObjectHeader::status`]: the end of a group or of the track is also an object,
+    /// without a payload.
     pub header: ObjectHeader,
+    /// The payload.
     pub payload: Bytes,
-    /// When it has begun to arrive. Whoever passes it on leaves this as it is.
+    /// When the object has begun to arrive. Whoever passes it on leaves this as it is.
     pub at: Instant,
 }
 
+/// What an [`ObjectReceiver`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReceivedItem {
+    /// A whole object.
     Object(ReceivedObject),
-    /// There was no room for this one, so it was left out. See `ObjectReceiver::new`.
+    /// An object for which there was no room, so it was left out. See [`ObjectReceiver::new`].
     TooLarge {
+        /// How it has come.
         origin: ObjectOrigin,
+        /// All about the object but its payload.
         header: ObjectHeader,
+        /// The length of the payload in bytes.
         length: u64,
     },
-    /// What is no part of an object, as it came: where a stream begins and ends, the ranges
-    /// that a FETCH reports as missing, and PUBLISH_DONE.
+    /// What is no part of an object, as it came: where a stream begins and ends, the ranges that a
+    /// FETCH reports as missing, and PUBLISH_DONE.
     Other(TrackItem),
 }
 
@@ -69,15 +80,49 @@ struct Unfinished {
     is_skipped: bool,
 }
 
-/// Puts the objects of one subscription or one FETCH together. It is the end of a chain of
-/// consumers: `consume` takes the pieces, and `poll_read` gives the objects.
+/// Puts the objects of one subscription or one FETCH together.
+///
+/// It is the end of a chain of consumers: [`consume`](TrackConsumer::consume) takes the pieces, and
+/// [`poll_read`](Self::poll_read) returns the objects. The request is always the same, so the ID
+/// that `consume` gets does not matter.
 ///
 /// The objects of a stream stay in order. Those of a fill come from the same receiver, and
-/// `ReceivedObject::origin` tells them apart. If a stream is reset in the middle of an object, that
-/// object is dropped.
+/// [`ReceivedObject::origin`] tells them apart. If a stream is reset in the middle of an object,
+/// that object is dropped.
 ///
-/// The last item is `Other`, with the end of the stream for a FETCH, and with PUBLISH_DONE for a
-/// subscription. By then all its streams have ended.
+/// The last item is a [`ReceivedItem::Other`]: PUBLISH_DONE for a subscription, and the end of the
+/// stream for a FETCH.
+///
+/// # Errors
+///
+/// `consume` returns [`TooFarBehind`](MoQPublishError::TooFarBehind) if too much waits to be read.
+/// The item was not taken then: call `poll_read`, and try again.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Instant;
+///
+/// use moqp::{
+///     DataStreamId, Error, ObjectHeader, ObjectReceiver, ReceivedItem, RequestId, TrackConsumer,
+/// };
+///
+/// fn main() -> Result<(), Error> {
+///     let (request, stream) = (RequestId::Local(0), DataStreamId::new(0));
+///     let mut receiver = ObjectReceiver::default();
+///     receiver.begin_fetch(request, stream)?;
+///     receiver.begin_object(request, stream, ObjectHeader::new(4, 0), 10, Instant::now())?;
+///     receiver.object_payload(request, stream, "in two".into())?;
+///     receiver.object_payload(request, stream, " pcs".into())?;
+///
+///     assert!(matches!(receiver.poll_read(), Some(ReceivedItem::Other(_))));
+///     let Some(ReceivedItem::Object(object)) = receiver.poll_read() else {
+///         panic!("the object is complete");
+///     };
+///     assert_eq!(object.payload, "in two pcs");
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug)]
 pub struct ObjectReceiver {
     streams: BTreeMap<DataStreamId, Stream>,
@@ -104,10 +149,13 @@ fn bytes_of(item: &ReceivedItem) -> usize {
 }
 
 impl ObjectReceiver {
+    /// The limit of [`ObjectReceiver::default`]: 64 MiB.
     pub const DEFAULT_MAX_BYTES: usize = 64 << 20;
 
-    /// `max_bytes`: an object that is larger is left out. So is one that finds no room, because
-    /// too many others are incomplete at the same time.
+    /// Creates a receiver that holds about `max_bytes` at most.
+    ///
+    /// An object that is larger is left out, and reported as [`ReceivedItem::TooLarge`]. So is one
+    /// that finds no room, because too many others are incomplete at the same time.
     pub fn new(max_bytes: usize) -> Self {
         Self {
             streams: BTreeMap::new(),
@@ -118,7 +166,7 @@ impl ObjectReceiver {
         }
     }
 
-    /// The next object, or what else has happened.
+    /// Returns the next object, or what else has happened.
     pub fn poll_read(&mut self) -> Option<ReceivedItem> {
         let item = self.ready.pop_front()?;
         self.ready_bytes -= bytes_of(&item);

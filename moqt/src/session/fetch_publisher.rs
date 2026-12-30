@@ -1,3 +1,5 @@
+//! The answer to a FETCH, and streams with objects of the past.
+
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -13,13 +15,34 @@ use super::subscription_handle::next_update;
 use super::track_publisher::begin_stream;
 use crate::Error;
 
-/// A FETCH that we answer. The objects go to the stream of `begin_fetch`, which can be in a
-/// task of its own.
+/// A FETCH that we answer, from `accept` or [`accept_later`](super::IncomingRequest::accept_later)
+/// of its request.
 ///
-/// It has to stay until `begin_fetch` and `fetch_ok` were called. If it is dropped before, the
-/// FETCH ends with INTERNAL_ERROR. After that, the stream goes on without it.
+/// The objects go to the stream of [`begin_fetch`](Self::begin_fetch), which can be in a task of
+/// its own.
 ///
-/// If the subscriber has cancelled the FETCH, `Error::DeliveryCancelled` says so.
+/// Keep this until the answer was given and the stream has begun. If it is dropped before, the
+/// FETCH ends with an error. After that, the stream goes on without it.
+///
+/// [`Error::DeliveryCancelled`] means that the subscriber has cancelled the FETCH.
+///
+/// # Examples
+///
+/// ```no_run
+/// use moqt::proto::{AbsoluteLocation, Fetch, FetchOk, ObjectHeader};
+/// use moqt::{Error, IncomingRequest};
+///
+/// /// Answers with a single object.
+/// async fn serve(request: IncomingRequest<Fetch>) -> Result<(), Error> {
+///     let end = AbsoluteLocation::new(0, 0);
+///     let mut fetch = request.accept(FetchOk::new(end, false))?;
+///     let mut stream = fetch.begin_fetch().await?;
+///     let mut header = ObjectHeader::new(end.group, end.object);
+///     header.subgroup = Some(0);
+///     stream.object(header, "the first one".into()).await?;
+///     stream.end_of_fetch()
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "a FETCH that is dropped ends"]
 pub struct FetchPublisher {
@@ -39,13 +62,15 @@ impl FetchPublisher {
         }
     }
 
-    /// As in the events of `MoQSession::next_event`.
+    /// Returns the ID that this request has in the events of
+    /// [`MoQSession::next_event`](super::MoQSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }
 
-    /// The answer, after `IncomingRequest::accept_later`. It may come at any time: before the
-    /// objects, between them, or when all of them have gone.
+    /// Gives the answer, after [`accept_later`](super::IncomingRequest::accept_later).
+    ///
+    /// It may come at any time: before the objects, between them, or when all of them have gone.
     pub fn fetch_ok(&mut self, ok: FetchOk) -> Result<(), Error> {
         let request_id = self.request_id;
         let message = ControlMessage::FetchOk(ok);
@@ -59,10 +84,10 @@ impl FetchPublisher {
         Ok(())
     }
 
-    /// Begins the only stream of a FETCH. It is needed also if there is no object. This returns
-    /// at once, unless too much waits already.
+    /// Begins the only stream of a FETCH. It is needed even if there is no object.
     ///
-    /// If the future is dropped, there is no stream yet.
+    /// This returns at once, unless too much is waiting already. If the future is dropped, there is
+    /// no stream yet.
     pub async fn begin_fetch(&mut self) -> Result<FetchStreamPublisher, Error> {
         let item = |data_stream_id| TrackItem::BeginFetch { data_stream_id };
         let writer = begin_stream(&self.handle, self.request_id, item).await?;
@@ -70,13 +95,16 @@ impl FetchPublisher {
         Ok(FetchStreamPublisher { writer })
     }
 
-    /// The subscriber wants another priority. An answer that is no `accept` ends the FETCH.
-    /// `None`: there will be no more, because the FETCH has ended.
+    /// Waits until the subscriber asks for another priority. Returns `None` when the FETCH has
+    /// ended.
+    ///
+    /// Any answer but `accept` ends the FETCH.
     pub async fn next_update(&mut self) -> Result<Option<IncomingRequest<RequestUpdate>>, Error> {
         next_update(&self.handle, self.request_id).await
     }
 
-    /// Asks the subscriber to fetch again, from somewhere else. See `TrackPublisher::goaway`.
+    /// Asks the subscriber to fetch again from somewhere else, as
+    /// [`TrackPublisher::goaway`](super::TrackPublisher::goaway) does for a track.
     pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
         let request_id = self.request_id;
         self.handle.with(|state| state.goaway(request_id, goaway))
@@ -104,13 +132,14 @@ impl Drop for FetchPublisher {
     }
 }
 
-/// The objects of a FETCH or of a fill, in the order that was asked for. If it is dropped before
-/// its end, the stream is reset.
+/// The stream of a FETCH or of a fill, with objects in the order that was asked for.
 ///
-/// Objects that are left out do not exist, as far as the subscriber can tell. If that is not
-/// so, an `end_of_...` says it.
+/// End it with [`end_of_fetch`](Self::end_of_fetch): dropping it before that resets the stream.
 ///
-/// `Error::DeliveryCancelled` means that this stream has ended early.
+/// Objects that are left out do not exist, as far as the subscriber can tell. If that is not so,
+/// one of the methods `end_of_…_range` has to say it.
+///
+/// [`Error::DeliveryCancelled`] means that this stream has ended early.
 #[derive(Debug)]
 #[must_use = "a stream that is dropped is reset"]
 pub struct FetchStreamPublisher {
@@ -122,20 +151,29 @@ impl FetchStreamPublisher {
         Self { writer }
     }
 
-    /// As in the events of `MoQSession::next_event`.
+    /// Returns the ID that this stream has in the events of
+    /// [`MoQSession::next_event`](super::MoQSession::next_event).
     pub fn data_stream_id(&self) -> DataStreamId {
         self.writer.data_stream_id
     }
 
-    /// Sends a whole object. Waits until there is room for it. `header.subgroup`: `None` if it
-    /// was sent as a datagram.
+    /// Sends a whole object. Waits until there is room for it.
+    ///
+    /// `header.subgroup` is the subgroup that the object belongs to, or `None` if it was sent as a
+    /// datagram originally.
+    ///
+    /// # Cancel safety
     ///
     /// If the future is dropped, the object goes out whole, or not at all.
     pub async fn object(&mut self, header: ObjectHeader, payload: Bytes) -> Result<(), Error> {
         self.writer.object(header, payload).await
     }
 
-    /// As `StreamPublisher::begin_object`. Here, no delivery timeout counts from `at`.
+    /// Begins an object with a payload of `length` bytes, which
+    /// [`object_payload`](Self::object_payload) sends. Waits until there is room for it.
+    ///
+    /// `at` is as in [`StreamPublisher::begin_object`](super::StreamPublisher::begin_object), but
+    /// no delivery timeout counts from there.
     pub async fn begin_object(
         &mut self,
         header: ObjectHeader,
@@ -145,14 +183,16 @@ impl FetchStreamPublisher {
         self.writer.begin_object(header, length, at).await
     }
 
-    /// A piece of the object that was begun. Waits until there is room for it.
+    /// Sends a piece of the object that was begun. Waits until there is room for it.
     ///
-    /// If the future is dropped, the payload goes out nevertheless.
+    /// # Cancel safety
+    ///
+    /// If the future is dropped, the payload goes out nevertheless. Do not send it again.
     pub async fn object_payload(&mut self, payload: Bytes) -> Result<(), Error> {
         self.writer.object_payload(payload).await
     }
 
-    /// Up to `end`, and with it, there is no object besides those that were sent.
+    /// Says that up to `end`, inclusive, there is no object besides those that were sent.
     pub async fn end_of_non_existent_range(&mut self, end: AbsoluteLocation) -> Result<(), Error> {
         let data_stream_id = self.data_stream_id();
         let item = TrackItem::EndOfNonExistentRange {
@@ -162,7 +202,7 @@ impl FetchStreamPublisher {
         self.writer.write(item, Bytes::new()).await
     }
 
-    /// Up to `end`, and with it, there may be objects that we do not know.
+    /// Says that up to `end`, inclusive, there may be objects that we do not know.
     pub async fn end_of_unknown_range(&mut self, end: AbsoluteLocation) -> Result<(), Error> {
         let data_stream_id = self.data_stream_id();
         let item = TrackItem::EndOfUnknownRange {
@@ -172,8 +212,11 @@ impl FetchStreamPublisher {
         self.writer.write(item, Bytes::new()).await
     }
 
-    /// The same, because we have waited for them too long. Only at draft 22: at draft 18, use
-    /// `end_of_unknown_range`.
+    /// Says that up to `end`, inclusive, objects may be missing because we have waited for them too
+    /// long.
+    ///
+    /// Only draft 22 has this. At draft 18, use
+    /// [`end_of_unknown_range`](Self::end_of_unknown_range).
     pub async fn end_of_timed_out_range(&mut self, end: AbsoluteLocation) -> Result<(), Error> {
         let data_stream_id = self.data_stream_id();
         let item = TrackItem::EndOfTimedOutRange {
@@ -183,7 +226,7 @@ impl FetchStreamPublisher {
         self.writer.write(item, Bytes::new()).await
     }
 
-    /// The end of the stream. It does not wait: what was written goes out first.
+    /// Ends the stream in good order. This does not wait: what was written goes out first.
     pub fn end_of_fetch(self) -> Result<(), Error> {
         self.writer.end()
     }

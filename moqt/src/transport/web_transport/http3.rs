@@ -1,3 +1,5 @@
+//! HTTP/3 and WebTransport between a QUIC connection and one session, without I/O.
+
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::time::{Duration, Instant};

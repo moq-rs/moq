@@ -1,3 +1,5 @@
+//! The order in which streams with data get what is scarce (section 5.1).
+
 use std::collections::{BTreeSet, HashMap};
 
 use crate::{DataStreamId, RankInRequest, RequestId};

@@ -1,3 +1,9 @@
+//! The objects of a track, in pieces, and the trait for whoever takes them.
+//!
+//! Track data looks the same in both directions. So a session, a receiver of whole objects, a
+//! filter and the forwarder of a relay are all a [`TrackConsumer`], and can be put one behind the
+//! other.
+
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -7,79 +13,131 @@ use crate::{
     ResetStreamErrorCode, SubgroupIdFormat,
 };
 
-/// Track data, the same in both directions.
+/// One piece of a track.
+///
+/// Objects travel on data streams, and any number of them can be open at the same time. The items
+/// of one stream come in this order:
+///
+/// 1. [`BeginSubgroup`](Self::BeginSubgroup), [`BeginFill`](Self::BeginFill) or
+///    [`BeginFetch`](Self::BeginFetch).
+/// 2. For each object, a [`BeginObject`](Self::BeginObject), and then its payload in any number of
+///    [`ObjectPayload`](Self::ObjectPayload) items. In a fill or a FETCH, there can be ranges
+///    without objects in between.
+/// 3. [`EndOfSubgroup`](Self::EndOfSubgroup), [`EndOfFetch`](Self::EndOfFetch), or a
+///    [`Reset`](Self::Reset), which can come at any time.
+///
+/// An object can also travel in a [`Datagram`](Self::Datagram), without a stream. A subscription
+/// ends with [`PublishDone`](Self::PublishDone), after all of its streams.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TrackItem {
+    /// Begins the stream of a subgroup.
     BeginSubgroup {
+        /// The new stream.
         data_stream_id: DataStreamId,
+        /// The Group ID of all objects on the stream.
         group: u64,
+        /// The Subgroup ID of all objects on the stream.
         subgroup: SubgroupIdFormat,
-        /// `None`: the priority of the track.
+        /// The Publisher Priority of the subgroup. `None` stands for that of the track.
         priority: Option<u8>,
+        /// What else the header says.
         options: BeginSubgroupOptions,
     },
-    /// `update` names the REQUEST_UPDATE that asked, if SUBSCRIBE did not.
+    /// Begins a fill: objects from before the subscription, which it has asked for with
+    /// [`FillParameters`](crate::FillParameters).
     BeginFill {
+        /// The new stream.
         data_stream_id: DataStreamId,
+        /// The REQUEST_UPDATE that has asked for the fill. `None`: it was the SUBSCRIBE.
         update: Option<RequestId>,
     },
+    /// Begins the response to a FETCH.
     BeginFetch {
+        /// The new stream.
         data_stream_id: DataStreamId,
     },
-    /// Starts an object. `length` payload bytes follow in `ObjectPayload` items.
-    /// `at`: when it arrived from upstream or was produced. Delivery timeouts
-    /// count from here, so a relay passes it on unchanged.
+    /// Begins an object. Its payload follows, unless it is empty.
     BeginObject {
+        /// The stream.
         data_stream_id: DataStreamId,
+        /// All about the object but its payload.
         header: ObjectHeader,
+        /// The length of the payload in bytes.
         length: u64,
+        /// When the object has arrived, or was made. Delivery timeouts count from here, so a relay
+        /// passes it on unchanged.
         at: Instant,
     },
+    /// The next part of the payload.
     ObjectPayload {
+        /// The stream.
         data_stream_id: DataStreamId,
+        /// The bytes. All parts of an object together have the length that its beginning has
+        /// announced.
         payload: Bytes,
     },
-    /// FETCH and fill streams only, as are the next two. `end` is inclusive.
+    /// In a fill or a FETCH: there are no objects from the last one up to a location.
     EndOfNonExistentRange {
+        /// The stream.
         data_stream_id: DataStreamId,
+        /// The last location of the range, inclusive.
         end: AbsoluteLocation,
     },
+    /// In a fill or a FETCH: it is not known whether there are objects from the last one up to a
+    /// location.
     EndOfUnknownRange {
+        /// The stream.
         data_stream_id: DataStreamId,
+        /// The last location of the range, inclusive.
         end: AbsoluteLocation,
     },
-    /// Draft 22 only.
+    /// In a fill or a FETCH: objects up to a location have not come in time. See
+    /// [`FetchParameters::fill_timeout`](crate::FetchParameters::fill_timeout). Draft 22 only.
     EndOfTimedOutRange {
+        /// The stream.
         data_stream_id: DataStreamId,
+        /// The last location of the range, inclusive.
         end: AbsoluteLocation,
     },
-    /// Terminal for the stream: FIN.
+    /// Ends the stream of a subgroup normally.
     EndOfSubgroup {
+        /// The stream.
         data_stream_id: DataStreamId,
     },
-    /// The same, for FETCH and fill streams.
+    /// Ends the stream of a FETCH or a fill normally.
     EndOfFetch {
+        /// The stream.
         data_stream_id: DataStreamId,
     },
-    /// Terminal for the stream: RESET_STREAM.
+    /// Ends any stream early, even in the middle of an object.
     Reset {
+        /// The stream.
         data_stream_id: DataStreamId,
+        /// The reason.
         code: ResetStreamErrorCode,
     },
+    /// A whole object without a stream. It may get lost on the way.
     Datagram {
+        /// All about the object but its payload. It has no Subgroup ID.
         header: ObjectHeader,
+        /// The payload.
         payload: Bytes,
+        /// Whether this is the last object of its group.
         last_in_group: bool,
+        /// When the object has arrived, or was made, as in [`BeginObject`](Self::BeginObject).
         at: Instant,
     },
-    /// Terminal for the request: PUBLISH_DONE. The subscriber also gets one, made
-    /// up by the session, if an accepted subscription ends in any other way.
+    /// Ends the subscription. Nothing follows.
+    ///
+    /// Each accepted subscription ends with exactly one of them. If the publisher has not sent it,
+    /// for example because the connection was lost, the session makes one up.
     PublishDone(PublishDone),
 }
 
 impl TrackItem {
-    /// `None`: it is about the request itself, or a datagram.
+    /// Returns the stream that the item belongs to, or `None` for a datagram and for the end of the
+    /// subscription.
     pub fn data_stream_id(&self) -> Option<DataStreamId> {
         match self {
             Self::BeginSubgroup { data_stream_id, .. }
@@ -104,9 +162,11 @@ impl TrackItem {
         )
     }
 
-    /// For a `BeginSubgroup`: how the stream begins if we pass it on only from this object.
-    /// `first_object`: the one that the stream began with when we got it. Other items do not
-    /// change.
+    /// Adapts a [`BeginSubgroup`](Self::BeginSubgroup) for a stream that passes on only the objects
+    /// from `object` on.
+    ///
+    /// `first_object` is the one with which the stream has begun originally. Items of other kinds
+    /// stay as they are.
     #[must_use]
     pub fn from_object(mut self, first_object: u64, object: u64) -> Self {
         if let Self::BeginSubgroup {
@@ -124,23 +184,54 @@ impl TrackItem {
     }
 }
 
-/// 11.3.1.
+/// What the header of a subgroup says about its objects (section 11.3.1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct BeginSubgroupOptions {
-    /// The stream carries the group's last object.
+    /// Whether the last object of the group is on this stream.
     pub contains_last_in_group: bool,
-    /// The stream starts at the subgroup's first object.
+    /// Whether the stream begins with the first object of the subgroup.
     pub begins_with_first_object: bool,
 }
 
-/// Whoever takes track data. A filter implements `consume`, changes the item
-/// and calls the next consumer. The other methods only build items.
+/// Whoever takes the objects of a track.
 ///
-/// `TrackConsumerFilter` and `ObjectFilter` are ready-made ones.
+/// Only [`consume`](Self::consume) has to be implemented. The other methods build an item and pass
+/// it on to `consume`, for whoever writes data.
+///
+/// A filter implements `consume` as well: it changes an item, or drops it, and calls the next
+/// consumer. [`TrackConsumerFilter`](crate::TrackConsumerFilter) and
+/// [`ObjectFilter`](crate::ObjectFilter) are ready to use.
+///
+/// # Errors
+///
+/// All methods return what the consumer says about the item. If it is
+/// [`TooFarBehind`](crate::MoQPublishError::TooFarBehind), the item was not taken, and may come
+/// again later.
+///
+/// # Examples
+///
+/// ```
+/// use moqp::{Error, RequestId, TrackConsumer, TrackItem};
+///
+/// /// Counts the bytes of all payloads.
+/// #[derive(Default)]
+/// struct Counter(usize);
+///
+/// impl TrackConsumer for Counter {
+///     fn consume(&mut self, _: RequestId, item: TrackItem) -> Result<(), Error> {
+///         if let TrackItem::ObjectPayload { payload, .. } = item {
+///             self.0 += payload.len();
+///         }
+///         Ok(())
+///     }
+/// }
+/// ```
 pub trait TrackConsumer {
+    /// Takes the next item of a request.
     fn consume(&mut self, request_id: RequestId, item: TrackItem) -> Result<(), Error>;
 
+    /// Begins the stream of a subgroup: [`TrackItem::BeginSubgroup`].
     fn begin_subgroup(
         &mut self,
         request_id: RequestId,
@@ -160,6 +251,7 @@ pub trait TrackConsumer {
         self.consume(request_id, item)
     }
 
+    /// Begins a fill: [`TrackItem::BeginFill`].
     fn begin_fill(
         &mut self,
         request_id: RequestId,
@@ -173,6 +265,7 @@ pub trait TrackConsumer {
         self.consume(request_id, item)
     }
 
+    /// Begins the response to a FETCH: [`TrackItem::BeginFetch`].
     fn begin_fetch(
         &mut self,
         request_id: RequestId,
@@ -181,6 +274,7 @@ pub trait TrackConsumer {
         self.consume(request_id, TrackItem::BeginFetch { data_stream_id })
     }
 
+    /// Begins an object whose payload follows: [`TrackItem::BeginObject`].
     fn begin_object(
         &mut self,
         request_id: RequestId,
@@ -198,6 +292,7 @@ pub trait TrackConsumer {
         self.consume(request_id, item)
     }
 
+    /// Adds to the payload of the object: [`TrackItem::ObjectPayload`].
     fn object_payload(
         &mut self,
         request_id: RequestId,
@@ -211,7 +306,10 @@ pub trait TrackConsumer {
         self.consume(request_id, item)
     }
 
-    /// A complete object.
+    /// Passes on a whole object, as its beginning and its payload.
+    ///
+    /// If the beginning was taken and the payload was not, the error is that of the payload. The
+    /// caller then has to repeat only [`object_payload`](Self::object_payload).
     fn object(
         &mut self,
         request_id: RequestId,
@@ -228,6 +326,7 @@ pub trait TrackConsumer {
         }
     }
 
+    /// Ends the stream of a subgroup: [`TrackItem::EndOfSubgroup`].
     fn end_of_subgroup(
         &mut self,
         request_id: RequestId,
@@ -236,6 +335,7 @@ pub trait TrackConsumer {
         self.consume(request_id, TrackItem::EndOfSubgroup { data_stream_id })
     }
 
+    /// Ends the stream of a FETCH or a fill: [`TrackItem::EndOfFetch`].
     fn end_of_fetch(
         &mut self,
         request_id: RequestId,
@@ -244,6 +344,7 @@ pub trait TrackConsumer {
         self.consume(request_id, TrackItem::EndOfFetch { data_stream_id })
     }
 
+    /// Ends a stream early: [`TrackItem::Reset`].
     fn reset(
         &mut self,
         request_id: RequestId,
@@ -257,6 +358,7 @@ pub trait TrackConsumer {
         self.consume(request_id, item)
     }
 
+    /// Passes on an object that travels as a datagram: [`TrackItem::Datagram`].
     fn datagram(
         &mut self,
         request_id: RequestId,
@@ -274,6 +376,7 @@ pub trait TrackConsumer {
         self.consume(request_id, item)
     }
 
+    /// Ends the subscription: [`TrackItem::PublishDone`].
     fn publish_done(&mut self, request_id: RequestId, done: PublishDone) -> Result<(), Error> {
         self.consume(request_id, TrackItem::PublishDone(done))
     }

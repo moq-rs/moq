@@ -4,16 +4,16 @@
 </h1>
 <p align="center">
  <a href="https://github.com/moq-rs/moq/actions">
-  <img src="https://github.com/moq-rs/moq/workflows/cargo/badge.svg">
+  <img src="https://github.com/moq-rs/moq/workflows/cargo/badge.svg" alt="Build status">
  </a>
  <a href="https://deps.rs/repo/github/moq-rs/moq">
-  <img src="https://deps.rs/repo/github/moq-rs/moq/status.svg">
+  <img src="https://deps.rs/repo/github/moq-rs/moq/status.svg" alt="Dependency status">
  </a>
  <a href="https://crates.io/crates/moqr">
-  <img src="https://img.shields.io/crates/v/moqr.svg">
+  <img src="https://img.shields.io/crates/v/moqr.svg" alt="crates.io">
  </a>
  <a href="https://docs.rs/moqr">
-  <img src="https://docs.rs/moqr/badge.svg">
+  <img src="https://docs.rs/moqr/badge.svg" alt="Documentation">
  </a>
  <a href="https://doc.rust-lang.org/1.6.0/complement-project-faq.html#why-dual-mitasl2-license">
   <img src="https://img.shields.io/badge/license-MIT%2FApache--2.0-blue" alt="License: MIT/Apache 2.0">
@@ -23,29 +23,76 @@
  Media over QUIC - Relay
 </p>
 
-`MoQRelay` takes each track once from its publisher and gives it to many subscribers, each with its
-own filter, priority and pace. Publishers and subscribers may use different drafts, 18 or 22.
+`moqr` is a relay for [Media over QUIC Transport][draft] (MOQT), as a Sans-IO library. It takes each track
+once from its publisher and gives it to many subscribers, each with its own filter, priority and pace.
 
-- Subscribers find a publisher by its namespaces, and may wait for one.
-- Each new subscriber can have the past of a track, from the cache or from the publisher.
-- A slow subscriber holds up nobody. When too much waits for it, it gives up its oldest streams.
-- If a publisher goes away, another one of the same track takes over.
-- All memory has a limit, in `RelaySettings` and `CacheSettings`.
+- **Any mix of drafts.** Publishers and subscribers may use draft 18 or 22.
+- **Finds publishers** by their namespaces. A subscriber may come first, and wait for one.
+- **Has the past of a track,** from its cache or from the publisher.
+- **A slow subscriber holds up nobody.** When too much waits for it, it loses its oldest streams.
+- **Changes the publisher.** If one goes away, another one of the same track takes over.
+- **All memory has a limit.**
+
+It has no sockets, no tasks and no clock. For a relay that is ready to run, see
+[`moq_relay_server`](#a-complete-relay).
+
+## Installation
+
+```toml
+[dependencies]
+moqr = "0.0.1"
+moqp = "0.0.1"
+sansio = "2"
+```
 
 ## In a program
 
-It is Sans-IO: no sockets, no tasks and no clock. The sessions come from
-[`moqp`](https://crates.io/crates/moqp), or from [`moqt`](https://crates.io/crates/moqt) as
-`MoQRelaySession`. The relay takes what all of them have to say, and tells them what to do. Each message
-has the ID of its session in front:
+The sessions come from [`moqp`](https://crates.io/crates/moqp), or from
+[`moqt`](https://crates.io/crates/moqt) as `MoQRelaySession`. The relay takes what all of them have to say,
+and tells them what to do. Each message has the ID of its session in front:
 
 | Method | What for |
 | --- | --- |
 | `add_session`, `session_ready`, `remove_session` | sessions come and go |
 | `handle_event`, `handle_read` | requests and objects of a session |
-| `poll_event`, `poll_write`, or `flush` for both | commands and objects for a session |
+| `flush`, or `poll_event` and `poll_write` | commands and objects for a session |
 | `handle_timeout`, `poll_timeout` | the time |
 | `goaway` | asks all clients to leave |
+
+```rust
+use moqp::{Error, Event, Timed};
+use moqr::{MoQRelay, RelayAction, SessionId, SessionMessage};
+use sansio::Protocol;
+
+/// A session has an event, and the relay says what follows from it.
+fn on_event(
+    relay: &mut MoQRelay,
+    session_id: SessionId,
+    event: Timed<Event>,
+    mut run: impl FnMut(SessionId, RelayAction) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let now = event.now;
+    relay.handle_event(Timed::new(now, SessionMessage::new(session_id, event.message)))?;
+    // `run` calls `handle_event` or `handle_write` of the session, and returns its error.
+    relay.flush(now, |session_id, action| run(session_id, action.message));
+    Ok(())
+}
+```
+
+The [documentation](https://docs.rs/moqr) has a complete example.
+
+## A complete relay
+
+[`moq_relay_server`](https://github.com/moq-rs/moq/tree/master/examples/examples/relay/moq_relay_server.rs) is
+a relay for QUIC and WebTransport on one port. Its loop is in
+[`relay.rs`](https://github.com/moq-rs/moq/tree/master/examples/examples/util/relay.rs), with one task for each
+session:
+
+```bash
+cargo run -p examples --example moq_relay_server -- --cert cert.pem --key key.pem
+```
+
+## Settings
 
 ```rust
 use std::time::{Duration, Instant};
@@ -68,17 +115,6 @@ relay.add_session(SessionId::new(1));
 assert!(relay.poll_event().is_none(), "nobody has asked for anything");
 ```
 
-[`moq_relay_server`](https://github.com/moq-rs/moq/tree/master/examples/examples/relay/moq_relay_server.rs)
-is a complete program, for QUIC and WebTransport on one port, and
-[`relay.rs`](https://github.com/moq-rs/moq/tree/master/examples/examples/util/relay.rs) is its loop, with
-one task for each session:
-
-```bash
-cargo run -p examples --example moq_relay_server -- --cert cert.pem --key key.pem
-```
-
-## Settings
-
 | `RelaySettings` | Default | |
 | --- | --- | --- |
 | `cache` | on | `None`: every FETCH goes to the publisher |
@@ -92,6 +128,9 @@ cargo run -p examples --example moq_relay_server -- --cert cert.pem --key key.pe
 | `max_fetch_bytes` | 256 KiB | of one FETCH. If there is more, the publisher waits |
 | `max_tracks_filter_ranges` | 4,096 | in the filters of all SUBSCRIBE_TRACKS together |
 
+The relay does not decide who may do what, apart from `allowed_namespace_prefix`. A program can look at each
+request before the relay gets it, and answer it itself.
+
 ## Range filters
 
 A subscriber at draft 22 can ask for a part of the objects, and with SUBSCRIBE_TRACKS for a part of the
@@ -101,11 +140,24 @@ those who come later. The price is that filters do not save anything between the
 
 If all SUBSCRIBE_TRACKS together have too many ranges, a new one is refused with CONFLICTING_FILTERS.
 
-## Parts of it
+## One track for many, without a relay
 
-`MoQSubscriptionForwarder` gives one track to many subscribers, and `MoQCache` keeps objects. Both also work
-without the relay. The chat among the
-[examples](https://github.com/moq-rs/moq/tree/master/examples) uses a forwarder in this way.
+`MoQSubscriptionForwarder` is the part that gives one track to many subscribers. It also works on its own, for
+a publisher that serves its subscribers itself, like the chat among the
+[examples](https://github.com/moq-rs/moq/tree/master/examples).
 
-Who may do what is not up to the relay. A program can look at each request before the relay gets it, and
-answer it itself.
+## Documentation
+
+- [API documentation](https://docs.rs/moqr), with a guide
+- [The repository](https://github.com/moq-rs/moq)
+
+## Minimum supported Rust version
+
+Rust 1.89.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](https://github.com/moq-rs/moq/blob/master/LICENSE-APACHE)
+or [MIT license](https://github.com/moq-rs/moq/blob/master/LICENSE-MIT) at your option.
+
+[draft]: https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.txt

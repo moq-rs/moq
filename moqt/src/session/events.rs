@@ -1,3 +1,5 @@
+//! What waits until the application takes it out of `MoQSession::next_event`.
+
 use std::collections::VecDeque;
 
 use moqp::{ControlMessage, Event};

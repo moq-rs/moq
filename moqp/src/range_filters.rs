@@ -1,7 +1,8 @@
-//! Range Filters (3.3.2, 8.6): which tracks and objects a subscriber wants, by numbers in their
-//! headers and properties. Draft 22 only.
+//! Range Filters (sections 3.3.2 and 8.6): which tracks and objects a subscriber wants, by the
+//! numbers in their headers and properties. Draft 22 only.
 //!
-//! `RangeFilter` is one parameter of a message, `RangeFilters` all those that are in effect.
+//! [`RangeFilter`] is one parameter of a message, and [`RangeFilters`] are all those that are in
+//! effect.
 
 use std::fmt;
 use std::ops::RangeInclusive;
@@ -16,25 +17,67 @@ use crate::{Error, Extensions, MoQPublishError, ObjectHeader, PropertyValue};
 /// 10.4: of a track that does not say it.
 pub(crate) const DEFAULT_PUBLISHER_PRIORITY: u8 = 128;
 
+/// Which number a [`RangeFilter`] looks at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum RangeFilterType {
+    /// The Subgroup ID of an object: SUBGROUP_FILTER.
     Subgroup,
+    /// The Object ID: OBJECTID_FILTER.
     ObjectId,
+    /// The Publisher Priority of an object: PRIORITY_FILTER.
     Priority,
+    /// A property of an object: OBJECT_PROPERTY_FILTER.
     ObjectProperty,
+    /// A property of a track: TRACK_PROPERTY_FILTER. Only for SUBSCRIBE_TRACKS.
     TrackProperty,
 }
 
-/// One Range Filter parameter. It selects what has a number in one of its ranges.
+/// One Range Filter, as a parameter of a request.
 ///
-/// Those with the same SetID belong together: an object has to pass all of them. If there are
-/// several sets, it has to pass one of the sets.
+/// It selects what has a number in one of its ranges. Filters with the same SetID belong together:
+/// an object has to pass all of them. If there are several sets, it is enough to pass one of the
+/// sets.
+///
+/// The peer limits how many ranges a request may have: see
+/// [`Setup::max_filter_ranges`](crate::Setup::max_filter_ranges). So the constructors sort the
+/// ranges, and join those that touch each other.
+///
+/// # Errors
+///
+/// Each constructor for a type of filter needs at least one range that is not empty, and fails
+/// without. Those for a property also fail if its type is odd, because only properties with an even
+/// type have a number.
+///
+/// # Examples
+///
+/// ```
+/// use std::iter::once;
+///
+/// use moqp::{Error, FullTrackName, RangeFilter, SubscribeRequest, TrackNamespace};
+///
+/// fn main() -> Result<(), Error> {
+///     let track = FullTrackName::new(TrackNamespace::new(["camera"]), "video");
+///     let mut request = SubscribeRequest::new(track);
+///     // The first object of each group, or, up to object 9, what is important.
+///     request.params.range_filters = vec![
+///         RangeFilter::object_id(0, once(0..=0))?,
+///         RangeFilter::object_id(1, once(1..=9))?,
+///         RangeFilter::priority(1, once(0..=100))?,
+///     ];
+///     Ok(())
+/// }
+/// ```
+///
+/// A single range is written as `std::iter::once(1..=2)`, because Clippy takes `[1..=2]` for a
+/// mistake.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct RangeFilter {
+    /// Which number the filter looks at.
     pub filter_type: RangeFilterType,
-    /// What follows the Length field, encoded. Empty: there is no filter of this type.
+    /// The value of the parameter, encoded, without its length. If it is empty, there is no filter
+    /// of this type.
     pub value: Bytes,
 }
 
@@ -42,6 +85,8 @@ pub struct RangeFilter {
 /// limits their number. Each filter needs at least one. For a single range, there is
 /// `std::iter::once(1..=2)`: Clippy takes `[1..=2]` for a mistake.
 impl RangeFilter {
+    /// Creates a filter from an encoded value, which is not checked. The other constructors encode
+    /// it themselves.
     pub fn new(filter_type: RangeFilterType, value: impl Into<Bytes>) -> Self {
         Self {
             filter_type,
@@ -49,13 +94,17 @@ impl RangeFilter {
         }
     }
 
-    /// In a REQUEST_UPDATE: takes away all filters of this type, whatever their SetID. In
-    /// FILL_PARAMETERS, the fill does not take over those of the subscription.
+    /// Creates a filter that takes others away.
+    ///
+    /// In a REQUEST_UPDATE, it removes all filters of this type, whatever their SetID is. In
+    /// [`FillParameters`](crate::FillParameters), it says that the fill does not take over those of
+    /// the subscription.
     pub fn remove(filter_type: RangeFilterType) -> Self {
         Self::new(filter_type, Bytes::new())
     }
 
-    /// Objects that were sent as datagrams have no Subgroup ID, so they never pass.
+    /// Selects objects by their Subgroup ID. Objects that were sent as datagrams have none, so they
+    /// never pass.
     pub fn subgroup(
         set_id: u8,
         ranges: impl IntoIterator<Item = RangeInclusive<u64>>,
@@ -63,6 +112,7 @@ impl RangeFilter {
         Self::encode(RangeFilterType::Subgroup, set_id, None, ranges)
     }
 
+    /// Selects objects by their Object ID.
     pub fn object_id(
         set_id: u8,
         ranges: impl IntoIterator<Item = RangeInclusive<u64>>,
@@ -70,7 +120,8 @@ impl RangeFilter {
         Self::encode(RangeFilterType::ObjectId, set_id, None, ranges)
     }
 
-    /// The Publisher Priority. If an object has none of its own, that of the track counts.
+    /// Selects objects by their Publisher Priority. If an object has none of its own, that of the
+    /// track counts.
     pub fn priority(
         set_id: u8,
         ranges: impl IntoIterator<Item = RangeInclusive<u8>>,
@@ -80,7 +131,7 @@ impl RangeFilter {
         Self::encode(RangeFilterType::Priority, set_id, None, ranges)
     }
 
-    /// `property_type` must be even. Objects without this property do not pass.
+    /// Selects objects by the value of a property. Objects without it do not pass.
     pub fn object_property(
         set_id: u8,
         property_type: u64,
@@ -90,8 +141,9 @@ impl RangeFilter {
         Self::encode(filter_type, set_id, Some(property_type), ranges)
     }
 
-    /// Only for SUBSCRIBE_TRACKS and its updates. `property_type` must be even. The publisher
-    /// does not offer tracks without this property.
+    /// Selects tracks by the value of a property. The publisher does not offer tracks without it.
+    ///
+    /// Only for SUBSCRIBE_TRACKS and its updates.
     pub fn track_property(
         set_id: u8,
         property_type: u64,
@@ -151,10 +203,26 @@ fn api_error(reason: &'static str) -> Error {
     MoQPublishError::ApiError(reason).into()
 }
 
-/// All Range Filters of a subscription, a FETCH, a fill or a SUBSCRIBE_TRACKS, decoded. Without
-/// any, everything passes.
+/// All Range Filters of a request, decoded. Without any, everything passes.
 ///
-/// The session applies those of its requests. A relay needs them for its SUBSCRIBE_TRACKS.
+/// A session applies the filters of its requests on its own. This type is for whoever does it
+/// without a session, like a relay that serves a SUBSCRIBE_TRACKS.
+///
+/// # Examples
+///
+/// ```
+/// use std::iter::once;
+///
+/// use moqp::{Error, ObjectHeader, RangeFilter, RangeFilters};
+///
+/// fn main() -> Result<(), Error> {
+///     let filters = [RangeFilter::object_id(0, once(0..=4))?];
+///     let filters = RangeFilters::try_from(&filters[..])?;
+///     assert!(filters.passes_object(&ObjectHeader::new(9, 4), None));
+///     assert!(!filters.passes_object(&ObjectHeader::new(9, 5), None));
+///     Ok(())
+/// }
+/// ```
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct RangeFilters {
     /// In the order of their keys, so the sets are together.
@@ -179,7 +247,10 @@ impl fmt::Debug for RangeFilters {
 impl TryFrom<&[RangeFilter]> for RangeFilters {
     type Error = Error;
 
-    /// Fails for what the peer would refuse with INVALID_FILTER.
+    /// Decodes the filters of a request.
+    ///
+    /// Fails for what a peer would refuse with
+    /// [`INVALID_FILTER`](crate::RequestErrorCode::INVALID_FILTER).
     fn try_from(filters: &[RangeFilter]) -> Result<Self, Error> {
         let mut found = Self::default();
         found.update(filters)?;
@@ -188,21 +259,29 @@ impl TryFrom<&[RangeFilter]> for RangeFilters {
 }
 
 impl RangeFilters {
+    /// Returns `true` if there are no filters, so everything passes.
     pub fn is_empty(&self) -> bool {
         self.filters.is_empty()
     }
 
-    /// What counts for MAX_FILTER_RANGES.
+    /// Returns the number of ranges in all filters, which must not exceed
+    /// [`Setup::max_filter_ranges`](crate::Setup::max_filter_ranges).
     pub fn range_count(&self) -> usize {
         self.filters.iter().map(|(_, ranges)| ranges.len()).sum()
     }
 
-    /// As a REQUEST_UPDATE does: for each type that `filters` has, they replace all that were
-    /// there, in every set. The other types stay as they are.
+    /// Changes the filters as a REQUEST_UPDATE does.
     ///
-    /// The draft leaves open what "it" is that a parameter replaces or removes. One without a
-    /// value has no SetID, so it can only mean the whole type.
+    /// For each type that `filters` has, they replace all those that were there, in every set. The
+    /// other types stay as they are.
+    ///
+    /// # Errors
+    ///
+    /// Fails for what a peer would refuse with
+    /// [`INVALID_FILTER`](crate::RequestErrorCode::INVALID_FILTER). Nothing has changed then.
     pub fn update(&mut self, filters: &[RangeFilter]) -> Result<(), Error> {
+        // The draft leaves open what "it" is that a parameter replaces or removes. One without a
+        // value has no SetID, so it can only mean the whole type.
         self.try_update(filters).map_err(api_error)
     }
 
@@ -233,8 +312,10 @@ impl RangeFilters {
         Ok(())
     }
 
-    /// Whether an object passes, as far as it depends on the object: filters on properties of
-    /// the track do not count here. `default_priority`: that of the track, if it has one.
+    /// Returns `true` if an object passes.
+    ///
+    /// `default_priority` is that of its track, if it has one. Filters on the properties of the
+    /// track do not count here: for them, there is [`for_track`](Self::for_track).
     pub fn passes_object(&self, header: &ObjectHeader, default_priority: Option<u8>) -> bool {
         let default_priority = default_priority.unwrap_or(DEFAULT_PUBLISHER_PRIORITY);
         self.may_pass_object(header, Some(default_priority))
@@ -253,7 +334,8 @@ impl RangeFilters {
             })
     }
 
-    /// Those for the objects of one track, by its properties. `None`: the track does not pass.
+    /// Returns the filters for the objects of one track, or `None` if the track itself does not
+    /// pass.
     ///
     /// A set whose filters on the track do not let it pass selects none of its objects, so it is
     /// not in the result.

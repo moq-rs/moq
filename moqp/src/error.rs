@@ -1,21 +1,34 @@
+//! The error of all calls that can fail, and the one of the decoder.
+
 use crate::{MoQPublishError, RequestError, RequestErrorCode, SessionCloseErrorCode};
 
-/// Every local failure in `moqp`: a call that the core refuses. What the peer
-/// does wrong is never an `Err`.
+/// A call that a session, a filter or another part of this crate refuses.
+///
+/// What the peer does wrong is never an `Error`. The session answers it, or closes, and the
+/// application learns about it from an [`Event`](crate::Event).
+///
+/// What a peer says when it refuses a request is a [`RequestError`]. An `Error` can be turned into
+/// one.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// The session is closed.
     #[error("the session is closed")]
     Closed,
+    /// The session takes no new requests, because one of the sides has sent a GOAWAY, or because of
+    /// [`Command::Drain`](crate::Command::Drain).
     #[error("the session is draining")]
     Draining,
+    /// There is no request or stream with this ID, or it has ended already.
     #[error("unknown ID")]
     UnknownId,
+    /// The ID for a new request or a new stream belongs to another one.
     #[error("the ID is in use")]
     IdInUse,
-    /// The negotiated version cannot express this.
+    /// The version of the session cannot express this, or the peer has not said that it takes it.
     #[error("not supported by this version: {0}")]
     NotSupported(&'static str),
+    /// A call breaks the rules for publishing.
     #[error(transparent)]
     MoQPublishError(#[from] MoQPublishError),
 }

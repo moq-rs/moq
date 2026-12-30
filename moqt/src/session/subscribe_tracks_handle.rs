@@ -1,3 +1,5 @@
+//! Requests for every track below a prefix, with SUBSCRIBE_TRACKS.
+
 use moqp::{
     ControlMessage, FullTrackName, Goaway, PublishBlocked, RequestId, RequestUpdate,
     RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, SubscribeTracksOk,
@@ -9,10 +11,34 @@ use super::reports::Report;
 use super::state::Handle;
 use crate::Error;
 
-/// A request for every track in some namespaces. The tracks come from `MoQSession::next_request`,
-/// and are requests of their own.
+/// A request for every track below a prefix, from
+/// [`MoQSession::subscribe_tracks`](super::MoQSession::subscribe_tracks).
 ///
-/// If it is dropped, the request is cancelled. The tracks that have come go on.
+/// Dropping it cancels the request. The tracks that have come go on.
+///
+/// The tracks are requests of their own, and come out of
+/// [`MoQSession::next_request`](super::MoQSession::next_request).
+///
+/// # Examples
+///
+/// ```no_run
+/// use moqt::proto::{PublishOk, SubscribeTracks, TrackNamespace};
+/// use moqt::{Error, MoQSession, Request};
+///
+/// async fn everything(session: &MoQSession) -> Result<(), Error> {
+///     let request = SubscribeTracks::new(TrackNamespace::new(["meeting"]));
+///     let _tracks = session.subscribe_tracks(request).await?;
+///     while let Some(request) = session.next_request().await? {
+///         if let Request::Publish(offer) = request {
+///             println!("a new track: {:?}", offer.full_track_name);
+///             let subscription = offer.accept(PublishOk::default())?;
+///             // A real client reads each of them in a task of its own.
+///             # drop(subscription);
+///         }
+///     }
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "a request that is dropped is cancelled"]
 pub struct SubscribeTracksHandle {
@@ -36,19 +62,22 @@ impl SubscribeTracksHandle {
         Ok(())
     }
 
+    /// Returns the answer of the publisher.
     pub fn subscribe_tracks_ok(&self) -> &SubscribeTracksOk {
         &self.subscribe_tracks_ok
     }
 
-    /// As in the events of `MoQSession::next_event`.
+    /// Returns the ID that this request has in the events of
+    /// [`MoQSession::next_event`](super::MoQSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request.request_id
     }
 
-    /// The next track that the publisher will not offer, although it matches. `subscribe` may
-    /// still get it. `None`: the publisher offers no more tracks.
+    /// Waits for the next track that the publisher will not offer, although it matches. Returns
+    /// `None` when the publisher offers no more tracks.
     ///
-    /// Nobody has to call this. If too many of them wait, the oldest ones go.
+    /// [`MoQSession::subscribe`](super::MoQSession::subscribe) may still get such a track. Nobody
+    /// has to call this: if too many of them wait, the oldest ones are thrown away.
     pub async fn next_blocked(&mut self) -> Result<Option<FullTrackName>, Error> {
         loop {
             return Ok(match self.request.next_report().await? {
@@ -59,10 +88,10 @@ impl SubscribeTracksHandle {
         }
     }
 
-    /// Asks for another prefix, or changes something else for the tracks that are still to come.
-    /// Returns when the publisher has agreed. If it does not, it also ends this.
+    /// Asks for another prefix, or changes something else for the tracks that are still to come,
+    /// and waits until the publisher has agreed. If it does not agree, it also ends this.
     ///
-    /// The request goes out at once. If the future is dropped, only its answer is lost.
+    /// The request goes out at once. If the future is dropped, only the answer is lost.
     pub async fn request_update(
         &mut self,
         params: RequestUpdateParameters,
@@ -70,24 +99,26 @@ impl SubscribeTracksHandle {
         self.request.request_update(params).await
     }
 
-    /// Asks the publisher to end this. See `SubscriptionHandle::goaway`.
+    /// Asks the publisher to end this, as
+    /// [`SubscriptionHandle::goaway`](super::SubscriptionHandle::goaway) does for a subscription.
     pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
         self.request.goaway(goaway)
     }
 
-    /// The same as dropping it, with a code for the publisher.
+    /// Cancels the request with a code for the publisher. Dropping the handle does the same with
+    /// [`CANCELLED`](ResetStreamErrorCode::CANCELLED).
     pub fn unsubscribe_tracks(self, code: ResetStreamErrorCode) {
         self.request.cancel(code);
     }
 }
 
-/// The peer wants to have every track in some namespaces. Offer them with
-/// `MoQSession::publish`.
+/// A peer that wants to have every track below a prefix.
 ///
-/// If it is dropped, the peer learns that something has failed. `finish` ends it in good order.
-/// In both cases, the tracks go on.
+/// Offer each of them with [`MoQSession::publish`](super::MoQSession::publish). End this with
+/// [`finish`](Self::finish): dropping it tells the peer that something has failed. In both cases,
+/// the tracks go on.
 ///
-/// If the peer has cancelled the request, `Error::DeliveryCancelled` says so.
+/// [`Error::DeliveryCancelled`] means that the peer has cancelled the request.
 #[derive(Debug)]
 #[must_use = "a request that is dropped ends"]
 pub struct TracksPublishHandle {
@@ -100,16 +131,17 @@ impl TracksPublishHandle {
         Self { request }
     }
 
-    /// As in the events of `MoQSession::next_event`.
+    /// Returns the ID that this request has in the events of
+    /// [`MoQSession::next_event`](super::MoQSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request.request_id
     }
 
-    /// We do not offer a track, although it matches. After this, it must not be offered for this
-    /// request any more. PUBLISH_SKIPPED at draft 22.
+    /// Says that we do not offer a track, although it matches. After this, it must not be offered
+    /// for this request any more.
     ///
-    /// This does not wait. If the peer does not read, and too much waits for it, the request ends
-    /// with TOO_FAR_BEHIND.
+    /// This does not wait. If the peer does not read, and too much is waiting for it, the request
+    /// ends with [`TOO_FAR_BEHIND`](ResetStreamErrorCode::TOO_FAR_BEHIND).
     pub fn publish_blocked(&mut self, full_track_name: &FullTrackName) -> Result<(), Error> {
         self.request
             .report(&full_track_name.track_namespace, |suffix| {
@@ -118,28 +150,30 @@ impl TracksPublishHandle {
             })
     }
 
-    /// Waits until the subscriber has cancelled the request. `None`: with a FIN, as draft 18
-    /// allows.
+    /// Waits until the subscriber has cancelled the request. Returns its code, or `None` if it has
+    /// ended the request normally, as draft 18 allows.
     pub async fn closed(&mut self) -> Result<Option<ResetStreamErrorCode>, Error> {
         self.request.closed().await
     }
 
-    /// The next REQUEST_UPDATE of the subscriber. `None`: there will be no more.
+    /// Waits for the next update that the subscriber asks for. Returns `None` when there will be no
+    /// more.
     pub async fn next_update(&mut self) -> Result<Option<IncomingRequest<RequestUpdate>>, Error> {
         self.request.next_update().await
     }
 
-    /// Asks the subscriber to end this. See `SubscriptionHandle::goaway`.
+    /// Asks the subscriber to end this, as
+    /// [`SubscriptionHandle::goaway`](super::SubscriptionHandle::goaway) does for a subscription.
     pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
         self.request.goaway(goaway)
     }
 
-    /// There will be no more tracks.
+    /// Says that there will be no more tracks.
     pub fn finish(self) -> Result<(), Error> {
         self.request.finish()
     }
 
-    /// The same as dropping it, with a code for the subscriber.
+    /// Ends this with a code for the subscriber.
     pub fn cancel(self, code: ResetStreamErrorCode) {
         self.request.cancel(code);
     }

@@ -1,3 +1,5 @@
+//! The timers of the relay.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 

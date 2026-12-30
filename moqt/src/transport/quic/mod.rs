@@ -1,4 +1,7 @@
 //! Native QUIC: MOQT directly on the streams and datagrams of a connection.
+//!
+//! The two traits in here are for transports that something else can go on top of, like
+//! [`WebTransport`](crate::transport::web_transport). An application does not need them.
 
 #[cfg(any(feature = "transport-quiche", feature = "web-transport-quiche"))]
 pub mod quiche;
@@ -13,26 +16,29 @@ use crate::TransportError;
 
 /// A transport for QUIC that another protocol can go on top of, like WebTransport.
 pub trait QuicTransport: Transport {
+    /// The type of its connections.
     type Connection: QuicConnection;
 
-    /// The same as `Transport::connect`. `server_name` is what the certificate must be for: a
-    /// name, or an address.
+    /// Begins to connect, as [`Transport::connect`] does.
+    ///
+    /// The certificate must be for `server_name`, which is a name or an IP address.
     fn open(
         &self,
         remote: SocketAddr,
         server_name: &str,
     ) -> Result<Self::Connection, TransportError>;
 
-    /// The same as `Transport::poll_accept`.
+    /// Returns the next connection that a client has opened, as [`Transport::poll_accept`] does.
     fn poll_incoming(&self, cx: &mut Context<'_>) -> Poll<Option<Self::Connection>>;
 
-    /// How many clients may be connected.
+    /// Sets how many clients may be connected at the same time.
     fn set_max_connections(&self, max_connections: usize);
 }
 
-/// One connection of a `QuicTransport`. Its codes are those on the wire, and the number of a
-/// `StreamId::Peer` is that of QUIC.
+/// One connection of a [`QuicTransport`].
+///
+/// Its codes are those on the wire, and the number of a `StreamId::Peer` is the stream ID of QUIC.
 pub trait QuicConnection: Connection {
-    /// The one that ALPN has settled, after the handshake.
+    /// Returns the protocol that ALPN has settled, after the handshake.
     fn protocol(&self) -> Option<Vec<u8>>;
 }

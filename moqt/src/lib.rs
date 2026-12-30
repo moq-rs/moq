@@ -1,30 +1,28 @@
-//! The async layer of MoQ Transport, drafts 18 and 22.
+//! The async layer of MoQ Transport (MOQT), drafts 18 and 22, for clients, servers and relays.
 //!
-//! The protocol itself is in [`moqp`](proto), without I/O. This crate connects it with two
-//! things, each behind a trait:
+//! MOQT publishes and subscribes to live media, or to any other data, over QUIC and WebTransport.
+//! The protocol itself is in the crate [`moqp`](proto), without I/O. This crate connects it with
 //!
-//! - a [`Runtime`] for tasks, timers and sockets. With the feature `runtime-tokio`, there is
-//!   `TokioRuntime`, and with `runtime-smol`, there is `SmolRuntime`. Trait and
-//!   implementations are those of [`quinn`], whose sockets send and receive many packets
-//!   with one system call where the system can do that;
-//! - a [`Transport`], which makes a [`Connection`] for each session. With the feature
-//!   `transport-quinn`, there is `QuinnTransport` in `transport::quic::quinn`, for QUIC. With
-//!   `transport-quiche`, there is `QuicheTransport` in `transport::quic::quiche`, for QUIC as well.
-//!   For WebTransport, there are `QuinnWebTransport` in `transport::web_transport::quinn` with
-//!   the feature `web-transport-quinn`, and `QuicheWebTransport` in
-//!   `transport::web_transport::quiche` with `web-transport-quiche`.
+//! - an async [`Runtime`], like `tokio` or `smol`, for tasks, timers and sockets;
+//! - a [`Transport`], which opens and accepts a [`Connection`] for each session.
 //!
-//! A [`MoQSession`] is one session with one peer, for clients and servers alike. A task in the
-//! background moves its messages and keeps its time. The session and the handles that it gives
-//! out can go to other tasks, and any future can be dropped without losing anything.
+//! On top of them is a [`MoQSession`]: one session with one peer, for clients and servers alike. A
+//! task in the background moves its messages and keeps its time, so an application only awaits what
+//! it wants.
 //!
-//! # A subscriber
+//! # Terms
 //!
-//! ```rust,no_run
+//! A *track* has a name in a *namespace*, and consists of *groups*, where a subscriber can begin. A
+//! group has *objects*, for example the frames of a video. Its objects are in *subgroups*, and each
+//! of them is one stream. Every request, like a SUBSCRIBE, has its own answer and its own end.
+//!
+//! # A client
+//!
+//! ```no_run
 //! use std::net::SocketAddr;
 //! use std::sync::Arc;
 //!
-//! use moqt::proto::{FullTrackName, SubscribeRequest, TrackItem, TrackNamespace};
+//! use moqt::proto::{FullTrackName, ReceivedItem, SubscribeRequest, TrackNamespace};
 //! use moqt::{Config, Error, MoQSession, Runtime, Transport};
 //!
 //! async fn watch(
@@ -33,26 +31,31 @@
 //!     addr: SocketAddr,
 //! ) -> Result<(), Error> {
 //!     let uri = "moqt://relay.example.com:4433/live";
-//!     let config = Config::default();
-//!     let session = MoQSession::connect(runtime, transport, addr, uri, config).await?;
+//!     let session = MoQSession::connect(runtime, transport, addr, uri, Config::default()).await?;
+//!
 //!     let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
 //!     let mut subscription = session.subscribe(SubscribeRequest::new(track)).await?;
-//!     while let Some(item) = subscription.next().await? {
-//!         if let TrackItem::ObjectPayload { payload, .. } = item {
-//!             println!("{} bytes", payload.len());
+//!     while let Some(item) = subscription.next_object().await? {
+//!         if let ReceivedItem::Object(object) = item {
+//!             println!("group {}: {} bytes", object.header.group, object.payload.len());
 //!         }
 //!     }
+//!
 //!     session.close().await;
 //!     Ok(())
 //! }
 //! ```
 //!
+//! `runtime` is for example `Arc::new(TokioRuntime)`. How to make `transport` is in the
+//! documentation of its module. The [README](https://github.com/moq-rs/moq/tree/master/moqt) has a
+//! complete program.
+//!
 //! # A server
 //!
-//! Each connection has a session of its own, and any number of them run at once. How many
-//! clients may be connected is up to the transport.
+//! Each connection has a session of its own, and any number of them run at once. How many clients
+//! may be connected is up to the transport.
 //!
-//! ```rust,no_run
+//! ```no_run
 //! use std::sync::Arc;
 //!
 //! use moqt::proto::{RequestError, RequestErrorCode, SubscribeOk};
@@ -75,7 +78,9 @@
 //!     while let Some(request) = session.next_request().await? {
 //!         match request {
 //!             // A real server gives each track a task of its own.
-//!             Request::Subscribe(request) => publish(request.accept(SubscribeOk::default())?).await?,
+//!             Request::Subscribe(request) => {
+//!                 publish(request.accept(SubscribeOk::default())?).await?;
+//!             }
 //!             other => other.reject(RequestError::new(RequestErrorCode::NOT_SUPPORTED, ""))?,
 //!         }
 //!     }
@@ -84,16 +89,37 @@
 //! # async fn publish(_: TrackPublisher) -> Result<(), Error> { Ok(()) }
 //! ```
 //!
-//! # A relay
+//! [`TrackPublisher`] shows how to send the objects.
 //!
-//! A [`MoQRelaySession`] has no handles. It passes on everything as it comes, for a relay that
-//! has its own way to keep requests apart, like the one of the crate `moqr`.
+//! # Features
 //!
-//! # What a handle does when it is dropped
+//! All features only add something, so any of them work together. Every runtime works with every
+//! transport.
+//!
+//! | Feature | Default | What it adds |
+//! | --- | --- | --- |
+//! | `runtime-tokio` | yes | [`TokioRuntime`] |
+//! | `runtime-smol` | | [`SmolRuntime`] |
+//! | `transport-quinn` | yes | QUIC on `quinn`, in [`transport::quic::quinn`] |
+//! | `web-transport-quinn` | yes | WebTransport on `quinn`, in [`transport::web_transport::quinn`]. Includes `transport-quinn` |
+//! | `transport-quiche` | | QUIC on Cloudflare's `quiche`, in [`transport::quic::quiche`] |
+//! | `web-transport-quiche` | | WebTransport on `quiche`, in [`transport::web_transport::quiche`]. Includes `transport-quiche` |
+//!
+//! The two on `quiche` build BoringSSL, which needs a C++ compiler and `cmake`.
+//!
+//! For another runtime, implement [`Runtime`], which is the trait of `quinn`. For another
+//! transport, see [`transport`].
+//!
+//! # Tasks and cancellation
+//!
+//! A session and its handles can go to other tasks, so that each track, and even each stream, can
+//! have its own. Any future can be dropped without losing anything, for example in a `select!`.
+//!
+//! Handles end what they stand for when they are dropped:
 //!
 //! | Handle | Dropped |
 //! | --- | --- |
-//! | [`MoQSession`] | The session goes on as long as another handle is there |
+//! | [`MoQSession`] | The session goes on as long as another handle is there, and then closes |
 //! | [`MoQRelaySession`] | The session closes |
 //! | [`Request`], [`IncomingRequest`] | The request is refused |
 //! | [`SubscriptionHandle`], [`FetchHandle`] | The request is cancelled |
@@ -104,8 +130,37 @@
 //! | [`PublishNamespaceHandle`] | The namespace is withdrawn |
 //! | [`SubscribeNamespaceHandle`], [`SubscribeTracksHandle`] | The request is cancelled. Tracks that have come go on |
 //! | [`PublishedNamespace`], [`NamespacePublishHandle`], [`TracksPublishHandle`] | The request ends with an error. `finish` ends it in good order |
+//!
+//! # Flow control and memory
+//!
+//! Writing waits until there is room, and whoever does not read slows down only the publisher of
+//! that track. All that waits in a session has a limit: see [`Config`] and
+//! [`MoQSettings`](proto::MoQSettings).
+//!
+//! # A relay
+//!
+//! A [`MoQRelaySession`] has no handles. It passes on everything as it comes, for a relay that has
+//! its own way to keep requests apart, like the one of the crate [`moqr`](https://docs.rs/moqr).
+//!
+//! # Logging
+//!
+//! This crate uses [`log`](https://docs.rs/log). There it says why a connection has got no session,
+//! and why single streams have failed.
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(rust_2018_idioms)]
+#![warn(missing_docs)]
+#![warn(rustdoc::broken_intra_doc_links, rustdoc::private_intra_doc_links)]
+// The links to what a feature adds are broken without it. docs.rs has all of them.
+#![cfg_attr(
+    not(all(
+        feature = "runtime-tokio",
+        feature = "runtime-smol",
+        feature = "web-transport-quinn",
+        feature = "web-transport-quiche"
+    )),
+    allow(rustdoc::broken_intra_doc_links)
+)]
 
 mod driver;
 mod error;
@@ -136,6 +191,6 @@ pub use quinn::TokioRuntime;
 pub use quinn::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller, default_runtime, udp};
 
 /// The examples in the README have to work, too.
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "runtime-tokio", feature = "transport-quinn"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;

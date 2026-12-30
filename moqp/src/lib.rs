@@ -1,12 +1,183 @@
-//! The Sans-IO implementation of the MoQ Transport protocol, drafts 18 and 22.
+//! The MoQ Transport protocol without any I/O, for drafts 18 and 22.
 //!
-//! It has the types, the codec, the session and the traits. It implements
-//! `sansio::Protocol`, reads no clock and knows no QUIC library. Applications that want
-//! a connection use `moqt`, the async layer, which has this crate as `moqt::proto`.
+//! [Media over QUIC Transport][moqt-draft] (MoQT) is a protocol of the IETF to publish and to
+//! subscribe to live media, or anything else that comes as a sequence of objects, over QUIC and
+//! WebTransport. This crate implements it in the *Sans-IO* style: it has the types, the codec and
+//! the state machine of a session, but it opens no socket, reads no clock, spawns no task, and
+//! knows no QUIC library. Bytes go in, bytes and events come out.
 //!
-//! Section numbers in the documentation are those of draft 22, unless they say
-//! otherwise. Both drafts are in `docs/rfc`.
+//! # Which crate to use
+//!
+//! | Crate | For |
+//! | --- | --- |
+//! | [`moqt`](https://docs.rs/moqt) | applications that want a connection: an async API over QUIC or WebTransport |
+//! | [`moqr`](https://docs.rs/moqr) | relays |
+//! | `moqp`, this one | whoever builds such a layer: another runtime, another transport, a simulation, a test |
+//!
+//! Whoever uses `moqt` finds this crate there as `moqt::proto`, because the messages are the same.
+//!
+//! # Terms
+//!
+//! A *track* is a sequence of *objects*, and has a [`FullTrackName`]. Its objects form *groups*, and a
+//! subscriber can join at the beginning of each. Within a group, objects belong to *subgroups*. Each
+//! subgroup travels on a stream of its own, so that a lost packet holds up only one of them. The
+//! [`AbsoluteLocation`] of an object is its group and its number there.
+//!
+//! A *publisher* sends tracks and a *subscriber* receives them. Each side of a session can be both,
+//! whether it is the client or the server. What one of them wants from the other is a *request*:
+//! SUBSCRIBE, PUBLISH, FETCH and others. On this side, it has a [`RequestId`] for as long as it is
+//! open.
+//!
+//! # The session
+//!
+//! [`MoQSession`] is one session with one peer. It implements [`sansio::Protocol`], with one pair of
+//! methods for each neighbor:
+//!
+//! | | In | Out |
+//! | --- | --- | --- |
+//! | The transport | `handle_read`: [`TransportInput`] | `poll_write`: [`TransportAction`] |
+//! | The application, objects | `handle_write`: [`TrackData`] | `poll_read`: [`TrackData`] |
+//! | The application, requests and answers | `handle_event`: [`Command`] | `poll_event`: [`Event`] |
+//! | The time | `handle_timeout` | `poll_timeout` |
+//!
+//! Requests and objects go separate ways, so that many objects never hold up a request. Everything is
+//! [`Timed`]: whoever calls says what time it is. So a test can let hours pass at once, and what has
+//! happened once can be repeated exactly.
+//!
+//! These types and traits make a session easier to use:
+//!
+//! - [`MoQSession::at`] gives requests and data as methods, by the traits [`Publisher`],
+//!   [`Subscriber`] and [`TrackConsumer`].
+//! - [`dispatch`] hands the requests of the peer to a [`Publisher`] and a [`Subscriber`] of the
+//!   application.
+//! - [`ReplyContext`] admits only an answer that fits its request.
+//! - [`ObjectReceiver`] makes whole objects of the pieces that arrive.
+//! - [`TrackConsumerFilter`], [`ObjectFilter`] and [`RangeFilters`] choose among them.
+//!
+//! # Two sessions in memory
+//!
+//! Here a client subscribes to a track, and the server sends one object. Two sessions are
+//! connected directly. A real transport does the same as `transfer`, with a network in between.
+//!
+//! ```
+//! use std::iter::from_fn;
+//! use std::time::Instant;
+//!
+//! use moqp::*;
+//! use sansio::Protocol;
+//!
+//! /// Carries out what one session wants from its transport. A stream has the same number on
+//! /// both sides, but its opener calls it `Local`, and the other side `Peer`.
+//! fn transfer(from: &mut MoQSession, to: &mut MoQSession, now: Instant) -> Result<(), Error> {
+//!     let on_other_side = |stream_id| match stream_id {
+//!         StreamId::Local(id) => StreamId::Peer(id),
+//!         StreamId::Peer(id) => StreamId::Local(id),
+//!         _ => unreachable!("there are only two sides"),
+//!     };
+//!     while let Some(action) = from.poll_write() {
+//!         let input = match action.message {
+//!             TransportAction::CreateUniStream { stream_id, .. } => {
+//!                 TransportInput::NewUniStream { stream_id: on_other_side(stream_id) }
+//!             }
+//!             TransportAction::CreateBidiStream { stream_id, .. } => {
+//!                 TransportInput::NewBidiStream { stream_id: on_other_side(stream_id) }
+//!             }
+//!             TransportAction::WriteStreamData { stream_id, data, fin } => {
+//!                 TransportInput::StreamData { stream_id: on_other_side(stream_id), data, fin }
+//!             }
+//!             // Resets, datagrams, priorities and the end of the session.
+//!             _ => continue,
+//!         };
+//!         to.handle_read(Timed::new(now, input))?;
+//!     }
+//!     Ok(())
+//! }
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let now = Instant::now();
+//!     // Both sides have agreed on it, for example by ALPN.
+//!     let version = Version::from_alpn("moqt-22").ok_or("an unknown version")?;
+//!     let session = |role| {
+//!         let (setup, settings) = (Setup::default(), MoQSettings::default());
+//!         MoQSession::new(now, version, role, TransportType::WebTransport, setup, settings)
+//!     };
+//!     let (mut client, mut server) = (session(Role::Client)?, session(Role::Server)?);
+//!     for session in [&mut client, &mut server] {
+//!         // How many streams the peer allows. Without it, nothing can be sent.
+//!         let uni = TransportInput::UniStreamCredit { additional: 100 };
+//!         let bidi = TransportInput::BidiStreamCredit { additional: 100 };
+//!         session.handle_read(Timed::new(now, uni))?;
+//!         session.handle_read(Timed::new(now, bidi))?;
+//!     }
+//!
+//!     // The client asks for a track.
+//!     let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
+//!     let request_id = RequestId::Local(0);
+//!     let request = client.at(now).subscribe(request_id, SubscribeRequest::new(track));
+//!     request.map_err(|error| error.reason_phrase)?;
+//!     transfer(&mut client, &mut server, now)?;
+//!
+//!     // The server accepts, and sends an object on the stream of a subgroup.
+//!     while let Some(event) = server.poll_event() {
+//!         let Event::Control { request_id, message: ControlMessage::Subscribe(request) } =
+//!             event.message
+//!         else {
+//!             continue;
+//!         };
+//!         let accept = ReplyContext::new(request_id, &request).ok(SubscribeOk::default());
+//!         server.handle_event(Timed::new(now, accept))?;
+//!
+//!         let stream = DataStreamId::new(0);
+//!         let (subgroup, options) = (SubgroupIdFormat::Zero, BeginSubgroupOptions::default());
+//!         let mut header = ObjectHeader::new(1, 0);
+//!         header.subgroup = Some(0);
+//!         let mut data = server.at(now);
+//!         data.begin_subgroup(request_id, stream, 1, subgroup, None, options)?;
+//!         data.object(request_id, stream, header, "today".into(), now)?;
+//!         data.end_of_subgroup(request_id, stream)?;
+//!     }
+//!     transfer(&mut server, &mut client, now)?;
+//!
+//!     // The client puts the object together.
+//!     let mut receiver = ObjectReceiver::default();
+//!     while let Some(data) = client.poll_read() {
+//!         receiver.consume(data.message.request_id, data.message.item)?;
+//!     }
+//!     let mut objects = from_fn(|| receiver.poll_read()).filter_map(|item| match item {
+//!         ReceivedItem::Object(object) => Some(object.payload),
+//!         _ => None,
+//!     });
+//!     assert_eq!(objects.next().ok_or("no object has come")?, "today");
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # What to rely on
+//!
+//! - **Nothing that a peer sends can cause a panic or an error.** The session refuses a request, or
+//!   closes with the code that the draft names, and the application sees an [`Event`].
+//! - **Every buffer has a limit.** They are in [`MoQSettings`]. When one is full, the peer has to
+//!   wait, or a request ends.
+//! - **Every request and every stream ends exactly once,** also when the connection is lost.
+//! - **Both drafts look the same.** The [`Version`] is a parameter of the session, and no type depends
+//!   on it. What one draft cannot express is an [`Error::NotSupported`].
+//!
+//! # Conventions
+//!
+//! Section numbers in this documentation are those of [draft 22][moqt-draft], unless it says
+//! otherwise. Names of types come from [moxygen](https://github.com/facebookexperimental/moxygen)
+//! first, and then from the draft.
+//!
+//! Public types can get new fields and variants at any time, so they are `#[non_exhaustive]`: create
+//! them with `new` or `default`, and give every `match` a last arm for the rest.
+//!
+//! The crate writes a few messages for debugging with [`log`](https://docs.rs/log).
+//!
+//! [moqt-draft]: https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-22
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
+#![warn(rustdoc::broken_intra_doc_links, rustdoc::private_intra_doc_links)]
 #![warn(rust_2018_idioms)]
 #![deny(clippy::disallowed_methods)] // No clock is read here: see clippy.toml.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]

@@ -1,3 +1,5 @@
+//! A session as a [`Publisher`], a [`Subscriber`] and a [`TrackConsumer`].
+
 use std::task::Poll;
 use std::time::Instant;
 
@@ -11,11 +13,13 @@ use crate::{
     TrackStatus, TrackStatusResult,
 };
 
-/// A session at one moment. It implements all three traits, so a session can stand wherever an
-/// application or a filter can.
+/// A session at one moment, from [`MoQSession::at`].
 ///
-/// The answer to a request is always `Pending`: it follows as an event. An error means that the
-/// request was not sent.
+/// It implements [`Publisher`], [`Subscriber`] and [`TrackConsumer`], so a session can stand
+/// wherever an application or a filter can. Its methods send the request or the data to the peer.
+///
+/// The answer to a request is always [`Poll::Pending`]: it follows as an [`Event`](crate::Event).
+/// An error means that the request was not sent.
 #[derive(Debug)]
 pub struct SessionAt<'a> {
     session: &'a mut MoQSession,
@@ -23,6 +27,26 @@ pub struct SessionAt<'a> {
 }
 
 impl MoQSession {
+    /// Returns the session at this moment, with a method for each request and each kind of data.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Instant;
+    ///
+    /// use moqp::{
+    ///     FullTrackName, MoQSession, Publisher, RequestError, RequestId, SubscribeRequest,
+    ///     TrackNamespace,
+    /// };
+    ///
+    /// fn subscribe(session: &mut MoQSession, now: Instant) -> Result<(), RequestError> {
+    ///     let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
+    ///     let request = SubscribeRequest::new(track);
+    ///     // The answer follows as an event for `RequestId::Local(0)`.
+    ///     session.at(now).subscribe(RequestId::Local(0), request)?;
+    ///     Ok(())
+    /// }
+    /// ```
     pub fn at(&mut self, now: Instant) -> SessionAt<'_> {
         SessionAt { session: self, now }
     }

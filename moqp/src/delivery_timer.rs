@@ -1,28 +1,48 @@
-//! How long the data of a subscription is worth sending (5.2).
+//! How long the data of a subscription is worth sending (section 5.2).
 
 use std::time::{Duration, Instant};
 
 use crate::track_properties::{Properties, PropertyValue, property};
 use crate::{Extensions, TrackProperties};
 
-/// `None` or 0: no timeout.
+/// The delivery timeouts of a subscription (section 5.2).
 ///
-/// The session keeps to them for what it was given. Whoever holds data back needs them as well.
+/// `None` and 0 mean that there is no timeout. Both the publisher and the subscriber can set them,
+/// and the smaller one counts.
+///
+/// A session applies them to what it was given, so most applications do not need this type. It is
+/// for whoever holds data back before it gets to a session, like a relay.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use moqp::DeliveryTimeouts;
+///
+/// let publisher = DeliveryTimeouts::new(Some(Duration::from_secs(2)), None);
+/// let subscriber = DeliveryTimeouts::new(Some(Duration::from_millis(500)), None);
+/// let effective = publisher.effective(subscriber);
+/// assert_eq!(effective.object, Some(Duration::from_millis(500)));
+/// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DeliveryTimeouts {
-    /// From the arrival of an object until it is handed to the transport.
+    /// OBJECT_DELIVERY_TIMEOUT: the time from the arrival of an object until it is handed to the
+    /// transport.
     pub object: Option<Duration>,
-    /// From the moment when all objects of the subgroup are known, until the
-    /// peer has acknowledged all of them.
+    /// SUBGROUP_DELIVERY_TIMEOUT: the time from when all objects of the subgroup are known until
+    /// the peer has acknowledged all of them.
     pub subgroup: Option<Duration>,
 }
 
 impl DeliveryTimeouts {
+    /// Creates the timeouts for objects and subgroups.
     pub const fn new(object: Option<Duration>, subgroup: Option<Duration>) -> Self {
         Self { object, subgroup }
     }
 
+    /// Returns the timeouts that a publisher has set for its track.
     pub fn of_track(properties: &TrackProperties) -> Self {
         Self {
             object: properties.object_delivery_timeout,
@@ -30,10 +50,11 @@ impl DeliveryTimeouts {
         }
     }
 
-    /// With what the properties of an object or a track say.
+    /// Replaces the timeouts by those in the properties of an object or a track, as far as these
+    /// have any.
     ///
-    /// Draft 22: the first object of a subgroup may set them for its subgroup.
-    /// A 0 there turns the timeout of the track off.
+    /// At draft 22, the first object of a subgroup can set them for its subgroup. A 0 there turns
+    /// the timeout of the track off.
     pub fn override_with(&mut self, extensions: &Extensions) {
         let mut found = Self::default();
         if let Some(immutable) = found.add(extensions) {
@@ -67,7 +88,7 @@ impl DeliveryTimeouts {
         immutable
     }
 
-    /// What counts if the publisher says `self`: of two timeouts, the smaller.
+    /// Returns what counts if the publisher has set `self`: the smaller one of each two timeouts.
     #[must_use]
     pub fn effective(self, subscriber: Self) -> Self {
         Self {
@@ -76,17 +97,20 @@ impl DeliveryTimeouts {
         }
     }
 
-    /// For an object that arrived at `at`. `None`: never, or too far away for the
-    /// clock.
+    /// Returns until when an object that has arrived at `at` may be sent, or `None` if there is no
+    /// limit.
     pub fn object_deadline(self, at: Instant) -> Option<Instant> {
         at.checked_add(self.object.filter(|timeout| !timeout.is_zero())?)
     }
 
+    /// Returns until when a subgroup must be acknowledged that was complete at `complete_at`, or
+    /// `None` if there is no limit.
     pub fn subgroup_deadline(self, complete_at: Instant) -> Option<Instant> {
         complete_at.checked_add(self.subgroup.filter(|timeout| !timeout.is_zero())?)
     }
 
-    /// Both timeouts mean the same for a datagram.
+    /// Returns until when a datagram may be sent, or `None` if there is no limit. Both timeouts
+    /// mean the same for datagrams.
     pub fn datagram_deadline(self, at: Instant) -> Option<Instant> {
         at.checked_add(smaller(self.object, self.subgroup)?)
     }

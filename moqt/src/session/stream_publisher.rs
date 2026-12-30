@@ -1,3 +1,5 @@
+//! The streams of a track that we send.
+
 use std::future::poll_fn;
 use std::time::Instant;
 
@@ -131,9 +133,14 @@ impl Drop for ObjectWriter {
     }
 }
 
-/// One subgroup on its stream. If it is dropped before its end, the stream is reset.
+/// The stream of one subgroup, from
+/// [`TrackPublisher::begin_subgroup`](super::TrackPublisher::begin_subgroup).
 ///
-/// `Error::DeliveryCancelled` means that this stream has ended early. The track goes on.
+/// Several of them can be open at the same time, each in a task of its own. End it with
+/// [`end_of_subgroup`](Self::end_of_subgroup): dropping it before that resets the stream.
+///
+/// [`Error::DeliveryCancelled`] means that this stream has ended early, by a timeout or because the
+/// subscriber does not want it. The track goes on.
 #[derive(Debug)]
 #[must_use = "a stream that is dropped is reset"]
 pub struct StreamPublisher {
@@ -145,20 +152,28 @@ impl StreamPublisher {
         Self { writer }
     }
 
-    /// As in the events of `MoQSession::next_event`.
+    /// Returns the ID that this stream has in the events of
+    /// [`MoQSession::next_event`](super::MoQSession::next_event).
     pub fn data_stream_id(&self) -> DataStreamId {
         self.writer.data_stream_id
     }
 
-    /// Sends a whole object that was made now. Waits until there is room for it.
+    /// Sends a whole object that was made just now. Waits until there is room for it.
+    ///
+    /// The delivery timeouts count from now. To pass on an object that is older, use
+    /// [`begin_object`](Self::begin_object).
+    ///
+    /// # Cancel safety
     ///
     /// If the future is dropped, the object goes out whole, or not at all.
     pub async fn object(&mut self, header: ObjectHeader, payload: Bytes) -> Result<(), Error> {
         self.writer.object(header, payload).await
     }
 
-    /// Begins an object with a payload of `length` bytes, which `object_payload` sends.
-    /// `at`: when it was made, or when it came if we only pass it on. The delivery
+    /// Begins an object with a payload of `length` bytes, which
+    /// [`object_payload`](Self::object_payload) sends. Waits until there is room for it.
+    ///
+    /// `at` is when the object was made, or when it has arrived if we only pass it on. The delivery
     /// timeouts count from there.
     pub async fn begin_object(
         &mut self,
@@ -169,21 +184,23 @@ impl StreamPublisher {
         self.writer.begin_object(header, length, at).await
     }
 
-    /// A piece of the object that was begun. Waits until there is room for it.
+    /// Sends a piece of the object that was begun. Waits until there is room for it.
     ///
-    /// If the future is dropped, the payload goes out nevertheless.
+    /// # Cancel safety
+    ///
+    /// If the future is dropped, the payload goes out nevertheless. Do not send it again.
     pub async fn object_payload(&mut self, payload: Bytes) -> Result<(), Error> {
         self.writer.object_payload(payload).await
     }
 
-    /// No more objects will join this subgroup, but some may still have to be written.
-    /// From now on its delivery timeout counts.
+    /// Says that no more objects will join this subgroup, although some may still have to be
+    /// written. Its delivery timeout counts from now on.
     pub fn subgroup_complete(&mut self) -> Result<(), Error> {
         let key = self.writer.key();
         self.writer.handle.with(|state| state.write_complete(key))
     }
 
-    /// The end of the stream. It does not wait: what was written goes out first.
+    /// Ends the stream in good order. This does not wait: what was written goes out first.
     pub fn end_of_subgroup(self) -> Result<(), Error> {
         self.writer.end()
     }

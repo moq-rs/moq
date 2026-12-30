@@ -1,13 +1,14 @@
 //! WebTransport over HTTP/3, for peers that cannot use QUIC directly, like a browser.
 //!
-//! [`WebTransport`] goes on top of any [`QuicTransport`]: the one on `quinn` or the one on
-//! `quiche`. That one has the socket, the packets and the time, on any
-//! [`Runtime`](crate::Runtime). HTTP/3 in between is a protocol without I/O. A server takes
-//! native QUIC on the same port, if its configuration allows that.
+//! [`WebTransport`] goes on top of any [`QuicTransport`], which has the socket, the packets and the
+//! time. Between that one and the session, HTTP/3 is a protocol without I/O. The modules [`quinn`]
+//! and [`quiche`] have it ready for each of the two libraries.
 //!
-//! The URI of a server is the same as for QUIC, `moqt://host:port/path`. On the way it is an
-//! `https` URI (6.2.1), and the version is chosen by the protocols of WebTransport, not by
-//! ALPN. For a session, nothing else is different.
+//! The URI of a server is the same as for native QUIC, `moqt://host:port/path`. On the way it is an
+//! `https` URI (section 6.2.1), and the protocols of WebTransport choose the version, not ALPN. For
+//! a session, nothing else is different.
+//!
+//! A server can take native QUIC on the same port, if its configuration allows that.
 //!
 //! [`QuicTransport`]: crate::transport::quic::QuicTransport
 

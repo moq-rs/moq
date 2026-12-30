@@ -1,3 +1,5 @@
+//! Wakers that remember which stream they are for.
+
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};

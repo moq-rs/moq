@@ -1,3 +1,5 @@
+//! What waits until the application takes it out of the handle of a request about namespaces.
+
 use std::collections::BTreeMap;
 
 use moqp::{FullTrackName, TrackNamespace};

@@ -1,3 +1,7 @@
+//! All timers of a session.
+//!
+//! The session has no clock. It says when it wants to be called again, and the caller waits.
+
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 

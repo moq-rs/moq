@@ -1,3 +1,5 @@
+//! Divides a stream into frames or capsules.
+
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use super::varint;

@@ -1,15 +1,32 @@
-//! Ready-made filters. Each stands before another `TrackConsumer`: a session, an
-//! `ObjectReceiver`, a forwarder, or one more filter.
+//! Ready-made filters for track data.
 //!
-//! For requests, a filter is a `Publisher` or a `Subscriber` that has a `downstream`.
+//! Each stands before another [`TrackConsumer`]: a session, an
+//! [`ObjectReceiver`](crate::ObjectReceiver), a forwarder, or one more filter. For requests, a
+//! filter is a [`Publisher`](crate::Publisher) or a [`Subscriber`](crate::Subscriber) that has a
+//! `downstream`.
 
 use std::collections::BTreeMap;
 
 use crate::{DataStreamId, Error, ObjectHeader, RequestId, TrackConsumer, TrackItem};
 
-/// Shows every item to a function, which returns it, or another one, or `None` to drop it.
+/// A filter that shows every item to a function.
 ///
-/// It sees single items. To drop objects, use `ObjectFilter`, which knows what belongs to them.
+/// The function returns the item, or another one in its place, or `None` to drop it. It sees single
+/// items: to drop whole objects, use [`ObjectFilter`], which knows what belongs to them.
+///
+/// # Examples
+///
+/// ```
+/// use moqp::{ObjectReceiver, TrackConsumerFilter, TrackItem};
+///
+/// // Takes the priorities off all subgroups, so that the one of the track counts.
+/// let filter = TrackConsumerFilter::new(ObjectReceiver::default(), |_, mut item| {
+///     if let TrackItem::BeginSubgroup { priority, .. } = &mut item {
+///         *priority = None;
+///     }
+///     Some(item)
+/// });
+/// ```
 #[derive(Debug)]
 pub struct TrackConsumerFilter<C, F> {
     downstream: C,
@@ -21,14 +38,17 @@ where
     C: TrackConsumer,
     F: FnMut(RequestId, TrackItem) -> Option<TrackItem>,
 {
+    /// Puts a function before a consumer.
     pub fn new(downstream: C, filter: F) -> Self {
         Self { downstream, filter }
     }
 
+    /// Returns the consumer behind the filter.
     pub fn downstream(&mut self) -> &mut C {
         &mut self.downstream
     }
 
+    /// Takes the filter apart, and returns the consumer behind it.
     pub fn into_downstream(self) -> C {
         self.downstream
     }
@@ -47,10 +67,21 @@ where
     }
 }
 
-/// Lets only some objects of a subscription pass.
+/// A filter that lets only some objects of a subscription pass.
 ///
-/// A stream begins downstream with the first object that passes, or never. A FETCH and a fill
-/// pass as they are: an object that is missing there would mean that it does not exist.
+/// A stream begins downstream with the first object that passes, or not at all. A FETCH and a fill
+/// pass as they are, because an object that is missing there would mean that it does not exist.
+///
+/// For what a subscriber can ask for itself, see [`RangeFilters`](crate::RangeFilters).
+///
+/// # Examples
+///
+/// ```
+/// use moqp::{ObjectFilter, ObjectReceiver};
+///
+/// // Only the first object of each group.
+/// let filter = ObjectFilter::new(ObjectReceiver::default(), |header| header.id == 0);
+/// ```
 #[derive(Debug)]
 pub struct ObjectFilter<C, F> {
     downstream: C,
@@ -73,6 +104,7 @@ where
     C: TrackConsumer,
     F: FnMut(&ObjectHeader) -> bool,
 {
+    /// Puts a filter before a consumer. `passes` says which objects go through.
     pub fn new(downstream: C, passes: F) -> Self {
         Self {
             downstream,
@@ -81,10 +113,12 @@ where
         }
     }
 
+    /// Returns the consumer behind the filter.
     pub fn downstream(&mut self) -> &mut C {
         &mut self.downstream
     }
 
+    /// Takes the filter apart, and returns the consumer behind it.
     pub fn into_downstream(self) -> C {
         self.downstream
     }

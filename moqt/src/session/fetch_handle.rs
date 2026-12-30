@@ -1,3 +1,5 @@
+//! Objects of the past that we receive.
+
 use std::future::poll_fn;
 use std::task::{Context, Poll};
 
@@ -10,10 +12,34 @@ use super::state::Handle;
 use super::subscription_handle::request_update;
 use crate::Error;
 
-/// Objects that we fetch. If it is dropped, the FETCH is cancelled.
+/// Objects that we fetch, from [`MoQSession::fetch`](super::MoQSession::fetch).
 ///
-/// The publisher may answer before it sends the objects, or after that. So there are two things
-/// to wait for, and `next` is enough if the answer is of no interest.
+/// Dropping it cancels the FETCH.
+///
+/// The publisher may answer before it sends the objects, or after that. So there are two things to
+/// wait for: [`fetch_ok`](Self::fetch_ok) and the objects. [`next`](Self::next) or
+/// [`next_object`](Self::next_object) is enough if the answer is of no interest: they also report a
+/// refusal.
+///
+/// # Examples
+///
+/// ```no_run
+/// use moqt::proto::{Fetch, FullTrackName, LocationFilter, ReceivedItem};
+/// use moqt::{Error, MoQSession};
+///
+/// /// The last three groups that are published.
+/// async fn catch_up(session: &MoQSession, track: FullTrackName) -> Result<(), Error> {
+///     let mut request = Fetch::new(track);
+///     request.params.filter = Some(LocationFilter::RelativeStart(3));
+///     let mut fetch = session.fetch(request)?;
+///     while let Some(item) = fetch.next_object().await? {
+///         if let ReceivedItem::Object(object) = item {
+///             println!("group {}, object {}", object.header.group, object.header.id);
+///         }
+///     }
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "a FETCH that is dropped is cancelled"]
 pub struct FetchHandle {
@@ -34,7 +60,8 @@ impl FetchHandle {
         }
     }
 
-    /// As in the events of `MoQSession::next_event`.
+    /// Returns the ID that this request has in the events of
+    /// [`MoQSession::next_event`](super::MoQSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }
@@ -55,24 +82,36 @@ impl FetchHandle {
 
     /// Waits until the publisher has accepted.
     ///
-    /// It may send the objects first. If they are too many for `Config::subscription_receive`,
-    /// it cannot go on before `next` has taken some. So either wait for this after the last
-    /// object, or know that the publisher answers first.
+    /// The publisher may send the objects first. If they are too many for
+    /// [`Config::subscription_receive`](crate::Config::subscription_receive), it cannot go on
+    /// before [`next`](Self::next) has taken some. So wait for this only after the last object, or
+    /// if it is known that the publisher answers first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Request`] if the publisher refuses.
     pub async fn fetch_ok(&mut self) -> Result<FetchOk, Error> {
         poll_fn(|cx| self.poll_answer(cx).map(Clone::clone)).await
     }
 
-    /// The next piece. `BeginFetch` is the first one. `EndOfFetch` is the last one, or `Reset`
-    /// if the publisher could not send everything. Then comes `None`.
+    /// Waits for the next piece. Returns `None` after the last one.
     ///
-    /// Objects that are missing between two others do not exist, unless an `EndOfUnknownRange`
-    /// or an `EndOfTimedOutRange` comes in their place.
+    /// The first one is [`TrackItem::BeginFetch`]. The last one is [`TrackItem::EndOfFetch`], or
+    /// [`TrackItem::Reset`] if the publisher could not send everything.
+    ///
+    /// Objects that are missing between two others do not exist, unless a
+    /// [`TrackItem::EndOfUnknownRange`] or a [`TrackItem::EndOfTimedOutRange`] comes in their
+    /// place.
     pub async fn next(&mut self) -> Result<Option<TrackItem>, Error> {
         poll_fn(|cx| self.poll_next(cx)).await
     }
 
-    /// The next whole object, or what else comes: see `SubscriptionHandle::next_object`. The last
-    /// item is `Other`, with `EndOfFetch` or `Reset`.
+    /// Waits for the next whole object, or for what else comes. Returns `None` after the last item.
+    ///
+    /// It puts together what [`next`](Self::next) returns in pieces, so use only one of the two.
+    /// The last item is [`ReceivedItem::Other`] with [`TrackItem::EndOfFetch`] or
+    /// [`TrackItem::Reset`]. An object above 64 MiB is left out, as [`ReceivedItem::TooLarge`]
+    /// says.
     pub async fn next_object(&mut self) -> Result<Option<ReceivedItem>, Error> {
         loop {
             if let Some(item) = self.receiver.poll_read() {
@@ -96,10 +135,10 @@ impl FetchHandle {
         }
     }
 
-    /// Changes the priority. Returns when the publisher has agreed. If it does not, it also ends
-    /// the FETCH.
+    /// Changes the priority, and waits until the publisher has agreed. If it does not agree, it
+    /// also ends the FETCH.
     ///
-    /// The request goes out at once. If the future is dropped, only its answer is lost.
+    /// The request goes out at once. If the future is dropped, only the answer is lost.
     pub async fn request_update(
         &mut self,
         params: RequestUpdateParameters,
@@ -107,13 +146,15 @@ impl FetchHandle {
         request_update(&self.handle, self.request_id, params).await
     }
 
-    /// Asks the publisher to end this. See `SubscriptionHandle::goaway`.
+    /// Asks the publisher to end this FETCH, as
+    /// [`SubscriptionHandle::goaway`](super::SubscriptionHandle::goaway) does for a subscription.
     pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
         let request_id = self.request_id;
         self.handle.with(|state| state.goaway(request_id, goaway))
     }
 
-    /// The same as dropping it, with a code for the publisher.
+    /// Cancels the FETCH with a code for the publisher. Dropping the handle does the same with
+    /// [`CANCELLED`](ResetStreamErrorCode::CANCELLED).
     pub fn fetch_cancel(self, code: ResetStreamErrorCode) {
         self.cancel(code);
     }

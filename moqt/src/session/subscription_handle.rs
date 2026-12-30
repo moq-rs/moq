@@ -1,3 +1,5 @@
+//! A track that we receive.
+
 use std::future::poll_fn;
 
 use moqp::{
@@ -10,13 +12,43 @@ use super::IncomingRequest;
 use super::state::Handle;
 use crate::Error;
 
-/// A track that we receive. If it is dropped, the subscription is cancelled.
+/// A track that we receive, from [`MoQSession::subscribe`](super::MoQSession::subscribe), or
+/// because we have accepted a PUBLISH.
 ///
-/// Who does not read slows down the publisher of this track, and the others go on. But the
-/// streams that wait count for all tracks, because the peer may only open so many. If there are
-/// more than `MoQSettings::max_unread_streams`, those that have waited for longer than
-/// `MoQSettings::unread_stream_timeout` are given up, the oldest one first. Then groups are
-/// missing here, as if the publisher had left them out.
+/// Dropping it cancels the subscription.
+///
+/// # Reading
+///
+/// [`next_object`](Self::next_object) returns whole objects, and [`next`](Self::next) returns them
+/// in pieces as they arrive. Use only one of the two.
+///
+/// Objects of one stream come in order. Streams can come in any order, and mixed.
+///
+/// # Slow readers
+///
+/// Whoever does not read slows down the publisher of this track, and the other tracks go on. But
+/// the streams that wait count for all tracks together, because the peer may open only so many. If
+/// there are more than [`max_unread_streams`](moqp::MoQSettings::max_unread_streams), those that
+/// have waited longest are given up. Then groups are missing here, as if the publisher had left
+/// them out.
+///
+/// # Examples
+///
+/// ```no_run
+/// use moqt::proto::{FullTrackName, ReceivedItem, SubscribeRequest, TrackNamespace};
+/// use moqt::{Error, MoQSession};
+///
+/// async fn watch(session: &MoQSession) -> Result<(), Error> {
+///     let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
+///     let mut subscription = session.subscribe(SubscribeRequest::new(track)).await?;
+///     while let Some(item) = subscription.next_object().await? {
+///         if let ReceivedItem::Object(object) = item {
+///             println!("group {}: {} bytes", object.header.group, object.payload.len());
+///         }
+///     }
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "a subscription that is dropped is cancelled"]
 pub struct SubscriptionHandle {
@@ -43,36 +75,37 @@ impl SubscriptionHandle {
         Ok(())
     }
 
-    /// What the publisher has said about the track. `None`: it has begun with a PUBLISH,
-    /// which says it.
+    /// Returns what the publisher has said about the track. `None` if the subscription has begun
+    /// with a PUBLISH, which says it instead.
     pub fn subscribe_ok(&self) -> Option<&SubscribeOk> {
         self.subscribe_ok.as_ref()
     }
 
-    /// As in the events of `MoQSession::next_event`.
+    /// Returns the ID that this request has in the events of
+    /// [`MoQSession::next_event`](super::MoQSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }
 
-    /// The next piece of the track. `PublishDone` is the last one, and then comes
-    /// `None`. There is a `PublishDone` also if the subscription ends in another way, for
-    /// example with the session.
+    /// Waits for the next piece of the track. Returns `None` after the last one, which is
+    /// [`TrackItem::PublishDone`].
     ///
-    /// The items of one stream are in order. Streams can come in any order, and mixed.
+    /// That one also comes if the subscription ends in another way, for example with the session.
     ///
-    /// If a fill was asked for, it is one more stream, from `BeginFill` to `EndOfFetch` or
-    /// `Reset`. It has what was published before the subscription. There is none if nothing
-    /// was. Together with the filter `NextObject`, each object comes once.
+    /// If a fill was asked for, it is one more stream, from [`TrackItem::BeginFill`] to
+    /// [`TrackItem::EndOfFetch`] or [`TrackItem::Reset`]. It has what was published before the
+    /// subscription, and does not come if nothing was. Together with the filter `NextObject`, each
+    /// object comes exactly once.
     pub async fn next(&mut self) -> Result<Option<TrackItem>, Error> {
         let request_id = self.request_id;
         poll_fn(|cx| self.handle.with(|state| state.poll_item(request_id, cx))).await
     }
 
-    /// The next whole object, or what else happens in the track. It puts together what `next`
-    /// gives in pieces, so use either this or `next`.
+    /// Waits for the next whole object, or for what else happens in the track. Returns `None` after
+    /// the last item, which is [`ReceivedItem::Other`] with [`TrackItem::PublishDone`].
     ///
-    /// The last item is `Other` with `PublishDone`, and then comes `None`. An object above 64 MiB is
-    /// left out, as `TooLarge` says. For another limit, use an `ObjectReceiver` with `next`.
+    /// An object above 64 MiB is left out, as [`ReceivedItem::TooLarge`] says. For another limit,
+    /// use an [`ObjectReceiver`] with [`next`](Self::next).
     pub async fn next_object(&mut self) -> Result<Option<ReceivedItem>, Error> {
         loop {
             if let Some(item) = self.receiver.poll_read() {
@@ -86,10 +119,10 @@ impl SubscriptionHandle {
         }
     }
 
-    /// Changes the subscription. Returns when the publisher has agreed. If it does not,
-    /// it also ends the subscription.
+    /// Changes the subscription, and waits until the publisher has agreed. If it does not agree, it
+    /// also ends the subscription.
     ///
-    /// The request goes out at once. If the future is dropped, only its answer is lost.
+    /// The request goes out at once. If the future is dropped, only the answer is lost.
     pub async fn request_update(
         &mut self,
         params: RequestUpdateParameters,
@@ -97,20 +130,25 @@ impl SubscriptionHandle {
         request_update(&self.handle, self.request_id, params).await
     }
 
-    /// The next REQUEST_UPDATE of the publisher. Only one that has made a PUBLISH can
-    /// send any. `None`: there will be no more.
+    /// Waits for the next update that the publisher asks for. Returns `None` when there will be no
+    /// more.
+    ///
+    /// Only a publisher that has begun with a PUBLISH can send any.
     pub async fn next_update(&mut self) -> Result<Option<IncomingRequest<RequestUpdate>>, Error> {
         next_update(&self.handle, self.request_id).await
     }
 
-    /// Asks the publisher to end this, as we go away. If `Goaway::timeout` is over before that,
-    /// the subscription ends with GOING_AWAY.
+    /// Asks the publisher to end this subscription, because we are going away.
+    ///
+    /// If [`Goaway::timeout`] passes before it does, the subscription ends with
+    /// [`GOING_AWAY`](ResetStreamErrorCode::GOING_AWAY).
     pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
         let request_id = self.request_id;
         self.handle.with(|state| state.goaway(request_id, goaway))
     }
 
-    /// The same as dropping it, with a code for the publisher.
+    /// Cancels the subscription with a code for the publisher. Dropping the handle does the same
+    /// with [`CANCELLED`](ResetStreamErrorCode::CANCELLED).
     pub fn unsubscribe(self, code: ResetStreamErrorCode) {
         self.cancel(code);
     }

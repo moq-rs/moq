@@ -1,10 +1,23 @@
-//! What a session needs from a transport: a [`Connection`] for itself, and a
-//! [`Transport`] that opens and accepts them.
+//! What a session needs from a transport: a [`Connection`] for itself, and a [`Transport`] that
+//! opens and accepts them.
 //!
-//! Both are async, and speak in the messages of the core. So a library without I/O fits
-//! under them as well as an async one, and QUIC as well as WebTransport.
+//! These are ready to use, each behind a feature:
 //!
-//! Only the modules in here know a transport library.
+//! | Feature | Transport |
+//! | --- | --- |
+//! | `transport-quinn` | `QuinnTransport` in [`quic::quinn`] |
+//! | `transport-quiche` | `QuicheTransport` in [`quic::quiche`] |
+//! | `web-transport-quinn` | `QuinnWebTransport` in [`web_transport::quinn`] |
+//! | `web-transport-quiche` | `QuicheWebTransport` in [`web_transport::quiche`] |
+//!
+//! # Your own transport
+//!
+//! Implement the two traits. They are async, and speak in the messages of the core, so that a
+//! library without I/O fits under them as well as an async one. All that a session needs is in
+//! [`Connection`]; [`Transport`] makes a transport interchangeable for the application.
+//!
+//! For another QUIC library, implement [`quic::QuicTransport`] and [`quic::QuicConnection`] too.
+//! Then [`web_transport::WebTransport`] works on top of it.
 
 #[cfg(any(
     feature = "transport-quiche",
@@ -38,41 +51,49 @@ use moqp::{Timed, TransportAction, TransportInput, TransportType, Version};
 
 use crate::{MoQUri, TransportError};
 
-/// One connection, for one session. Its upper side is the boundary of the core,
-/// reversed. What is below it, packets or the streams of a library, is its own business.
+/// One connection, for one session.
 ///
-/// After `Poll::Pending`, a method wakes the task when there is something to do, not only
-/// when it is ready. Whoever has a connection polls one of them all the time: that also
-/// moves its packets and keeps its time.
+/// It carries out the actions of the core, and reports what has happened. What is below it, packets
+/// or the streams of a library, is its own business.
 ///
-/// It has to
+/// # Contract
+///
+/// After `Poll::Pending`, a method wakes the task whenever there is something to do, not only when
+/// it is ready. Whoever has a connection keeps polling one of its methods: that also moves its
+/// packets and keeps its time.
+///
+/// An implementation has to
 ///
 /// - carry out the actions in their order, and ignore those after `CloseSession`;
 /// - throw away what it buffers for a stream on `ResetStream`;
-/// - report `Written` for data streams, or they stop after a few KiB, and for request streams, or
-///   those with many messages end;
-/// - report what concerns only one stream as a `TransportInput`, never as the end of the
+/// - report `Written` for all streams: without it, data streams stop after a few KiB, and request
+///   streams with many messages end;
+/// - report what concerns only one stream as a [`TransportInput`], never as the end of the
 ///   connection.
 ///
 /// Dropping it ends the connection, if nothing has ended it before.
 pub trait Connection: Debug + Send + 'static {
-    /// The handshake. It comes first, and is ready once.
+    /// Waits for the handshake. This comes first, and is ready only once.
     fn poll_connected(&mut self, cx: &mut Context<'_>) -> Poll<Result<Connected, TransportError>>;
 
-    /// The next input for the core. If the connection is lost, or the peer has closed it,
-    /// the last one is `SessionEnd`. After that, or after `CloseSession`, nothing comes
-    /// any more.
+    /// Returns the next input for the core.
+    ///
+    /// If the connection is lost or the peer has closed it, the last input is `SessionEnd`. After
+    /// that, or after `CloseSession`, nothing comes any more.
     fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Timed<TransportInput>>;
 
-    /// Takes an action, and never waits. The core sends only as much as `Written` allows,
-    /// so there is little to buffer. The next `poll_read` carries it out.
+    /// Takes an action, and never waits. The next [`poll_read`](Self::poll_read) carries it out.
+    ///
+    /// There is little to buffer, because the core sends only as much as `Written` allows.
     fn handle_write(&mut self, action: Timed<TransportAction>);
 
-    /// Follows `CloseSession` or `SessionEnd`. Ready when the peer has been told, as far
-    /// as we can know: it may be gone, so nobody waits for an answer.
+    /// Waits until the peer has been told that the session is over, as far as that can be known.
+    /// This follows `CloseSession` or `SessionEnd`.
+    ///
+    /// The peer may be gone, so an implementation must not wait for its answer without a limit.
     fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<()>;
 
-    /// Why the connection was lost, if it was.
+    /// Returns why the connection was lost, if it was.
     fn error(&self) -> Option<TransportError>;
 }
 
@@ -80,19 +101,20 @@ pub trait Connection: Debug + Send + 'static {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Connected {
-    /// The one that the two sides have agreed on, by ALPN or by the protocol of
-    /// WebTransport. `None`: none that we know. Then there will be no session.
+    /// The version of the protocol that both sides have agreed on, by ALPN or by the protocol of
+    /// WebTransport. With `None`, there will be no session.
     pub version: Option<Version>,
+    /// Whether this is native QUIC or WebTransport.
     pub transport_type: TransportType,
-    /// MOQT needs them (6.2).
+    /// Whether the connection can carry datagrams. MOQT needs them (section 6.2).
     pub supports_datagrams: bool,
-    /// What a client wants to have, if the transport has told the server: that of
-    /// WebTransport does. Over QUIC, SETUP says it.
+    /// What a client wants, if the transport has told the server. WebTransport does. Over native
+    /// QUIC, the SETUP says it instead, and this is `None`.
     pub uri: Option<MoQUri>,
 }
 
 impl Connected {
-    /// Without a `uri`.
+    /// Creates a value without a `uri`.
     pub const fn new(
         version: Option<Version>,
         transport_type: TransportType,
@@ -107,27 +129,31 @@ impl Connected {
     }
 }
 
-/// Opens connections and accepts them. It has its own socket and tasks, and all its
-/// connections share them.
+/// Opens connections and accepts them.
+///
+/// A transport has its own socket, and all its connections share it. One transport can be a client
+/// and a server at the same time.
 pub trait Transport: Debug + Send + Sync + 'static {
-    /// Begins to connect. The handshake is up to `Connection::poll_connected`.
+    /// Begins to connect to `remote`. The handshake is up to [`Connection::poll_connected`].
     ///
-    /// The certificate has to be for the host of `uri`. Over WebTransport, the server also
-    /// gets its authority and its path.
+    /// The certificate of the server must be for the host of `uri`. Over WebTransport, the server
+    /// also gets the authority and the path of `uri`.
     fn connect(
         &self,
         remote: SocketAddr,
         uri: &MoQUri,
     ) -> Result<Box<dyn Connection>, TransportError>;
 
-    /// The next connection of a client, before its handshake. `None`: there will be no
-    /// more, because the transport is closed or its socket has failed. Those above the
-    /// limit on connections were refused before.
+    /// Returns the next connection that a client has opened, before its handshake. `None` means
+    /// that there will be no more, because the transport is closed or its socket has failed.
+    ///
+    /// Clients above the limit on connections are refused, and do not show up here.
     fn poll_accept(&self, cx: &mut Context<'_>) -> Poll<Option<Box<dyn Connection>>>;
 
+    /// Returns the address of the socket.
     fn local_addr(&self) -> io::Result<SocketAddr>;
 
-    /// Accepts no connections any more. Those that are there go on.
+    /// Stops accepting connections. Those that are open go on.
     fn close(&self);
 }
 

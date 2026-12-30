@@ -31,11 +31,13 @@ const MAX_SENT_PACKET: usize = 1452;
 /// What every path of QUIC can carry.
 pub(super) const MIN_PACKET: usize = 1200;
 
-/// For clients. It offers these versions, by ALPN, the best one first. The server has to have
-/// a certificate that the system trusts, or one from `load_verify_locations_from_file`.
+/// Creates the configuration of a client that offers these versions, by ALPN, the best one first.
 ///
-/// On Windows it cannot connect to a host that is an IP address. That needs a TLS context
-/// of `boring`, which does not know whom Windows trusts: see `configure`.
+/// The server has to have a certificate that the system trusts, or one from
+/// `Config::load_verify_locations_from_file`.
+///
+/// On Windows, such a client cannot connect to a host that is an IP address. That needs a TLS
+/// context of `boring`, which does not know whom Windows trusts: see [`configure`].
 pub fn client_config(versions: &[Version]) -> quiche::Result<Config> {
     client_config_for(&alpn(versions))
 }
@@ -64,8 +66,12 @@ fn new_client_config() -> quiche::Result<Config> {
     Config::new(quiche::PROTOCOL_VERSION)
 }
 
-/// For a server. It accepts these versions, by ALPN: the first one of the client that is
-/// here is chosen. It still needs a certificate and its key.
+/// Creates the configuration of a server that accepts these versions, by ALPN. The first one of the
+/// client that is among them is chosen.
+///
+/// It still needs a certificate and its key.
+///
+/// # Examples
 ///
 /// ```no_run
 /// use moqt::proto::Version;
@@ -86,9 +92,11 @@ pub(in crate::transport) fn server_config_for(protocols: &[&[u8]]) -> quiche::Re
     Ok(config)
 }
 
-/// The same settings for a `Config` that is there already, for example one with its own TLS
-/// context, from `Config::with_boring_ssl_ctx_builder`. This does not touch `verify_peer`, and a client needs that: without it, `quiche`
-/// does not check who the server is.
+/// Changes the settings of a `Config` in the same way, for example one with its own TLS context,
+/// from `Config::with_boring_ssl_ctx_builder`.
+///
+/// This does not touch `verify_peer`. A client has to turn it on: without it, `quiche` does not
+/// check who the server is.
 pub fn configure(config: &mut Config, versions: &[Version]) -> quiche::Result<()> {
     configure_for(config, &alpn(versions))
 }

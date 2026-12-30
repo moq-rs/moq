@@ -1,3 +1,5 @@
+//! Packets and time of one connection of `quiche`.
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;

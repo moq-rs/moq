@@ -1,4 +1,4 @@
-//! The relay (7): it connects those who publish with those who subscribe.
+//! The relay (section 7): it connects those who publish with those who subscribe.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -20,26 +20,30 @@ use fetches::{FetchId, FetchState};
 use namespaces::{NamespaceSubscriber, TracksSubscriber};
 use tracks::Track;
 
-/// One of the sessions of a relay. Whoever owns the sessions gives them their IDs.
+/// One of the sessions of a relay. The program that has the sessions gives them their IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub struct SessionId(pub u64);
 
 impl SessionId {
+    /// Creates an ID.
     pub const fn new(id: u64) -> Self {
         Self(id)
     }
 }
 
-/// What a session has to say, or what it is told.
+/// A message with its session: what the session has to say, or what it is told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SessionMessage<T> {
+    /// The session.
     pub session_id: SessionId,
+    /// What it says, or what it has to do.
     pub message: T,
 }
 
 impl<T> SessionMessage<T> {
+    /// Creates a message.
     pub const fn new(session_id: SessionId, message: T) -> Self {
         Self {
             session_id,
@@ -48,33 +52,43 @@ impl<T> SessionMessage<T> {
     }
 }
 
-/// What the core of a session has to do next: `handle_event` or `handle_write`.
+/// What a session has to do next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 #[allow(clippy::large_enum_variant)] // As `Command`.
 pub enum RelayAction {
+    /// Goes to `handle_event` of the session.
     Command(Command),
+    /// Goes to `handle_write` of the session.
     Data(TrackData),
 }
 
+/// The limits and the rules of a relay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RelaySettings {
-    /// `None`: no cache. Then every FETCH goes to the publisher, and nobody looks for malformed
-    /// tracks.
+    /// The limits of the cache, which is on by default.
+    ///
+    /// With `None` there is no cache. Every FETCH goes to the publisher then, and nobody looks for
+    /// malformed tracks.
     pub cache: Option<CacheSettings>,
-    /// Of each track.
+    /// How much of each track may wait for subscribers that are behind.
     pub forwarder: ForwarderSettings,
-    /// Others may not be published here. Empty: everything may.
+    /// The prefix of all namespaces that may be published here. The default is empty, which allows
+    /// everything.
     pub allowed_namespace_prefix: TrackNamespace,
-    /// A SUBSCRIBE that would wait for its publisher for a longer time waits only so long
-    /// (9.20.12).
+    /// How long a SUBSCRIBE may wait for its publisher. The default is 30 seconds.
+    ///
+    /// One that asks for a longer time waits only so long (section 9.20.12).
     pub max_rendezvous_timeout: Duration,
-    /// Of one FETCH, or one fill, that waits for its subscriber. If there is more, the publisher
-    /// has to wait.
+    /// How many bytes of one FETCH, or of one fill, may wait for the subscriber. The default is 256
+    /// KiB.
+    ///
+    /// If there is more, the publisher has to wait.
     pub max_fetch_bytes: usize,
-    /// Ranges in the filters of all SUBSCRIBE_TRACKS together, because every new track is compared
-    /// with all of them. Whoever wants more is refused (7.5).
+    /// How many ranges the filters of all SUBSCRIBE_TRACKS may have together. The default is 4,096.
+    ///
+    /// Every new track is compared with all of them. Whoever wants more is refused (section 7.5).
     pub max_tracks_filter_ranges: usize,
 }
 
@@ -159,23 +173,28 @@ enum TimerId {
     Track(TrackId),
 }
 
-/// Takes what all sessions have to say, and tells them what to do.
+/// A relay: takes what all sessions have to say, and tells them what to do.
 ///
-/// It has no I/O and reads no clock, like a session. Its messages are those of the sessions, with
-/// the ID of the session in front (`SessionMessage`):
+/// It has no I/O and reads no clock, like a session. The [crate documentation](crate) shows how to
+/// drive it. Its messages are those of the sessions, with the ID of the session in front
+/// ([`SessionMessage`]):
 ///
-/// - `handle_event` and `handle_read` take the events and the data that sessions give.
-/// - `poll_event` and `poll_write` give commands and data for sessions. Commands go first, and
-///   `poll_write` can lead to more of them, also when it returns nothing. `flush` does all that,
-///   and also what has to happen if a session refuses something.
+/// - [`handle_event`](sansio::Protocol::handle_event) and
+///   [`handle_read`](sansio::Protocol::handle_read) take the events and the data of the sessions.
+/// - [`flush`](Self::flush) passes commands and data on to the sessions, and does what is needed if
+///   one of them refuses something.
 ///
-/// For each track, there is one subscription to one publisher, however many subscribers there
-/// are, and whatever draft each of them speaks. If there are several publishers, the one that
-/// publishes the longest namespace gets the SUBSCRIBE, and the last one among those. If it goes
+/// Instead of `flush`, a program can use [`poll_action`](Self::poll_action), or
+/// [`poll_event`](sansio::Protocol::poll_event) and [`poll_write`](sansio::Protocol::poll_write).
+/// Commands have to go first then. `poll_write` can lead to more of them, even when it returns
+/// nothing.
+///
+/// # Which publisher
+///
+/// For each track there is one subscription to one publisher, however many subscribers there are,
+/// and whatever draft each of them speaks. If there are several publishers, the one with the
+/// longest namespace gets the SUBSCRIBE, and among those the last one that has come. If it goes
 /// away, the next one takes over.
-///
-/// It has no rule about who may do what, except `RelaySettings::allowed_namespace_prefix`.
-/// Whoever wants one can answer a request himself, instead of passing it on.
 #[derive(Debug)]
 pub struct MoQRelay {
     settings: RelaySettings,
@@ -220,6 +239,7 @@ fn cancelled(request_id: RequestId) -> Command {
 }
 
 impl MoQRelay {
+    /// Creates a relay without sessions.
     pub fn new(now: Instant, settings: RelaySettings) -> Self {
         Self {
             now,
@@ -240,17 +260,18 @@ impl MoQRelay {
         }
     }
 
-    /// `None`: it has none.
+    /// Returns the cache, if the relay has one.
     pub fn cache(&self) -> Option<&MoQCache> {
         self.cache.as_ref()
     }
 
-    /// Tracks that somebody publishes or waits for.
+    /// Returns the number of tracks that somebody publishes or waits for.
     pub fn num_tracks(&self) -> usize {
         self.names.len()
     }
 
-    /// Bytes that wait for subscribers here, and not in their sessions.
+    /// Returns how many bytes wait for subscribers here. Those that wait in their sessions do not
+    /// count.
     pub fn buffered_bytes(&self) -> usize {
         let forwarders = self.tracks.values().flat_map(|track| &track.forwarder);
         let tracks: usize = forwarders.map(|forwarder| forwarder.buffered_bytes()).sum();
@@ -281,12 +302,14 @@ impl MoQRelay {
 
     // --- Sessions
 
-    /// Before anything else about it, and only once.
+    /// Adds a session. This comes before anything else about it, and only once.
     pub fn add_session(&mut self, session_id: SessionId) {
         self.sessions.entry(session_id).or_default();
     }
 
-    /// The session is gone. `Event::Closed` says the same.
+    /// Removes a session that is gone. `Event::Closed` does the same.
+    ///
+    /// Its subscriptions end, and other publishers take over its tracks if there are any.
     pub fn remove_session(&mut self, session_id: SessionId) {
         // The rest must not choose it any more.
         if let Some(session) = self.sessions.get_mut(&session_id) {
@@ -303,7 +326,8 @@ impl MoQRelay {
         self.commands.retain(|c| c.session_id != session_id);
     }
 
-    /// There may be room in it for more streams.
+    /// Says that there may be room for more streams in a session, after it has refused to begin
+    /// one.
     pub fn session_ready(&mut self, session_id: SessionId) {
         if let Some(session) = self.sessions.get_mut(&session_id) {
             session.is_full = false;
@@ -618,8 +642,10 @@ impl MoQRelay {
         }
     }
 
-    /// What some session has to do next. Commands go first, so that a request has its answer
-    /// before its data.
+    /// Returns what some session has to do next. Commands go first, so that a request has its
+    /// answer before its data.
+    ///
+    /// If the session refuses it, that goes to [`action_failed`](Self::action_failed).
     pub fn poll_action(&mut self) -> Option<(SessionId, RelayAction)> {
         loop {
             if let Some(command) = self.poll_command() {
@@ -635,10 +661,11 @@ impl MoQRelay {
         }
     }
 
-    /// Lets the sessions do all that there is to do.
+    /// Lets the sessions do all that there is to do. Call this whenever the relay has got
+    /// something.
     ///
-    /// `run` calls `handle_event` or `handle_write` of the session. If the session is gone, it
-    /// returns `Error::Closed`.
+    /// `run` calls `handle_event` or `handle_write` of the session, and returns its result. If the
+    /// session is gone, `run` returns [`Error::Closed`].
     pub fn flush(
         &mut self,
         now: Instant,
@@ -652,7 +679,8 @@ impl MoQRelay {
         }
     }
 
-    /// The session has refused this. For those who do not use `flush`.
+    /// Says that a session has refused an action. Only programs that do not use
+    /// [`flush`](Self::flush) need this.
     pub fn action_failed(&mut self, session_id: SessionId, action: RelayAction, error: Error) {
         match action {
             RelayAction::Command(command) => self.command_failed(session_id, command, error),
@@ -798,8 +826,8 @@ impl MoQRelay {
         }
     }
 
-    /// Sends GOAWAY in all sessions. They end when their requests have ended, or after the
-    /// timeout.
+    /// Asks the peers of all sessions to go. The sessions end when their requests have ended, or
+    /// after the timeout.
     pub fn goaway(&mut self, goaway: &Goaway) {
         for session_id in self.sessions.keys() {
             let command = Command::Goaway(goaway.clone());

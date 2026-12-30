@@ -1,3 +1,5 @@
+//! A track that we send.
+
 use std::future::poll_fn;
 
 use bytes::Bytes;
@@ -13,10 +15,38 @@ use super::subscription_handle::{answer, next_update, request_update};
 use super::{FetchStreamPublisher, IncomingRequest, StreamPublisher};
 use crate::Error;
 
-/// A track that we send. If it is dropped, the subscription ends with INTERNAL_ERROR:
-/// use `publish_done` to say why.
+/// A track that we send to one subscriber, from
+/// [`MoQSession::publish`](super::MoQSession::publish), or because we have accepted a SUBSCRIBE.
 ///
-/// If the subscriber has cancelled the subscription, `Error::DeliveryCancelled` says so.
+/// End it with [`publish_done`](Self::publish_done): dropping it before that ends the subscription
+/// with an error.
+///
+/// Objects go to streams, one for each subgroup, or into datagrams. Each stream can be in a task of
+/// its own, so that an object that is important does not have to wait for others.
+///
+/// [`Error::DeliveryCancelled`] means that the subscriber has cancelled the subscription.
+///
+/// # Examples
+///
+/// ```no_run
+/// use moqt::proto::{
+///     BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, SubgroupIdFormat,
+/// };
+/// use moqt::{Error, TrackPublisher};
+///
+/// /// Ten groups with one object each.
+/// async fn count(mut track: TrackPublisher) -> Result<(), Error> {
+///     for group in 0..10 {
+///         let (subgroup, options) = (SubgroupIdFormat::Zero, BeginSubgroupOptions::default());
+///         let mut stream = track.begin_subgroup(group, subgroup, None, options).await?;
+///         let mut header = ObjectHeader::new(group, 0);
+///         header.subgroup = Some(0);
+///         stream.object(header, format!("number {group}").into()).await?;
+///         stream.end_of_subgroup()?;
+///     }
+///     track.publish_done(PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, ""))
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "a track that is dropped ends"]
 pub struct TrackPublisher {
@@ -54,29 +84,31 @@ impl TrackPublisher {
         Ok(())
     }
 
-    /// How the subscriber wants the track that we have offered. `None`: it has begun with
-    /// a SUBSCRIBE, which says it.
+    /// Returns how the subscriber wants the track that we have offered. `None` if it has begun with
+    /// a SUBSCRIBE, which says it instead.
     ///
-    /// At draft 22 this has no parameters. They come from `next_update`.
+    /// At draft 22, this has no parameters. They come out of [`next_update`](Self::next_update).
     pub fn publish_ok(&self) -> Option<&PublishOk> {
         self.publish_ok.as_ref()
     }
 
-    /// As in the events of `MoQSession::next_event`.
+    /// Returns the ID that this request has in the events of
+    /// [`MoQSession::next_event`](super::MoQSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }
 
-    /// Begins a stream. Several can be open at a time, and each may be in a task of its
-    /// own. So a new one that is more important does not have to wait for an old one.
+    /// Begins the stream of a subgroup.
     ///
-    /// This returns at once, unless too much of this track waits already. What waits for
-    /// room is `StreamPublisher::object`.
+    /// `priority` is that of the subgroup, or `None` for that of the track. Smaller numbers go
+    /// first.
     ///
-    /// `priority`: `None` is that of the track. It is an error if the subscriber has
-    /// turned `forward` off.
+    /// This returns at once, unless too much of this track is waiting already. If the future is
+    /// dropped, there is no stream.
     ///
-    /// If the future is dropped, there is no stream.
+    /// # Errors
+    ///
+    /// [`Error::Api`] if the subscriber has turned `forward` off.
     pub async fn begin_subgroup(
         &mut self,
         group: u64,
@@ -95,14 +127,18 @@ impl TrackPublisher {
         Ok(StreamPublisher::new(writer))
     }
 
-    /// Begins a fill: what was published before the subscription, up to the Largest Object of
-    /// our answer. The subscriber asks for it with `fill` in the parameters of its SUBSCRIBE or
-    /// of an update. `update`: the `request_id` of that update. `None`: it was the SUBSCRIBE.
+    /// Begins a fill: a stream with what was published before the subscription, up to the Largest
+    /// Object of our answer.
     ///
-    /// It is an error if nobody has asked, or if there is nothing to fill. If we cannot do it,
-    /// `FetchStreamPublisher::reset` says so.
+    /// The subscriber asks for it with `fill` in the parameters of its SUBSCRIBE or of an update.
+    /// `update` is the `request_id` of that update, or `None` for the SUBSCRIBE. If we cannot do
+    /// it, [`FetchStreamPublisher::reset`] says so.
     ///
     /// Only draft 22 has this. At draft 18, a subscriber asks with a FETCH of its own.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Api`] if nobody has asked for it, or if there is nothing to fill.
     pub async fn begin_fill(
         &mut self,
         update: Option<RequestId>,
@@ -115,7 +151,9 @@ impl TrackPublisher {
         Ok(FetchStreamPublisher::new(writer))
     }
 
-    /// Sends an object in a datagram, or never: if it is too large, or the network is too
+    /// Sends an object in a datagram.
+    ///
+    /// This does not wait. The object is thrown away if it is too large, or if the network is too
     /// slow.
     pub fn datagram(
         &mut self,
@@ -135,19 +173,20 @@ impl TrackPublisher {
         })
     }
 
-    /// What the subscriber wants to change: `forward`, the priority, the filter. An
-    /// answer that is no `accept` ends the subscription. `None`: there will be no more,
-    /// because the subscriber has cancelled the subscription.
+    /// Waits until the subscriber wants to change something: `forward`, the priority, the filter.
+    /// Returns `None` when it has cancelled the subscription.
     ///
-    /// Only so many may wait for an answer, and then the subscriber cannot send any more.
-    /// So a task should wait here while others write to the streams.
+    /// Any answer but `accept` ends the subscription. Only so many updates may wait for an answer,
+    /// and then the subscriber cannot send any more. So a task should wait here while others write
+    /// to the streams.
     pub async fn next_update(&mut self) -> Result<Option<IncomingRequest<RequestUpdate>>, Error> {
         next_update(&self.handle, self.request_id).await
     }
 
-    /// Changes our own PUBLISH. For a SUBSCRIBE, only the subscriber can do that.
+    /// Changes a PUBLISH of ours, and waits until the subscriber has agreed. If the subscription
+    /// has begun with a SUBSCRIBE, only the subscriber can change it.
     ///
-    /// The request goes out at once. If the future is dropped, only its answer is lost.
+    /// The request goes out at once. If the future is dropped, only the answer is lost.
     pub async fn request_update(
         &mut self,
         params: RequestUpdateParameters,
@@ -155,7 +194,9 @@ impl TrackPublisher {
         request_update(&self.handle, self.request_id, params).await
     }
 
-    /// Tells the subscriber what has changed without a request. It has no answer.
+    /// Tells the subscriber that something has changed without a request. There is no answer to it.
+    ///
+    /// Only draft 22 has this.
     pub fn publish_state_notify(&mut self, notify: PublishStateNotify) -> Result<(), Error> {
         let request_id = self.request_id;
         let message = ControlMessage::PublishStateNotify(notify);
@@ -166,14 +207,16 @@ impl TrackPublisher {
         self.handle.with(|state| state.command(command))
     }
 
-    /// Asks the subscriber to subscribe again, from somewhere else, and to end this. If
-    /// `Goaway::timeout` is over before that, the subscription ends with GOING_AWAY.
+    /// Asks the subscriber to subscribe again from somewhere else, and to end this subscription.
+    ///
+    /// If [`Goaway::timeout`] passes before it does, the subscription ends with
+    /// [`GOING_AWAY`](ResetStreamErrorCode::GOING_AWAY).
     pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
         let request_id = self.request_id;
         self.handle.with(|state| state.goaway(request_id, goaway))
     }
 
-    /// The end. It goes out when all streams of the track have ended.
+    /// Ends the track. The subscriber learns of it when all streams of the track have ended.
     pub fn publish_done(mut self, done: PublishDone) -> Result<(), Error> {
         let request_id = self.request_id;
         let item = TrackItem::PublishDone(done);

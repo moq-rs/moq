@@ -1,3 +1,8 @@
+//! The events that wait for the application.
+//!
+//! Those that it needs are always kept. Optional ones have a limit, so that an application that
+//! does not read them loses some, instead of all its memory.
+
 use std::collections::VecDeque;
 
 use crate::{Event, Timed};

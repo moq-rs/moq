@@ -11,13 +11,34 @@ WebTransport.
 Our side is a session of `moqt` in the test itself. The peer is a program that the test starts on
 a free port of 127.0.0.1. So a test sees each object, and compares it with what was sent.
 
-A plain `cargo test` leaves these tests out, because the programs must be built first:
+## How to run them
 
-    interop/google/quiche/build.sh
-    cargo test -p interop --features transport-quinn --test quiche -- --ignored
+A plain `cargo test` leaves these tests out, because the programs of the peer must be built first. That takes a
+while the first time. For QUICHE:
 
-    interop/facebookexperimental/moxygen/build.sh
-    cargo test -p interop --features transport-quinn --test moxygen -- --ignored
+```bash
+interop/google/quiche/build.sh
+```
+
+```bash
+cargo test -p interop --features transport-quinn --test quiche -- --ignored
+```
+
+And for moxygen:
+
+```bash
+interop/facebookexperimental/moxygen/build.sh
+```
+
+```bash
+cargo test -p interop --features transport-quinn --test moxygen -- --ignored
+```
+
+What the scripts need is in the README of each peer. The builds go to `target/interop`. To test programs from
+elsewhere, name their folder in `QUICHE_BIN` or `MOXYGEN_BIN`. If a test fails, it shows the log of the peer.
+`RUST_LOG=debug` adds ours.
+
+## Transports
 
 A feature of this crate chooses the transport:
 
@@ -28,23 +49,15 @@ A feature of this crate chooses the transport:
 | `web-transport-quinn` | WebTransport | `quinn` |
 | `web-transport-quiche` | WebTransport | Cloudflare's `quiche` |
 
+Every test runs on all four of them, with both peers. A server of ours for WebTransport also takes
+clients with plain QUIC on the same port, which has its own tests.
+
+## What is tested
+
 The tests also run the parts of our examples that need no transport of their own: the chat, the
 forwarder that gives one track to many subscribers, and the relay. The tests of the relay begin with
 `our_relay`: there it is between the peer's own programs, which may be at different drafts, and
 sometimes a session of ours is with them.
-
-Every test runs on all four of them, with both peers. A server of ours for WebTransport also takes
-clients with plain QUIC on the same port, which has its own tests.
-
-The builds go to `target/interop`. To test programs from elsewhere, name their folder in
-`QUICHE_BIN` or `MOXYGEN_BIN`. If a test fails, it shows the log of the peer. `RUST_LOG=debug` adds
-ours.
-
-CI does the same for every pull request (`.github/workflows/interop.yml`). Each peer has a file
-`REVISION` with the commit that we test. A change there makes CI build it again, else the programs
-come from the cache.
-
-## What is tested
 
 | | moxygen | QUICHE |
 | --- | --- | --- |
@@ -59,18 +72,26 @@ come from the cache.
 | Their relay with us, our relay with them | yes | yes, theirs over WebTransport |
 | Chat | yes | over WebTransport |
 
-**Range filters.** Neither of the two has them so far. So the relay of ours stands in between: moxygen or
+### Range filters
+
+Neither of the two has them so far. So the relay of ours stands in between: moxygen or
 QUICHE publishes, at draft 18 or 22, and several subscribers of ours each want another part of the track, live
 and from the cache. The publisher sees nothing of that. A subscriber of QUICHE beside them still gets
 everything, and moxygen's client later finds nothing missing in the cache. And if we are connected with
 one of them directly, a request with a filter fails on our side, and the session goes on.
 
-## Programs of theirs and of ours
+### Programs of theirs and of ours
 
 moxygen brings programs for nearly everything that we want to test, over QUIC and over WebTransport, so we
 write none. The programs of QUICHE speak only WebTransport, and do little more than subscribe. So
 [`raw_moqt_bin.cc`](google/quiche/raw_moqt_bin.cc) is a small one around QUICHE's session. The protocol in
 it is all QUICHE's.
+
+## In CI
+
+CI runs all of this for every pull request, in [`interop.yml`](../.github/workflows/interop.yml). Each peer has a file
+`REVISION` with the commit that we test. A change there makes CI build it again, else the programs come from the
+cache.
 
 ## The files
 

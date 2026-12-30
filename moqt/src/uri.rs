@@ -1,3 +1,5 @@
+//! The URI of a MOQT server.
+
 use std::fmt;
 use std::str::FromStr;
 
@@ -6,9 +8,25 @@ use crate::Error;
 /// Without one in the URI (6.2).
 const DEFAULT_PORT: u16 = 443;
 
-/// `moqt://host:port/path?query`: where a MOQT server is (6.1).
+/// The URI of a MOQT server, `moqt://host:port/path?query` (section 6.1).
 ///
-/// A fragment is for the application. The server does not get it.
+/// It is the same for native QUIC and for WebTransport. A fragment is for the application: the
+/// server does not get it.
+///
+/// # Examples
+///
+/// ```
+/// use moqt::{Error, MoQUri};
+///
+/// fn main() -> Result<(), Error> {
+///     let uri: MoQUri = "moqt://relay.example.com:4433/live?token=1#clock".parse()?;
+///     assert_eq!(uri.host(), "relay.example.com");
+///     assert_eq!(uri.port(), 4433);
+///     assert_eq!(uri.path(), "/live?token=1");
+///     assert_eq!(uri.fragment(), Some("clock"));
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MoQUri {
     authority: String,
@@ -20,22 +38,22 @@ pub struct MoQUri {
 }
 
 impl MoQUri {
-    /// The host and the port, as they are in the URI. For AUTHORITY.
+    /// Returns the host and the port as they are in the URI.
     pub fn authority(&self) -> &str {
         &self.authority
     }
 
-    /// A name or an address. An IPv6 address has no brackets here.
+    /// Returns the host: a name or an address. An IPv6 address has no brackets here.
     pub fn host(&self) -> &str {
         &self.host
     }
 
-    /// The default one is 443.
+    /// Returns the port, which is 443 if the URI has none.
     pub fn port(&self) -> u16 {
         self.port
     }
 
-    /// With `?` and the query, if there is one. It may be empty. For PATH.
+    /// Returns the path, with `?` and the query if there is one. It may be empty.
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -50,7 +68,7 @@ impl MoQUri {
         }
     }
 
-    /// Without `#`.
+    /// Returns the fragment, without the `#`.
     pub fn fragment(&self) -> Option<&str> {
         self.fragment.as_deref()
     }
@@ -59,7 +77,10 @@ impl MoQUri {
 impl FromStr for MoQUri {
     type Err = Error;
 
-    /// The core checks the rest when it sends the parts.
+    /// Parses a URI.
+    ///
+    /// Fails if it does not begin with `moqt://`, has a user name, or has no valid host and port.
+    /// Whether the path is valid turns out when a session uses it.
     fn from_str(uri: &str) -> Result<Self, Error> {
         const SCHEME: &str = "moqt://";
         let scheme = uri.get(..SCHEME.len()).unwrap_or_default();
