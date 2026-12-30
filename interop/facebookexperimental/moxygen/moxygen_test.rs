@@ -912,7 +912,8 @@ async fn relay_with_a_track_that_nobody_reads(
         two?;
         let (read, unread) = received?;
         assert!(read.len() > 1200, "{}", read.len());
-        assert!(objects.ends_with(&read), "some are missing");
+        let first = objects.len() - read.len();
+        assert_same(&read, &objects[first..], DEFAULT_PRIORITY);
         // As much as we have room for, and what the relay sent at the end.
         assert!((50..1000).contains(&unread.len()), "{}", unread.len());
         Ok(())

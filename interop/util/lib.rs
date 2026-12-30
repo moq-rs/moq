@@ -20,6 +20,7 @@ use std::future::poll_fn;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -78,22 +79,40 @@ pub fn drafts(prefix: &str, versions: &[Version]) -> String {
     names.collect::<Vec<_>>().join(",")
 }
 
+/// The ports of this test program. Others may run at the same time.
+struct Ports {
+    /// One for each block of ports that we have. Nobody else can bind it.
+    guards: Vec<UdpSocket>,
+    next: u16,
+    end: u16,
+}
+
 /// A port for a peer that cannot say which one it has got. The system gives none of these to
-/// whoever asks for any port, so nobody takes it before the peer does.
+/// whoever asks for any port, and other test programs have other blocks, so nobody takes it before
+/// the peer does.
 pub fn free_port() -> Result<u16> {
-    const FIRST: u32 = 20_000;
-    const COUNT: u32 = 10_000;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    // Test programs that run at once begin at different places.
-    let begin = std::process::id().wrapping_mul(101) % COUNT;
-    for _ in 0..COUNT {
-        let next = u32::try_from(NEXT.fetch_add(1, Ordering::Relaxed))?;
-        let port = u16::try_from(FIRST + (begin + next) % COUNT)?;
-        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-            return Ok(port);
+    const BLOCK: u16 = 100;
+    static PORTS: Mutex<Ports> = Mutex::new(Ports {
+        guards: Vec::new(),
+        next: 0,
+        end: 0,
+    });
+    let bind = |port: u16| UdpSocket::bind(("127.0.0.1", port));
+    let mut ports = PORTS.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        while ports.next < ports.end {
+            let port = ports.next;
+            ports.next += 1;
+            if bind(port).is_ok() {
+                return Ok(port);
+            }
         }
+        let mut blocks = (20_000..30_000).step_by(usize::from(BLOCK));
+        let block = blocks.find_map(|first| Some((first, bind(first).ok()?)));
+        let (first, guard) = block.context("no free port")?;
+        ports.guards.push(guard);
+        (ports.next, ports.end) = (first + 1, first + BLOCK);
     }
-    anyhow::bail!("no port is free")
 }
 
 /// A certificate and its key, as PEM files. They go when this is dropped.
