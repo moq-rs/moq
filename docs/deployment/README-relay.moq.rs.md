@@ -62,8 +62,32 @@ An interop test needs somebody at the other end. `moq-date` is that for everybod
 that is always there. It knows nothing about the clients. To the relay, it is a publisher like any other, and could run on
 any other computer.
 
-It publishes the track `date` in the namespace `moq-date`. Each minute is a group. Its first object is the date with the
-hour and the minute, in the time zone of the server, and then one object with the number of the second follows each second.
+### The format of the track
+
+`moq-date` publishes the track `date` in the namespace `moq-date`. Its format is the one of moxygen's date
+server. Each minute is a group, and its number is the number of minutes since 1970 (UTC). By default, a group has one
+subgroup, so it is one QUIC stream. The objects are text in UTF-8:
+
+| Object | Payload | Example |
+| --- | --- | --- |
+| 0 | the date, the hour and the minute, in the time zone of the server | `2026-12-30 16:25:` |
+| 1 to 60 | the second, from 0 to 59: the number of the object minus 1 | `10` in object 11 |
+| 61 | none, but the status "end of group" | |
+
+A subscriber who asks for nothing else begins with the next object, in the middle of a minute. So `moq_text_client`
+prints only seconds at first, and the date when the next minute begins:
+
+```text
+58
+59
+ObjectStatus=EndOfGroup
+2026-12-30 16:25:
+0
+1
+```
+
+As with video, a group is a place to join, and object 0 is like its keyframe: the others mean something only together
+with it.
 
 ### What happens in a test
 
@@ -279,8 +303,8 @@ Over WebTransport:
 RUST_LOG=info cargo run -p examples --example moq_text_client -- --connect-url https://relay.moq.rs --ca /etc/ssl/cert.pem --objects 3
 ```
 
-Each says `connected with Draft22 over QUIC` or `over WebTransport`, prints three objects, one each second, and ends. Add
-`--versions 18` to test draft 18.
+Each says `connected with Draft22 over QUIC` or `over WebTransport`, prints three objects, one each second, and ends. Most of
+them are only [the number of the second](#the-format-of-the-track). Add `--versions 18` to test draft 18.
 
 `/etc/ssl/cert.pem` is the file of macOS. If it works on the host but not from outside, a firewall drops UDP. If the
 publisher on the host cannot reach the public address, give it the local one with a line in `/etc/hosts`:
