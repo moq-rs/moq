@@ -17,6 +17,7 @@ use sansio::Protocol;
 use tokio::sync::Notify;
 
 use super::events::Events;
+use super::relay_session::SessionOutput;
 use super::reports::{Report, Reports};
 use crate::{Error, TransportError};
 use crate::{MoQUri, Runtime};
@@ -164,6 +165,15 @@ pub(crate) struct State {
     /// Set when it sleeps.
     driver: Option<Waker>,
     has_beginners: bool,
+    /// Of a `MoQRelaySession`: there are no handles, and all goes there.
+    raw: Option<Raw>,
+}
+
+/// For the reader of a `MoQRelaySession`. The rest waits in the core.
+#[derive(Debug, Default)]
+struct Raw {
+    next: Option<SessionOutput>,
+    has_room: bool,
 }
 
 #[derive(Debug, Default)]
@@ -306,6 +316,7 @@ impl State {
             is_told: false,
             driver: None,
             has_beginners: false,
+            raw: None,
         }
     }
 
@@ -360,15 +371,68 @@ impl State {
     /// Gives everybody what they wait for. Events come first, so that an answer is there
     /// before the data that follows it.
     fn sort(&mut self) {
-        while let Some(core) = &mut self.core {
+        while self.raw.as_ref().is_none_or(|raw| raw.next.is_none())
+            && let Some(core) = &mut self.core
+        {
             if let Some(event) = core.poll_event() {
-                self.on_event(event.message);
+                match (&mut self.raw, event.message) {
+                    // These two are for the whole session.
+                    (_, event @ (Event::Setup(_) | Event::Closed { .. })) => self.on_event(event),
+                    (Some(raw), event) => raw.next = Some(SessionOutput::Event(event)),
+                    (None, event) => self.on_event(event),
+                }
             } else if let Some(data) = core.poll_read() {
-                self.on_data(data.message);
+                match &mut self.raw {
+                    Some(raw) => raw.next = Some(SessionOutput::Data(data.message)),
+                    None => self.on_data(data.message),
+                }
             } else {
                 break;
             }
         }
+        if self.raw.as_ref().is_some_and(|raw| raw.next.is_some()) {
+            self.shared.event_received.notify_waiters();
+        }
+    }
+
+    // --- For a `MoQRelaySession`
+
+    pub(super) fn set_raw(&mut self) {
+        self.raw = Some(Raw::default());
+    }
+
+    pub(super) fn take_output(&mut self) -> Option<SessionOutput> {
+        let raw = self.raw.as_mut()?;
+        let Some(next) = raw.next.take() else {
+            let has_room = std::mem::take(&mut raw.has_room);
+            return has_room.then_some(SessionOutput::HasRoom);
+        };
+        self.sort();
+        self.wake_driver(); // The peer may have waited for room.
+        Some(next)
+    }
+
+    /// See `Shared::event_received`.
+    pub(super) fn poll_output(&mut self) -> Poll<Result<Option<SessionOutput>, Error>> {
+        match self.take_output() {
+            Some(output) => Poll::Ready(Ok(Some(output))),
+            None => self.poll_no_more(),
+        }
+    }
+
+    pub(super) fn write_raw(&mut self, data: TrackData) -> Result<(), Error> {
+        let is_begin = matches!(
+            data.item,
+            TrackItem::BeginSubgroup { .. }
+                | TrackItem::BeginFill { .. }
+                | TrackItem::BeginFetch { .. }
+        );
+        let result = self.write(data.request_id, data.item);
+        // For the rest, there is an event.
+        if is_begin && result.as_ref().is_err_and(is_too_far_behind) {
+            self.has_beginners = true;
+        }
+        result
     }
 
     fn on_event(&mut self, event: Event) {
@@ -584,6 +648,12 @@ impl State {
 
     pub(super) fn drop_session(&mut self) {
         self.sessions -= 1;
+        // From now on, the rest is refused as in any other session.
+        match self.raw.take().and_then(|raw| raw.next) {
+            Some(SessionOutput::Event(event)) => self.on_event(event),
+            Some(SessionOutput::Data(data)) => self.on_data(data),
+            _ => {}
+        }
         self.refuse_if_alone();
         self.sort();
         self.wake_driver();
@@ -924,6 +994,10 @@ impl State {
         if std::mem::take(&mut self.has_beginners) {
             let tracks = self.tracks.values_mut();
             tracks.for_each(|track| wake(&mut track.beginner));
+            if let Some(raw) = &mut self.raw {
+                raw.has_room = true;
+                self.shared.event_received.notify_waiters();
+            }
         }
     }
 

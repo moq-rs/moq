@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::pin::pin;
 
 use moqp::{
-    BeginSubgroupOptions, FullTrackName, Goaway, ObjectHeader, RequestUpdateOk,
+    BeginSubgroupOptions, FullTrackName, Goaway, ObjectHeader, PublishRequest, RequestUpdateOk,
     RequestUpdateParameters, Role, StreamId, SubgroupIdFormat, SubscribeNamespace,
     SubscribeNamespaceOk, SubscribeOk, SubscribeRequest, TransportType,
 };
@@ -14,8 +14,8 @@ use rstest::rstest;
 use super::*;
 use crate::driver::mock_test::{MockRuntime, Wakes, now_or_never};
 use crate::session::{
-    Config, IncomingRequest, MoQSession, NamespaceEvent, NamespacePublishHandle, Request,
-    StreamPublisher, SubscribeNamespaceHandle, SubscriptionHandle, TrackPublisher,
+    Config, IncomingRequest, MoQRelaySession, MoQSession, NamespaceEvent, NamespacePublishHandle,
+    Request, StreamPublisher, SubscribeNamespaceHandle, SubscriptionHandle, TrackPublisher,
 };
 
 const CLIENT: usize = 0;
@@ -725,4 +725,244 @@ fn a_prefix_that_changes(
     drop(subscription);
     pair.run();
     pair.assert_empty();
+}
+
+// --- `MoQRelaySession`
+
+/// The server is one.
+fn raw_pair(version: Version, config: &Config) -> (Pair, MoQSession, MoQRelaySession) {
+    let (pair, client, session) = Pair::new(version, config);
+    pair.sides[SERVER].inner.with(State::set_raw);
+    (pair, client, MoQRelaySession { session })
+}
+
+fn control(request_id: RequestId, message: ControlMessage) -> Command {
+    Command::Control {
+        request_id,
+        message,
+    }
+}
+
+#[rstest]
+fn a_relay_gets_everything_as_it_comes(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) {
+    let (mut pair, client, relay) = raw_pair(version, &Config::default());
+    let wakes = Arc::new(Wakes::default());
+    let mut next = Box::pin(relay.next());
+    assert!(wakes.poll(next.as_mut()).is_pending());
+    let mut subscribe = pin!(client.subscribe(wants("a")));
+    assert!(wakes.poll(subscribe.as_mut()).is_pending());
+    pair.run();
+    assert!(wakes.take() > 0);
+    let Poll::Ready(output) = wakes.poll(next.as_mut()) else {
+        panic!("there is a request");
+    };
+    drop(next);
+    let Ok(Some(SessionOutput::Event(Event::Control {
+        request_id,
+        message,
+    }))) = output
+    else {
+        panic!("{output:?}");
+    };
+    assert!(matches!(message, ControlMessage::Subscribe(_)));
+    assert_eq!(relay.try_next(), None);
+
+    let ok = ControlMessage::SubscribeOk(SubscribeOk::default());
+    relay.handle_event(control(request_id, ok)).unwrap();
+    let data_stream_id = DataStreamId::new(1);
+    let begin = TrackItem::BeginSubgroup {
+        data_stream_id,
+        group: 0,
+        subgroup: SubgroupIdFormat::Present(0),
+        priority: None,
+        options: BeginSubgroupOptions::default(),
+    };
+    let begin = TrackData::new(request_id, begin);
+    relay.handle_write(begin.clone()).unwrap();
+    // It knows this stream already.
+    assert!(relay.handle_write(begin).is_err());
+    pair.run();
+    let Poll::Ready(Ok(subscription)) = wakes.poll(subscribe.as_mut()) else {
+        panic!("it was accepted");
+    };
+    // There is room in the stream.
+    let output = now_or_never(relay.next()).unwrap().unwrap();
+    assert!(
+        matches!(output, SessionOutput::Event(Event::FlowControl { .. })),
+        "{output:?}"
+    );
+
+    drop(subscription);
+    pair.run();
+    while let Some(output) = relay.try_next() {
+        assert!(matches!(output, SessionOutput::Event(_)), "{output:?}");
+    }
+    // The end is no output, and it stays.
+    client.with(|core, now| core.close(now)).unwrap().unwrap();
+    pair.run();
+    assert_eq!(now_or_never(relay.next()).unwrap(), None);
+    assert_eq!(now_or_never(relay.next()).unwrap(), None);
+    let ok = ControlMessage::SubscribeOk(SubscribeOk::default());
+    let error = relay.handle_event(control(request_id, ok));
+    assert_eq!(error, Err(moqp::Error::Closed));
+}
+
+/// Nothing but one item is outside of the core, so the limits of the core count.
+#[test]
+fn a_relay_that_does_not_read_holds_up_the_peer() {
+    let mut config = Config::default();
+    config.settings.buffering_thresholds.per_session_receive = 10_000;
+    let (mut pair, client, relay) = raw_pair(Version::Draft22, &config);
+    let wakes = Arc::new(Wakes::default());
+    let mut publish = pin!(client.publish(PublishRequest::new(wants("a").full_track_name)));
+    assert!(wakes.poll(publish.as_mut()).is_pending());
+    pair.run();
+    let output = relay.try_next();
+    let Some(SessionOutput::Event(Event::Control { request_id, .. })) = output else {
+        panic!("{output:?}");
+    };
+    let ok = ControlMessage::PublishOk(Default::default());
+    relay.handle_event(control(request_id, ok)).unwrap();
+    pair.run();
+    let Poll::Ready(Ok(mut track)) = wakes.poll(publish.as_mut()) else {
+        panic!("it was accepted");
+    };
+    let mut stream = now_or_never(begin(&mut track, 0)).unwrap();
+    pair.run();
+    let mut is_paused = false;
+    for id in 0..20 {
+        now_or_never(stream.object(header(0, id), zeros(1000))).unwrap();
+        for action in pair.sides[CLIENT].inner.with(State::take_actions) {
+            if let TransportAction::WriteStreamData {
+                stream_id,
+                data,
+                fin,
+            } = action.message
+            {
+                let written = pair.sides[CLIENT].written.entry(stream_id).or_default();
+                written.0 += data.len() as u64;
+                let total = written.0;
+                pair.input(CLIENT, TransportInput::Written { stream_id, total });
+                let stream_id = other(stream_id);
+                let input = TransportInput::StreamData {
+                    stream_id,
+                    data,
+                    fin,
+                };
+                pair.input(SERVER, input);
+            }
+        }
+        for action in pair.sides[SERVER].inner.with(State::take_actions) {
+            is_paused |= matches!(
+                action.message,
+                TransportAction::SetReadable { enabled: false, .. }
+            );
+        }
+    }
+    assert!(is_paused, "the peer may send as much as it likes");
+    let mut size = 0;
+    while let Some(output) = relay.try_next() {
+        if let SessionOutput::Data(TrackData {
+            item: TrackItem::ObjectPayload { payload, .. },
+            ..
+        }) = output
+        {
+            size += payload.len();
+        }
+    }
+    assert_eq!(size, 20_000);
+    let actions = pair.sides[SERVER].inner.with(State::take_actions);
+    let is_readable = |action: &Timed<_>| {
+        matches!(
+            action.message,
+            TransportAction::SetReadable { enabled: true, .. }
+        )
+    };
+    assert!(actions.iter().any(is_readable), "{actions:?}");
+}
+
+/// The relay hears when it can begin a stream that was refused.
+#[test]
+fn a_relay_learns_that_there_is_room() {
+    let mut config = Config::default();
+    config.settings.buffering_thresholds.per_session_send = 1000;
+    let (mut pair, client, relay) = raw_pair(Version::Draft22, &config);
+    let wakes = Arc::new(Wakes::default());
+    let mut subscribe = pin!(client.subscribe(wants("a")));
+    assert!(wakes.poll(subscribe.as_mut()).is_pending());
+    pair.run();
+    let output = relay.try_next();
+    let Some(SessionOutput::Event(Event::Control { request_id, .. })) = output else {
+        panic!("{output:?}");
+    };
+    let ok = ControlMessage::SubscribeOk(SubscribeOk::default());
+    relay.handle_event(control(request_id, ok)).unwrap();
+    pair.run();
+    while relay.try_next().is_some() {}
+
+    let write = |item| relay.handle_write(TrackData::new(request_id, item));
+    let begin = |group| TrackItem::BeginSubgroup {
+        data_stream_id: DataStreamId::new(group),
+        group,
+        subgroup: SubgroupIdFormat::Present(0),
+        priority: None,
+        options: BeginSubgroupOptions::default(),
+    };
+    pair.is_stuck = true;
+    write(begin(0)).unwrap();
+    pair.run();
+    while relay.try_next().is_some() {}
+    write(TrackItem::BeginObject {
+        data_stream_id: DataStreamId::new(0),
+        header: header(0, 0),
+        length: 5000,
+        at: pair.sides[SERVER].inner.runtime.now(),
+    })
+    .unwrap();
+    write(TrackItem::ObjectPayload {
+        data_stream_id: DataStreamId::new(0),
+        payload: zeros(5000),
+    })
+    .unwrap();
+    let too_far_behind = Err(MoQPublishError::TooFarBehind.into());
+    assert_eq!(write(begin(1)), too_far_behind);
+    pair.run();
+    while let Some(output) = relay.try_next() {
+        if output == SessionOutput::HasRoom {
+            assert_eq!(write(begin(1)), too_far_behind);
+        }
+    }
+    pair.is_stuck = false;
+    pair.run();
+    let mut outputs = std::iter::from_fn(|| relay.try_next());
+    assert!(outputs.any(|output| output == SessionOutput::HasRoom));
+    write(begin(1)).unwrap();
+    // Nobody has to be told twice.
+    pair.run();
+    let mut outputs = std::iter::from_fn(|| relay.try_next());
+    assert!(!outputs.any(|output| output == SessionOutput::HasRoom));
+}
+
+/// Nobody answers any more, so whoever still waits hears that.
+#[rstest]
+fn a_relay_session_that_is_dropped(#[values(Version::Draft18, Version::Draft22)] version: Version) {
+    let (mut pair, client, relay) = raw_pair(version, &Config::default());
+    let wakes = Arc::new(Wakes::default());
+    let mut one = pin!(client.subscribe(wants("a")));
+    let mut two = pin!(client.subscribe(wants("b")));
+    assert!(wakes.poll(one.as_mut()).is_pending());
+    assert!(wakes.poll(two.as_mut()).is_pending());
+    pair.run();
+    drop(relay);
+    pair.run();
+    for request in [one, two] {
+        let Poll::Ready(Err(error)) = wakes.poll(request) else {
+            panic!("no answer");
+        };
+        assert!(matches!(error, Error::Request(_)), "{error:?}");
+    }
+    let closed = Some(SessionCloseErrorCode::NO_ERROR);
+    assert_eq!(pair.sides[SERVER].closed, closed);
 }

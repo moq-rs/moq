@@ -84,11 +84,17 @@
 //! # async fn publish(_: TrackPublisher) -> Result<(), Error> { Ok(()) }
 //! ```
 //!
+//! # A relay
+//!
+//! A [`MoQRelaySession`] has no handles. It passes on everything as it comes, for a relay that
+//! has its own way to keep requests apart, like the one of the crate `moqr`.
+//!
 //! # What a handle does when it is dropped
 //!
 //! | Handle | Dropped |
 //! | --- | --- |
 //! | [`MoQSession`] | The session goes on as long as another handle is there |
+//! | [`MoQRelaySession`] | The session closes |
 //! | [`Request`], [`IncomingRequest`] | The request is refused |
 //! | [`SubscriptionHandle`], [`FetchHandle`] | The request is cancelled |
 //! | [`TrackPublisher`] | The track ends with an error. `publish_done` ends it in good order |
@@ -111,10 +117,10 @@ pub use moqp as proto;
 
 pub use error::{Error, TransportError};
 pub use session::{
-    Config, FetchHandle, FetchPublisher, FetchStreamPublisher, IncomingRequest, MoQSession,
-    NamespaceEvent, NamespacePublishHandle, PublishNamespaceHandle, PublishedNamespace, Request,
-    StreamPublisher, SubscribeNamespaceHandle, SubscribeTracksHandle, SubscriptionHandle,
-    TrackPublisher, TracksPublishHandle,
+    Config, FetchHandle, FetchPublisher, FetchStreamPublisher, IncomingRequest, MoQRelaySession,
+    MoQSession, NamespaceEvent, NamespacePublishHandle, PublishNamespaceHandle, PublishedNamespace,
+    Request, SessionOutput, StreamPublisher, SubscribeNamespaceHandle, SubscribeTracksHandle,
+    SubscriptionHandle, TrackPublisher, TracksPublishHandle,
 };
 pub use transport::{Connected, Connection, Transport};
 pub use uri::MoQUri;
