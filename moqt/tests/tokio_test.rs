@@ -11,6 +11,7 @@ use std::future::poll_fn;
 use std::io::IoSliceMut;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -140,6 +141,7 @@ on_all_transports! {
     several_clients_on_one_server,
     futures_dropped_on_many_threads,
     late_subscribers_miss_nothing,
+    each_side_knows_the_address_of_the_other,
     objects_that_were_published_before,
     important_data_overtakes_the_rest_on_a_slow_line,
     the_name_of_a_host,
@@ -179,6 +181,52 @@ async fn several_clients_on_one_server(client: Kind, server: Kind) {
         serve.await.unwrap();
     };
     timeout(LIMIT, test).await.expect("too slow");
+}
+
+/// From the beginning, and as long as there is a connection.
+async fn each_side_knows_the_address_of_the_other(client: Kind, server: Kind) {
+    let certificate = Certificate::new();
+    let server = certificate.server(server, runtime());
+    let client = certificate.client(client, runtime(), Version::Draft22);
+    let server_addr = server.local_addr().unwrap();
+    let client_addr = client.local_addr().unwrap();
+    let uri = format!("moqt://{server_addr}").parse().unwrap();
+    let mut there = client.connect(server_addr, &uri).unwrap();
+    assert_eq!(there.remote_addr(), Some(server_addr));
+    let mut here = None;
+    let (mut is_there, mut is_here) = (false, false);
+    let test = poll_fn(|cx| {
+        if here.is_none() {
+            if let Poll::Ready(connection) = server.poll_accept(cx) {
+                assert_eq!(
+                    connection.as_ref().unwrap().remote_addr(),
+                    Some(client_addr)
+                );
+                here = connection;
+            }
+        }
+        // The first one has to go on until the other is connected, too.
+        for (side, is_connected) in [
+            (Some(&mut there), &mut is_there),
+            (here.as_mut(), &mut is_here),
+        ] {
+            let Some(side) = side else {
+                continue;
+            };
+            if !*is_connected && let Poll::Ready(connected) = side.poll_connected(cx) {
+                connected.unwrap();
+                *is_connected = true;
+            }
+            while *is_connected && side.poll_read(cx).is_ready() {}
+        }
+        match is_there && is_here {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        }
+    });
+    timeout(LIMIT, test).await.expect("too slow");
+    assert_eq!(there.remote_addr(), Some(server_addr));
+    assert_eq!(here.unwrap().remote_addr(), Some(client_addr));
 }
 
 /// A server whose track goes on while the tests run, for 100 objects.

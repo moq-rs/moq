@@ -178,6 +178,10 @@ impl Connection for Watched {
     fn error(&self) -> Option<TransportError> {
         self.connection.error()
     }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.connection.remote_addr()
+    }
 }
 
 /// Always the same ones.

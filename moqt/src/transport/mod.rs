@@ -95,6 +95,15 @@ pub trait Connection: Debug + Send + 'static {
 
     /// Returns why the connection was lost, if it was.
     fn error(&self) -> Option<TransportError>;
+
+    /// Returns the address of the peer, for example for a log. It is known from the beginning, also
+    /// before the handshake, and changes if the peer moves to another network.
+    ///
+    /// On a socket for IPv6, a peer with IPv4 has a mapped address, like `::ffff:192.0.2.1`. `None`
+    /// means that the transport cannot tell it. This is the default.
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        None
+    }
 }
 
 /// What the handshake has settled.
