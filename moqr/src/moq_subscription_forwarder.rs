@@ -550,6 +550,31 @@ impl MoQSubscriptionForwarder {
         }
     }
 
+    /// Who has begun to read this stream of the source. Their sessions need to know when its last
+    /// object has come (`Command::SubgroupComplete`): that starts a delivery timeout, also if
+    /// they are not that far yet.
+    pub fn readers_of(
+        &self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+    ) -> Vec<(SubscriberId, DataStreamId)> {
+        let Some(key) = self.open.get(&(request_id, data_stream_id)) else {
+            return Vec::new();
+        };
+        let readers = self.subscribers.iter().filter_map(|(id, subscriber)| {
+            let stream = subscriber.by_subgroup.get(key)?;
+            let reader = subscriber.streams.get(stream)?;
+            (reader.progress != Progress::New).then_some((*id, *stream))
+        });
+        readers.collect()
+    }
+
+    /// When the last object of this stream has come. `None`: there may be more.
+    pub fn completed_at(&self, id: SubscriberId, stream: DataStreamId) -> Option<Instant> {
+        let reader = self.subscribers.get(&id)?.streams.get(&stream)?;
+        self.subgroups.get(&reader.subgroup)?.complete_at
+    }
+
     /// The session has ended this stream: a timeout, or the subscriber does not want it. It gets no
     /// more of this subgroup, unless it asks with a REQUEST_UPDATE that has `forward`.
     pub fn delivery_cancelled(&mut self, id: SubscriberId, stream: DataStreamId) {

@@ -1,6 +1,11 @@
+// An application has to write it this way: the types of `moqp` are `non_exhaustive`.
+#![allow(clippy::field_reassign_with_default)]
+
 mod location_ranges_test;
 mod moq_cache_test;
+mod moq_relay_test;
 mod moq_subscription_forwarder_test;
+mod relay_net;
 
 /// The same numbers each time (xorshift).
 pub(crate) struct Random(pub(crate) u64);

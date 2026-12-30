@@ -8,11 +8,14 @@
 
 mod location_ranges;
 mod moq_cache;
+mod moq_relay;
 mod moq_subscription_forwarder;
 #[cfg(test)]
 mod test;
+mod timers;
 
 pub use moq_cache::{CacheSettings, CachedObject, MoQCache};
+pub use moq_relay::{MoQRelay, RelayAction, RelaySettings, SessionId, SessionMessage};
 pub use moq_subscription_forwarder::{
     ForwarderAt, ForwarderEvent, ForwarderSettings, MoQSubscriptionForwarder, SubscriberId,
 };

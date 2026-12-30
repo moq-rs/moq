@@ -1,5 +1,6 @@
 //! What a relay remembers of the tracks that go through it (7.1).
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
@@ -597,12 +598,11 @@ impl MoQCache {
         let Some(track) = self.tracks.get_mut(&key) else {
             return;
         };
-        if !track.groups.contains_key(&id) {
-            let group = Group {
+        if let Entry::Vacant(entry) = track.groups.entry(id) {
+            entry.insert(Group {
                 used,
                 ..Group::default()
-            };
-            track.groups.insert(id, group);
+            });
             self.used.insert(used, (key, id));
             if track.groups.len() > self.settings.max_cached_groups_per_track.max(1) {
                 let oldest = track.groups.iter().min_by_key(|(_, group)| group.used);
@@ -947,7 +947,7 @@ fn bytes_of(object: &CachedObject) -> usize {
 ///
 /// `known`: the first thing behind it that is known. `below`: the last group before this one
 /// with something like that.
-fn unknown_from(
+pub(crate) fn unknown_from(
     cursor: &FetchCursor,
     at: AbsoluteLocation,
     known: Option<AbsoluteLocation>,

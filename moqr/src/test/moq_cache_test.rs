@@ -457,8 +457,10 @@ fn a_track_may_forbid_the_cache() {
 
 #[test]
 fn the_group_that_was_not_used_goes_first() {
-    let mut settings = CacheSettings::default();
-    settings.max_cached_groups_per_track = 3;
+    let settings = CacheSettings {
+        max_cached_groups_per_track: 3,
+        ..CacheSettings::default()
+    };
     let mut test = Test::with(settings);
     for group in 0..3 {
         test.group(group, [0]);
@@ -471,8 +473,10 @@ fn the_group_that_was_not_used_goes_first() {
 
 #[test]
 fn the_track_that_was_not_used_goes_first() {
-    let mut settings = CacheSettings::default();
-    settings.max_cached_tracks = 2;
+    let settings = CacheSettings {
+        max_cached_tracks: 2,
+        ..CacheSettings::default()
+    };
     let mut test = Test::with(settings);
     for track in ["a", "b", "a", "c"] {
         test.name = name(track);
@@ -490,9 +494,11 @@ fn the_track_that_was_not_used_goes_first() {
 
 #[test]
 fn it_keeps_to_its_bytes() {
-    let mut settings = CacheSettings::default();
-    settings.max_cached_bytes = 10_000;
-    settings.max_cached_groups_per_track = 100;
+    let settings = CacheSettings {
+        max_cached_bytes: 10_000,
+        max_cached_groups_per_track: 100,
+        ..CacheSettings::default()
+    };
     let mut test = Test::with(settings);
     let text = "x".repeat(1000);
     for group in 0..20 {
@@ -525,9 +531,11 @@ fn it_keeps_to_its_bytes() {
 fn a_fetch_gets_what_there_is() {
     for seed in 1..=2000 {
         let mut random = Random(seed);
-        let mut settings = CacheSettings::default();
-        settings.max_cached_groups_per_track = 1 + random.below(4) as usize;
-        settings.max_cached_bytes = 1000 + random.below(4000) as usize;
+        let settings = CacheSettings {
+            max_cached_groups_per_track: 1 + random.below(4) as usize,
+            max_cached_bytes: 1000 + random.below(4000) as usize,
+            ..CacheSettings::default()
+        };
         let mut test = Test::with(settings);
         // Some groups are missing, and some objects.
         let mut track = BTreeMap::new();
