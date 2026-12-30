@@ -77,7 +77,7 @@ cargo run -p examples --example moq_text_client -- --connect-url moqt://localhos
 | `--max-cached-groups-per-track` | 3 | |
 
 On Unix, the signal `SIGUSR1` makes it tell all clients to leave. `SIGINT` (Ctrl-C) and `SIGTERM` close all sessions
-and end it.
+and end it. [This guide](../docs/deployment/README-relay.moq.rs.md) shows how to run it on a public host.
 
 ## The chat
 
