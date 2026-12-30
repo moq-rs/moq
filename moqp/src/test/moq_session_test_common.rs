@@ -680,7 +680,8 @@ impl Endpoint {
     }
 
     pub(super) fn write(&mut self, now: Instant, data: TrackData) -> Result<(), Error> {
-        let result = self.session.handle_write(Timed::new(now, data.clone()));
+        let TrackData { request_id, item } = data.clone();
+        let result = self.session.at(now).consume(request_id, item);
         if result.is_ok() {
             self.invariants.on_write(&data);
         }
@@ -1148,6 +1149,26 @@ impl Pair {
         let now = self.now;
         let data = TrackData::new(request_id, item);
         let result = self.end(role).write(now, data);
+        self.collect(role);
+        result
+    }
+
+    /// Uses the session as a trait. `requests`: those that this sends.
+    pub(super) fn at<T>(
+        &mut self,
+        role: Role,
+        requests: &[(RequestId, ControlMessage)],
+        action: impl FnOnce(SessionAt<'_>) -> T,
+    ) -> T {
+        let now = self.now;
+        let end = self.end(role);
+        let result = action(end.session.at(now));
+        for (request_id, message) in requests {
+            end.invariants.on_command(&Command::Control {
+                request_id: *request_id,
+                message: message.clone(),
+            });
+        }
         self.collect(role);
         result
     }

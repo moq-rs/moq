@@ -96,6 +96,25 @@ impl TrackItem {
             Self::Datagram { .. } | Self::PublishDone(_) => None,
         }
     }
+
+    /// For a `BeginSubgroup`: how the stream begins if we pass it on only from this object.
+    /// `first_object`: the one that the stream began with when we got it. Other items do not
+    /// change.
+    #[must_use]
+    pub fn from_object(mut self, first_object: u64, object: u64) -> Self {
+        if let Self::BeginSubgroup {
+            subgroup, options, ..
+        } = &mut self
+            && object != first_object
+        {
+            options.begins_with_first_object = false;
+            // The receiver would take the ID from the object that it gets first.
+            if *subgroup == SubgroupIdFormat::FirstObject {
+                *subgroup = SubgroupIdFormat::Present(first_object);
+            }
+        }
+        self
+    }
 }
 
 /// 11.3.1.
@@ -110,6 +129,8 @@ pub struct BeginSubgroupOptions {
 
 /// Whoever takes track data. A filter implements `consume`, changes the item
 /// and calls the next consumer. The other methods only build items.
+///
+/// `TrackConsumerFilter` and `ObjectFilter` are ready-made ones.
 pub trait TrackConsumer {
     fn consume(&mut self, request_id: RequestId, item: TrackItem) -> Result<(), Error>;
 
@@ -248,5 +269,17 @@ pub trait TrackConsumer {
 
     fn publish_done(&mut self, request_id: RequestId, done: PublishDone) -> Result<(), Error> {
         self.consume(request_id, TrackItem::PublishDone(done))
+    }
+}
+
+impl<C: TrackConsumer + ?Sized> TrackConsumer for &mut C {
+    fn consume(&mut self, request_id: RequestId, item: TrackItem) -> Result<(), Error> {
+        (**self).consume(request_id, item)
+    }
+}
+
+impl<C: TrackConsumer + ?Sized> TrackConsumer for Box<C> {
+    fn consume(&mut self, request_id: RequestId, item: TrackItem) -> Result<(), Error> {
+        (**self).consume(request_id, item)
     }
 }

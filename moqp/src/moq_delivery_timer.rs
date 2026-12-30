@@ -6,26 +6,35 @@ use crate::moq_track_properties::{Properties, PropertyValue, property};
 use crate::{Extensions, TrackProperties};
 
 /// `None` or 0: no timeout.
+///
+/// The session keeps to them for what it was given. Whoever holds data back needs them as well.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct DeliveryTimeouts {
+#[non_exhaustive]
+pub struct DeliveryTimeouts {
     /// From the arrival of an object until it is handed to the transport.
-    pub(crate) object: Option<Duration>,
+    pub object: Option<Duration>,
     /// From the moment when all objects of the subgroup are known, until the
     /// peer has acknowledged all of them.
-    pub(crate) subgroup: Option<Duration>,
+    pub subgroup: Option<Duration>,
 }
 
 impl DeliveryTimeouts {
-    pub(crate) fn of_track(properties: &TrackProperties) -> Self {
+    pub const fn new(object: Option<Duration>, subgroup: Option<Duration>) -> Self {
+        Self { object, subgroup }
+    }
+
+    pub fn of_track(properties: &TrackProperties) -> Self {
         Self {
             object: properties.object_delivery_timeout,
             subgroup: properties.subgroup_delivery_timeout,
         }
     }
 
+    /// With what the properties of an object or a track say.
+    ///
     /// Draft 22: the first object of a subgroup may set them for its subgroup.
     /// A 0 there turns the timeout of the track off.
-    pub(crate) fn override_with(&mut self, extensions: &Extensions) {
+    pub fn override_with(&mut self, extensions: &Extensions) {
         let mut found = Self::default();
         if let Some(immutable) = found.add(extensions) {
             found.add(&immutable);
@@ -59,7 +68,8 @@ impl DeliveryTimeouts {
     }
 
     /// What counts if the publisher says `self`: of two timeouts, the smaller.
-    pub(crate) fn effective(self, subscriber: Self) -> Self {
+    #[must_use]
+    pub fn effective(self, subscriber: Self) -> Self {
         Self {
             object: smaller(self.object, subscriber.object),
             subgroup: smaller(self.subgroup, subscriber.subgroup),
@@ -68,16 +78,16 @@ impl DeliveryTimeouts {
 
     /// For an object that arrived at `at`. `None`: never, or too far away for the
     /// clock.
-    pub(crate) fn object_deadline(self, at: Instant) -> Option<Instant> {
+    pub fn object_deadline(self, at: Instant) -> Option<Instant> {
         at.checked_add(self.object.filter(|timeout| !timeout.is_zero())?)
     }
 
-    pub(crate) fn subgroup_deadline(self, complete_at: Instant) -> Option<Instant> {
+    pub fn subgroup_deadline(self, complete_at: Instant) -> Option<Instant> {
         complete_at.checked_add(self.subgroup.filter(|timeout| !timeout.is_zero())?)
     }
 
     /// Both timeouts mean the same for a datagram.
-    pub(crate) fn datagram_deadline(self, at: Instant) -> Option<Instant> {
+    pub fn datagram_deadline(self, at: Instant) -> Option<Instant> {
         at.checked_add(smaller(self.object, self.subgroup)?)
     }
 }

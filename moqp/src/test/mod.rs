@@ -2,9 +2,11 @@
 #![allow(clippy::field_reassign_with_default)]
 
 mod fuzz_test;
+mod known_namespaces_test;
 mod moq_codec_test;
 mod moq_consumers_test;
 mod moq_delivery_timer_test;
+mod moq_filters_test;
 mod moq_framer_test;
 mod moq_session_delivery_timeout_tests;
 mod moq_session_fetch_tests;
@@ -22,6 +24,7 @@ mod moq_session_track_status_tests;
 mod moq_track_properties_test;
 mod moq_types_test;
 mod moq_varint_test;
+mod object_receiver_test;
 mod peer_request_ids_test;
 mod uni_stream_queue_test;
 
