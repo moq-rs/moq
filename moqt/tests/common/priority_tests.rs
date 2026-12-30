@@ -7,8 +7,8 @@ use rstest::rstest;
 
 use Version::{Draft18, Draft22};
 
-use crate::live::{Report, Show, Track};
-use crate::network::Link;
+use super::live::{Report, Show, Track};
+use super::network::Link;
 use crate::simulation::{FIRST_TRY, NEARLY_ALL, Options, SLACK};
 
 const SECOND: Duration = Duration::from_secs(1);

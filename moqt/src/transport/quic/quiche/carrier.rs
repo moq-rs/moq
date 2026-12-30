@@ -357,7 +357,8 @@ impl Future for Farewell {
             if carrier.quiche.is_closed() || carrier.route.inbox().has_failed() {
                 return Poll::Ready(());
             }
-            if !has_worked {
+            // After our goodbye it is over much sooner than the timer knows.
+            if !has_worked && !carrier.poll_timer(cx) {
                 return Poll::Pending;
             }
         }

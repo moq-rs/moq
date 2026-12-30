@@ -8,9 +8,10 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use moqp::{
-    Command, ControlMessage, DataStreamId, Event, FlowControlState, MoQPublishError, RequestError,
-    RequestErrorCode, RequestId, RequestUpdate, ResetStreamErrorCode, SessionCloseErrorCode, Setup,
-    Timed, TrackData, TrackItem, TransportAction, TransportInput, Version,
+    Command, ControlMessage, DataStreamId, Event, FlowControlState, Goaway, MoQPublishError,
+    RequestError, RequestErrorCode, RequestId, RequestUpdate, ResetStreamErrorCode,
+    SessionCloseErrorCode, Setup, Timed, TrackData, TrackItem, TransportAction, TransportInput,
+    Version,
 };
 use sansio::Protocol;
 use tokio::sync::Notify;
@@ -19,8 +20,10 @@ use super::events::Events;
 use crate::{Error, TransportError};
 use crate::{MoQUri, Runtime};
 
+/// Next to the other tests that run a session without a transport.
 #[cfg(test)]
-mod state_test;
+#[path = "../driver/session_state_test.rs"]
+mod session_state_test;
 
 /// The session of the core, and who waits for what.
 pub(crate) struct MoQSessionRef {
@@ -170,14 +173,16 @@ struct Answer {
     is_abandoned: bool,
 }
 
-/// A SUBSCRIBE or a PUBLISH, on either side.
+/// A SUBSCRIBE, a PUBLISH or a FETCH, on either side.
 #[derive(Debug, Default)]
 struct Track {
+    /// We fetch it. Then it ends with its only stream.
+    is_fetch: bool,
     items: VecDeque<TrackItem>,
     bytes: usize,
     /// The core keeps the rest.
     is_blocked: bool,
-    /// The application has got `PublishDone`.
+    /// The application has got the last item, or has sent the only stream of a FETCH.
     is_done: bool,
     reader: Option<Waker>,
 
@@ -193,6 +198,7 @@ struct Track {
 /// A stream that we write.
 #[derive(Debug, Default)]
 struct Writer {
+    kind: StreamKind,
     is_unblocked: bool,
     /// The payload of an object whose header has gone already.
     pending: Option<Bytes>,
@@ -200,6 +206,32 @@ struct Writer {
     fin: bool,
     cancelled: Option<ResetStreamErrorCode>,
     waker: Option<Waker>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum StreamKind {
+    #[default]
+    Subgroup,
+    Fill,
+    /// The only stream of its request.
+    Fetch,
+}
+
+impl StreamKind {
+    fn of(begin: &TrackItem) -> Self {
+        match begin {
+            TrackItem::BeginFill { .. } => Self::Fill,
+            TrackItem::BeginFetch { .. } => Self::Fetch,
+            _ => Self::Subgroup,
+        }
+    }
+
+    fn end(self, data_stream_id: DataStreamId) -> TrackItem {
+        match self {
+            Self::Subgroup => TrackItem::EndOfSubgroup { data_stream_id },
+            Self::Fill | Self::Fetch => TrackItem::EndOfFetch { data_stream_id },
+        }
+    }
 }
 
 /// Requests of ours begin here. Those below are free for `MoQSession::with`.
@@ -294,6 +326,14 @@ impl State {
         self.call(|core, now| core.handle_event(Timed::new(now, command)))
     }
 
+    /// For one request.
+    pub(super) fn goaway(&mut self, request_id: RequestId, goaway: Goaway) -> Result<(), Error> {
+        self.command(Command::Control {
+            request_id,
+            message: ControlMessage::Goaway(goaway),
+        })
+    }
+
     fn write(&mut self, request_id: RequestId, item: TrackItem) -> Result<(), Error> {
         let data = TrackData::new(request_id, item);
         self.call(|core, now| core.handle_write(Timed::new(now, data)))
@@ -350,17 +390,7 @@ impl State {
                 request_id,
                 data_stream_id,
                 code,
-            } if has_handle(request_id) => {
-                let key = (request_id, data_stream_id);
-                if let Some(writer) = self.writers.get_mut(&key) {
-                    writer.cancelled = Some(code);
-                    writer.pending = None;
-                    wake(&mut writer.waker);
-                    if writer.fin {
-                        self.writers.remove(&key);
-                    }
-                }
-            }
+            } if has_handle(request_id) => self.cancel_writer((request_id, data_stream_id), code),
             Event::Closed { code, by_peer } => {
                 let closed = Error::Closed { code, by_peer };
                 self.finish(self.lost.clone().map_or(closed, Error::Transport));
@@ -377,7 +407,10 @@ impl State {
 
     fn on_control(&mut self, request_id: RequestId, message: ControlMessage) {
         match message {
-            ControlMessage::Subscribe(_) | ControlMessage::Publish(_) => {
+            ControlMessage::Subscribe(_)
+            | ControlMessage::Publish(_)
+            | ControlMessage::Fetch(_)
+            | ControlMessage::TrackStatus(_) => {
                 self.tracks.insert(request_id, Track::default());
                 self.requests.push_back((request_id, message));
                 self.shared.request_received.notify_waiters();
@@ -393,6 +426,15 @@ impl State {
                 request_id,
                 message,
             }),
+            // Not an answer. If the handle is gone, it does not matter.
+            ControlMessage::Goaway(_) | ControlMessage::PublishStateNotify(_) => {
+                if !has_handle(request_id) || self.tracks.contains_key(&request_id) {
+                    self.report(Event::Control {
+                        request_id,
+                        message,
+                    });
+                }
+            }
             message => match self.answers.get_mut(&request_id) {
                 Some(answer) if answer.is_abandoned => {
                     self.answers.remove(&request_id);
@@ -525,12 +567,21 @@ impl State {
 
     /// Sends a request or an update, which then waits for its answer.
     pub(super) fn request(&mut self, message: ControlMessage) -> Result<RequestId, Error> {
-        let has_track = !matches!(message, ControlMessage::RequestUpdate(_));
+        let is_fetch = matches!(message, ControlMessage::Fetch(_));
+        let has_track = is_fetch
+            || matches!(
+                message,
+                ControlMessage::Subscribe(_) | ControlMessage::Publish(_)
+            );
         let request_id = RequestId::Local(self.next_request_id);
         self.next_request_id += 1;
         self.answers.insert(request_id, Answer::default());
         if has_track {
-            self.tracks.insert(request_id, Track::default());
+            let track = Track {
+                is_fetch,
+                ..Track::default()
+            };
+            self.tracks.insert(request_id, track);
         }
         let result = self.command(Command::Control {
             request_id,
@@ -596,7 +647,12 @@ impl State {
         };
         if let Some(item) = track.items.pop_front() {
             track.bytes -= size(&item);
-            track.is_done = matches!(item, TrackItem::PublishDone(_));
+            // A subscription goes on after a stream.
+            track.is_done = match item {
+                TrackItem::PublishDone(_) => true,
+                TrackItem::EndOfFetch { .. } | TrackItem::Reset { .. } => track.is_fetch,
+                _ => false,
+            };
             if track.is_blocked && track.bytes <= self.max_items / 2 {
                 track.is_blocked = false;
                 let state = FlowControlState::Unblocked;
@@ -629,7 +685,7 @@ impl State {
         if let Some(update) = track.updates.pop_front() {
             return Poll::Ready(Ok(Some(update)));
         }
-        if track.cancelled.is_some() {
+        if track.cancelled.is_some() || track.is_done {
             return Poll::Ready(Ok(None));
         }
         track.update_reader = Some(cx.waker().clone());
@@ -642,6 +698,14 @@ impl State {
         self.answers.remove(&request_id);
         if let Some(command) = command {
             let _ = self.command(command); // An error: it has ended.
+            // The core does not report what we have ended ourselves, but a stream may still have
+            // somebody who waits.
+            let first = (request_id, DataStreamId::new(0));
+            let last = (request_id, DataStreamId::new(u64::MAX));
+            let streams = self.writers.range(first..=last);
+            for key in streams.map(|(key, _)| *key).collect::<Vec<_>>() {
+                self.cancel_writer(key, ResetStreamErrorCode::CANCELLED);
+            }
         }
     }
 
@@ -665,8 +729,13 @@ impl State {
         let data_stream_id = DataStreamId::new(self.next_data_stream_id);
         self.next_data_stream_id += 1;
         let key = (request_id, data_stream_id);
-        self.writers.insert(key, Writer::default());
-        let result = self.publish(request_id, item(data_stream_id));
+        let item = item(data_stream_id);
+        let writer = Writer {
+            kind: StreamKind::of(&item),
+            ..Writer::default()
+        };
+        self.writers.insert(key, writer);
+        let result = self.publish(request_id, item);
         let Err(error) = result else {
             return Poll::Ready(Ok(data_stream_id));
         };
@@ -680,6 +749,29 @@ impl State {
             return Poll::Pending;
         }
         Poll::Ready(Err(error))
+    }
+
+    fn cancel_writer(&mut self, key: (RequestId, DataStreamId), code: ResetStreamErrorCode) {
+        if let Some(writer) = self.writers.get_mut(&key) {
+            writer.cancelled.get_or_insert(code);
+            writer.pending = None;
+            wake(&mut writer.waker);
+            let (kind, fin) = (writer.kind, writer.fin);
+            if fin {
+                self.writers.remove(&key); // The application knows it no more.
+            }
+            self.on_stream_ended(key.0, kind);
+        }
+    }
+
+    /// The publisher of a FETCH does not have to wait for updates any more.
+    fn on_stream_ended(&mut self, request_id: RequestId, kind: StreamKind) {
+        if kind == StreamKind::Fetch
+            && let Some(track) = self.tracks.get_mut(&request_id)
+        {
+            track.is_done = true;
+            wake(&mut track.update_reader);
+        }
     }
 
     /// There may be room now.
@@ -804,24 +896,22 @@ impl State {
         }
         if writer.fin {
             // An error: it was cancelled in this moment.
-            let _ = write(TrackItem::EndOfSubgroup { data_stream_id });
+            let _ = write(writer.kind.end(data_stream_id));
             self.writers.remove(&key);
         }
     }
 
     pub(super) fn end_stream(&mut self, key: (RequestId, DataStreamId)) -> Result<(), Error> {
-        self.check_writer(key)?;
+        let kind = self.check_writer(key)?.kind;
         if let Some(writer) = self.writers.get_mut(&key)
             && writer.pending.is_some()
         {
             writer.fin = true;
-            return Ok(());
+        } else {
+            self.write(key.0, kind.end(key.1))?;
+            self.writers.remove(&key);
         }
-        let item = TrackItem::EndOfSubgroup {
-            data_stream_id: key.1,
-        };
-        self.write(key.0, item)?;
-        self.writers.remove(&key);
+        self.on_stream_ended(key.0, kind);
         Ok(())
     }
 
@@ -830,15 +920,16 @@ impl State {
         key: (RequestId, DataStreamId),
         code: ResetStreamErrorCode,
     ) -> Result<(), Error> {
-        let result = self.check_writer(key).map(|_| ());
+        let kind = self.check_writer(key).map(|writer| writer.kind);
         self.writers.remove(&key);
-        result?;
+        let kind = kind?;
         let data_stream_id = key.1;
         let item = TrackItem::Reset {
             data_stream_id,
             code,
         };
         let result = self.write(key.0, item);
+        self.on_stream_ended(key.0, kind);
         self.wake_beginners();
         result
     }

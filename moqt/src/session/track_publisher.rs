@@ -2,14 +2,15 @@ use std::future::poll_fn;
 
 use bytes::Bytes;
 use moqp::{
-    BeginSubgroupOptions, Command, ControlMessage, ObjectHeader, PublishDone,
-    PublishDoneStatusCode, PublishOk, RequestId, RequestUpdate, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, SubgroupIdFormat, TrackItem,
+    BeginSubgroupOptions, Command, ControlMessage, DataStreamId, Goaway, ObjectHeader, PublishDone,
+    PublishDoneStatusCode, PublishOk, PublishStateNotify, RequestId, RequestUpdate,
+    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, SubgroupIdFormat, TrackItem,
 };
 
 use super::state::Handle;
+use super::stream_publisher::ObjectWriter;
 use super::subscription_handle::{answer, next_update, request_update};
-use super::{IncomingRequest, StreamPublisher};
+use super::{FetchStreamPublisher, IncomingRequest, StreamPublisher};
 use crate::Error;
 
 /// A track that we send. If it is dropped, the subscription ends with INTERNAL_ERROR:
@@ -83,7 +84,6 @@ impl TrackPublisher {
         priority: Option<u8>,
         options: BeginSubgroupOptions,
     ) -> Result<StreamPublisher, Error> {
-        let request_id = self.request_id;
         let item = |data_stream_id| TrackItem::BeginSubgroup {
             data_stream_id,
             group,
@@ -91,13 +91,28 @@ impl TrackPublisher {
             priority,
             options,
         };
-        let begin = poll_fn(|cx| {
-            self.handle
-                .with(|state| state.poll_begin_stream(request_id, item, cx))
-        });
-        let data_stream_id = begin.await?;
-        let handle = self.handle.clone();
-        Ok(StreamPublisher::new(handle, request_id, data_stream_id))
+        let writer = begin_stream(&self.handle, self.request_id, item).await?;
+        Ok(StreamPublisher::new(writer))
+    }
+
+    /// Begins a fill: what was published before the subscription, up to the Largest Object of
+    /// our answer. The subscriber asks for it with `fill` in the parameters of its SUBSCRIBE or
+    /// of an update. `update`: the `request_id` of that update. `None`: it was the SUBSCRIBE.
+    ///
+    /// It is an error if nobody has asked, or if there is nothing to fill. If we cannot do it,
+    /// `FetchStreamPublisher::reset` says so.
+    ///
+    /// Only draft 22 has this. At draft 18, a subscriber asks with a FETCH of its own.
+    pub async fn begin_fill(
+        &mut self,
+        update: Option<RequestId>,
+    ) -> Result<FetchStreamPublisher, Error> {
+        let item = |data_stream_id| TrackItem::BeginFill {
+            data_stream_id,
+            update,
+        };
+        let writer = begin_stream(&self.handle, self.request_id, item).await?;
+        Ok(FetchStreamPublisher::new(writer))
     }
 
     /// Sends an object in a datagram, or never: if it is too large, or the network is too
@@ -140,6 +155,24 @@ impl TrackPublisher {
         request_update(&self.handle, self.request_id, params).await
     }
 
+    /// Tells the subscriber what has changed without a request. It has no answer.
+    pub fn publish_state_notify(&mut self, notify: PublishStateNotify) -> Result<(), Error> {
+        let request_id = self.request_id;
+        let message = ControlMessage::PublishStateNotify(notify);
+        let command = Command::Control {
+            request_id,
+            message,
+        };
+        self.handle.with(|state| state.command(command))
+    }
+
+    /// Asks the subscriber to subscribe again, from somewhere else, and to end this. If
+    /// `Goaway::timeout` is over before that, the subscription ends with GOING_AWAY.
+    pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
+        let request_id = self.request_id;
+        self.handle.with(|state| state.goaway(request_id, goaway))
+    }
+
     /// The end. It goes out when all streams of the track have ended.
     pub fn publish_done(mut self, done: PublishDone) -> Result<(), Error> {
         let request_id = self.request_id;
@@ -148,6 +181,21 @@ impl TrackPublisher {
         self.is_done = true;
         Ok(())
     }
+}
+
+/// `item`: what the stream begins with.
+pub(super) async fn begin_stream(
+    handle: &Handle,
+    request_id: RequestId,
+    item: impl Fn(DataStreamId) -> TrackItem,
+) -> Result<ObjectWriter, Error> {
+    let begin = poll_fn(|cx| handle.with(|state| state.poll_begin_stream(request_id, &item, cx)));
+    let data_stream_id = begin.await?;
+    Ok(ObjectWriter::new(
+        handle.clone(),
+        request_id,
+        data_stream_id,
+    ))
 }
 
 impl Drop for TrackPublisher {

@@ -26,12 +26,10 @@ boring = { workspace = true, optional = true }
 quiche = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
-web-transport-proto = { workspace = true, optional = true }
 
 [features]
 # All features only add something, so Cargo may switch on any of them together.
-default = ["runtime-tokio", "transport-quinn"]
+default = ["runtime-tokio", "web-transport-quinn"]
 ## `TokioRuntime`. Without a runtime, bring your own `Runtime`.
 runtime-tokio = ["quinn/runtime-tokio"]
 ## `SmolRuntime`.
@@ -40,10 +38,10 @@ runtime-smol = ["quinn/runtime-smol"]
 transport-quinn = ["dep:rustls", "quinn/rustls-aws-lc-rs"]
 ## Native QUIC on Cloudflare's `quiche`. It builds BoringSSL, which needs a C++ compiler and `cmake`.
 transport-quiche = ["dep:boring", "dep:quiche", "dep:rand"]
-## WebTransport on `transport-quinn`, next to native QUIC on the same socket. It needs Rust 1.95.
-web-transport-quinn = ["transport-quinn", "dep:url", "dep:web-transport-proto"]
+## WebTransport on `transport-quinn`, next to native QUIC on the same socket.
+web-transport-quinn = ["transport-quinn"]
 ## The same on `transport-quiche`.
-web-transport-quiche = ["transport-quiche", "dep:url", "dep:web-transport-proto"]
+web-transport-quiche = ["transport-quiche"]
 
 [dev-dependencies]
 rcgen.workspace = true
@@ -52,17 +50,18 @@ smol.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [[test]]
-name = "simulation"
+name = "transport_quinn"
+path = "tests/transport_quinn/main.rs"
 required-features = ["transport-quinn"]
 
 [[test]]
-name = "quiche"
-path = "tests/quiche/main.rs"
+name = "transport_quiche"
+path = "tests/transport_quiche/main.rs"
 required-features = ["transport-quiche"]
 
 [[test]]
-name = "web_transport"
-path = "tests/web_transport/main.rs"
+name = "web_transport_quinn"
+path = "tests/web_transport_quinn/main.rs"
 required-features = ["web-transport-quinn"]
 
 [[test]]

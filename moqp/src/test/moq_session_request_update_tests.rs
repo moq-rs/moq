@@ -365,10 +365,18 @@ fn updates_that_are_refused(#[values(Draft18, Draft22)] version: Version) {
     let result = pair.control(Server, Local(0), update(Peer(0), true));
     assert!(is_api_error(&result.unwrap_err()), "not the subscriber");
     let mut params = RequestUpdateParameters::default();
-    params.fill = Some(FillParameters::default());
-    let fill = Message::RequestUpdate(RequestUpdate::new(Local(0), params));
-    let result = pair.control(Client, Local(1), fill);
+    params.range_filters = vec![RangeFilter::new(RangeFilterType::ObjectId, hex("00 01 02"))];
+    let filters = Message::RequestUpdate(RequestUpdate::new(Local(0), params));
+    let result = pair.control(Client, Local(1), filters);
     assert!(matches!(result, Err(Error::NotSupported(_))));
+    if version == Draft18 {
+        // It has none, and there is nothing that could stand in for it.
+        let mut params = RequestUpdateParameters::default();
+        params.fill = Some(FillParameters::default());
+        let fill = Message::RequestUpdate(RequestUpdate::new(Local(0), params));
+        let result = pair.control(Client, Local(1), fill);
+        assert!(matches!(result, Err(Error::NotSupported(_))));
+    }
     // We cannot answer our own.
     pair.control(Client, Local(1), update(Local(0), true))
         .unwrap();
@@ -408,7 +416,7 @@ fn updates_that_are_refused(#[values(Draft18, Draft22)] version: Version) {
 fn the_ids_of_updates(#[values(Draft18, Draft22)] version: Version) {
     let mut solo = serving(version, Setup::default());
     send_update(&mut solo, 2);
-    solo.bidi(StreamId::Peer(2), &track_status(version, 4), true);
+    solo.bidi(StreamId::Peer(2), &unbuilt_request(version, 4), true);
     solo.assert_open();
     send_update(&mut solo, 4);
     assert_eq!(solo.closed_with(), Code::INVALID_REQUEST_ID);

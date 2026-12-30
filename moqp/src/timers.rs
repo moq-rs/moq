@@ -13,6 +13,10 @@ pub(crate) enum TimerId {
     UnknownAlias(StreamId),
     /// PUBLISH_DONE is there, but some of its streams may still come.
     PublishDoneStreamCount(RequestId),
+    /// The same for the data of a FETCH that has its answer.
+    FetchData(RequestId),
+    /// A joining FETCH of the peer waits for its subscription.
+    JoiningFetch(StreamId),
     /// The data of a stream that we write is too old.
     DataStream(RequestId, DataStreamId),
     /// The same after its FIN, until the peer has acknowledged it.

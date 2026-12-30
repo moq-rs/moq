@@ -72,7 +72,7 @@ impl<T: QuicTransport> Transport for WebTransport<T> {
         uri: &MoQUri,
     ) -> Result<Box<dyn Connection>, TransportError> {
         let request = request(uri, &self.versions).map_err(TransportError::new)?;
-        let side = Side::Client(Box::new(request), self.versions.clone());
+        let side = Side::Client(request, self.versions.clone());
         let quic = self.quic.open(remote, uri.host())?;
         let runtime = self.runtime.clone();
         let connection = WebTransportConnection::new(runtime, quic, side);

@@ -17,10 +17,10 @@ use moqt::transport::quic::quinn::{QuinnTransport, transport_config};
 use moqt::{Config, Connected, Connection, Error, MoQSession, Runtime, Transport, TransportError};
 use pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
+use crate::common::network::{Link, Pipe, Rng};
+use crate::common::runtime::{Slot, TestRuntime};
 use crate::kind::{Accepted, Kind, client_config, server_config};
 pub use crate::kind::{NO_PATH, Reason, few_streams, reason};
-use crate::network::{Link, Pipe, Rng};
-use crate::runtime::{Slot, TestRuntime};
 
 pub const CLIENT: &str = "192.0.2.1:50000";
 pub const SERVER: &str = "192.0.2.2:4433";

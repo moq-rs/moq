@@ -128,6 +128,26 @@ pub(crate) fn fill_to_18(filter: LocationFilter) -> Option<FetchType> {
     })
 }
 
+/// Draft 18 has no FILL_PARAMETERS: a FETCH next to the SUBSCRIBE does the same.
+pub(crate) fn fills_are_fetches(version: Version) -> bool {
+    version == Version::Draft18
+}
+
+/// The range of a joining FETCH (10.12.2.1). `joining`: the Largest Object when the subscription
+/// began. `None`: it is empty.
+pub(crate) fn joining_range(
+    start: JoiningStart,
+    joining: Option<AbsoluteLocation>,
+) -> Option<LocationFilter> {
+    let end = joining?;
+    let group = match start {
+        JoiningStart::Relative(groups) => end.group.saturating_sub(groups),
+        JoiningStart::Absolute(group) => group,
+    };
+    let start = AbsoluteLocation::new(group, 0);
+    (start <= end).then_some(LocationFilter::AbsoluteRange { start, end })
+}
+
 /// GOAWAY on the control stream says which requests are too late (10.4). Draft
 /// 22 has no such field: there, every request may still be answered.
 pub(crate) fn goaway_request_id(version: Version, next_peer_request_id: u64) -> Option<u64> {

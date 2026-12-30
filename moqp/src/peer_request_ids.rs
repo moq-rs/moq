@@ -56,6 +56,13 @@ impl PeerRequestIds {
         }
     }
 
+    /// The peer may still use it.
+    pub(crate) fn may_come(&self, id: u64) -> bool {
+        let step = id / 2;
+        let before = self.used.range(..=step).next_back();
+        id % 2 == self.parity && before.is_none_or(|(_, end)| *end <= step)
+    }
+
     /// Above all that were used.
     pub(crate) fn next(&self) -> u64 {
         let next = self.used.last_key_value().map_or(0, |(_, end)| *end);

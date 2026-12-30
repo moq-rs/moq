@@ -1,29 +1,31 @@
-//! The data of a subscription that we serve: what the application writes.
+//! The data of a request that we serve: what the application writes.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
 
 use super::bidi_stream_control::{Request, Track, TrackSettings};
-use super::stream_publisher::{StreamPublisher, subgroup_id};
+use super::fill::RequestedFill;
+use super::stream_publisher::{FetchStream, StreamPublisher, subgroup_id};
 use super::{MoQSession, api_error};
 use crate::compat18::has_timeouts_per_subgroup;
-use crate::moq_codec::MoQObjectStreamWriter;
+use crate::moq_codec::{EndOfRange, MoQObjectStreamWriter};
 use crate::moq_delivery_timer::DeliveryTimeouts;
 use crate::moq_framer::{SubgroupHeader, write_datagram};
 use crate::uni_stream_queue::StreamRank;
 use crate::{
-    AbsoluteLocation, DataStreamId, Error, Event, GroupOrder, MoQPublishError, MoQStatsEvent,
-    ObjectHeader, ObjectStatus, PublishDone, RankInRequest, RequestId, ResetStreamErrorCode,
-    TrackData, TrackItem, TrackProperties, TransportAction,
+    AbsoluteLocation, DataStreamId, Error, Event, FillParameters, GroupOrder, MoQPublishError,
+    MoQStatsEvent, ObjectHeader, ObjectStatus, PublishDone, RankInRequest, RequestId,
+    ResetStreamErrorCode, SubscribeRange, TrackData, TrackItem, TrackProperties, TransportAction,
 };
 
 /// 10.4: of a track that does not say it.
-const DEFAULT_PUBLISHER_PRIORITY: u8 = 128;
+pub(super) const DEFAULT_PUBLISHER_PRIORITY: u8 = 128;
 
 /// More than any subgroup or object header has, without the properties.
-const MAX_HEADER_BYTES: usize = 64;
+pub(super) const MAX_HEADER_BYTES: usize = 64;
 
 #[derive(Debug, Default)]
 pub(super) struct TrackPublisher {
@@ -39,6 +41,39 @@ pub(super) struct TrackPublisher {
     pub(super) streams: BTreeMap<DataStreamId, StreamPublisher>,
     /// Waits for the end of `streams`. Nothing new starts.
     pub(super) publish_done: Option<PublishDone>,
+    /// The SUBSCRIBE asks for it, and has no answer yet.
+    pub(super) fill: Option<FillParameters>,
+    pub(super) requested_fills: Vec<RequestedFill>,
+    /// The Largest Object when the subscription began to deliver objects. At draft 18, a
+    /// joining FETCH ends there.
+    pub(super) joining_location: Option<AbsoluteLocation>,
+    /// `None`: a subscription.
+    pub(super) fetch: Option<FetchResponse>,
+}
+
+/// The one stream of a FETCH.
+#[derive(Debug)]
+pub(super) struct FetchResponse {
+    group_order: GroupOrder,
+    /// `None`: what is published decides.
+    pub(super) range: Option<SubscribeRange>,
+    has_begun: bool,
+    /// Nothing more will be written.
+    pub(super) has_ended: bool,
+    /// Its end was a reset.
+    pub(super) reset: Option<ResetStreamErrorCode>,
+}
+
+impl FetchResponse {
+    pub(super) fn new(group_order: GroupOrder, range: Option<SubscribeRange>) -> Self {
+        Self {
+            group_order,
+            range,
+            has_begun: false,
+            has_ended: false,
+            reset: None,
+        }
+    }
 }
 
 impl TrackPublisher {
@@ -53,8 +88,55 @@ impl TrackPublisher {
             default_priority: properties.default_publisher_priority,
             default_group_order: properties.default_publisher_group_order,
             timeouts: DeliveryTimeouts::of_track(properties),
+            joining_location: largest,
             ..Self::default()
         }
+    }
+
+    /// Waits for SUBSCRIBE_OK.
+    pub(super) fn unanswered(fill: Option<FillParameters>) -> Self {
+        Self {
+            fill,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn for_fetch(fetch: FetchResponse) -> Self {
+        Self {
+            fetch: Some(fetch),
+            ..Self::default()
+        }
+    }
+
+    /// From FETCH_OK. The FETCH has a group order already.
+    pub(super) fn set_properties(&mut self, properties: &TrackProperties) {
+        self.default_priority = properties.default_publisher_priority;
+    }
+
+    /// Of the subscription.
+    pub(super) fn group_order(&self, settings: &TrackSettings) -> GroupOrder {
+        let order = settings.group_order.or(self.default_group_order);
+        order.unwrap_or_default()
+    }
+
+    /// The place of a FETCH or fill stream, by the object that comes next.
+    pub(super) fn rank_of_fetch(
+        &self,
+        fetch: &FetchStream,
+        group: u64,
+        priority: Option<u8>,
+    ) -> StreamRank {
+        let publisher = priority.or(self.default_priority);
+        let rank = RankInRequest {
+            fill_in_other_order: fetch.in_other_order,
+            group: match fetch.group_order {
+                GroupOrder::NewestFirst => u64::MAX - group,
+                _ => group,
+            },
+            from_subscription: false,
+            subgroup: 0,
+        };
+        (publisher.unwrap_or(DEFAULT_PUBLISHER_PRIORITY), rank)
     }
 
     /// The place of a subgroup among all of this subscription (5.1.2).
@@ -65,12 +147,11 @@ impl TrackPublisher {
         subgroup: Option<u64>,
         priority: Option<u8>,
     ) -> StreamRank {
-        let order = settings.group_order.or(self.default_group_order);
         let publisher = priority.or(self.default_priority);
         let rank = RankInRequest {
             fill_in_other_order: false,
-            group: match order {
-                Some(GroupOrder::NewestFirst) => u64::MAX - group,
+            group: match self.group_order(settings) {
+                GroupOrder::NewestFirst => u64::MAX - group,
                 _ => group,
             },
             from_subscription: true,
@@ -106,13 +187,25 @@ impl MoQSession {
         let Track::Publisher(publisher) = &request.track else {
             return Err(api_error("the peer publishes this track, not we"));
         };
-        // A PUBLISH needs no answer for that.
-        if !request.accepted && matches!(request_id, RequestId::Peer(_)) {
+        // It has one stream, and nothing else.
+        let is_for_fetch = !matches!(
+            item,
+            TrackItem::BeginSubgroup { .. }
+                | TrackItem::BeginFill { .. }
+                | TrackItem::Datagram { .. }
+                | TrackItem::PublishDone(_)
+        );
+        if publisher.fetch.is_some() && !is_for_fetch {
+            return Err(api_error("this item is not for a FETCH"));
+        }
+        // A PUBLISH needs no answer for that, and FETCH_OK may come after the data (3.2).
+        if !request.accepted && !request.is_ours && publisher.fetch.is_none() {
             return Err(api_error("the SUBSCRIBE is not accepted yet"));
         }
         let is_new = matches!(
             item,
             TrackItem::BeginSubgroup { .. }
+                | TrackItem::BeginFill { .. }
                 | TrackItem::Datagram { .. }
                 | TrackItem::PublishDone(_)
         );
@@ -149,16 +242,21 @@ impl MoQSession {
                 payload,
             } => self.object_payload(request_id, data_stream_id, payload),
             TrackItem::EndOfSubgroup { data_stream_id } => {
-                self.end_of_subgroup(request_id, data_stream_id)
+                self.end_of_stream(request_id, data_stream_id, false)
+            }
+            TrackItem::EndOfFetch { data_stream_id } => {
+                self.end_of_stream(request_id, data_stream_id, true)
             }
             TrackItem::Reset {
                 data_stream_id,
                 code,
             } => {
                 self.send_stream(request_id, data_stream_id)?;
-                self.reset_data_stream(request_id, data_stream_id, code);
+                if !self.fail_waiting_fill(request_id, data_stream_id, code) {
+                    self.reset_data_stream(request_id, data_stream_id, code);
+                }
                 self.update_room();
-                self.send_publish_done(request_id);
+                self.on_data_stream_sent(request_id);
                 Ok(())
             }
             TrackItem::Datagram {
@@ -168,21 +266,32 @@ impl MoQSession {
                 at,
             } => self.datagram(request_id, &header, &payload, last_in_group, at),
             TrackItem::PublishDone(done) => self.publish_done(request_id, done),
-            TrackItem::BeginFill { .. } => Err(Error::NotSupported("fills are not built yet")),
-            TrackItem::BeginFetch { .. }
-            | TrackItem::EndOfFetch { .. }
-            | TrackItem::EndOfNonExistentRange { .. }
-            | TrackItem::EndOfUnknownRange { .. }
-            | TrackItem::EndOfTimedOutRange { .. } => {
-                Err(api_error("this item is only for a FETCH"))
+            TrackItem::BeginFill {
+                data_stream_id,
+                update,
+            } => self.begin_fill(request_id, data_stream_id, update),
+            TrackItem::BeginFetch { data_stream_id } => {
+                self.begin_fetch(request_id, data_stream_id)
             }
+            TrackItem::EndOfNonExistentRange {
+                data_stream_id,
+                end,
+            } => self.end_of_range(request_id, data_stream_id, EndOfRange::NonExistent, end),
+            TrackItem::EndOfUnknownRange {
+                data_stream_id,
+                end,
+            } => self.end_of_range(request_id, data_stream_id, EndOfRange::Unknown, end),
+            TrackItem::EndOfTimedOutRange {
+                data_stream_id,
+                end,
+            } => self.end_of_range(request_id, data_stream_id, EndOfRange::TimedOut, end),
         }
     }
 
     pub(super) fn publisher(&mut self, request_id: RequestId) -> Option<&mut TrackPublisher> {
         match &mut self.requests.get_mut(&request_id)?.track {
             Track::Publisher(publisher) => Some(publisher),
-            Track::Subscriber(_) => None,
+            Track::Subscriber(_) | Track::Fetch(_) | Track::Status => None,
         }
     }
 
@@ -227,11 +336,91 @@ impl MoQSession {
         let rank = publisher.rank(&request.settings, header.group, subgroup, header.priority);
         let timeouts = publisher.timeouts;
         let stream = StreamPublisher::new(writer, &header, buf.freeze(), timeouts, rank);
-        self.unsent_bytes += stream.buffered();
-        publisher.streams.insert(data_stream_id, stream);
-        self.wait_for_credit(request_id, data_stream_id);
-        self.open_waiting_streams();
-        self.update_room();
+        self.add_stream(request_id, data_stream_id, stream);
+        Ok(())
+    }
+
+    /// A new stream, with its header.
+    pub(super) fn add_stream(
+        &mut self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+        stream: StreamPublisher,
+    ) {
+        if let Some(publisher) = self.publisher(request_id) {
+            let bytes = stream.buffered();
+            publisher.streams.insert(data_stream_id, stream);
+            self.unsent_bytes += bytes;
+            // A FETCH has its place only now.
+            self.update_rank(request_id, data_stream_id, false);
+            self.wait_for_credit(request_id, data_stream_id);
+            self.open_waiting_streams();
+            self.update_room();
+        }
+    }
+
+    fn begin_fetch(
+        &mut self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+    ) -> Result<(), Error> {
+        let version = self.version;
+        let has_room = self.has_room_for(MAX_HEADER_BYTES);
+        let request = self.requests.get_mut(&request_id).ok_or(Error::UnknownId)?;
+        let wire_id = request.wire_id;
+        let Track::Publisher(TrackPublisher {
+            fetch: Some(fetch), ..
+        }) = &mut request.track
+        else {
+            return Err(api_error("this item is only for a FETCH"));
+        };
+        if fetch.has_begun {
+            return Err(api_error("a FETCH has one stream only"));
+        }
+        if !has_room {
+            return Err(MoQPublishError::TooFarBehind.into());
+        }
+        fetch.has_begun = true;
+        let mut buf = BytesMut::new();
+        let writer = MoQObjectStreamWriter::fetch(&mut buf, version, wire_id, fetch.group_order);
+        let kind = FetchStream {
+            is_fill: false,
+            in_other_order: false,
+            range: fetch.range,
+            group_order: fetch.group_order,
+            priority: None,
+            reset: None,
+        };
+        let stream = StreamPublisher::for_fetch(writer, buf.freeze(), kind);
+        self.add_stream(request_id, data_stream_id, stream);
+        Ok(())
+    }
+
+    /// Objects up to `end` are missing.
+    fn end_of_range(
+        &mut self,
+        request_id: RequestId,
+        data_stream_id: DataStreamId,
+        kind: EndOfRange,
+        end: AbsoluteLocation,
+    ) -> Result<(), Error> {
+        let now = self.now;
+        let stream = self.send_stream(request_id, data_stream_id)?;
+        if stream.missing_payload > 0 {
+            return Err(api_error("the object before is not complete"));
+        }
+        let Some(fetch) = &stream.fetch else {
+            return Err(api_error("this item is only for a FETCH or a fill"));
+        };
+        if fetch.range.is_some_and(|range| !range.contains(end)) {
+            return Err(api_error("the end is outside of what the subscriber wants"));
+        }
+        self.check_room(request_id, data_stream_id, MAX_HEADER_BYTES)?;
+        let mut buf = BytesMut::new();
+        let stream = self.send_stream(request_id, data_stream_id)?;
+        stream.writer.write_end_of_range(&mut buf, kind, end)?;
+        self.push_unsent(request_id, data_stream_id, buf.freeze(), now);
+        self.write_unsent(request_id, data_stream_id);
         Ok(())
     }
 
@@ -251,8 +440,30 @@ impl MoQSession {
             let reason = "an object after the end of the group";
             return Err(MoQPublishError::MalformedTrack(reason).into());
         }
+        let fetch = stream.fetch;
         let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
-        check_object(request, header)?;
+        let location = AbsoluteLocation::new(header.group, header.id);
+        let mut header = Cow::Borrowed(header);
+        match &fetch {
+            None => check_object(request, &header)?,
+            Some(fetch) if fetch.range.is_some_and(|range| !range.contains(location)) => {
+                return Err(api_error(
+                    "the object is outside of what the subscriber wants",
+                ));
+            }
+            Some(_) => {
+                // Here, each object has a priority. Before FETCH_OK, only the application knows
+                // that of the track.
+                if let Track::Publisher(publisher) = &request.track
+                    && header.priority.is_none()
+                    && request.accepted
+                {
+                    let priority = publisher.default_priority;
+                    header.to_mut().priority = Some(priority.unwrap_or(DEFAULT_PUBLISHER_PRIORITY));
+                }
+            }
+        }
+        let header = &*header;
         let additional = MAX_HEADER_BYTES + header.extensions.len();
         self.check_room(request_id, data_stream_id, additional)?;
 
@@ -266,11 +477,20 @@ impl MoQSession {
         if is_first && stream.begins_with_first_object && has_timeouts {
             stream.timeouts.override_with(&header.extensions);
         }
-        if stream.subgroup.is_none() {
-            stream.subgroup = Some(header.id);
-            self.update_rank(request_id, data_stream_id, false);
+        if fetch.is_some() {
+            let old = (stream.group, stream.publisher_priority);
+            let new = (header.group, header.priority);
+            (stream.group, stream.publisher_priority) = new;
+            if old != new {
+                self.update_rank(request_id, data_stream_id, false);
+            }
+        } else {
+            if stream.subgroup.is_none() {
+                stream.subgroup = Some(header.id);
+                self.update_rank(request_id, data_stream_id, false);
+            }
+            self.on_object_sent(request_id, header);
         }
-        self.on_object_sent(request_id, header);
         self.push_unsent(request_id, data_stream_id, buf.freeze(), at);
         self.write_unsent(request_id, data_stream_id);
         Ok(())
@@ -305,18 +525,27 @@ impl MoQSession {
         Ok(())
     }
 
-    fn end_of_subgroup(
+    fn end_of_stream(
         &mut self,
         request_id: RequestId,
         data_stream_id: DataStreamId,
+        of_fetch: bool,
     ) -> Result<(), Error> {
         let now = self.now;
         let stream = self.send_stream(request_id, data_stream_id)?;
+        if stream.fetch.is_some() != of_fetch {
+            return Err(api_error("this item ends the other kind of stream"));
+        }
         if stream.missing_payload > 0 {
             return Err(api_error("the last object is not complete"));
         }
         stream.fin = true;
         stream.complete_at.get_or_insert(now);
+        if let Some(publisher) = self.publisher(request_id)
+            && let Some(fetch) = &mut publisher.fetch
+        {
+            fetch.has_ended = true;
+        }
         self.write_unsent(request_id, data_stream_id);
         Ok(())
     }
@@ -336,6 +565,9 @@ impl MoQSession {
             return Ok(()); // The application cannot know it yet.
         }
         let stream = self.send_stream(request_id, data_stream_id)?;
+        if stream.fetch.is_some() {
+            return Err(api_error("only a subgroup can be complete"));
+        }
         stream.complete_at.get_or_insert(at);
         self.write_unsent(request_id, data_stream_id);
         Ok(())
@@ -343,12 +575,18 @@ impl MoQSession {
 
     /// One that still waits for credit is never opened, and does not count. The
     /// caller lets the others use the room (`update_room`).
-    fn reset_data_stream(
+    pub(super) fn reset_data_stream(
         &mut self,
         request_id: RequestId,
         data_stream_id: DataStreamId,
         code: ResetStreamErrorCode,
     ) {
+        if let Some(publisher) = self.publisher(request_id)
+            && let Some(fetch) = &mut publisher.fetch
+        {
+            fetch.has_ended = true;
+            fetch.reset = Some(code);
+        }
         if let Some(stream) = self.take_stream(request_id, data_stream_id)
             && let Some(stream_id) = stream.stream_id
         {
@@ -375,7 +613,7 @@ impl MoQSession {
     ) {
         self.cancel_data_stream(request_id, data_stream_id, code);
         self.update_room();
-        self.send_publish_done(request_id);
+        self.on_data_stream_sent(request_id);
     }
 
     fn cancel_data_stream(

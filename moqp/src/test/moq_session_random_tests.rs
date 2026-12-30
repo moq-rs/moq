@@ -8,6 +8,7 @@ use std::time::Duration;
 use rstest::rstest;
 use sansio::Protocol;
 
+use super::is_api_error;
 use super::moq_session_test_common::*;
 use crate::*;
 
@@ -32,6 +33,13 @@ struct Counts {
     late: usize,
     blocked: usize,
     dropped: usize,
+    fetches: usize,
+    fills: usize,
+    gaps: usize,
+    failed_fetches: usize,
+    statuses: usize,
+    notifications: usize,
+    goaways: usize,
 }
 
 struct Random {
@@ -41,6 +49,9 @@ struct Random {
     next_id: u64,
     /// The group of each stream that we send, and its next object.
     streams: BTreeMap<DataStreamId, (u64, u64)>,
+    /// Updates of the peer that ask for a fill, and their subscriptions.
+    fills: [Vec<(RequestId, RequestId)>; 2],
+    seen: [usize; 2],
 }
 
 impl Random {
@@ -72,6 +83,8 @@ impl Random {
             choices,
             next_id: 0,
             streams: BTreeMap::new(),
+            fills: Default::default(),
+            seen: [0; 2],
         }
     }
 
@@ -122,6 +135,21 @@ impl Random {
         Some(Duration::from_millis(*millis))
     }
 
+    fn group_order(&mut self) -> Option<GroupOrder> {
+        let orders = [GroupOrder::OldestFirst, GroupOrder::NewestFirst];
+        orders.get(self.choices.next(4)).copied()
+    }
+
+    fn fill(&mut self) -> Option<FillParameters> {
+        (self.choices.next(2) == 0).then(|| {
+            let mut fill = FillParameters::default();
+            fill.filter = self.filter();
+            fill.priority = self.priority();
+            fill.group_order = self.group_order();
+            fill
+        })
+    }
+
     fn priority(&mut self) -> Option<u8> {
         [None, None, Some(1), Some(2)][self.choices.next(4)]
     }
@@ -153,6 +181,8 @@ impl Random {
                 subscribe.params.filter = self.filter();
                 subscribe.params.forward = self.forward();
                 subscribe.params.priority = self.priority();
+                subscribe.params.group_order = self.group_order();
+                subscribe.params.fill = self.fill();
                 subscribe.params.object_delivery_timeout = self.timeout();
                 subscribe.params.subgroup_delivery_timeout = self.timeout();
                 let id = RequestId::Local(self.new_id());
@@ -185,6 +215,14 @@ impl Random {
                     params.filter = self.filter();
                     params.forward = self.forward();
                     params.priority = self.priority();
+                    if self.pair.version == Draft22 {
+                        params.fill = self.fill();
+                    }
+                    if self.choices.next(3) == 0 {
+                        // Such a one can also change a FETCH.
+                        params = RequestUpdateParameters::default();
+                        params.priority = self.priority();
+                    }
                     params.object_delivery_timeout = self.timeout();
                     params.subgroup_delivery_timeout = self.timeout();
                     let update = RequestUpdate::new(existing, params);
@@ -208,7 +246,39 @@ impl Random {
                         data_stream_id,
                         at: self.pair.now,
                     };
-                    self.pair.command(role, complete).unwrap();
+                    // Only a stream of a FETCH cannot be complete.
+                    if let Err(error) = self.pair.command(role, complete) {
+                        assert!(is_api_error(&error), "{error:?}");
+                    }
+                }
+            }
+            14..16 => {
+                let mut fetch = Fetch::new(self.track());
+                fetch.params.filter = self.filter();
+                fetch.params.priority = self.priority();
+                fetch.params.group_order = self.group_order();
+                let id = RequestId::Local(self.new_id());
+                let _ = self.pair.control(role, id, Message::Fetch(fetch));
+            }
+            16 if self.choices.next(2) == 0 => {
+                let status = TrackStatus::new(self.track());
+                let id = RequestId::Local(self.new_id());
+                let _ = self.pair.control(role, id, Message::TrackStatus(status));
+            }
+            17 => {
+                if let Some((id, _)) = self.pick(&open) {
+                    let mut notify = PublishStateNotify::default();
+                    notify.largest = self.largest();
+                    notify.forward = self.forward();
+                    let message = Message::PublishStateNotify(notify);
+                    let _ = self.pair.control(role, id, message);
+                }
+            }
+            18 if self.choices.next(3) == 0 => {
+                if let Some((id, _)) = self.pick(&open) {
+                    let mut goaway = Goaway::default();
+                    goaway.timeout = self.timeout();
+                    let _ = self.pair.control(role, id, Message::Goaway(goaway));
                 }
             }
             _ => self.write(role, &open),
@@ -240,6 +310,14 @@ impl Random {
                 ok.largest = largest;
                 Message::RequestUpdateOk(ok)
             }
+            Kind::Fetch | Kind::ServedFetch => {
+                Message::FetchOk(FetchOk::new(self.location(), false))
+            }
+            Kind::TrackStatus => {
+                let mut ok = TrackStatusOk::default();
+                ok.largest = largest;
+                Message::TrackStatusOk(ok)
+            }
         }
     }
 
@@ -249,10 +327,38 @@ impl Random {
         let location = self.location();
         let choice = self.choices.next(12);
         if choice < 3 {
-            let Some((id, _)) = self.pick(open) else {
+            let Some((id, kind)) = self.pick(open) else {
                 return;
             };
             let stream = DataStreamId::new(self.new_id());
+            let begin_fetch = match kind {
+                Kind::ServedFetch => Some((
+                    id,
+                    TrackItem::BeginFetch {
+                        data_stream_id: stream,
+                    },
+                )),
+                Kind::Publisher if self.choices.next(2) == 0 => {
+                    let begin = |update| TrackItem::BeginFill {
+                        data_stream_id: stream,
+                        update,
+                    };
+                    // That of the SUBSCRIBE first. Most have none.
+                    if self.pair.write(role, id, begin(None)).is_ok() {
+                        self.streams.insert(stream, (location.group, 0));
+                        return;
+                    }
+                    let update = self.pick(&self.fills[index(role)].clone());
+                    update.map(|(update, request)| (request, begin(Some(update))))
+                }
+                _ => None,
+            };
+            if let Some((id, item)) = begin_fetch
+                && self.pair.write(role, id, item).is_ok()
+            {
+                self.streams.insert(stream, (location.group, 0));
+                return;
+            }
             let item = match (choice, self.choices.next(4)) {
                 (0, 0) => track_ended(),
                 (0, _) => datagram(location.group, location.object, "datagram", now),
@@ -269,7 +375,22 @@ impl Random {
         };
         match choice {
             3 if self.choices.next(2) == 0 => {
-                let _ = self.pair.write(role, id, end_of_subgroup(stream));
+                if self.pair.write(role, id, end_of_subgroup(stream)).is_err() {
+                    let end = TrackItem::EndOfFetch {
+                        data_stream_id: stream,
+                    };
+                    let _ = self.pair.write(role, id, end);
+                }
+            }
+            5 if self.choices.next(3) == 0 => {
+                let gap = TrackItem::EndOfUnknownRange {
+                    data_stream_id: stream,
+                    end: location,
+                };
+                if self.pair.write(role, id, gap).is_ok() {
+                    self.streams
+                        .insert(stream, (location.group, location.object + 1));
+                }
             }
             4 if self.choices.next(4) == 0 => {
                 let reset = TrackItem::Reset {
@@ -331,6 +452,21 @@ impl Random {
                 self.pair.step(&mut self.choices);
             }
         }
+        for role in ROLES {
+            // Each event is looked at once.
+            let seen = &mut self.seen[index(role)];
+            for event in &self.pair.ends[index(role)].events[*seen..] {
+                if let Event::Control {
+                    request_id,
+                    message: Message::RequestUpdate(update),
+                } = event
+                    && update.params.fill.is_some()
+                {
+                    self.fills[index(role)].push((*request_id, update.existing_request_id));
+                }
+            }
+            *seen = self.pair.ends[index(role)].events.len();
+        }
         for end in &self.pair.ends {
             let (unsent, received) = end.session.buffered_bytes();
             assert!(unsent <= PER_SESSION, "{unsent}");
@@ -349,16 +485,23 @@ impl Random {
                     TrackItem::BeginObject { .. } => counts.objects += 1,
                     TrackItem::Datagram { .. } => counts.datagrams += 1,
                     TrackItem::PublishDone(_) => counts.done += 1,
+                    TrackItem::BeginFetch { .. } => counts.fetches += 1,
+                    TrackItem::BeginFill { .. } => counts.fills += 1,
+                    TrackItem::EndOfUnknownRange { .. } => counts.gaps += 1,
                     _ => {}
                 }
             }
             for event in &end.optional {
-                if let Event::PublisherStats {
-                    event: MoQStatsEvent::DatagramDropped,
-                    ..
-                } = event
-                {
-                    counts.dropped += 1;
+                match event {
+                    Event::PublisherStats {
+                        event: MoQStatsEvent::DatagramDropped,
+                        ..
+                    } => counts.dropped += 1,
+                    Event::SubscriberStats {
+                        event: MoQStatsEvent::FetchError(_),
+                        ..
+                    } => counts.failed_fetches += 1,
+                    _ => {}
                 }
             }
             for event in &end.events {
@@ -366,6 +509,9 @@ impl Random {
                     Event::Control { message, .. } => match message {
                         Message::RequestError(_) => counts.errors += 1,
                         Message::RequestUpdateOk(_) => counts.updates += 1,
+                        Message::TrackStatusOk(_) => counts.statuses += 1,
+                        Message::PublishStateNotify(_) => counts.notifications += 1,
+                        Message::Goaway(_) => counts.goaways += 1,
                         _ => {}
                     },
                     Event::Cancel { .. } => counts.cancelled += 1,
@@ -394,7 +540,7 @@ fn random_applications(
     let mut counts = Counts::default();
     for round in 0..rounds {
         let mut random = Random::new(version, 4 * round + part + 1);
-        for _ in 0..800 {
+        for _ in 0..1_000 {
             random.step();
         }
         for role in ROLES {
@@ -465,11 +611,34 @@ fn random_applications(
         late,
         blocked,
         dropped,
+        fetches,
+        fills,
+        gaps,
+        failed_fetches,
+        statuses,
+        notifications,
+        goaways,
     } = counts;
     let rounds = rounds as usize;
     let all = [
-        objects, datagrams, done, errors, cancelled, updates, paused, late, blocked, dropped,
+        objects,
+        datagrams,
+        done,
+        errors,
+        cancelled,
+        updates,
+        paused,
+        late,
+        blocked,
+        dropped,
+        fetches,
+        fills,
+        gaps,
+        failed_fetches,
+        statuses,
+        goaways,
     ];
+    assert_eq!(notifications > rounds / 20, version == Draft22);
     assert!(all.iter().all(|count| *count > rounds / 20), "{all:?}");
     assert!(objects > 8 * rounds, "{objects}");
 }
