@@ -18,15 +18,17 @@ use moqr::{ForwarderSettings, MoQSubscriptionForwarder};
 use moqt::proto::{
     BeginSubgroupOptions, DataStreamId, FullTrackName, MoQSettings, ObjectHeader, PublishDone,
     PublishDoneStatusCode, PublishNamespace, PublishNamespaceOk, ReceivedItem, RequestId,
-    ResetStreamErrorCode, Setup, SubgroupIdFormat, SubscribeNamespace, SubscribeNamespaceOk,
-    SubscribeRequest, TrackConsumer, TrackItem, TrackNamespace, Version,
+    ResetStreamErrorCode, SessionCloseErrorCode, Setup, SubgroupIdFormat, SubscribeNamespace,
+    SubscribeNamespaceOk, SubscribeRequest, TrackConsumer, TrackItem, TrackNamespace, Version,
 };
+use moqt::transport::quic::quinn::rustls::pki_types::pem::PemObject;
 use moqt::transport::quic::quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use moqt::transport::quic::quinn::rustls::{self, RootCertStore};
 use moqt::transport::quic::quinn::{
     QuinnTransport, client_config, server_config, transport_config,
 };
-use moqt::{Config, Error, MoQSession, Request, Runtime, Transport, default_runtime};
+use moqt::transport::web_transport::quinn::{self as web_transport, QuinnWebTransport};
+use moqt::{Config, Error, MoQSession, MoQUri, Request, Runtime, Transport, default_runtime};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -47,6 +49,17 @@ struct Server {
 fn runtime() -> Arc<dyn Runtime> {
     let _ = env_logger::try_init();
     default_runtime().unwrap()
+}
+
+fn client_tls(certificate: CertificateDer<'static>) -> rustls::ClientConfig {
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth()
 }
 
 impl Server {
@@ -80,14 +93,7 @@ impl Server {
             quic_settings.receive_window(100_000_u32.into());
         }
         let config = Config::new(Setup::default(), settings);
-        let mut roots = RootCertStore::empty();
-        roots.add(self.certificate.clone()).unwrap();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let tls = client_tls(self.certificate.clone());
         let quic = client_config(tls, &[version], quic_settings).unwrap();
         let local = "127.0.0.1:0".parse().unwrap();
         let transport = QuinnTransport::client(runtime(), local, quic).unwrap();
@@ -699,7 +705,7 @@ fn three_programs_chat_through_the_relay() {
     bob.say("/leave");
     bob.succeed();
     for _ in 0..3 {
-        relay.wait_for("a session has ended: Ok(Ok(()))");
+        relay.wait_for("a session has ended: Ok(())");
     }
 }
 
@@ -708,9 +714,18 @@ fn three_programs_chat_through_the_relay() {
 fn the_relay_tells_the_time() {
     let pem = Pem::new();
     let cert = pem.0.to_str().unwrap();
-    for version in ["18", "22"] {
+    for (version, scheme) in [("18", "moqt"), ("22", "https")] {
         let (mut relay, uri) = relay(&pem, &[]);
-        let args = ["--relay-url", &uri, "--ca", cert, "--versions", version];
+        let web = uri.replace("moqt://", "https://");
+        let relay_url = uri.replace("moqt://", &format!("{scheme}://"));
+        let args = [
+            "--relay-url",
+            &relay_url,
+            "--ca",
+            cert,
+            "--versions",
+            version,
+        ];
         let _date = Program::run("moq_date_server", &args);
         relay.wait_for("a client with ");
         let args = ["--connect-url", &uri, "--ca", cert, "--objects", "2"];
@@ -719,14 +734,28 @@ fn the_relay_tells_the_time() {
         let is_there = |mut client: Program| client.end().success();
         assert!(first.take(50).any(is_there));
         let versions = ["18", "22", "22,18"];
-        let clients = versions.map(|versions| {
-            let args = [&args[..], &["--versions", versions]].concat();
-            Program::run("moq_text_client", &args)
+        let urls = [(&uri, "over QUIC"), (&web, "over WebTransport")];
+        let clients = urls.map(|(url, transport)| {
+            let args = ["--connect-url", url, "--ca", cert, "--objects", "2"];
+            let clients = versions.map(|versions| {
+                let args = [&args[..], &["--versions", versions]].concat();
+                Program::run("moq_text_client", &args)
+            });
+            clients.map(|client| (client, transport))
         });
-        for client in clients {
+        for (mut client, transport) in clients.into_iter().flatten() {
+            client.wait_for(transport);
             client.succeed();
         }
     }
+}
+
+#[test]
+fn other_schemes_are_refused() {
+    let args = ["--ca", "cert.pem", "--connect-url", "http://127.0.0.1"];
+    let mut client = Program::run("moq_text_client", &args);
+    client.wait_for("it has to begin with moqt:// or https://");
+    assert!(!client.end().success());
 }
 
 #[test]
@@ -735,7 +764,9 @@ fn the_relay_has_only_one_endpoint() {
     let (mut relay, uri) = relay(&pem, &["--endpoint", "/chat"]);
     let args = ["--ca", pem.0.to_str().unwrap(), "--connect-url"];
     let mut lost = Program::start("alice", &[&args[..], &[&uri]].concat());
-    relay.wait_for("nothing is at Some(\"/moq-relay\")");
+    // Whoever runs the relay can tell who that was.
+    let line = relay.wait_for("nothing is at Some(\"/moq-relay\")");
+    assert!(line.contains(" 127.0.0.1:"), "{line}");
     assert!(!lost.end().success());
     let uri = uri.replace("/moq-relay", "/chat");
     let mut alice = Program::start("alice", &[&args[..], &[&uri]].concat());
@@ -744,12 +775,96 @@ fn the_relay_has_only_one_endpoint() {
     alice.succeed();
 }
 
-/// SIGUSR1 and SIGINT.
+/// A session with a program at `uri`, over WebTransport or over native QUIC.
+async fn session_with(pem: &Pem, uri: &str, is_web: bool) -> Result<MoQSession, Error> {
+    let certificate = CertificateDer::from_pem_file(&pem.0).unwrap();
+    let tls = client_tls(certificate);
+    let address = uri.parse::<MoQUri>().unwrap();
+    let address = format!("{}:{}", address.host(), address.port());
+    let local = "127.0.0.1:0".parse().unwrap();
+    let versions = Version::ALL;
+    let transport: Box<dyn Transport> = if is_web {
+        let quic = web_transport::client_config(tls, transport_config()).unwrap();
+        Box::new(QuinnWebTransport::client(runtime(), local, quic, versions).unwrap())
+    } else {
+        let quic = client_config(tls, versions, transport_config()).unwrap();
+        Box::new(QuinnTransport::client(runtime(), local, quic).unwrap())
+    };
+    let address = address.parse().unwrap();
+    MoQSession::connect(runtime(), &*transport, address, uri, Config::default()).await
+}
+
+/// What the relay thinks of the session: it answers a request, or closes the session. The client may
+/// learn of that at once.
+async fn is_welcome(session: Result<MoQSession, Error>) -> bool {
+    let request = SubscribeRequest::new(FullTrackName::new(TrackNamespace::new(["no"]), "track"));
+    let result = match session {
+        Ok(session) => session.subscribe(request).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Err(Error::Request(_)) => true,
+        Err(Error::Closed { code, .. }) => {
+            assert_eq!(code, SessionCloseErrorCode::INVALID_PATH);
+            false
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Over HTTP/3 there is always a path, and over native QUIC there may be none.
+#[tokio::test]
+async fn the_root_needs_no_path() {
+    let pem = Pem::new();
+    for endpoint in ["/", ""] {
+        let (_relay, uri) = relay(&pem, &["--endpoint", endpoint]);
+        let uri = uri.strip_suffix("/moq-relay").unwrap();
+        for is_web in [false, true] {
+            for (path, is_there) in [("", true), ("/", true), ("/chat", false)] {
+                let uri = format!("{uri}{path}");
+                let session = in_time(session_with(&pem, &uri, is_web)).await;
+                let result = in_time(is_welcome(session)).await;
+                assert_eq!(
+                    result, is_there,
+                    "{uri} at {endpoint:?}, WebTransport: {is_web}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_relay_has_room_for_so_many() {
+    let pem = Pem::new();
+    let (mut relay, uri) = relay(&pem, &["--max-connections", "1"]);
+    let args = ["--ca", pem.0.to_str().unwrap(), "--connect-url", &uri];
+    let mut alice = Program::start("alice", &args);
+    alice.wait_for("connected with");
+    let mut lost = Program::start("bob", &args);
+    assert!(!lost.end().success());
+    alice.say("/leave");
+    alice.succeed();
+    relay.wait_for("a session has ended");
+    // Now there is room again.
+    let mut carol = Program::start("carol", &args);
+    carol.wait_for("connected with");
+    carol.say("/leave");
+    carol.succeed();
+}
+
+/// SIGUSR1, and then SIGINT or SIGTERM.
 #[cfg(unix)]
 #[test]
 fn the_relay_goes_away() {
     let pem = Pem::new();
-    let (mut relay, uri) = relay(&pem, &[]);
+    for end in ["-INT", "-TERM"] {
+        goes_away(&pem, end);
+    }
+}
+
+#[cfg(unix)]
+fn goes_away(pem: &Pem, end: &str) {
+    let (mut relay, uri) = relay(pem, &[]);
     let args = ["--ca", pem.0.to_str().unwrap(), "--connect-url", &uri];
     let mut alice = Program::start("alice", &args);
     let mut bob = Program::start("bob", &args);
@@ -762,7 +877,7 @@ fn the_relay_goes_away() {
     };
     signal("-USR1");
     relay.wait_for("GOAWAY to 2 sessions");
-    signal("-INT");
+    signal(end);
     relay.succeed();
     alice.wait_for("* nobody is left");
     alice.succeed();

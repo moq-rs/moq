@@ -25,7 +25,7 @@ use moqt::proto::{
 };
 use moqt::transport::quic::quinn::{QuinnTransport, server_config, transport_config};
 use moqt::{
-    Config, Connection, Error, IncomingRequest, MoQSession, MoQUri, Request, StreamPublisher,
+    Config, Connection, Error, IncomingRequest, MoQSession, Request, StreamPublisher,
     TrackPublisher, Transport,
 };
 use tokio::sync::watch;
@@ -36,9 +36,9 @@ const SECONDS: u64 = 60;
 
 #[derive(Parser)]
 struct Args {
-    /// Publish to this relay: moqt://host:port/path
-    #[arg(long)]
-    relay_url: Option<MoQUri>,
+    /// Publish to this relay: moqt://host:port/path for QUIC, or https:// for WebTransport
+    #[arg(long, value_parser = util::parse_url)]
+    relay_url: Option<util::Url>,
     /// Trust the certificates in this PEM file (with --relay-url)
     #[arg(long)]
     ca: Option<PathBuf>,
@@ -219,9 +219,9 @@ impl DatePublisher {
     }
 }
 
-async fn publish_to_relay(args: &Args, uri: &MoQUri) -> Result<()> {
+async fn publish_to_relay(args: &Args, url: &util::Url) -> Result<()> {
     let ca = args.ca.as_ref().context("--ca is missing")?;
-    let session = util::connect(uri, ca, &args.versions).await?;
+    let session = util::connect(url, ca, &args.versions).await?;
     let largest = now_location();
     let mut publish = PublishRequest::new(track_name(&args.ns));
     publish.largest = Some(largest);

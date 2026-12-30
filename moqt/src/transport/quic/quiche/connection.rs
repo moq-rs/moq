@@ -1,5 +1,6 @@
 //! One connection of `quiche`.
 
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -258,6 +259,11 @@ impl Connection for QuicheConnection {
 
     fn error(&self) -> Option<TransportError> {
         self.error.clone()
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        let mut paths = self.quiche()?.path_stats();
+        paths.find(|path| path.active).map(|path| path.peer_addr)
     }
 }
 

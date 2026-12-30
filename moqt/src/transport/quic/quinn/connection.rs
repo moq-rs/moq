@@ -1,5 +1,6 @@
 //! One connection of `quinn`.
 
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
@@ -114,5 +115,12 @@ impl Connection for QuinnConnection {
     fn error(&self) -> Option<TransportError> {
         let error = self.streams.as_ref().and_then(Streams::error);
         error.or(self.error.as_ref()).cloned()
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        match &self.connecting {
+            Some(connecting) => Some(connecting.remote_address()),
+            None => self.quinn().map(quinn::Connection::remote_address),
+        }
     }
 }

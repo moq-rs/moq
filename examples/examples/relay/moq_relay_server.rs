@@ -4,7 +4,8 @@
 //! Whoever wants to be found publishes his namespace or his tracks. The others can subscribe to
 //! those, fetch them, and ask what there is.
 //!
-//! SIGUSR1 sends GOAWAY to all clients.
+//! SIGUSR1 sends GOAWAY to all clients. Ctrl-C and SIGTERM, with which systemd and Docker stop a
+//! program, close all sessions.
 
 #[path = "../util/relay.rs"]
 mod relay;
@@ -34,7 +35,7 @@ struct Args {
     /// The key, as PEM
     #[arg(long)]
     key: PathBuf,
-    /// The path that clients have to ask for
+    /// The path that clients have to ask for. With "/", a URI does not need a path
     #[arg(long, default_value = "/moq-relay")]
     endpoint: String,
     /// Where it listens
@@ -43,6 +44,9 @@ struct Args {
     /// Versions of the draft, the best one first
     #[arg(long, value_delimiter = ',', default_value = "22,18", value_parser = util::parse_versions)]
     versions: Vec<Version>,
+    /// How many clients may be connected at the same time. The others are refused
+    #[arg(long, default_value_t = 1024)]
+    max_connections: usize,
     /// Only namespaces that begin with these fields: a/b/c
     #[arg(long, value_delimiter = '/')]
     allowed_ns: Vec<String>,
@@ -74,22 +78,38 @@ impl Args {
         let quic = server_config(tls, &self.versions, transport_config())?;
         let runtime = util::runtime()?;
         let transport = QuinnWebTransport::server(runtime, self.listen, quic, &self.versions)?;
+        transport.set_max_connections(self.max_connections);
         log::info!("listening on {}", transport.local_addr()?);
         Ok(transport)
+    }
+}
+
+/// A URI without a path arrives as none, as an empty one or as "/": that depends on the client, and
+/// on the transport.
+fn or_root(path: &str) -> &str {
+    if path.is_empty() { "/" } else { path }
+}
+
+/// Who it is, for the log. A client with IPv4 gets its usual address.
+fn peer(connection: &dyn Connection) -> String {
+    match connection.remote_addr() {
+        Some(addr) => SocketAddr::new(addr.ip().to_canonical(), addr.port()).to_string(),
+        None => "somebody".to_owned(),
     }
 }
 
 async fn serve_session(
     relay: Relay,
     endpoint: String,
+    peer: String,
     connection: Box<dyn Connection>,
 ) -> Result<()> {
     let config = Config::default();
     let session = MoQRelaySession::accept(util::runtime()?, connection, config).await?;
     let (version, setup) = (session.version(), session.peer_setup());
-    log::info!("a client with {version:?}: {setup:?}");
-    if setup.path.as_deref() != Some(&endpoint) {
-        let path = setup.path.clone();
+    log::info!("{peer}: a client with {version:?}: {setup:?}");
+    let path = setup.path.clone();
+    if or_root(path.as_deref().unwrap_or_default()) != or_root(&endpoint) {
         let code = SessionCloseErrorCode::INVALID_PATH;
         session.close_with(code, "no such endpoint").await;
         bail!("nothing is at {path:?}");
@@ -97,24 +117,33 @@ async fn serve_session(
     Ok(relay.run(session).await?)
 }
 
-/// SIGUSR1. Only Unix has it.
-struct GoawaySignal(#[cfg(unix)] tokio::signal::unix::Signal);
+/// SIGUSR1 and SIGTERM. Only Unix has them.
+struct Signals {
+    #[cfg(unix)]
+    goaway: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+}
 
-impl GoawaySignal {
+impl Signals {
     fn new() -> Result<Self> {
         #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            Ok(Self(signal(SignalKind::user_defined1())?))
-        }
-        #[cfg(not(unix))]
-        Ok(Self())
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            #[cfg(unix)]
+            goaway: signal(SignalKind::user_defined1())?,
+            #[cfg(unix)]
+            terminate: signal(SignalKind::terminate())?,
+        })
     }
 
-    async fn recv(&mut self) {
+    /// `true`: GOAWAY. `false`: the end.
+    async fn recv(&mut self) -> bool {
         #[cfg(unix)]
-        if self.0.recv().await.is_some() {
-            return;
+        tokio::select! {
+            Some(()) = self.goaway.recv() => return true,
+            Some(()) = self.terminate.recv() => return false,
+            else => {}
         }
         std::future::pending().await
     }
@@ -124,7 +153,7 @@ impl GoawaySignal {
 async fn main() -> Result<()> {
     env_logger::init();
     let args = Args::parse();
-    let mut goaway = GoawaySignal::new()?;
+    let mut signals = Signals::new()?;
     let relay = Relay::new(util::runtime()?, args.settings());
     let transport = args.listen()?;
     let mut sessions = JoinSet::new();
@@ -134,11 +163,18 @@ async fn main() -> Result<()> {
         tokio::select! {
             connection = transport.accept() => {
                 let connection = connection.context("the socket has failed")?;
-                let session = serve_session(relay.clone(), args.endpoint.clone(), connection);
-                sessions.spawn(session);
+                let (relay, endpoint) = (relay.clone(), args.endpoint.clone());
+                let peer = peer(&*connection);
+                sessions.spawn(async move {
+                    let result = serve_session(relay, endpoint, peer.clone(), connection).await;
+                    log::info!("{peer}: a session has ended: {result:?}");
+                });
             }
-            Some(result) = sessions.join_next() => log::info!("a session has ended: {result:?}"),
-            () = goaway.recv() => {
+            Some(_) = sessions.join_next() => {}
+            is_goaway = signals.recv() => {
+                if !is_goaway {
+                    break;
+                }
                 log::info!("GOAWAY to {} sessions", sessions.len());
                 relay.goaway(&Goaway::default());
             }

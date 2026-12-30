@@ -69,13 +69,15 @@ cargo run -p examples --example moq_text_client -- --connect-url moqt://localhos
 | Option of the relay | Default | |
 | --- | --- | --- |
 | `--listen` | `[::]:9668` | |
-| `--endpoint` | `/moq-relay` | the path that clients have to ask for |
+| `--endpoint` | `/moq-relay` | the path that clients have to ask for. With `/`, a URI needs no path |
+| `--max-connections` | 1024 | how many clients may be connected at the same time |
 | `--allowed-ns` | everything | only namespaces that begin with these fields: `a/b/c` |
 | `--enable-cache` | `true` | |
 | `--max-cached-tracks` | 100 | |
 | `--max-cached-groups-per-track` | 3 | |
 
-On Unix, the signal `SIGUSR1` makes it tell all clients to leave.
+On Unix, the signal `SIGUSR1` makes it tell all clients to leave. `SIGINT` (Ctrl-C) and `SIGTERM` close all sessions
+and end it. [This guide](../docs/deployment/README-relay.moq.rs.md) shows how to run it on a public host.
 
 ## The chat
 
@@ -103,7 +105,8 @@ cargo run -p examples --example chat_client -- --connect-url moqt://localhost:97
 | `--versions 18`, `--versions 22` | chooses a draft. Without it, both sides use 22 if they can |
 | `RUST_LOG=info` | an environment variable: shows what happens. `RUST_LOG=debug` shows more |
 
-The clients use QUIC. The relay also takes WebTransport, on the same port.
+A URL with `moqt://` stands for QUIC, and one with `https://` for WebTransport. The relay takes both on the same port.
+Without a relay, the date server and the chat have only QUIC.
 
 If a client says that it does not trust the certificate, `--ca` is not the file that the server has, or the name in
 the URL is not in the certificate.

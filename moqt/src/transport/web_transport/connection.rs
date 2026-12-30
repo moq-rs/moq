@@ -1,5 +1,6 @@
 //! One connection with a session of WebTransport, or with a native one.
 
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -191,6 +192,10 @@ impl<C: QuicConnection> Connection for WebTransportConnection<C> {
         error
             .or_else(|| self.error.clone())
             .or_else(|| self.quic.error())
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.quic.remote_addr()
     }
 }
 
