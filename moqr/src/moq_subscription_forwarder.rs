@@ -5,8 +5,8 @@ use moqp::{
     AbsoluteLocation, DataStreamId, DeliveryTimeouts, Error, Extensions, FlowControlState,
     FullTrackName, LocationFilter, MoQPublishError, ObjectHeader, PublishDone, PublishOk,
     PublishRequest, RequestError, RequestErrorCode, RequestId, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, SubscribeOk, SubscribeRange, SubscribeRequest,
-    TrackConsumer, TrackItem, to_subscribe_range,
+    RequestUpdateParameters, ResetStreamErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRange,
+    SubscribeRequest, TrackConsumer, TrackItem, to_subscribe_range,
 };
 
 /// What an item takes at least, so that empty ones count as well.
@@ -93,6 +93,7 @@ struct Subgroup {
     begin: TrackItem,
     begins_with_first_object: bool,
     first_object: Option<u64>,
+    last_object: Option<u64>,
     /// Of the publisher.
     timeouts: DeliveryTimeouts,
     /// Payload bytes that the current object still needs.
@@ -112,6 +113,33 @@ struct Entry {
 }
 
 impl Subgroup {
+    /// What the session of a subscriber would refuse, the source should know.
+    fn check(&self, header: &ObjectHeader) -> Result<(), Error> {
+        let TrackItem::BeginSubgroup {
+            group,
+            subgroup,
+            priority,
+            ..
+        } = &self.begin
+        else {
+            return Ok(());
+        };
+        let subgroup = match subgroup {
+            SubgroupIdFormat::Zero => 0,
+            SubgroupIdFormat::Present(id) => *id,
+            _ => self.first_object.unwrap_or(header.id),
+        };
+        if header.group != *group || header.subgroup != Some(subgroup) {
+            return Err(api_error("the object belongs to another subgroup"));
+        }
+        if header.priority != *priority {
+            return Err(api_error("the objects of a subgroup have one priority"));
+        }
+        if self.last_object.is_some_and(|last| last >= header.id) {
+            return Err(api_error("the Object IDs of a subgroup must grow"));
+        }
+        Ok(())
+    }
     fn end_position(&self) -> u64 {
         self.first_position + self.items.len() as u64
     }
@@ -290,8 +318,15 @@ impl MoQSubscriptionForwarder {
 
     /// Whether any subscriber wants data now.
     pub fn is_forwarding(&self) -> bool {
-        let mut subscribers = self.subscribers.values();
-        subscribers.any(|subscriber| subscriber.forward && subscriber.done.is_none())
+        self.num_forwarding_subscribers() > 0
+    }
+
+    pub fn num_forwarding_subscribers(&self) -> usize {
+        let subscribers = self.subscribers.values();
+        let forwarding = subscribers.filter(|subscriber| subscriber.forward);
+        forwarding
+            .filter(|subscriber| subscriber.done.is_none())
+            .count()
     }
 
     pub fn poll_event(&mut self) -> Option<ForwarderEvent> {
@@ -677,6 +712,7 @@ impl MoQSubscriptionForwarder {
             begin,
             begins_with_first_object: options.begins_with_first_object,
             first_object: None,
+            last_object: None,
             timeouts,
             remaining: 0,
             complete_at: None,
@@ -706,7 +742,9 @@ impl MoQSubscriptionForwarder {
         if subgroup.remaining > 0 {
             return Err(api_error("the object before is not complete"));
         }
+        subgroup.check(header)?;
         subgroup.remaining = length;
+        subgroup.last_object = Some(header.id);
         let position = subgroup.end_position();
         if subgroup.first_object.is_none() {
             subgroup.first_object = Some(header.id);

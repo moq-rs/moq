@@ -1,5 +1,148 @@
-use anyhow::Result;
+//! Chats, as moxygen's `moqchatclient` does. Each line from the terminal goes to everybody
+//! else in the chat, and `/leave` ends it.
+//!
+//! With `--connect-url` it uses a relay, or another one of these programs that has `--listen`.
+//! There can be several, and both at once. So three can chat without a relay: the first one
+//! listens, the second one connects to it and listens, and the third one connects to both.
 
-fn main() -> Result<()> {
-    Ok(())
+#[path = "../util/mod.rs"]
+mod util;
+
+mod chat;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, ensure};
+use clap::Parser;
+use moqt::proto::Version;
+use moqt::transport::quic::quinn::{QuinnTransport, server_config, transport_config};
+use moqt::{Config, Connection, MoQSession, MoQUri, Transport};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+use chat::{Chat, ChatEvent, Person};
+
+#[derive(Parser)]
+struct Args {
+    /// Somebody who listens, or a relay: moqt://host:port/path
+    #[arg(long, value_delimiter = ',')]
+    connect_url: Vec<MoQUri>,
+    /// Trust the certificates in this PEM file (with --connect-url)
+    #[arg(long)]
+    ca: Option<PathBuf>,
+    /// Let others connect to this address
+    #[arg(long)]
+    listen: Option<SocketAddr>,
+    /// Our certificate, as PEM (with --listen)
+    #[arg(long)]
+    cert: Option<PathBuf>,
+    /// Our key, as PEM (with --listen)
+    #[arg(long)]
+    key: Option<PathBuf>,
+    /// The chat to join
+    #[arg(long)]
+    chat_id: String,
+    #[arg(long)]
+    username: String,
+    /// Somebody can be there with several devices
+    #[arg(long, default_value = "12345")]
+    device: String,
+    /// Versions of the draft, the best one first
+    #[arg(long, value_delimiter = ',', default_value = "22,18", value_parser = util::parse_versions)]
+    versions: Vec<Version>,
+}
+
+async fn accept(chat: Chat, connection: Box<dyn Connection>) -> Result<()> {
+    let session = MoQSession::accept(util::runtime()?, connection, Config::default()).await?;
+    log::info!("connected with {:?}", session.version());
+    Ok(chat.run(session).await?)
+}
+
+fn listen(args: &Args) -> Result<Option<QuinnTransport>> {
+    let Some(address) = args.listen else {
+        return Ok(None);
+    };
+    let cert = args.cert.as_ref().context("--cert is missing")?;
+    let key = args.key.as_ref().context("--key is missing")?;
+    let tls = util::server_tls(cert, key)?;
+    let quic = server_config(tls, &args.versions, transport_config())?;
+    let transport = QuinnTransport::server(util::runtime()?, address, quic)?;
+    log::info!("listening on {}", transport.local_addr()?);
+    Ok(Some(transport))
+}
+
+fn print(event: ChatEvent) {
+    let name = |Person { user, device }| format!("{user} ({device})");
+    match event {
+        ChatEvent::Joined(person) => println!("* {} is here", name(person)),
+        ChatEvent::Said(person, text) => println!("{}: {text}", person.user),
+        ChatEvent::Left(person) => println!("* {} has left", name(person)),
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    env_logger::init();
+    let args = Args::parse();
+    let has_peer = args.listen.is_some() || !args.connect_url.is_empty();
+    ensure!(has_peer, "--connect-url or --listen is missing");
+    let (events, mut happened) = mpsc::channel(64);
+    let chat = Chat::new(&args.chat_id, &args.username, &args.device, events);
+
+    let mut sessions = JoinSet::new();
+    for uri in &args.connect_url {
+        let ca = args.ca.as_ref().context("--ca is missing")?;
+        let session = util::connect(uri, ca, &args.versions).await?;
+        let chat = chat.clone();
+        sessions.spawn(async move { Ok(chat.run(session).await?) });
+    }
+    let transport = listen(&args)?;
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        let next_connection = async {
+            match &transport {
+                Some(transport) => transport.accept().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            line = lines.next_line() => match line? {
+                Some(line) if line == "/leave" => break,
+                Some(line) if line.is_empty() => {}
+                Some(line) => {
+                    if chat.listeners() == 0 {
+                        println!("* nobody hears you");
+                    }
+                    chat.say(&line)?;
+                }
+                None => break,
+            },
+            Some(event) = happened.recv() => print(event),
+            connection = next_connection => {
+                let connection = connection.context("the socket has failed")?;
+                sessions.spawn(accept(chat.clone(), connection));
+            }
+            Some(result) = sessions.join_next() => {
+                log::info!("a session has ended: {result:?}");
+                if sessions.is_empty() && transport.is_none() {
+                    result?.context("the session has ended")?;
+                    println!("* nobody is left");
+                    return Ok(());
+                }
+            }
+            _ = tokio::signal::ctrl_c() => break,
+        }
+    }
+    chat.leave()?;
+    // Somebody may still say something.
+    let ended = async { while sessions.join_next().await.is_some() {} };
+    tokio::pin!(ended);
+    loop {
+        tokio::select! {
+            () = &mut ended => return Ok(()),
+            Some(event) = happened.recv() => print(event),
+        }
+    }
 }

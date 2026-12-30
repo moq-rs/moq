@@ -19,6 +19,16 @@ const SOURCE: RequestId = RequestId::Local(0);
 const A: DataStreamId = DataStreamId::new(100);
 const B: DataStreamId = DataStreamId::new(200);
 
+fn header(group: u64, id: u64) -> ObjectHeader {
+    header_in(0, group, id)
+}
+
+fn header_in(subgroup: u64, group: u64, id: u64) -> ObjectHeader {
+    let mut header = ObjectHeader::new(group, id);
+    header.subgroup = Some(subgroup);
+    header
+}
+
 const fn ms(ms: u64) -> Duration {
     Duration::from_millis(ms)
 }
@@ -47,6 +57,8 @@ struct Test {
     received: BTreeMap<(SubscriberId, DataStreamId), String>,
     datagrams: BTreeMap<SubscriberId, Vec<String>>,
     begins: Vec<TrackItem>,
+    /// Of all streams of the source.
+    subgroup: u64,
 }
 
 impl Test {
@@ -61,6 +73,7 @@ impl Test {
             received: BTreeMap::new(),
             datagrams: BTreeMap::new(),
             begins: Vec::new(),
+            subgroup: 0,
         }
     }
 
@@ -103,7 +116,7 @@ impl Test {
             .object(
                 SOURCE,
                 stream,
-                ObjectHeader::new(group, id),
+                header_in(self.subgroup, group, id),
                 payload,
                 self.now,
             )
@@ -294,10 +307,15 @@ fn who_comes_late_begins_with_the_next_object(
 ) {
     let mut test = Test::new();
     let early = test.subscriber();
+    test.subgroup = match format {
+        SubgroupIdFormat::Zero => 0,
+        SubgroupIdFormat::Present(id) => id,
+        _ => 3,
+    };
     test.begin_with(A, 5, format);
     test.object(A, 5, 3, "c");
     // In the middle of an object.
-    let header = ObjectHeader::new(5, 4);
+    let header = header_in(test.subgroup, 5, 4);
     let (data_stream_id, at) = (A, test.now);
     test.give(TrackItem::BeginObject {
         data_stream_id,
@@ -566,7 +584,7 @@ fn the_first_object_can_change_the_timeouts() {
     let mut test = with_timeout(property::OBJECT_DELIVERY_TIMEOUT, ms(100));
     test.subscriber();
     test.begin(A, 0);
-    let mut header = ObjectHeader::new(0, 0);
+    let mut header = header(0, 0);
     let none = [(
         property::OBJECT_DELIVERY_TIMEOUT,
         moqp::PropertyValue::Integer(0),
@@ -592,7 +610,7 @@ fn datagrams_wait_only_for_a_while() {
     let filtered = test.subscriber_with(LocationFilter::AbsoluteStart(start));
     for object in 0..5 {
         test.give(TrackItem::Datagram {
-            header: ObjectHeader::new(0, object),
+            header: header(0, object),
             payload: Bytes::from_static(b"d"),
             last_in_group: false,
             at: test.now,
@@ -704,7 +722,7 @@ fn a_source_that_breaks_the_order_gets_errors() {
     let (data_stream_id, at) = (A, test.now);
     let begin_object = |id, length| TrackItem::BeginObject {
         data_stream_id,
-        header: ObjectHeader::new(0, id),
+        header: header(0, id),
         length,
         at,
     };
@@ -721,6 +739,20 @@ fn a_source_that_breaks_the_order_gets_errors() {
     assert!(test.try_give(payload("abc")).is_err());
     assert!(test.try_give(end.clone()).is_err());
     test.give(payload("ab"));
+    // The same object, another group, another subgroup, and another priority.
+    let mut other_priority = header(0, 1);
+    other_priority.priority = Some(3);
+    let wrong = [
+        header(0, 0),
+        header(1, 1),
+        header_in(1, 0, 1),
+        other_priority,
+    ];
+    for header in wrong {
+        let mut forwarder = test.forwarder.at(at);
+        let result = forwarder.object(SOURCE, A, header, Bytes::new(), at);
+        assert!(result.is_err());
+    }
     test.give(end.clone());
     assert_eq!(test.try_give(end), Err(Error::UnknownId));
     assert!(
