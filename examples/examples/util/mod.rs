@@ -14,7 +14,8 @@ use moqt::transport::quic::quinn::rustls::pki_types::pem::PemObject;
 use moqt::transport::quic::quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use moqt::transport::quic::quinn::rustls::{self, RootCertStore};
 use moqt::transport::quic::quinn::{QuinnTransport, client_config, transport_config};
-use moqt::{Config, MoQSession, MoQUri, Runtime, default_runtime};
+use moqt::transport::web_transport::quinn::{self as web_transport, QuinnWebTransport};
+use moqt::{Config, MoQSession, MoQUri, Runtime, Transport, default_runtime};
 use tokio::time::timeout;
 
 /// A `clap` parser: "18,22".
@@ -24,6 +25,28 @@ pub fn parse_versions(text: &str) -> Result<Version> {
         "22" => Ok(Version::Draft22),
         _ => bail!("the versions are 18 and 22"),
     }
+}
+
+/// Where a server is, and how to talk to it.
+#[derive(Debug, Clone)]
+pub struct Url {
+    /// `moqt` has only one kind of URI. The transport decides.
+    uri: MoQUri,
+    is_web_transport: bool,
+}
+
+/// A `clap` parser: `moqt://` for QUIC, and `https://` for WebTransport.
+pub fn parse_url(text: &str) -> Result<Url> {
+    let (scheme, rest) = text.split_once("://").unwrap_or_default();
+    let is_web_transport = scheme.eq_ignore_ascii_case("https");
+    if !is_web_transport && !scheme.eq_ignore_ascii_case("moqt") {
+        bail!("it has to begin with moqt:// or https://");
+    }
+    let uri = format!("moqt://{rest}").parse()?;
+    Ok(Url {
+        uri,
+        is_web_transport,
+    })
 }
 
 fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
@@ -76,11 +99,15 @@ pub fn runtime() -> Result<Arc<dyn Runtime>> {
 const LIMIT: Duration = Duration::from_secs(5);
 
 /// Returns when the server has answered. The session keeps what it needs of the transport.
-pub async fn connect(uri: &MoQUri, ca: &Path, versions: &[Version]) -> Result<MoQSession> {
-    let quic = client_config(client_tls(ca)?, versions, transport_config())?;
+pub async fn connect(url: &Url, ca: &Path, versions: &[Version]) -> Result<MoQSession> {
+    let (tls, uri) = (client_tls(ca)?, &url.uri);
+    let quic = match url.is_web_transport {
+        true => web_transport::client_config(tls, transport_config())?,
+        false => client_config(tls, versions, transport_config())?,
+    };
     let mut result = Err(anyhow!("the host has no address"));
     for addr in tokio::net::lookup_host((uri.host(), uri.port())).await? {
-        let session = timeout(LIMIT, connect_to(addr, uri, quic.clone())).await;
+        let session = timeout(LIMIT, connect_to(addr, url, versions, quic.clone())).await;
         result = session.unwrap_or_else(|_| Err(anyhow!("{addr} does not answer")));
         match &result {
             Ok(_) => break,
@@ -89,18 +116,34 @@ pub async fn connect(uri: &MoQUri, ca: &Path, versions: &[Version]) -> Result<Mo
     }
     let session = result?;
     let (version, setup) = (session.version(), session.peer_setup());
-    log::info!("connected with {version:?}: {setup:?}");
+    let transport = match url.is_web_transport {
+        true => "WebTransport",
+        false => "QUIC",
+    };
+    log::info!("connected with {version:?} over {transport}: {setup:?}");
     Ok(session)
 }
 
-async fn connect_to(addr: SocketAddr, uri: &MoQUri, quic: ClientConfig) -> Result<MoQSession> {
+async fn connect_to(
+    addr: SocketAddr,
+    url: &Url,
+    versions: &[Version],
+    quic: ClientConfig,
+) -> Result<MoQSession> {
     // Not every system has sockets that can do both.
     let local: IpAddr = match addr {
         SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
         SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
     };
     let runtime = runtime()?;
-    let transport = QuinnTransport::client(runtime.clone(), (local, 0).into(), quic)?;
-    let (uri, config) = (uri.to_string(), Config::default());
-    Ok(MoQSession::connect(runtime, &transport, addr, &uri, config).await?)
+    let (local, config) = ((local, 0).into(), Config::default());
+    let transport: Box<dyn Transport> = match url.is_web_transport {
+        true => {
+            let transport = QuinnWebTransport::client(runtime.clone(), local, quic, versions)?;
+            Box::new(transport)
+        }
+        false => Box::new(QuinnTransport::client(runtime.clone(), local, quic)?),
+    };
+    let uri = url.uri.to_string();
+    Ok(MoQSession::connect(runtime, &*transport, addr, &uri, config).await?)
 }

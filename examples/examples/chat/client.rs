@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use moqt::proto::Version;
 use moqt::transport::quic::quinn::{QuinnTransport, server_config, transport_config};
-use moqt::{Config, Connection, MoQSession, MoQUri, Transport};
+use moqt::{Config, Connection, MoQSession, Transport};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -26,9 +26,10 @@ use chat::{Chat, ChatEvent, Person};
 
 #[derive(Parser)]
 struct Args {
-    /// Somebody who listens, or a relay: moqt://host:port/path
-    #[arg(long, value_delimiter = ',')]
-    connect_url: Vec<MoQUri>,
+    /// Somebody who listens, or a relay: moqt://host:port/path for QUIC, or https:// for
+    /// WebTransport
+    #[arg(long, value_delimiter = ',', value_parser = util::parse_url)]
+    connect_url: Vec<util::Url>,
     /// Trust the certificates in this PEM file (with --connect-url)
     #[arg(long)]
     ca: Option<PathBuf>,
@@ -113,9 +114,9 @@ async fn main() -> Result<()> {
     let chat = Chat::new(&args.chat_id, &args.username, &args.device, events);
 
     let mut sessions = JoinSet::new();
-    for uri in &args.connect_url {
+    for url in &args.connect_url {
         let ca = args.ca.as_ref().context("--ca is missing")?;
-        let session = util::connect(uri, ca, &args.versions).await?;
+        let session = util::connect(url, ca, &args.versions).await?;
         let chat = chat.clone();
         sessions.spawn(async move { Ok(chat.run(session).await?) });
     }

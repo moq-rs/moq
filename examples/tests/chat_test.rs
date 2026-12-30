@@ -714,9 +714,18 @@ fn three_programs_chat_through_the_relay() {
 fn the_relay_tells_the_time() {
     let pem = Pem::new();
     let cert = pem.0.to_str().unwrap();
-    for version in ["18", "22"] {
+    for (version, scheme) in [("18", "moqt"), ("22", "https")] {
         let (mut relay, uri) = relay(&pem, &[]);
-        let args = ["--relay-url", &uri, "--ca", cert, "--versions", version];
+        let web = uri.replace("moqt://", "https://");
+        let relay_url = uri.replace("moqt://", &format!("{scheme}://"));
+        let args = [
+            "--relay-url",
+            &relay_url,
+            "--ca",
+            cert,
+            "--versions",
+            version,
+        ];
         let _date = Program::run("moq_date_server", &args);
         relay.wait_for("a client with ");
         let args = ["--connect-url", &uri, "--ca", cert, "--objects", "2"];
@@ -725,14 +734,28 @@ fn the_relay_tells_the_time() {
         let is_there = |mut client: Program| client.end().success();
         assert!(first.take(50).any(is_there));
         let versions = ["18", "22", "22,18"];
-        let clients = versions.map(|versions| {
-            let args = [&args[..], &["--versions", versions]].concat();
-            Program::run("moq_text_client", &args)
+        let urls = [(&uri, "over QUIC"), (&web, "over WebTransport")];
+        let clients = urls.map(|(url, transport)| {
+            let args = ["--connect-url", url, "--ca", cert, "--objects", "2"];
+            let clients = versions.map(|versions| {
+                let args = [&args[..], &["--versions", versions]].concat();
+                Program::run("moq_text_client", &args)
+            });
+            clients.map(|client| (client, transport))
         });
-        for client in clients {
+        for (mut client, transport) in clients.into_iter().flatten() {
+            client.wait_for(transport);
             client.succeed();
         }
     }
+}
+
+#[test]
+fn other_schemes_are_refused() {
+    let args = ["--ca", "cert.pem", "--connect-url", "http://127.0.0.1"];
+    let mut client = Program::run("moq_text_client", &args);
+    client.wait_for("it has to begin with moqt:// or https://");
+    assert!(!client.end().success());
 }
 
 #[test]

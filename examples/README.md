@@ -105,7 +105,8 @@ cargo run -p examples --example chat_client -- --connect-url moqt://localhost:97
 | `--versions 18`, `--versions 22` | chooses a draft. Without it, both sides use 22 if they can |
 | `RUST_LOG=info` | an environment variable: shows what happens. `RUST_LOG=debug` shows more |
 
-The clients use QUIC. The relay also takes WebTransport, on the same port.
+A URL with `moqt://` stands for QUIC, and one with `https://` for WebTransport. The relay takes both on the same port.
+Without a relay, the date server and the chat have only QUIC.
 
 If a client says that it does not trust the certificate, `--ca` is not the file that the server has, or the name in
 the URL is not in the certificate.

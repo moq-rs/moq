@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use moqt::MoQUri;
 use moqt::proto::{
     AbsoluteLocation, DataStreamId, FullTrackName, LocationFilter, SubscribeRequest, TrackItem,
     TrackNamespace, Version,
@@ -19,9 +18,9 @@ use moqt::proto::{
 
 #[derive(Parser)]
 struct Args {
-    /// moqt://host:port/path
-    #[arg(long)]
-    connect_url: MoQUri,
+    /// moqt://host:port/path for QUIC, or https:// for WebTransport
+    #[arg(long, value_parser = util::parse_url)]
+    connect_url: util::Url,
     /// Trust the certificates in this PEM file
     #[arg(long)]
     ca: PathBuf,
