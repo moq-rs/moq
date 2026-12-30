@@ -947,10 +947,6 @@ fn the_parameters_of_subscribe_tracks(#[values(Draft18, Draft22)] version: Versi
     subscribe.params.priority = Some(3);
     let result = pair.control(Client, Local(0), Message::SubscribeTracks(subscribe));
     assert!(result.is_err());
-    let mut filtered = both.clone();
-    filtered.params.range_filters = vec![RangeFilter::new(RangeFilterType::ObjectId, "")];
-    let result = pair.control(Client, Local(0), Message::SubscribeTracks(filtered));
-    assert!(matches!(result, Err(Error::NotSupported(_))), "{result:?}");
     let both = Message::SubscribeTracks(both);
     pair.control(Client, Local(0), both.clone()).unwrap();
     pair.run(&mut Choices::default());

@@ -3,12 +3,11 @@
 
 use super::bidi_stream_control::check_our_tokens;
 use super::namespaces::join;
-use super::request_update::{check_fill, check_range_filters};
 use super::{MoQSession, api_error};
 use crate::codec::MoQControlCodec;
 use crate::framer::{Frame, FrameType};
 use crate::{
-    ControlMessage, Error, Event, MoQStatsEvent, PublishBlocked, RequestId, StreamId,
+    ControlMessage, Error, Event, MoQStatsEvent, PublishBlocked, RangeFilters, RequestId, StreamId,
     SubscribeTracks, SubscribeTracksOk,
 };
 
@@ -25,16 +24,17 @@ impl MoQSession {
     ) -> Result<(), Error> {
         self.check_new_request(request_id)?;
         check_our_tokens(&subscribe_tracks.params.auth_tokens)?;
-        if !subscribe_tracks.params.range_filters.is_empty() {
-            return Err(Error::NotSupported("range filters are not built yet"));
-        }
+        let params = &subscribe_tracks.params;
+        let none = RangeFilters::default();
+        let range_filters =
+            self.check_our_range_filters(&none, &params.range_filters, params.fill.as_ref())?;
         let prefix = subscribe_tracks.track_namespace_prefix.clone();
         self.check_our_prefix(KIND, &prefix, None)?;
         let frame = Frame::SubscribeTracks {
             request_id: self.next_request_id,
             subscribe_tracks,
         };
-        self.send_namespace_request(request_id, KIND, prefix, frame)
+        self.send_namespace_request(request_id, KIND, prefix, range_filters, frame)
     }
 
     pub(super) fn on_subscribe_tracks_ok(&mut self, request_id: RequestId, ok: SubscribeTracksOk) {
@@ -71,14 +71,28 @@ impl MoQSession {
             return;
         }
         let prefix = subscribe_tracks.track_namespace_prefix.clone();
-        let checked = check_range_filters(&params.range_filters)
-            .and_then(|()| check_fill(params.fill.as_ref()))
-            .and_then(|()| self.check_peer_prefix(KIND, &prefix, None));
-        if let Err(error) = checked {
-            return self.reject_request(stream_id, KIND, error, fin);
-        }
+        let none = RangeFilters::default();
+        let checked = self
+            .check_peer_range_filters(&none, &params.range_filters, params.fill.as_ref())
+            .and_then(|filters| {
+                self.check_peer_prefix(KIND, &prefix, None)?;
+                Ok(filters)
+            });
+        let range_filters = match checked {
+            Ok(range_filters) => range_filters,
+            Err(error) => return self.reject_request(stream_id, KIND, error, fin),
+        };
         let message = ControlMessage::SubscribeTracks(subscribe_tracks);
-        self.add_namespace_request(stream_id, wire_id, codec, fin, KIND, prefix, message);
+        self.add_namespace_request(
+            stream_id,
+            wire_id,
+            codec,
+            fin,
+            KIND,
+            prefix,
+            range_filters,
+            message,
+        );
     }
 
     pub(super) fn subscribe_tracks_ok(

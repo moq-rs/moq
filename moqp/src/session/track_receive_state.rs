@@ -23,8 +23,8 @@ use crate::timers::TimerId;
 use crate::{
     AbsoluteLocation, BeginSubgroupOptions, DataStreamId, Error, Fetch, FlowControlState,
     FullTrackName, GroupOrder, LocationFilter, MoQStatsEvent, ObjectHeader, PublishDone,
-    PublishDoneStatusCode, RequestId, ResetStreamErrorCode, SessionCloseErrorCode, StreamId,
-    SubgroupIdFormat, SubscribeRange, Timed, TrackData, TrackItem, TrackProperties,
+    PublishDoneStatusCode, RangeFilters, RequestId, ResetStreamErrorCode, SessionCloseErrorCode,
+    StreamId, SubgroupIdFormat, SubscribeRange, Timed, TrackData, TrackItem, TrackProperties,
     TransportAction,
 };
 
@@ -53,6 +53,8 @@ pub(super) struct SubscribeTrackReceiveState {
     /// From the answer, or from the PUBLISH.
     pub(super) largest: Option<AbsoluteLocation>,
     pub(super) default_group_order: Option<GroupOrder>,
+    /// For range filters.
+    default_priority: Option<u8>,
     // Draft 18 only.
     /// FETCHes of ours that stand in for a fill, and that have not ended.
     pub(super) fill_fetches: BTreeSet<RequestId>,
@@ -77,6 +79,7 @@ impl SubscribeTrackReceiveState {
             .object_delivery_timeout
             .max(properties.subgroup_delivery_timeout);
         self.default_group_order = properties.default_publisher_group_order;
+        self.default_priority = properties.default_publisher_priority;
     }
 
     /// Whether something has to come that has not begun.
@@ -360,8 +363,10 @@ impl Request {
     /// Whether we have to look at each object. If the publisher sends more than
     /// it should for any other reason, that is for the application to see.
     fn has_to_filter(&self) -> bool {
-        self.subscriber()
-            .is_some_and(|subscriber| subscriber.shares_alias || subscriber.trims)
+        !self.settings.range_filters.is_empty()
+            || self
+                .subscriber()
+                .is_some_and(|subscriber| subscriber.shares_alias || subscriber.trims)
     }
 
     fn is_open_for_streams(&self) -> bool {
@@ -369,14 +374,35 @@ impl Request {
             .is_some_and(|subscriber| !subscriber.is_final)
     }
 
-    fn takes(&self, location: AbsoluteLocation) -> bool {
-        self.accepted
-            && (!self.has_to_filter()
-                || self.settings.range.contains(location)
+    fn takes(&self, header: &ObjectHeader) -> bool {
+        if !self.accepted || !self.has_to_filter() {
+            return self.accepted;
+        }
+        let location = AbsoluteLocation::new(header.group, header.id);
+        let default_priority = self.subscriber().and_then(|state| state.default_priority);
+        let passes = |filters: &RangeFilters| filters.passes_object(header, default_priority);
+        let mut is_selected = self.settings.range.contains(location);
+        if is_selected && passes(&self.settings.range_filters) {
+            return true;
+        }
+        // The publisher may have applied any of the updates that we have sent, so an object that
+        // only the new filters select is no surprise.
+        self.sent_updates.iter().any(|update| {
+            is_selected = update.may_select(location).unwrap_or(is_selected);
+            is_selected && passes(&update.range_filters)
+        })
+    }
+
+    /// Whether we would see the last object of a group, if there is one.
+    fn takes_last_of(&self, group: u64) -> bool {
+        let last = AbsoluteLocation::new(group, u64::MAX);
+        // An object that range filters leave out may be the last one.
+        self.settings.range_filters.is_empty()
+            && (self.settings.range.contains(last)
                 || self
                     .sent_updates
                     .iter()
-                    .any(|update| update.may_select(location)))
+                    .any(|update| update.may_select(last) == Some(true)))
     }
 }
 
@@ -722,7 +748,7 @@ impl MoQSession {
         }
         if let Some(request) = self.requests.get(&request_id)
             && request.has_to_filter()
-            && !request.takes(AbsoluteLocation::new(group, u64::MAX))
+            && !request.takes_last_of(group)
         {
             options.contains_last_in_group = false; // Maybe, but not for this one.
         }
@@ -800,12 +826,11 @@ impl MoQSession {
         let data_stream_id = stream.data_stream_id;
         match item {
             ObjectStreamItem::Object { header, length } => {
-                let location = AbsoluteLocation::new(header.group, header.id);
                 for request_id in self.requests_of(stream.alias()) {
                     let is_receiver = |r: &Receiver| r.request_id == request_id;
                     let has_begun = stream.receivers.iter().any(is_receiver);
                     let takes_object = self.requests.get(&request_id).is_some_and(|request| {
-                        request.takes(location) && (has_begun || request.is_open_for_streams())
+                        request.takes(&header) && (has_begun || request.is_open_for_streams())
                     });
                     if takes_object && !has_begun {
                         self.begin_receiver(stream, stream_id, request_id, header.subgroup);
@@ -967,10 +992,9 @@ impl MoQSession {
             last_in_group,
             at,
         } = datagram;
-        let location = AbsoluteLocation::new(header.group, header.id);
         for request_id in self.requests_of(Some(alias)) {
             let request = self.requests.get(&request_id);
-            if request.is_some_and(|request| request.takes(location)) {
+            if request.is_some_and(|request| request.takes(&header)) {
                 let paused = self.paused_requests.get(&request_id);
                 if paused.is_some_and(|paused| paused.bytes >= limits.per_stream_receive) {
                     // It must not take the room of the others.

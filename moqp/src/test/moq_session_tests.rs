@@ -8,6 +8,7 @@ use super::hex;
 use super::moq_session_test_common::*;
 use crate::event_queue::{MAX_OPTIONAL_BYTES, MAX_OPTIONAL_EVENTS};
 use crate::framer::{Frame, FrameType, StreamContext, write_padding_stream};
+use crate::session::range_filters::DEFAULT_MAX_FILTER_RANGES;
 use crate::session::setup::{DEFAULT_MAX_REQUEST_UPDATES, is_authority, is_path};
 use crate::session::streams::MAX_EARLY_STREAMS;
 use crate::*;
@@ -133,7 +134,8 @@ fn the_control_stream_comes_first_with_our_setup(
     let updates = (version == Draft22).then_some(DEFAULT_MAX_REQUEST_UPDATES);
     assert_eq!(setup.max_request_updates, updates);
     assert_eq!(setup.max_auth_token_cache_size, None);
-    assert_eq!(setup.max_filter_ranges, None);
+    let ranges = (version == Draft22).then_some(DEFAULT_MAX_FILTER_RANGES);
+    assert_eq!(setup.max_filter_ranges, ranges);
 }
 
 #[test]
@@ -161,11 +163,10 @@ fn options_that_we_cannot_send_are_refused() {
         assert!(new(Role::Server, quic, setup.clone()).is_err());
         assert!(new(Role::Client, TransportType::WebTransport, setup).is_err());
     }
-    let bad: [fn(&mut Setup); 6] = [
+    let bad: [fn(&mut Setup); 5] = [
         |setup| setup.path = Some("a".into()),
         |setup| setup.authority = Some("a b".into()),
         |setup| setup.max_request_updates = Some(0),
-        |setup| setup.max_filter_ranges = Some(1),
         |setup| setup.max_auth_token_cache_size = Some(1),
         |setup| setup.auth_tokens = vec![AuthToken::UseAlias { alias: 1 }],
     ];
@@ -178,11 +179,13 @@ fn options_that_we_cannot_send_are_refused() {
         with(|setup| {
             setup.moqt_implementation = Some(String::new());
             setup.max_request_updates = Some(3);
+            setup.max_filter_ranges = Some(0);
         }),
     );
     let sent = sent.unwrap();
     assert_eq!(sent.moqt_implementation, None);
     assert_eq!(sent.max_request_updates, Some(3));
+    assert_eq!(sent.max_filter_ranges, Some(0));
 }
 
 #[rstest]

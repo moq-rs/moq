@@ -2,7 +2,6 @@
 
 use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
 use super::namespaces::names_a_track;
-use super::request_update::{check_fill, check_range_filters};
 use super::track_publisher::TrackPublisher;
 use super::track_receive_state::SubscribeTrackReceiveState;
 use super::{MoQSession, api_error};
@@ -10,9 +9,9 @@ use crate::codec::MoQControlCodec;
 use crate::compat18::allows_one_subscription_per_track;
 use crate::framer::{Frame, FrameType, StreamContext};
 use crate::{
-    ControlMessage, Error, Event, FullTrackName, MoQStatsEvent, RequestError, RequestErrorCode,
-    RequestId, ResetStreamErrorCode, StreamId, SubscribeOk, SubscribeRequest, TrackProperties,
-    to_subscribe_range,
+    ControlMessage, Error, Event, FullTrackName, MoQStatsEvent, RangeFilters, RequestError,
+    RequestErrorCode, RequestId, ResetStreamErrorCode, StreamId, SubscribeOk, SubscribeRequest,
+    TrackProperties, to_subscribe_range,
 };
 
 impl MoQSession {
@@ -25,13 +24,17 @@ impl MoQSession {
     ) -> Result<(), Error> {
         self.check_new_request(request_id)?;
         check_our_tokens(&subscribe.params.auth_tokens)?;
-        if !subscribe.params.range_filters.is_empty() {
-            return Err(Error::NotSupported("range filters are not built yet"));
-        }
+        let params = &subscribe.params;
+        let range_filters = self.check_our_range_filters(
+            &RangeFilters::default(),
+            &params.range_filters,
+            params.fill.as_ref(),
+        )?;
         if self.is_duplicate(&subscribe.full_track_name, false) {
             return Err(Error::NotSupported("a second subscription to a track"));
         }
-        let settings = TrackSettings::from_subscribe(&subscribe.params, None);
+        let settings =
+            TrackSettings::from_subscribe(params, None).with_range_filters(range_filters);
         let filter = subscribe.params.filter;
         let fill = self.plan_fill(&mut subscribe)?;
         let request = Request::new(
@@ -129,24 +132,29 @@ impl MoQSession {
             return;
         }
         let params = &subscribe.params;
-        let refused = check_range_filters(&params.range_filters).err();
-        let refused = refused.or_else(|| check_fill(params.fill.as_ref()).err());
-        let refused = refused.or_else(|| {
-            let is_duplicate = self.is_duplicate(&subscribe.full_track_name, true);
-            is_duplicate.then(|| {
-                let code = RequestErrorCode::DUPLICATE_SUBSCRIPTION;
-                RequestError::new(code, "there is a subscription to this track")
-            })
-        });
-        if let Some(error) = refused {
-            return self.reject_request(stream_id, FrameType::Subscribe, error, fin);
-        }
+        let none = RangeFilters::default();
+        let checked = self
+            .check_peer_range_filters(&none, &params.range_filters, params.fill.as_ref())
+            .and_then(|filters| {
+                if self.is_duplicate(&subscribe.full_track_name, true) {
+                    let code = RequestErrorCode::DUPLICATE_SUBSCRIPTION;
+                    let reason = "there is a subscription to this track";
+                    return Err(RequestError::new(code, reason));
+                }
+                Ok(filters)
+            });
+        let range_filters = match checked {
+            Ok(range_filters) => range_filters,
+            Err(error) => {
+                return self.reject_request(stream_id, FrameType::Subscribe, error, fin);
+            }
+        };
         let request = Request::new(
             self.now,
             FrameType::Subscribe,
             subscribe.full_track_name.clone(),
             codec,
-            TrackSettings::from_subscribe(params, None),
+            TrackSettings::from_subscribe(params, None).with_range_filters(range_filters),
             Track::Publisher(TrackPublisher::unanswered(params.fill.clone())),
         )
         .on_stream(stream_id, wire_id, fin);

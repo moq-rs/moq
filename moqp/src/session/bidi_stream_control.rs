@@ -19,9 +19,10 @@ use crate::timers::TimerId;
 use crate::{
     AbsoluteLocation, AuthToken, ControlMessage, Direction, Error, Event, FetchParameters,
     FullTrackName, GroupOrder, LocationFilter, PublishDone, PublishDoneStatusCode,
-    PublishOkParameters, PublishParameters, RequestError, RequestErrorCode, RequestId,
-    RequestUpdateParameters, ResetStreamErrorCode, SendPriority, SessionCloseErrorCode, StreamId,
-    SubscribeParameters, SubscribeRange, TrackNamespace, TransportAction, to_subscribe_range,
+    PublishOkParameters, PublishParameters, RangeFilters, RequestError, RequestErrorCode,
+    RequestId, RequestUpdateParameters, ResetStreamErrorCode, SendPriority, SessionCloseErrorCode,
+    StreamId, SubscribeParameters, SubscribeRange, TrackNamespace, TransportAction,
+    to_subscribe_range,
 };
 
 /// Bytes of messages that wait until we have answered what came before them.
@@ -188,6 +189,8 @@ pub(crate) struct TrackSettings {
     pub(crate) filter: LocationFilter,
     /// What `filter` selects.
     pub(crate) range: SubscribeRange,
+    /// Of a SUBSCRIBE_TRACKS: those for its tracks, too.
+    pub(crate) range_filters: RangeFilters,
     pub(crate) forward: bool,
     pub(crate) priority: u8,
     /// `None`: the order of the track.
@@ -203,6 +206,7 @@ macro_rules! from_params {
             Self {
                 filter,
                 range: to_subscribe_range(filter, largest),
+                range_filters: RangeFilters::default(), // The caller has checked them.
                 forward: params.forward.unwrap_or(true),
                 priority: params.priority.unwrap_or(DEFAULT_SUBSCRIBER_PRIORITY),
                 group_order: params.group_order,
@@ -223,12 +227,18 @@ impl TrackSettings {
         Self {
             filter,
             range: to_subscribe_range(filter, None),
+            range_filters: RangeFilters::default(),
             forward: true,
             priority: params.priority.unwrap_or(DEFAULT_SUBSCRIBER_PRIORITY),
             group_order: params.group_order,
             object_delivery_timeout: None,
             subgroup_delivery_timeout: None,
         }
+    }
+
+    pub(super) fn with_range_filters(mut self, range_filters: RangeFilters) -> Self {
+        self.range_filters = range_filters;
+        self
     }
 
     /// As the subscriber sets them.
@@ -239,16 +249,18 @@ impl TrackSettings {
         }
     }
 
-    /// What is absent stays as it is.
+    /// What is absent stays as it is. `range_filters`: all that there are after the update.
     pub(super) fn update(
         &mut self,
         params: &RequestUpdateParameters,
+        range_filters: &RangeFilters,
         largest: Option<AbsoluteLocation>,
     ) {
         if let Some(filter) = params.filter {
             self.filter = filter;
             self.range = to_subscribe_range(filter, largest);
         }
+        self.range_filters.clone_from(range_filters);
         self.forward = params.forward.unwrap_or(self.forward);
         self.priority = params.priority.unwrap_or(self.priority);
         self.object_delivery_timeout = params

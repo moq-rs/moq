@@ -331,9 +331,6 @@ fn mistakes_of_the_application(#[values(Draft18, Draft22)] version: Version) {
         });
     }
     not_supported(&mut pair, &|params| {
-        params.range_filters = vec![RangeFilter::new(RangeFilterType::Priority, hex("00"))];
-    });
-    not_supported(&mut pair, &|params| {
         params.auth_tokens = vec![AuthToken::UseAlias { alias: 1 }];
     });
 
@@ -568,30 +565,6 @@ fn a_publisher_that_stops_reading(#[values(Draft18, Draft22)] version: Version) 
 /// What a session refuses without asking.
 #[rstest]
 fn requests_that_are_refused(#[values(Draft18, Draft22)] version: Version) {
-    let mut subscribe = SubscribeRequest::new(track("a"));
-    if version == Draft22 {
-        let request_id = 0;
-        // SET-16: we did not allow any.
-        let value = hex("00 01 02");
-        subscribe.params.range_filters = vec![RangeFilter::new(RangeFilterType::ObjectId, value)];
-        let refused = |subscribe: SubscribeRequest| {
-            let mut solo = Solo::connected(version, Server);
-            let frame = Frame::Subscribe {
-                request_id,
-                subscribe,
-            };
-            solo.bidi(StreamId::Peer(1), &encoded(version, frame), true);
-            solo.assert_open();
-            solo.refused_with(StreamId::Peer(1), FrameType::Subscribe)
-        };
-        let code = refused(subscribe.clone());
-        assert_eq!(code, RequestErrorCode::INVALID_FILTER);
-        let mut fill = FillParameters::default();
-        fill.range_filters = std::mem::take(&mut subscribe.params.range_filters);
-        subscribe.params.fill = Some(fill);
-        assert_eq!(refused(subscribe), RequestErrorCode::INVALID_FILTER);
-    }
-
     // GOA-9: a session that is ending takes no more.
     let mut solo = Solo::connected(version, Server);
     solo.bidi(StreamId::Peer(1), &raw_subscribe(version, 0), false);

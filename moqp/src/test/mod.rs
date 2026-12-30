@@ -16,6 +16,7 @@ mod moq_session_namespace_tests;
 mod moq_session_object_delivery_tests;
 mod moq_session_publish_tests;
 mod moq_session_random_tests;
+mod moq_session_range_filter_tests;
 mod moq_session_request_update_tests;
 mod moq_session_subscribe_tests;
 mod moq_session_test_common;

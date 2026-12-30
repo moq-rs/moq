@@ -18,7 +18,7 @@ use crate::framer::{Frame, FrameType, StreamContext};
 use crate::timers::TimerId;
 use crate::{
     AbsoluteLocation, DataStreamId, Error, Fetch, FetchParameters, FillParameters, GroupOrder,
-    LocationFilter, MoQPublishError, RequestError, RequestErrorCode, RequestId,
+    LocationFilter, MoQPublishError, RangeFilters, RequestError, RequestErrorCode, RequestId,
     ResetStreamErrorCode, SubscribeRange, SubscribeRequest, TrackItem, to_fetch_range,
 };
 
@@ -33,6 +33,7 @@ pub(super) struct RequestedFill {
     /// Its Request ID on the wire.
     wire_id: u64,
     range: SubscribeRange,
+    range_filters: RangeFilters,
     priority: Option<u8>,
     group_order: Option<GroupOrder>,
 }
@@ -62,9 +63,6 @@ impl MoQSession {
         let Some(fill) = params.fill.take() else {
             return Ok(None);
         };
-        if !fill.range_filters.is_empty() {
-            return Err(Error::NotSupported("range filters are not built yet"));
-        }
         if !fills_are_fetches(self.version) {
             params.fill = Some(fill.clone());
             return Ok(Some(FillPlan::Parameter(fill)));
@@ -363,6 +361,8 @@ impl MoQSession {
             return;
         };
         let filter = fill.filter.unwrap_or(request.settings.filter);
+        // They were checked when the message came.
+        let range_filters = request.settings.range_filters.of_fill(fill);
         // 3.4.1: a paused subscription has no fill.
         if request.settings.forward
             && let Some(range) = to_fetch_range(filter, largest)
@@ -376,6 +376,7 @@ impl MoQSession {
                 update,
                 wire_id,
                 range,
+                range_filters: range_filters.unwrap_or_default(),
                 priority: fill.priority,
                 group_order: fill.group_order,
             });
@@ -422,7 +423,7 @@ impl MoQSession {
             priority: fill.priority,
             reset: None,
         };
-        let stream = StreamPublisher::for_fetch(writer, buf.freeze(), kind);
+        let stream = StreamPublisher::for_fetch(writer, buf.freeze(), kind, fill.range_filters);
         self.add_stream(request_id, data_stream_id, stream);
         Ok(())
     }

@@ -6,7 +6,8 @@ use super::namespaces::check_published_namespace;
 use crate::codec::MoQControlCodec;
 use crate::framer::{Frame, FrameType};
 use crate::{
-    ControlMessage, Error, MoQStatsEvent, PublishNamespace, PublishNamespaceOk, RequestId, StreamId,
+    ControlMessage, Error, MoQStatsEvent, PublishNamespace, PublishNamespaceOk, RangeFilters,
+    RequestId, StreamId,
 };
 
 const KIND: FrameType = FrameType::PublishNamespace;
@@ -25,7 +26,8 @@ impl MoQSession {
             request_id: self.next_request_id,
             publish_namespace,
         };
-        self.send_namespace_request(request_id, KIND, namespace, frame)
+        let none = RangeFilters::default();
+        self.send_namespace_request(request_id, KIND, namespace, none, frame)
     }
 
     pub(super) fn on_publish_namespace(
@@ -39,7 +41,10 @@ impl MoQSession {
         if self.check_peer_tokens(&publish_namespace.auth_tokens) {
             let namespace = publish_namespace.track_namespace.clone();
             let message = ControlMessage::PublishNamespace(publish_namespace);
-            self.add_namespace_request(stream_id, wire_id, codec, fin, KIND, namespace, message);
+            let none = RangeFilters::default();
+            self.add_namespace_request(
+                stream_id, wire_id, codec, fin, KIND, namespace, none, message,
+            );
         }
     }
 

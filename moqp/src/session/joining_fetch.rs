@@ -6,7 +6,6 @@ use bytes::Bytes;
 
 use super::MoQSession;
 use super::bidi_stream_control::{MAX_UNREAD_REQUEST_BYTES, Track};
-use super::request_update::check_range_filters;
 use super::streams::PeerStream;
 use crate::codec::MoQControlCodec;
 use crate::compat18::{JoiningStart, joining_range};
@@ -44,13 +43,9 @@ impl MoQSession {
         if !self.check_peer_tokens(&joining.params.auth_tokens) {
             return;
         }
-        let refused = check_range_filters(&joining.params.range_filters).err();
-        let refused = refused.or_else(|| {
+        if self.joining_fetches.len() >= MAX_JOINING_FETCHES {
             let code = RequestErrorCode::EXCESSIVE_LOAD;
-            let is_full = self.joining_fetches.len() >= MAX_JOINING_FETCHES;
-            is_full.then(|| RequestError::new(code, "too many FETCHes wait for a subscription"))
-        });
-        if let Some(error) = refused {
+            let error = RequestError::new(code, "too many FETCHes wait for a subscription");
             return self.reject_request(stream_id, FrameType::Fetch, error, joining.fin);
         }
         self.joining_fetches.push(stream_id);

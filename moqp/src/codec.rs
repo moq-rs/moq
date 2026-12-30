@@ -509,7 +509,7 @@ fn write_range_location(buf: &mut BytesMut, end: AbsoluteLocation) {
 
 /// Encodes a unidirectional stream with objects. The caller sends the payload,
 /// right behind the header of its object.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct MoQObjectStreamWriter {
     version: Version,
     state: StreamState,

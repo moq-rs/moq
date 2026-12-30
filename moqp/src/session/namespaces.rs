@@ -10,8 +10,8 @@ use super::{MoQSession, api_error};
 use crate::codec::MoQControlCodec;
 use crate::framer::{Frame, FrameType, StreamContext, is_name_too_long};
 use crate::{
-    ControlMessage, Error, Event, FetchParameters, FullTrackName, MoQStatsEvent, RequestError,
-    RequestErrorCode, RequestId, ResetStreamErrorCode, StreamId, TrackNamespace,
+    ControlMessage, Error, Event, FetchParameters, FullTrackName, MoQStatsEvent, RangeFilters,
+    RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, StreamId, TrackNamespace,
 };
 
 /// What a namespace takes in memory, next to its fields.
@@ -105,14 +105,17 @@ impl MoQSession {
         &self,
         request: FrameType,
         namespace: TrackNamespace,
+        range_filters: RangeFilters,
         codec: MoQControlCodec,
     ) -> Request {
+        // There is no data.
+        let settings = TrackSettings::from_fetch(&FetchParameters::default());
         Request::new(
             self.now,
             request,
             FullTrackName::new(namespace, ""),
             codec,
-            TrackSettings::from_fetch(&FetchParameters::default()), // There is no data.
+            settings.with_range_filters(range_filters),
             Track::Namespaces(Namespaces::default()),
         )
     }
@@ -123,10 +126,12 @@ impl MoQSession {
         request_id: RequestId,
         request: FrameType,
         namespace: TrackNamespace,
+        range_filters: RangeFilters,
         frame: Frame,
     ) -> Result<(), Error> {
         let message = self.encode(StreamContext::None, frame)?;
-        let request = self.new_namespace_request(request, namespace, MoQControlCodec::new());
+        let codec = MoQControlCodec::new();
+        let request = self.new_namespace_request(request, namespace, range_filters, codec);
         self.add_our_request(request_id, request, message);
         Ok(())
     }
@@ -140,10 +145,11 @@ impl MoQSession {
         fin: bool,
         request: FrameType,
         namespace: TrackNamespace,
+        range_filters: RangeFilters,
         message: ControlMessage,
     ) {
         let request = self
-            .new_namespace_request(request, namespace, codec)
+            .new_namespace_request(request, namespace, range_filters, codec)
             .on_stream(stream_id, wire_id, fin);
         self.add_peer_request(stream_id, request, message);
         if fin {
