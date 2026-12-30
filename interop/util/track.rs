@@ -2,18 +2,20 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use moqt::proto::{
     AbsoluteLocation, BeginSubgroupOptions, DataStreamId, Extensions, Fetch, FetchOk,
     FullTrackName, LocationFilter, ObjectHeader, ObjectStatus, PublishDone, PublishDoneStatusCode,
-    RequestError, RequestErrorCode, RequestUpdateOk, ResetStreamErrorCode, SubgroupIdFormat,
-    SubscribeRange, TrackItem, TrackNamespace, to_fetch_range,
+    ReceivedItem, RequestError, RequestErrorCode, RequestId, RequestUpdateOk, ResetStreamErrorCode,
+    SubgroupIdFormat, SubscribeRange, TrackConsumer, TrackItem, TrackNamespace, to_fetch_range,
 };
 use moqt::{
     Error, FetchHandle, FetchStreamPublisher, IncomingRequest, StreamPublisher, SubscriptionHandle,
     TrackPublisher,
 };
 use tokio::time::sleep;
+
+use crate::chat::forwarder::Forwarder;
 
 /// Of each group. Then the group ends.
 const OBJECTS_PER_GROUP: u64 = 5;
@@ -305,56 +307,74 @@ async fn publish_objects(
     Ok(())
 }
 
-/// Puts the pieces of the objects together.
-#[derive(Debug, Default)]
-struct Pieces {
-    open: HashMap<DataStreamId, (Object, u64, BytesMut)>,
+/// Publishes the objects, one every `interval`, to whoever subscribes to the forwarder.
+pub async fn publish_to(
+    forwarder: &Forwarder,
+    objects: Vec<Object>,
+    interval: Duration,
+) -> Result<(), Error> {
+    const SOURCE: RequestId = RequestId::Local(0);
+    let mut streams = HashMap::new();
+    for (next_id, (object, place)) in (0..).zip(with_places(objects, |_| true)) {
+        sleep(interval).await;
+        let header = object.header();
+        let (group, payload) = (object.group, object.payload.clone());
+        forwarder.with(|forwarder, now| {
+            let mut forwarder = forwarder.at(now);
+            let Some(subgroup) = object.subgroup else {
+                let item = TrackItem::Datagram {
+                    header,
+                    payload,
+                    last_in_group: place.is_last_in_group,
+                    at: now,
+                };
+                return forwarder.consume(SOURCE, item);
+            };
+            if place.is_first_in_subgroup {
+                let mut options = BeginSubgroupOptions::default();
+                options.begins_with_first_object = true;
+                options.contains_last_in_group = place.is_with_last_in_group;
+                let data_stream_id = DataStreamId::new(next_id);
+                streams.insert((group, subgroup), data_stream_id);
+                let item = TrackItem::BeginSubgroup {
+                    data_stream_id,
+                    group,
+                    subgroup: SubgroupIdFormat::Present(subgroup),
+                    priority: object.priority,
+                    options,
+                };
+                forwarder.consume(SOURCE, item)?;
+            }
+            let data_stream_id = streams[&(group, subgroup)];
+            forwarder.object(SOURCE, data_stream_id, header, payload, now)?;
+            if place.is_last_in_subgroup {
+                forwarder.end_of_subgroup(SOURCE, data_stream_id)?;
+            }
+            Ok(())
+        })?;
+    }
+    let done = PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "end");
+    let done = TrackItem::PublishDone(done);
+    forwarder.with(|forwarder, now| forwarder.at(now).consume(SOURCE, done))?;
+    Ok(())
 }
 
-impl Pieces {
-    /// An object that is complete now.
-    fn take(&mut self, item: TrackItem) -> Option<Object> {
-        match item {
-            TrackItem::BeginObject {
-                data_stream_id,
-                header,
-                length,
-                ..
-            } => {
-                let object = object(header, Bytes::new());
-                if length == 0 {
-                    return Some(object);
-                }
-                let open = (object, length, BytesMut::new());
-                self.open.insert(data_stream_id, open);
-                None
-            }
-            TrackItem::ObjectPayload {
-                data_stream_id,
-                payload,
-            } => {
-                let (_, length, bytes) = self.open.get_mut(&data_stream_id)?;
-                bytes.extend_from_slice(&payload);
-                if bytes.len() as u64 != *length {
-                    return None;
-                }
-                let (mut object, _, bytes) = self.open.remove(&data_stream_id)?;
-                object.payload = bytes.freeze();
-                Some(object)
-            }
-            TrackItem::Datagram {
-                header, payload, ..
-            } => Some(object(header, payload)),
-            _ => None,
-        }
+/// Gives a track of the peer to whoever subscribes to the forwarder, until it ends.
+pub async fn forward(
+    forwarder: &Forwarder,
+    subscription: &mut SubscriptionHandle,
+) -> Result<(), Error> {
+    let request_id = subscription.request_id();
+    while let Some(item) = subscription.next().await? {
+        forwarder.with(|forwarder, now| forwarder.at(now).consume(request_id, item))?;
     }
+    Ok(())
 }
 
 /// The objects of a subscription.
 #[derive(Debug)]
 pub struct Receiver {
     subscription: SubscriptionHandle,
-    pieces: Pieces,
     done: Option<PublishDone>,
     fills: usize,
 }
@@ -363,7 +383,6 @@ impl Receiver {
     pub fn new(subscription: SubscriptionHandle) -> Self {
         Self {
             subscription,
-            pieces: Pieces::default(),
             done: None,
             fills: 0,
         }
@@ -385,14 +404,14 @@ impl Receiver {
 
     /// `None`: there are no more. If the future is dropped, nothing is lost.
     pub async fn next(&mut self) -> Result<Option<Object>, Error> {
-        while let Some(item) = self.subscription.next().await? {
-            match &item {
-                TrackItem::PublishDone(done) => self.done = Some(done.clone()),
-                TrackItem::EndOfFetch { .. } => self.fills += 1,
+        while let Some(item) = self.subscription.next_object().await? {
+            match item {
+                ReceivedItem::Object(received) => {
+                    return Ok(Some(object(received.header, received.payload)));
+                }
+                ReceivedItem::Other(TrackItem::PublishDone(done)) => self.done = Some(done),
+                ReceivedItem::Other(TrackItem::EndOfFetch { .. }) => self.fills += 1,
                 _ => {}
-            }
-            if let Some(object) = self.pieces.take(item) {
-                return Ok(Some(object));
             }
         }
         Ok(None)
@@ -425,13 +444,17 @@ impl Receiver {
 
 /// All objects of a FETCH, in the order in which they came.
 pub async fn fetch_all(fetch: &mut FetchHandle) -> Result<Vec<Object>> {
-    let mut pieces = Pieces::default();
     let mut objects = Vec::new();
-    while let Some(item) = fetch.next().await? {
-        if let TrackItem::Reset { code, .. } = item {
-            anyhow::bail!("reset with {code:?} after {} objects", objects.len());
+    while let Some(item) = fetch.next_object().await? {
+        match item {
+            ReceivedItem::Object(received) => {
+                objects.push(object(received.header, received.payload));
+            }
+            ReceivedItem::Other(TrackItem::Reset { code, .. }) => {
+                anyhow::bail!("reset with {code:?} after {} objects", objects.len());
+            }
+            _ => {}
         }
-        objects.extend(pieces.take(item));
     }
     Ok(objects)
 }

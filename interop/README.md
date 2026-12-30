@@ -6,7 +6,7 @@ WebTransport.
 | Peer | Test | What runs |
 | --- | --- | --- |
 | [google/quiche](google/quiche) | `quiche` | its `MoqtSession`, in a small program of ours, and over WebTransport its relay and its chat |
-| [facebookexperimental/moxygen](facebookexperimental/moxygen) | `moxygen` | its relay, text client, date server, its test server, client and publisher, and its own interop tests |
+| [facebookexperimental/moxygen](facebookexperimental/moxygen) | `moxygen` | its relay, text client, date server, chat client, its test server, client and publisher, and its own interop tests |
 
 Our side is a session of `moqt` in the test itself. The peer is a program that the test starts on
 a free port of 127.0.0.1. So a test sees each object, and compares it with what was sent.
@@ -14,10 +14,10 @@ a free port of 127.0.0.1. So a test sees each object, and compares it with what 
 A plain `cargo test` leaves these tests out, because the programs must be built first:
 
     interop/google/quiche/build.sh
-    cargo test -p moq-interop --features transport-quinn --test quiche -- --ignored
+    cargo test -p interop --features transport-quinn --test quiche -- --ignored
 
     interop/facebookexperimental/moxygen/build.sh
-    cargo test -p moq-interop --features transport-quinn --test moxygen -- --ignored
+    cargo test -p interop --features transport-quinn --test moxygen -- --ignored
 
 A feature of this crate chooses the transport:
 
@@ -27,6 +27,9 @@ A feature of this crate chooses the transport:
 | `transport-quiche` | QUIC | Cloudflare's `quiche` |
 | `web-transport-quinn` | WebTransport | `quinn` |
 | `web-transport-quiche` | WebTransport | Cloudflare's `quiche` |
+
+The tests also run the parts of our examples that need no transport of their own: the chat, and the
+forwarder that gives one track to many subscribers.
 
 Every test runs on all four of them, with both peers. A server of ours for WebTransport also takes
 clients with plain QUIC on the same port, which has its own tests.

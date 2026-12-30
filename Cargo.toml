@@ -68,6 +68,7 @@ chrono = "0.4.46"
 clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = "3.5.4"
 rstest = "0.29.1"
+anyhow = "1.0.105"
 smol = "2.0.2"
 # Not 1.55: its `mio` needs libc 0.2.190, which quiche 0.30.2 excludes because of a bug on iOS.
 tokio = { version = "1.54.2", default-features = false }

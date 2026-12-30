@@ -2,6 +2,9 @@
 //! starts, a `Peer`. Our side is a session of `moqt` in the test itself, so the test sees
 //! every object.
 
+/// The example, with our own `Chat` and the forwarder that serves it.
+#[path = "../../examples/examples/chat/chat.rs"]
+pub mod chat;
 mod namespaces;
 mod peer;
 #[path = "../../examples/examples/util/mod.rs"]
@@ -15,15 +18,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use moqt::proto::Version;
-use moqt::{Config, MoQSession, Transport};
+use moqt::{Config, MoQSession, Request, Transport};
+
+use chat::forwarder::Forwarder;
 
 pub use namespaces::Namespaces;
 pub use peer::Peer;
 pub use track::{
-    Mode, Object, Published, Receiver, fetch_all, fetchable, publish, publish_and_pause,
-    publish_some, serve_fetch, test_track, track_name, write_range,
+    Mode, Object, Published, Receiver, fetch_all, fetchable, forward, publish, publish_and_pause,
+    publish_some, publish_to, serve_fetch, test_track, track_name, write_range,
 };
 pub use transport::IS_WEB_TRANSPORT;
 
@@ -138,6 +143,24 @@ impl Server {
         let session = MoQSession::accept(sessions::runtime()?, connection, Config::default());
         Ok(session.await?)
     }
+}
+
+/// The next request has to be a SUBSCRIBE for the track of the forwarder. It is served until its
+/// session ends.
+pub async fn serve_next(forwarder: &Forwarder, session: MoQSession) -> Result<()> {
+    let request = session.next_request().await?;
+    let Some(Request::Subscribe(request)) = request else {
+        anyhow::bail!("not a SUBSCRIBE: {request:?}");
+    };
+    ensure!(request.full_track_name == track_name());
+    let forwarder = forwarder.clone();
+    tokio::spawn(async move {
+        let result = forwarder.serve(request).await;
+        log::info!("a subscriber has ended: {result:?}");
+        // Until everything has arrived.
+        while let Ok(Some(_)) = session.next_request().await {}
+    });
+    Ok(())
 }
 
 /// Our side, when the peer is the server. It may still be starting: QUIC tries again.

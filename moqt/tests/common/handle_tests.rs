@@ -13,7 +13,7 @@ use moqt::proto::{
     BeginSubgroupOptions, Command, ControlMessage, Event, Goaway, ObjectHeader, PublishDone,
     PublishDoneStatusCode, PublishOk, PublishRequest, RequestError, RequestErrorCode, RequestId,
     RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode,
-    SubgroupIdFormat, SubscribeOk, SubscribeRequest, Timed, TrackItem, Version,
+    SubgroupIdFormat, SubscribeOk, SubscribeRequest, Timed, TrackItem, TrackStatus, Version,
 };
 use moqt::{
     Error, IncomingRequest, MoQSession, Request, Runtime, StreamPublisher, SubscriptionHandle,
@@ -734,6 +734,49 @@ fn a_server_that_goes_away(#[values(Draft18, Draft22)] version: Version) {
         while subscription.next().await.unwrap().is_some() {}
         assert!(client.next_request().await.unwrap().is_none());
         assert!(server.next_request().await.unwrap().is_none());
+    });
+    drop((client, server));
+    simulation.finish();
+}
+
+/// What was published arrives, and then the end comes at once.
+#[rstest]
+fn a_server_that_drains(#[values(Draft18, Draft22)] version: Version) {
+    let simulation = Simulation::new(&Options::new(version));
+    let (client, server) = simulation.sessions();
+    let runtime = &simulation.runtime;
+    runtime.block_on(async {
+        let (mut subscription, mut track) = subscribed(&client, &server, "a").await;
+        // It waits for this subscription, and nobody has to wait for it.
+        assert!(give_up_after(1, server.drain()).await.is_none());
+        let options = BeginSubgroupOptions::default();
+        let stream = track.begin_subgroup(0, SubgroupIdFormat::Zero, None, options);
+        let mut stream = stream.await.unwrap();
+        stream
+            .object(header(0, 0), vec![7; 50_000].into())
+            .await
+            .unwrap();
+        stream.end_of_subgroup().unwrap();
+        track.publish_done(ended()).unwrap();
+        let start = runtime.now();
+        let receive = async {
+            let mut length = 0;
+            while let Some(item) = subscription.next().await.unwrap() {
+                if let TrackItem::ObjectPayload { payload, .. } = item {
+                    length += payload.len();
+                }
+            }
+            // No new requests.
+            let status = client.track_status(TrackStatus::new(full_track_name("a")));
+            assert!(status.await.is_err());
+            assert!(client.next_request().await.unwrap().is_none());
+            length
+        };
+        let (length, drained) = join(receive, server.drain()).await;
+        assert_eq!(length, 50_000);
+        drained.unwrap();
+        let time = runtime.now() - start;
+        assert!(time < SECOND, "{time:?}");
     });
     drop((client, server));
     simulation.finish();

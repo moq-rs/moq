@@ -15,9 +15,11 @@ mod compat18;
 mod egress_ack_tracker;
 mod error;
 mod event_queue;
+mod known_namespaces;
 mod moq_codec;
 mod moq_consumers;
 mod moq_delivery_timer;
+mod moq_filters;
 mod moq_framer;
 mod moq_location;
 mod moq_publish_error;
@@ -26,10 +28,12 @@ mod moq_track_properties;
 mod moq_types;
 mod moq_varint;
 mod moq_versions;
+mod object_receiver;
 mod peer_request_ids;
 mod protocol;
 mod publisher;
 mod reply_context;
+mod session_at;
 mod stats;
 mod subscriber;
 #[cfg(test)]
@@ -38,7 +42,10 @@ mod timers;
 mod uni_stream_queue;
 
 pub use error::Error;
+pub use known_namespaces::KnownNamespaces;
 pub use moq_consumers::{BeginSubgroupOptions, TrackConsumer, TrackItem};
+pub use moq_delivery_timer::DeliveryTimeouts;
+pub use moq_filters::{ObjectFilter, TrackConsumerFilter};
 pub use moq_location::{SubscribeRange, to_fetch_range, to_subscribe_range};
 pub use moq_publish_error::MoQPublishError;
 pub use moq_session::{
@@ -49,6 +56,7 @@ pub use moq_track_properties::{
 };
 pub use moq_types::*;
 pub use moq_versions::Version;
+pub use object_receiver::{ObjectOrigin, ObjectReceiver, ReceivedItem, ReceivedObject};
 pub use protocol::{
     Command, Direction, Event, FlowControlState, RankInRequest, SendPriority, StreamId, Timed,
     TrackData, TransportAction, TransportInput,
@@ -58,5 +66,6 @@ pub use publisher::{
     TrackStatusResult,
 };
 pub use reply_context::{ReplyContext, RequestMessage};
+pub use session_at::SessionAt;
 pub use stats::MoQStatsEvent;
 pub use subscriber::{PublishNamespaceResult, PublishResult, Subscriber, dispatch};

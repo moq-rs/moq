@@ -6,7 +6,7 @@ a small program around its `MoqtSession`. Over plain QUIC it uses `QuicGenericSe
 publish and subscribe, tracks and namespaces: `raw_moqt --help`.
 
 Of QUICHE's own programs, the tests use two over WebTransport: `moqt_relay` between two sessions of
-ours, and `moq_chat`, where we are the server and the other user.
+ours, and `moq_chat`, which chats with our example, directly and through that relay.
 
 | File | What it is |
 | --- | --- |

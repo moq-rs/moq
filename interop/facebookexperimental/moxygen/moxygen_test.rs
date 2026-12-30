@@ -4,21 +4,25 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use moq_interop::{
+use interop::chat::forwarder::Forwarder;
+use interop::chat::{Chat, ChatEvent, Person};
+use interop::{
     Certificate, IS_WEB_TRANSPORT, Mode, Namespaces, Object, Peer, Receiver, Server, connect,
-    drafts, fetch_all, fetchable, free_port, in_time, programs, publish, publish_and_pause,
-    serve_fetch, test_track, track_name, write_range,
+    drafts, fetch_all, fetchable, forward, free_port, in_time, programs, publish,
+    publish_and_pause, publish_to, serve_fetch, serve_next, test_track, track_name, write_range,
 };
+use moqr::MoQSubscriptionForwarder;
 use moqt::proto::{
     AbsoluteLocation, Event, Extensions, Fetch, FillParameters, FullTrackName, Goaway, GroupOrder,
     LocationFilter, ObjectStatus, Properties, PropertyValue, PublishDone, PublishDoneStatusCode,
-    PublishNamespace, PublishOk, PublishRequest, RequestErrorCode, RequestUpdateOk,
-    RequestUpdateParameters, SessionCloseErrorCode, SubscribeNamespace, SubscribeOk,
-    SubscribeRequest, SubscribeTracks, SubscribeTracksOk, TrackNamespace, TrackStatus, Version,
-    encode_properties, property, to_fetch_range,
+    PublishNamespace, PublishNamespaceOk, PublishOk, PublishRequest, RequestErrorCode,
+    RequestUpdateOk, RequestUpdateParameters, SessionCloseErrorCode, SubscribeNamespace,
+    SubscribeOk, SubscribeRequest, SubscribeTracks, SubscribeTracksOk, TrackNamespace, TrackStatus,
+    Version, encode_properties, property, to_fetch_range,
 };
 use moqt::{Error, MoQSession, NamespaceEvent, Request, SubscriptionHandle};
 use rstest::rstest;
+use tokio::sync::mpsc;
 
 /// The best one first.
 const BOTH: &[Version] = &[Version::Draft22, Version::Draft18];
@@ -1743,6 +1747,244 @@ async fn we_relay_namespaces(
             lines.iter().any(|line| line.starts_with("ok 1 ")),
             "{lines:?}"
         );
+        Ok(())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// The forwarder and the chat
+
+/// One track of ours, once in memory, for moxygen's clients at both drafts and one of ours.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn we_forward_to_several_subscribers(
+    #[values(Mode::Spg, Mode::Spo, Mode::Datagram)] mode: Mode,
+) -> Result<()> {
+    in_time(async {
+        let relay = TheirServer::relay(BOTH)?;
+        let server = Server::new(BOTH)?;
+        let forwarder = Forwarder::new(MoQSubscriptionForwarder::new(track_name()));
+        let mut clients = Vec::new();
+        for version in [Version::Draft18, Version::Draft22, Version::Draft18] {
+            clients.push(text_client(version, server.port()?)?);
+            serve_next(&forwarder, server.accept().await?).await?;
+        }
+        // The last one is moxygen's relay, with a subscriber of ours.
+        let to_relay = relay.connect(RELAY_PATH).await?;
+        let request = PublishNamespace::new(track_name().track_namespace);
+        let _namespace = to_relay.publish_namespace(request).await?;
+        let subscriber = relay.connect(RELAY_PATH).await?;
+        let (subscription, served) = tokio::join!(
+            subscribe_when_published(&subscriber),
+            serve_next(&forwarder, to_relay.clone())
+        );
+        served?;
+        let mut receiver = Receiver::new(subscription?);
+        assert_eq!(forwarder.with(|it, _| it.num_forwarding_subscribers()), 4);
+
+        let objects = test_track(mode, GROUPS, 0);
+        let (published, received) = tokio::join!(
+            publish_to(&forwarder, objects.clone(), INTERVAL),
+            receiver.rest()
+        );
+        published?;
+        assert_eq!(received?, objects);
+        for mut client in clients {
+            assert_printed(&client.succeed().await?, &objects);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// A track of moxygen's publisher goes through our forwarder to moxygen's clients.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn we_forward_from_moxygen_to_moxygen(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[values(Mode::Spg, Mode::Datagram)] mode: Mode,
+) -> Result<()> {
+    in_time(async {
+        let server = Server::new(BOTH)?;
+        let args = [
+            format!(
+                "--relay_url=https://127.0.0.1:{}{RELAY_PATH}",
+                server.port()?
+            ),
+            format!("--port={}", free_port()?),
+            format!("--mode={}", mode.name()),
+            format!("--interval_ms={}", TICK.as_millis()),
+        ];
+        let mut args: Vec<_> = args.iter().map(String::as_str).collect();
+        args.extend(["--publish", "--insecure"]);
+        args.extend(without_web_transport(IS_WEB_TRANSPORT));
+        let _publisher = start("moqdateserver", &[from], &args)?;
+        let source = server.accept().await?;
+        let request = loop {
+            match source.next_request().await?.context("no PUBLISH")? {
+                Request::Publish(request) => break request,
+                Request::PublishNamespace(request) => {
+                    // It is there as long as the session.
+                    std::mem::forget(request.accept(PublishNamespaceOk::default())?);
+                }
+                request => anyhow::bail!("not a PUBLISH: {request:?}"),
+            }
+        };
+        ensure!(request.full_track_name == track_name());
+        let (largest, extensions) = (request.largest, request.extensions.clone());
+        let forwarder = MoQSubscriptionForwarder::with_track(track_name(), largest, extensions);
+        let forwarder = Forwarder::new(forwarder);
+        let mut subscription = request.accept(PublishOk::default())?;
+        let forward = forward(&forwarder, &mut subscription);
+
+        let receive = async {
+            let mut clients = Vec::new();
+            for version in [Version::Draft18, Version::Draft22] {
+                clients.push(text_client(version, server.port()?)?);
+                serve_next(&forwarder, server.accept().await?).await?;
+            }
+            for client in &mut clients {
+                // Each second is a number. Between two minutes there is a date, and an end.
+                let seconds = loop {
+                    let lines = client.lines();
+                    let seconds = lines.iter().filter_map(|line| line.parse::<u64>().ok());
+                    let seconds: Vec<_> = seconds.collect();
+                    if seconds.len() >= 20 {
+                        break seconds;
+                    }
+                    tokio::time::sleep(TICK).await;
+                };
+                for pair in seconds.windows(2) {
+                    assert!(pair[1] == pair[0] + 1 || pair[1] == 0, "{seconds:?}");
+                }
+            }
+            anyhow::Ok(())
+        };
+        tokio::select! {
+            result = forward => anyhow::bail!("the track has ended: {result:?}"),
+            result = receive => result,
+        }
+    })
+    .await
+}
+
+/// moxygen's chat.
+fn chat_client(version: Version, port: u16, username: &str) -> Result<Peer> {
+    let url = format!("--connect_url=https://127.0.0.1:{port}{RELAY_PATH}");
+    let username = format!("--username={username}");
+    let mut args = vec![
+        url.as_str(),
+        "--insecure",
+        "--connect_timeout=10000",
+        "--chat_id=room",
+        "--device=phone",
+        &username,
+    ];
+    args.extend(without_web_transport(IS_WEB_TRANSPORT));
+    start("moqchatclient", &[version], &args)
+}
+
+/// Until moxygen's client has said goodbye.
+async fn chat_with_alice(
+    alice: &mut Peer,
+    bob: &Chat,
+    events: &mut mpsc::Receiver<ChatEvent>,
+) -> Result<()> {
+    let person = Person::new("alice", "phone");
+    assert_eq!(events.recv().await, Some(ChatEvent::Joined(person.clone())));
+    while bob.listeners() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for line in ["hello alice", "how are you?"] {
+        bob.say(line)?;
+        alice.wait_for(&format!("bob: {line}")).await?;
+    }
+    alice.say("hello bob").await?;
+    let said = ChatEvent::Said(person.clone(), "hello bob".to_owned());
+    assert_eq!(events.recv().await, Some(said));
+    alice.say("/leave").await?;
+    assert_eq!(events.recv().await, Some(ChatEvent::Left(person)));
+    alice.succeed().await?;
+    Ok(())
+}
+
+/// Without a relay: moxygen's client connects to us.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn we_chat(#[values(Version::Draft18, Version::Draft22)] version: Version) -> Result<()> {
+    in_time(async {
+        let server = Server::new(&[version])?;
+        let mut alice = chat_client(version, server.port()?, "alice")?;
+        let session = server.accept().await?;
+        let (sender, mut events) = mpsc::channel(16);
+        let bob = Chat::new("room", "bob", "laptop", sender);
+        let run = tokio::spawn({
+            let bob = bob.clone();
+            async move { bob.run(session).await }
+        });
+        chat_with_alice(&mut alice, &bob, &mut events).await?;
+        let result = run.await?;
+        // Before moxygen closes a session of WebTransport, it stops our control stream, which is
+        // against the draft.
+        let violation = SessionCloseErrorCode::PROTOCOL_VIOLATION;
+        let is_early_stop =
+            matches!(&result, Err(Error::Closed { code, .. }) if *code == violation);
+        ensure!(
+            result.is_ok() || IS_WEB_TRANSPORT && is_early_stop,
+            "{result:?}"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// Three of us in the relay of moxygen, one of them with moxygen's client.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn relay_with_a_chat(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) -> Result<()> {
+    in_time(async {
+        let relay = TheirServer::relay(&[version])?;
+        let (sender, mut bobs_events) = mpsc::channel(16);
+        let bob = Chat::new("room", "bob", "laptop", sender);
+        let (sender, mut carols_events) = mpsc::channel(16);
+        let carol = Chat::new("room", "carol", "tablet", sender);
+        let mut sessions = tokio::task::JoinSet::new();
+        for chat in [&bob, &carol] {
+            let session = relay.connect(RELAY_PATH).await?;
+            let chat = chat.clone();
+            sessions.spawn(async move { chat.run(session).await });
+        }
+        let is_carol = Person::new("carol", "tablet");
+        let is_bob = Person::new("bob", "laptop");
+        assert_eq!(
+            bobs_events.recv().await,
+            Some(ChatEvent::Joined(is_carol.clone()))
+        );
+        assert_eq!(
+            carols_events.recv().await,
+            Some(ChatEvent::Joined(is_bob.clone()))
+        );
+        while carol.listeners() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        carol.say("hi bob")?;
+        let said = ChatEvent::Said(is_carol.clone(), "hi bob".to_owned());
+        assert_eq!(bobs_events.recv().await, Some(said));
+        carol.leave()?;
+        assert_eq!(bobs_events.recv().await, Some(ChatEvent::Left(is_carol)));
+        sessions.join_next().await.context("nobody")???;
+
+        let mut alice = chat_client(version, relay.port, "alice")?;
+        chat_with_alice(&mut alice, &bob, &mut bobs_events).await?;
+        bob.leave()?;
+        sessions.join_next().await.context("nobody")???;
         Ok(())
     })
     .await

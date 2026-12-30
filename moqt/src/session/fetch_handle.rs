@@ -2,8 +2,8 @@ use std::future::poll_fn;
 use std::task::{Context, Poll};
 
 use moqp::{
-    Command, ControlMessage, FetchOk, Goaway, RequestId, RequestUpdateOk, RequestUpdateParameters,
-    ResetStreamErrorCode, TrackItem,
+    Command, ControlMessage, FetchOk, Goaway, ObjectReceiver, ReceivedItem, RequestId,
+    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, TrackConsumer, TrackItem,
 };
 
 use super::state::Handle;
@@ -21,6 +21,7 @@ pub struct FetchHandle {
     request_id: RequestId,
     /// Once it is there. An error: the publisher has refused, or nobody can answer any more.
     answer: Option<Result<FetchOk, Error>>,
+    receiver: ObjectReceiver,
 }
 
 impl FetchHandle {
@@ -29,6 +30,7 @@ impl FetchHandle {
             handle,
             request_id,
             answer: None,
+            receiver: ObjectReceiver::default(),
         }
     }
 
@@ -67,6 +69,21 @@ impl FetchHandle {
     /// or an `EndOfTimedOutRange` comes in their place.
     pub async fn next(&mut self) -> Result<Option<TrackItem>, Error> {
         poll_fn(|cx| self.poll_next(cx)).await
+    }
+
+    /// The next whole object, or what else comes: see `SubscriptionHandle::next_object`. The last
+    /// item is `Other`, with `EndOfFetch` or `Reset`.
+    pub async fn next_object(&mut self) -> Result<Option<ReceivedItem>, Error> {
+        loop {
+            if let Some(item) = self.receiver.poll_read() {
+                return Ok(Some(item));
+            }
+            let Some(item) = self.next().await? else {
+                return Ok(None);
+            };
+            // An error: a piece of what `next` has begun.
+            let _ = self.receiver.consume(self.request_id, item);
+        }
     }
 
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<TrackItem>, Error>> {

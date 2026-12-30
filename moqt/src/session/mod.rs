@@ -380,6 +380,16 @@ impl MoQSession {
         self.wait_until_over().await
     }
 
+    /// Makes no new requests and refuses those of the peer, and waits until the open ones have ended
+    /// and the peer has everything. Then the session closes. The peer is not asked to go, so if it
+    /// has requests that do not end, neither does this.
+    ///
+    /// This also goes on if the future is dropped.
+    pub async fn drain(&self) -> Result<(), Error> {
+        self.handle.with(|state| state.command(Command::Drain))?;
+        self.wait_until_over().await
+    }
+
     /// Ends the session at once, and waits until the peer has been told. What has not
     /// arrived yet is lost.
     pub async fn close(&self) {

@@ -1,7 +1,6 @@
 [package]
-name = "moq-examples"
+name = "examples"
 description = "Examples of MOQ"
-documentation = "https://docs.rs/moq-examples"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -9,8 +8,7 @@ rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-keywords.workspace = true
-categories.workspace = true
+publish = false
 
 [lints]
 workspace = true
@@ -32,8 +30,7 @@ bytes.workspace = true
 rand.workspace = true
 ctrlc.workspace = true
 rcgen.workspace = true
-
-anyhow = "1.0.100"
+anyhow.workspace = true
 
 [[example]]
 name = "chat_client"

@@ -10,14 +10,29 @@ use crate::{
 pub type PublishResult = Result<Poll<PublishOk>, PublishError>;
 pub type PublishNamespaceResult = Result<Poll<PublishNamespaceOk>, PublishNamespaceError>;
 
-/// Whoever can be offered tracks and namespaces.
+/// Whoever can be offered tracks and namespaces. For a filter, see `Publisher`.
 pub trait Subscriber {
-    /// Data may follow at once, unless `forward` is off.
-    fn publish(&mut self, _: RequestId, _: PublishRequest) -> PublishResult {
-        not_supported()
+    /// Who gets the requests that this one does not serve itself. `None`: they are refused.
+    fn downstream(&mut self) -> Option<&mut dyn Subscriber> {
+        None
     }
-    fn publish_namespace(&mut self, _: RequestId, _: PublishNamespace) -> PublishNamespaceResult {
-        not_supported()
+
+    /// Data may follow at once, unless `forward` is off.
+    fn publish(&mut self, request_id: RequestId, request: PublishRequest) -> PublishResult {
+        match self.downstream() {
+            Some(downstream) => downstream.publish(request_id, request),
+            None => not_supported(),
+        }
+    }
+    fn publish_namespace(
+        &mut self,
+        request_id: RequestId,
+        request: PublishNamespace,
+    ) -> PublishNamespaceResult {
+        match self.downstream() {
+            Some(downstream) => downstream.publish_namespace(request_id, request),
+            None => not_supported(),
+        }
     }
 }
 

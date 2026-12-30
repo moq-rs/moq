@@ -9,11 +9,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use moq_interop::{
+use interop::chat::forwarder::Forwarder;
+use interop::chat::{Chat, ChatEvent, Person};
+use interop::{
     Certificate, IS_WEB_TRANSPORT, Mode, Object, Peer, Receiver, Server, connect, drafts,
-    fetch_all, fetchable, free_port, in_time, programs, publish, publish_some, serve_fetch,
-    test_track, track_name, write_range,
+    fetch_all, fetchable, forward, free_port, in_time, programs, publish, publish_some,
+    serve_fetch, serve_next, test_track, track_name, write_range,
 };
+use moqr::MoQSubscriptionForwarder;
 use moqt::proto::{
     AbsoluteLocation, AuthToken, ControlMessage, Event, Extensions, Fetch, FillParameters,
     FullTrackName, Goaway, GroupOrder, LocationFilter, ObjectStatus, PropertyValue,
@@ -25,6 +28,7 @@ use moqt::proto::{
 };
 use moqt::{Error, MoQSession, NamespaceEvent, NamespacePublishHandle, Request, TrackPublisher};
 use rstest::rstest;
+use tokio::sync::mpsc;
 
 const GROUPS: u64 = 3;
 /// As `raw_moqt` does it.
@@ -1424,6 +1428,18 @@ async fn quiche_refuses_subscribe_tracks(
     .await
 }
 
+fn relay() -> Result<(u16, Certificate, Peer)> {
+    let (port, certificate) = (free_port()?, Certificate::new()?);
+    let program = programs("QUICHE_BIN", "quiche").join("moqt_relay");
+    let args = [
+        format!("--port={port}"),
+        format!("--certificate_file={}", certificate.cert.display()),
+        format!("--key_file={}", certificate.key.display()),
+    ];
+    let relay = Peer::start(&program, args)?;
+    Ok((port, certificate, relay))
+}
+
 /// QUICHE's own relay, between two sessions of ours. It has only WebTransport.
 #[rstest]
 #[tokio::test]
@@ -1435,14 +1451,7 @@ async fn through_the_relay_of_quiche(
         return Ok(());
     }
     in_time(async {
-        let (port, certificate) = (free_port()?, Certificate::new()?);
-        let program = programs("QUICHE_BIN", "quiche").join("moqt_relay");
-        let args = [
-            format!("--port={port}"),
-            format!("--certificate_file={}", certificate.cert.display()),
-            format!("--key_file={}", certificate.key.display()),
-        ];
-        let _relay = Peer::start(&program, args)?;
+        let (port, certificate, _relay) = relay()?;
         let publisher = connect(port, "/", &certificate, &[version]).await?;
         let subscriber = connect(port, "/", &certificate, &[version]).await?;
         let request = PublishNamespace::new(namespace("moq-date"));
@@ -1475,7 +1484,89 @@ async fn through_the_relay_of_quiche(
     .await
 }
 
-/// One user of QUICHE's chat, and we are the server and the other user. It has only WebTransport.
+/// A track of QUICHE goes through our forwarder to QUICHE's subscribers at both drafts.
+#[rstest]
+#[tokio::test]
+#[ignore = "needs raw_moqt"]
+async fn we_forward_from_quiche_to_quiche(
+    #[values(Version::Draft18, Version::Draft22)] from: Version,
+    #[values(Mode::Spg, Mode::Spo, Mode::Datagram)] mode: Mode,
+) -> Result<()> {
+    in_time(async {
+        let server = Server::new(BOTH)?;
+        let forwarder = Forwarder::new(MoQSubscriptionForwarder::new(track_name()));
+        let mut subscribers = Vec::new();
+        for version in [Version::Draft18, Version::Draft22, Version::Draft22] {
+            let args = ["--role=client", "--action=subscribe"];
+            subscribers.push(start(version, mode, server.port()?, &args)?);
+            serve_next(&forwarder, server.accept().await?).await?;
+        }
+        let args = ["--role=client", "--action=publish"];
+        let mut publisher = start(from, mode, server.port()?, &args)?;
+        let session = server.accept().await?;
+        let request = session.next_request().await?;
+        let Some(Request::Publish(request)) = request else {
+            anyhow::bail!("not a PUBLISH: {request:?}");
+        };
+        let mut subscription = request.accept(PublishOk::default())?;
+        forward(&forwarder, &mut subscription).await?;
+        publisher.succeed().await?;
+        for mut subscriber in subscribers {
+            let lines = subscriber.succeed().await?;
+            assert_printed(&lines, &test_track(mode, GROUPS, 0));
+            assert!(lines.contains(&"sub: publish done".to_owned()));
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// A user of QUICHE's chat. It has only WebTransport.
+struct Alice {
+    program: Peer,
+    transcript: Transcript,
+}
+
+impl Alice {
+    fn start(port: u16) -> Result<Self> {
+        let transcript = Transcript::new();
+        let program = programs("QUICHE_BIN", "quiche").join("moq_chat");
+        let args = [
+            "--disable_certificate_verification=true".to_owned(),
+            format!("--output_file={}", transcript.0.display()),
+            format!("https://127.0.0.1:{port}/moq-relay"),
+            "alice".to_owned(),
+            "room".to_owned(),
+            "phone".to_owned(),
+        ];
+        Ok(Self {
+            program: Peer::start(&program, args)?,
+            transcript,
+        })
+    }
+
+    /// Until she has gone.
+    async fn chat(&mut self, bob: &Chat, events: &mut mpsc::Receiver<ChatEvent>) -> Result<()> {
+        let person = Person::new("alice", "phone");
+        assert_eq!(events.recv().await, Some(ChatEvent::Joined(person.clone())));
+        while bob.listeners() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for line in ["hello alice", "how are you?"] {
+            bob.say(line)?;
+            self.transcript.wait_for(&format!("bob: {line}")).await?;
+        }
+        self.program.say("hello bob").await?;
+        let said = ChatEvent::Said(person.clone(), "hello bob".to_owned());
+        assert_eq!(events.recv().await, Some(said));
+        self.program.say("/exit").await?;
+        assert_eq!(events.recv().await, Some(ChatEvent::Left(person)));
+        self.program.succeed().await?;
+        Ok(())
+    }
+}
+
+/// We are the server and the other user.
 #[tokio::test]
 #[ignore = "needs moq_chat"]
 async fn we_chat() -> Result<()> {
@@ -1484,60 +1575,41 @@ async fn we_chat() -> Result<()> {
     }
     in_time(async {
         let server = Server::new(&[Version::Draft22])?;
-        let transcript = Transcript::new();
-        let program = programs("QUICHE_BIN", "quiche").join("moq_chat");
-        let args = [
-            "--disable_certificate_verification=true".to_owned(),
-            format!("--output_file={}", transcript.0.display()),
-            format!("https://127.0.0.1:{}/moq-relay", server.port()?),
-            "alice".to_owned(),
-            "room".to_owned(),
-            "phone".to_owned(),
-        ];
-        let mut alice = Peer::start(&program, args)?;
+        let mut alice = Alice::start(server.port()?)?;
         let session = server.accept().await?;
-        let Some(Request::PublishNamespace(request)) = session.next_request().await? else {
-            anyhow::bail!("not a PUBLISH_NAMESPACE");
-        };
-        let hers = request.track_namespace.clone();
-        ensure!(hers.starts_with(&namespace("moq-chat/room/alice/phone")));
-        let mut published = request.accept(PublishNamespaceOk::default())?;
-        let Some(Request::SubscribeNamespace(request)) = session.next_request().await? else {
-            anyhow::bail!("not a SUBSCRIBE_NAMESPACE");
-        };
-        assert_eq!(request.track_namespace_prefix, namespace("moq-chat/room"));
-        assert_eq!(request.auth_tokens, token("alice"));
-        let mut subscriber = request.accept(SubscribeNamespaceOk::default())?;
+        let (sender, mut events) = mpsc::channel(16);
+        let bob = Chat::new("room", "bob", "laptop", sender);
+        let run = tokio::spawn({
+            let bob = bob.clone();
+            async move { bob.run(session).await }
+        });
+        alice.chat(&bob, &mut events).await?;
+        // She is gone without a goodbye, so this may be an error.
+        let _ = run.await?;
+        Ok(())
+    })
+    .await
+}
 
-        // We come in.
-        let ours = namespace("moq-chat/room/bob/laptop/1");
-        subscriber.namespace(&ours)?;
-        let Some(Request::Subscribe(request)) = session.next_request().await? else {
-            anyhow::bail!("not a SUBSCRIBE");
-        };
-        assert_eq!(
-            request.full_track_name,
-            FullTrackName::new(ours.clone(), "chat")
-        );
-        let track = request.accept(SubscribeOk::default())?;
-        let message =
-            |text: &'static str| Object::new(0, 0, Some(0), ObjectStatus::Normal, text.into());
-        publish(track, vec![message("hello alice")], true, INTERVAL).await?;
-        transcript.wait_for("bob: hello alice").await?;
-
-        let mut request = SubscribeRequest::new(FullTrackName::new(hers, "chat"));
-        request.params.filter = Some(LocationFilter::NextObject);
-        let mut receiver = Receiver::new(session.subscribe(request).await?);
-        alice.say("hello bob").await?;
-        let answer = receiver.next().await?.context("no answer")?;
-        assert_eq!(answer.payload, "hello bob");
-
-        subscriber.namespace_done(&ours)?;
-        alice.say("/exit").await?;
-        let cancelled = Some(ResetStreamErrorCode::CANCELLED);
-        assert_eq!(subscriber.closed().await?, cancelled);
-        assert_eq!(published.closed().await?, cancelled);
-        alice.succeed().await?;
+/// The same through QUICHE's relay.
+#[tokio::test]
+#[ignore = "needs moq_chat and moqt_relay"]
+async fn we_chat_through_the_relay_of_quiche() -> Result<()> {
+    if !IS_WEB_TRANSPORT {
+        return Ok(());
+    }
+    in_time(async {
+        let (port, certificate, _relay) = relay()?;
+        let session = connect(port, "/", &certificate, &[Version::Draft22]).await?;
+        let (sender, mut events) = mpsc::channel(16);
+        let bob = Chat::new("room", "bob", "laptop", sender);
+        let run = tokio::spawn({
+            let bob = bob.clone();
+            async move { bob.run(session).await }
+        });
+        Alice::start(port)?.chat(&bob, &mut events).await?;
+        bob.leave()?;
+        run.await??;
         Ok(())
     })
     .await

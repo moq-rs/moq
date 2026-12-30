@@ -9,10 +9,16 @@ rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
-#moqp.workspace = true
-#sansio.workspace = true
+moqp.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+rstest.workspace = true
+sansio.workspace = true

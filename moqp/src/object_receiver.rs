@@ -1,0 +1,300 @@
+//! Whole objects, from the pieces in which a track comes.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Instant;
+
+use bytes::{Bytes, BytesMut};
+
+use crate::{
+    DataStreamId, Error, MoQPublishError, ObjectHeader, RequestId, TrackConsumer, TrackItem,
+};
+
+/// What an item takes at least, so that empty ones count as well.
+const ITEM_BYTES: usize = 64;
+
+/// How an object has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ObjectOrigin {
+    /// On a stream of the subscription, or in a datagram.
+    Live,
+    /// In a fill: it was published before the subscription.
+    Fill,
+    /// In the response to a FETCH.
+    Fetch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReceivedObject {
+    pub origin: ObjectOrigin,
+    /// `None`: it was a datagram.
+    pub data_stream_id: Option<DataStreamId>,
+    /// With `header.status`: an end of a group or a track is an object without a payload.
+    pub header: ObjectHeader,
+    pub payload: Bytes,
+    /// When it has begun to arrive. Whoever passes it on leaves this as it is.
+    pub at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReceivedItem {
+    Object(ReceivedObject),
+    /// There was no room for this one, so it was left out. See `ObjectReceiver::new`.
+    TooLarge {
+        origin: ObjectOrigin,
+        header: ObjectHeader,
+        length: u64,
+    },
+    /// What is no part of an object, as it came: where a stream begins and ends, the ranges
+    /// that a FETCH reports as missing, and PUBLISH_DONE.
+    Other(TrackItem),
+}
+
+#[derive(Debug)]
+struct Stream {
+    origin: ObjectOrigin,
+    object: Option<Unfinished>,
+}
+
+#[derive(Debug)]
+struct Unfinished {
+    header: ObjectHeader,
+    length: u64,
+    at: Instant,
+    pieces: Vec<Bytes>,
+    received: u64,
+    /// There is no room, so the rest is thrown away.
+    is_skipped: bool,
+}
+
+/// Puts the objects of one subscription or one FETCH together. It is the end of a chain of
+/// consumers: `consume` takes the pieces, and `poll_read` gives the objects.
+///
+/// The objects of a stream stay in order. Those of a fill come from the same receiver, and
+/// `ReceivedObject::origin` tells them apart. If a stream is reset in the middle of an object, that
+/// object is dropped.
+///
+/// The last item is `Other`, with the end of the stream for a FETCH, and with PUBLISH_DONE for a
+/// subscription. By then all its streams have ended.
+#[derive(Debug)]
+pub struct ObjectReceiver {
+    streams: BTreeMap<DataStreamId, Stream>,
+    ready: VecDeque<ReceivedItem>,
+    /// Of `ready`, and of the pieces in `streams`.
+    ready_bytes: usize,
+    unfinished_bytes: usize,
+    max_bytes: usize,
+}
+
+impl Default for ObjectReceiver {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_MAX_BYTES)
+    }
+}
+
+fn bytes_of(item: &ReceivedItem) -> usize {
+    ITEM_BYTES
+        + match item {
+            ReceivedItem::Object(object) => object.payload.len() + object.header.extensions.len(),
+            ReceivedItem::TooLarge { header, .. } => header.extensions.len(),
+            ReceivedItem::Other(_) => 0,
+        }
+}
+
+impl ObjectReceiver {
+    pub const DEFAULT_MAX_BYTES: usize = 64 << 20;
+
+    /// `max_bytes`: an object that is larger is left out. So is one that finds no room, because
+    /// too many others are incomplete at the same time.
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            streams: BTreeMap::new(),
+            ready: VecDeque::new(),
+            ready_bytes: 0,
+            unfinished_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    /// The next object, or what else has happened.
+    pub fn poll_read(&mut self) -> Option<ReceivedItem> {
+        let item = self.ready.pop_front()?;
+        self.ready_bytes -= bytes_of(&item);
+        Some(item)
+    }
+
+    fn push(&mut self, item: ReceivedItem) {
+        self.ready_bytes += bytes_of(&item);
+        self.ready.push_back(item);
+    }
+
+    fn begin(&mut self, data_stream_id: DataStreamId, origin: ObjectOrigin, item: TrackItem) {
+        self.end(data_stream_id);
+        let stream = Stream {
+            origin,
+            object: None,
+        };
+        self.streams.insert(data_stream_id, stream);
+        self.push(ReceivedItem::Other(item));
+    }
+
+    fn end(&mut self, data_stream_id: DataStreamId) {
+        if let Some(object) = self.streams.remove(&data_stream_id).and_then(|s| s.object) {
+            self.unfinished_bytes -= bytes_in(&object.pieces);
+        }
+    }
+
+    fn begin_object(
+        &mut self,
+        data_stream_id: DataStreamId,
+        header: ObjectHeader,
+        length: u64,
+        at: Instant,
+    ) -> Result<(), Error> {
+        let max_bytes = self.max_bytes;
+        let stream = self.stream(data_stream_id)?;
+        if stream.object.is_some() {
+            return Err(out_of_order("the object before is not complete"));
+        }
+        stream.object = Some(Unfinished {
+            is_skipped: usize::try_from(length).map_or(true, |length| length > max_bytes),
+            header,
+            length,
+            at,
+            pieces: Vec::new(),
+            received: 0,
+        });
+        self.finish_object(data_stream_id);
+        Ok(())
+    }
+
+    fn object_payload(&mut self, id: DataStreamId, payload: Bytes) -> Result<(), Error> {
+        let room = self.max_bytes.saturating_sub(self.unfinished_bytes);
+        let object = self.stream(id)?.object.as_mut();
+        let object = object.ok_or(out_of_order("no object has begun"))?;
+        let received = object.received + payload.len() as u64;
+        if received > object.length {
+            return Err(out_of_order("the payload is longer than its object"));
+        }
+        object.received = received;
+        let (mut added, mut removed) = (0, 0);
+        if !object.is_skipped && payload.len() <= room {
+            added = payload.len();
+            object.pieces.push(payload);
+        } else if !object.is_skipped {
+            object.is_skipped = true;
+            removed = bytes_in(&std::mem::take(&mut object.pieces));
+        }
+        self.unfinished_bytes = self.unfinished_bytes + added - removed;
+        self.finish_object(id);
+        Ok(())
+    }
+
+    fn stream(&mut self, id: DataStreamId) -> Result<&mut Stream, Error> {
+        self.streams.get_mut(&id).ok_or(Error::UnknownId)
+    }
+
+    /// If all of it is there.
+    fn finish_object(&mut self, data_stream_id: DataStreamId) {
+        let Some(stream) = self.streams.get_mut(&data_stream_id) else {
+            return;
+        };
+        let origin = stream.origin;
+        let is_complete = |object: &mut Unfinished| object.received == object.length;
+        let Some(object) = stream.object.take_if(is_complete) else {
+            return;
+        };
+        self.unfinished_bytes -= bytes_in(&object.pieces);
+        self.push(if object.is_skipped {
+            ReceivedItem::TooLarge {
+                origin,
+                header: object.header,
+                length: object.length,
+            }
+        } else {
+            ReceivedItem::Object(ReceivedObject {
+                origin,
+                data_stream_id: Some(data_stream_id),
+                header: object.header,
+                payload: joined(object.pieces),
+                at: object.at,
+            })
+        });
+    }
+}
+
+fn bytes_in(pieces: &[Bytes]) -> usize {
+    pieces.iter().map(Bytes::len).sum()
+}
+
+/// Copies only if there are several.
+fn joined(mut pieces: Vec<Bytes>) -> Bytes {
+    if pieces.len() <= 1 {
+        return pieces.pop().unwrap_or_default();
+    }
+    let mut payload = BytesMut::with_capacity(bytes_in(&pieces));
+    pieces
+        .iter()
+        .for_each(|piece| payload.extend_from_slice(piece));
+    payload.freeze()
+}
+
+fn out_of_order(reason: &'static str) -> Error {
+    MoQPublishError::ApiError(reason).into()
+}
+
+/// The request is always the same, so its ID does not matter. `TooFarBehind`: `poll_read` has to
+/// take something first. The item was not taken.
+impl TrackConsumer for ObjectReceiver {
+    fn consume(&mut self, _: RequestId, item: TrackItem) -> Result<(), Error> {
+        if self.ready_bytes >= self.max_bytes {
+            return Err(MoQPublishError::TooFarBehind.into());
+        }
+        match item {
+            TrackItem::BeginSubgroup { data_stream_id, .. } => {
+                self.begin(data_stream_id, ObjectOrigin::Live, item);
+            }
+            TrackItem::BeginFill { data_stream_id, .. } => {
+                self.begin(data_stream_id, ObjectOrigin::Fill, item);
+            }
+            TrackItem::BeginFetch { data_stream_id } => {
+                self.begin(data_stream_id, ObjectOrigin::Fetch, item);
+            }
+            TrackItem::BeginObject {
+                data_stream_id,
+                header,
+                length,
+                at,
+            } => return self.begin_object(data_stream_id, header, length, at),
+            TrackItem::ObjectPayload {
+                data_stream_id,
+                payload,
+            } => return self.object_payload(data_stream_id, payload),
+            TrackItem::Datagram {
+                header,
+                payload,
+                at,
+                ..
+            } => self.push(ReceivedItem::Object(ReceivedObject {
+                origin: ObjectOrigin::Live,
+                data_stream_id: None,
+                header,
+                payload,
+                at,
+            })),
+            TrackItem::EndOfSubgroup { data_stream_id }
+            | TrackItem::EndOfFetch { data_stream_id }
+            | TrackItem::Reset { data_stream_id, .. } => {
+                self.end(data_stream_id);
+                self.push(ReceivedItem::Other(item));
+            }
+            TrackItem::EndOfNonExistentRange { .. }
+            | TrackItem::EndOfUnknownRange { .. }
+            | TrackItem::EndOfTimedOutRange { .. }
+            | TrackItem::PublishDone(_) => self.push(ReceivedItem::Other(item)),
+        }
+        Ok(())
+    }
+}

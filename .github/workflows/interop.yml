@@ -50,10 +50,10 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Test
         run: |
-          cargo test -p moq-interop --features transport-quinn --test quiche -- --ignored
-          cargo test -p moq-interop --features transport-quiche --test quiche -- --ignored
-          cargo test -p moq-interop --features web-transport-quinn --test quiche -- --ignored
-          cargo test -p moq-interop --features web-transport-quiche --test quiche -- --ignored
+          cargo test -p interop --features transport-quinn --test quiche -- --ignored
+          cargo test -p interop --features transport-quiche --test quiche -- --ignored
+          cargo test -p interop --features web-transport-quinn --test quiche -- --ignored
+          cargo test -p interop --features web-transport-quiche --test quiche -- --ignored
 
   moxygen:
     name: facebookexperimental/moxygen
@@ -72,7 +72,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/interop/moxygen
-          key: interop-moxygen-ubuntu-22.04-${{ hashFiles('interop/facebookexperimental/moxygen/REVISION', 'interop/facebookexperimental/moxygen/build.sh') }}
+          key: interop-moxygen-ubuntu-22.04-${{ hashFiles('interop/facebookexperimental/moxygen/REVISION', 'interop/facebookexperimental/moxygen/build.sh', 'interop/facebookexperimental/moxygen/chat.patch') }}
       - name: Build moxygen
         if: steps.cache.outputs.cache-hit != 'true'
         run: interop/facebookexperimental/moxygen/build.sh
@@ -84,7 +84,7 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Test
         run: |
-          cargo test -p moq-interop --features transport-quinn --test moxygen -- --ignored
-          cargo test -p moq-interop --features transport-quiche --test moxygen -- --ignored
-          cargo test -p moq-interop --features web-transport-quinn --test moxygen -- --ignored
-          cargo test -p moq-interop --features web-transport-quiche --test moxygen -- --ignored
+          cargo test -p interop --features transport-quinn --test moxygen -- --ignored
+          cargo test -p interop --features transport-quiche --test moxygen -- --ignored
+          cargo test -p interop --features web-transport-quinn --test moxygen -- --ignored
+          cargo test -p interop --features web-transport-quiche --test moxygen -- --ignored
