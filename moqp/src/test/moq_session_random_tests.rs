@@ -125,6 +125,25 @@ impl Random {
         })
     }
 
+    /// Of objects. Only draft 22 has them. Most have none.
+    fn range_filters(&mut self) -> Vec<RangeFilter> {
+        if self.pair.version == Draft18 || self.choices.next(3) > 0 {
+            return Vec::new();
+        }
+        let start = self.choices.next(4) as u64;
+        let set_id = self.choices.next(2) as u8;
+        let ids = RangeFilter::object_id(set_id, [start..=start + 1, start + 3..=u64::MAX]);
+        // Every subgroup here is the first one.
+        let subgroups = RangeFilter::subgroup(0, [start / 3..=9]);
+        let mut filters = vec![ids.unwrap(), subgroups.unwrap()];
+        if self.choices.next(3) == 0 {
+            let types = [RangeFilterType::ObjectId, RangeFilterType::Subgroup];
+            filters = types.map(RangeFilter::remove).to_vec();
+        }
+        filters.truncate(1 + self.choices.next(2));
+        filters
+    }
+
     fn largest(&mut self) -> Option<AbsoluteLocation> {
         (self.choices.next(2) == 0).then(|| self.location())
     }
@@ -150,6 +169,7 @@ impl Random {
             fill.filter = self.filter();
             fill.priority = self.priority();
             fill.group_order = self.group_order();
+            fill.range_filters = self.range_filters();
             fill
         })
     }
@@ -193,6 +213,7 @@ impl Random {
                 subscribe.params.priority = self.priority();
                 subscribe.params.group_order = self.group_order();
                 subscribe.params.fill = self.fill();
+                subscribe.params.range_filters = self.range_filters();
                 subscribe.params.object_delivery_timeout = self.timeout();
                 subscribe.params.subgroup_delivery_timeout = self.timeout();
                 let id = RequestId::Local(self.new_id());
@@ -230,6 +251,7 @@ impl Random {
                     params.filter = self.filter();
                     params.forward = self.forward();
                     params.priority = self.priority();
+                    params.range_filters = self.range_filters();
                     if self.pair.version == Draft22 {
                         params.fill = self.fill();
                     }
@@ -276,6 +298,7 @@ impl Random {
                 fetch.params.filter = self.filter();
                 fetch.params.priority = self.priority();
                 fetch.params.group_order = self.group_order();
+                fetch.params.range_filters = self.range_filters();
                 let id = RequestId::Local(self.new_id());
                 let _ = self.pair.control(role, id, Message::Fetch(fetch));
             }
@@ -305,7 +328,11 @@ impl Random {
                 let message = match self.choices.next(3) {
                     0 => Message::PublishNamespace(PublishNamespace::new(namespace)),
                     1 => Message::SubscribeNamespace(SubscribeNamespace::new(namespace)),
-                    _ => Message::SubscribeTracks(SubscribeTracks::new(namespace)),
+                    _ => {
+                        let mut subscribe = SubscribeTracks::new(namespace);
+                        subscribe.params.range_filters = self.range_filters();
+                        Message::SubscribeTracks(subscribe)
+                    }
                 };
                 let id = RequestId::Local(self.new_id());
                 let _ = self.pair.control(role, id, message);
@@ -444,9 +471,15 @@ impl Random {
                 }
             }
             5 if self.choices.next(3) == 0 => {
-                let gap = TrackItem::EndOfUnknownRange {
-                    data_stream_id: stream,
-                    end: location,
+                let gap = match self.choices.next(3) {
+                    0 => TrackItem::EndOfNonExistentRange {
+                        data_stream_id: stream,
+                        end: location,
+                    },
+                    _ => TrackItem::EndOfUnknownRange {
+                        data_stream_id: stream,
+                        end: location,
+                    },
                 };
                 if self.pair.write(role, id, gap).is_ok() {
                     self.streams

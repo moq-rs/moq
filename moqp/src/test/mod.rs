@@ -1,5 +1,7 @@
 // An application has to write it this way: the types are `non_exhaustive`.
 #![allow(clippy::field_reassign_with_default)]
+// One range is not the numbers in it.
+#![allow(clippy::single_range_in_vec_init)]
 
 mod fuzz_test;
 mod known_namespaces_test;
