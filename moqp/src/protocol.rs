@@ -1,6 +1,17 @@
-//! The messages of the `sansio::Protocol` that `MoQSession` implements. Data
-//! goes through `handle_write` and `poll_read`, control through `handle_event`
-//! and `poll_event`, the transport through `handle_read` and `poll_write`.
+//! What goes into a session, and what comes out of it.
+//!
+//! [`MoQSession`](crate::MoQSession) implements `sansio::Protocol`, and these are the messages of
+//! that trait:
+//!
+//! | In | Out | Message |
+//! | --- | --- | --- |
+//! | `handle_read` | | [`TransportInput`], from the transport |
+//! | | `poll_write` | [`TransportAction`], to the transport |
+//! | `handle_write` | `poll_read` | [`TrackData`], the objects of the application |
+//! | `handle_event` | | [`Command`], from the application |
+//! | | `poll_event` | [`Event`], to the application |
+//!
+//! Each of them is [`Timed`].
 
 use std::cmp::Ordering;
 use std::time::{Duration, Instant};
@@ -12,157 +23,254 @@ use crate::{
     SessionCloseErrorCode, Setup, TrackItem,
 };
 
-/// Every message, in and out. The core never reads a clock.
+/// A message with the time that belongs to it.
+///
+/// The session never reads a clock. Everything that goes in says what time it is, and everything
+/// that comes out says when it happened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Timed<T> {
-    /// In: the present, from the driver. Out: when the core queued the message.
+    /// On the way in, the present. On the way out, the time when the session queued the message.
+    ///
+    /// Time never runs backwards in a session: an earlier time counts as the latest one so far.
     pub now: Instant,
+    /// The message itself.
     pub message: T,
 }
 
 impl<T> Timed<T> {
+    /// Puts a message and its time together.
     pub fn new(now: Instant, message: T) -> Self {
         Self { now, message }
     }
 }
 
-/// A transport stream. The core names the ones it opens, the driver the others.
+/// Names a stream of the transport.
+///
+/// Each side numbers the streams that it opens. This is not the stream ID of QUIC, although a
+/// transport may use the same numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum StreamId {
+    /// A stream that this side opens. The session chooses the number, in
+    /// [`TransportAction::CreateUniStream`] or [`TransportAction::CreateBidiStream`].
     Local(u64),
+    /// A stream that the peer has opened. The transport chooses the number, in
+    /// [`TransportInput::NewUniStream`] or [`TransportInput::NewBidiStream`].
     Peer(u64),
 }
 
-/// `Rin`: everything that comes from the transport, in one order.
+/// Something that has happened on the transport. It goes in with `handle_read`, in the order in
+/// which it happened.
+///
+/// A session accepts all of it: `handle_read` never returns an error. When the peer breaks a rule,
+/// the session closes instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TransportInput {
     // What the peer did.
+    /// The peer has opened a unidirectional stream.
     NewUniStream {
+        /// A new [`StreamId::Peer`].
         stream_id: StreamId,
     },
+    /// The peer has opened a bidirectional stream.
     NewBidiStream {
+        /// A new [`StreamId::Peer`].
         stream_id: StreamId,
     },
+    /// Bytes have arrived on a stream. They may be cut anywhere.
     StreamData {
+        /// The stream.
         stream_id: StreamId,
+        /// The next bytes. They may be empty if `fin` is set.
         data: Bytes,
+        /// Whether the stream ends after these bytes.
         fin: bool,
     },
+    /// The peer has reset its side of a stream.
     ResetStream {
+        /// The stream.
         stream_id: StreamId,
+        /// The reason.
         code: ResetStreamErrorCode,
     },
+    /// The peer does not want any more bytes of a stream.
     StopSending {
+        /// The stream.
         stream_id: StreamId,
+        /// The reason.
         code: ResetStreamErrorCode,
     },
+    /// A datagram has arrived.
     Datagram(Bytes),
 
     // What the transport reports.
-    /// This many more streams can be created without failing.
+    /// The peer allows more unidirectional streams.
+    ///
+    /// The session opens none until it has credit, so its first action is to open its control
+    /// stream once this has come in. Streams that find no credit wait inside the session, in the
+    /// order of their priorities.
     UniStreamCredit {
+        /// How many more than before.
         additional: u64,
     },
+    /// The peer allows more bidirectional streams. Each request takes one.
     BidiStreamCredit {
+        /// How many more than before.
         additional: u64,
     },
-    /// Bytes of the stream that the transport has accepted so far. An adapter has
-    /// to report this for data streams: the session hands over only a little of
-    /// each at a time, and waits for it. It has to do so for request streams as
-    /// well: if too much waits there, the request ends. Report bytes when they
-    /// leave the buffer of the adapter, so that little waits where it can no
-    /// longer time out.
+    /// The transport has accepted bytes of a stream that this side sends.
+    ///
+    /// This is required. The session hands over only a little of each stream at a time, and waits
+    /// for this report before it continues. A request for which too much is waiting comes to an
+    /// end.
+    ///
+    /// Report bytes when they leave the buffer of the adapter, not when they enter it. What waits
+    /// in there can no longer time out, nor give way to something more important.
     Written {
+        /// The stream.
         stream_id: StreamId,
+        /// All bytes of the stream that were accepted so far, not only those since the last report.
         total: u64,
     },
-    /// Everything up to and including FIN was acknowledged.
+    /// The peer has acknowledged a whole stream, including its end.
+    ///
+    /// A draining session waits for this before it closes. If the transport cannot tell, the
+    /// session closes after
+    /// [`MoQSettings::drain_flush_timeout`](crate::MoQSettings::drain_flush_timeout).
     Finished {
+        /// The stream.
         stream_id: StreamId,
     },
+    /// The size that a datagram may have now. `None`: the peer takes no datagrams. Until this comes
+    /// in, all datagrams are dropped.
     MaxDatagramSize(Option<usize>),
-    /// Always the last input.
+    /// The connection has ended. Nothing may follow.
     SessionEnd {
+        /// The code with which the peer has closed the session, or `None` if the connection was
+        /// lost.
         code: Option<SessionCloseErrorCode>,
     },
 }
 
-/// `Wout`: transport actions. The driver runs them in order.
+/// Something that the transport should do. It comes out of `poll_write`, and has to be carried out
+/// in order.
+///
+/// None of them has a result. What fails shows up later as a [`TransportInput`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TransportAction {
+    /// Opens a unidirectional stream. There is always credit for it.
     CreateUniStream {
+        /// A new [`StreamId::Local`].
         stream_id: StreamId,
+        /// Its priority among all streams of the session.
         priority: SendPriority,
     },
+    /// Opens a bidirectional stream. There is always credit for it.
     CreateBidiStream {
+        /// A new [`StreamId::Local`].
         stream_id: StreamId,
+        /// Its priority among all streams of the session.
         priority: SendPriority,
     },
+    /// Sends bytes on a stream. Report them later with [`TransportInput::Written`].
     WriteStreamData {
+        /// The stream.
         stream_id: StreamId,
+        /// The next bytes. They may be empty if `fin` is set.
         data: Bytes,
+        /// Whether the stream ends after these bytes.
         fin: bool,
     },
+    /// Changes the priority of a stream that is open.
     SetPriority {
+        /// The stream.
         stream_id: StreamId,
+        /// Its new priority.
         priority: SendPriority,
     },
-    /// Also discards what the driver still buffers for the stream.
+    /// Resets the sending side of a stream, and discards the bytes of it that still wait in the
+    /// adapter.
     ResetStream {
+        /// The stream.
         stream_id: StreamId,
+        /// The reason.
         code: ResetStreamErrorCode,
     },
+    /// Asks the peer to stop sending on a stream.
     StopSending {
+        /// The stream.
         stream_id: StreamId,
+        /// The reason.
         code: ResetStreamErrorCode,
     },
-    /// Stop or resume reading. QUIC flow control then holds the peer.
-    /// May also come after a `poll_read`.
+    /// Stops or resumes reading a stream. When nobody reads, the flow control of QUIC holds up the
+    /// peer.
+    ///
+    /// This action can also follow a `poll_read`, which makes room, and not only an input.
     SetReadable {
+        /// The stream.
         stream_id: StreamId,
+        /// `true` to read, `false` to stop.
         enabled: bool,
     },
+    /// Sends a datagram.
     SendDatagram(Bytes),
+    /// Closes the connection. This is always the last action.
     CloseSession {
+        /// The code for the peer.
         code: SessionCloseErrorCode,
+        /// The reason, for people.
         reason: String,
     },
 }
 
-/// The order of 5.1. Smaller is sent first. `partial_cmp` returns `None` for two
-/// requests with equal priorities: the draft sets no order, and both should make
-/// progress.
+/// The priority of a stream that this side sends (section 5.1). The *smaller* one is sent first.
+///
+/// The order is only partial. [`partial_cmp`](PartialOrd::partial_cmp) returns `None` for streams
+/// of two requests with equal priorities: the draft sets no order between them, and both should
+/// make progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SendPriority {
+    /// The control stream, before everything else.
     Control,
+    /// The stream of a request, before all data.
     Request,
+    /// A stream with objects.
     Data {
+        /// The Subscriber Priority, which counts first.
         subscriber: u8,
+        /// The Publisher Priority, which counts if the one of the subscriber is equal.
         publisher: u8,
+        /// The request that the stream belongs to.
         request: RequestId,
+        /// The order among the streams of that request.
         rank: RankInRequest,
     },
 }
 
-/// The order of one request's streams at equal priorities.
+/// The order of the streams of one request, if their priorities are equal.
+///
+/// It compares its fields from top to bottom. The smaller one is sent first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub struct RankInRequest {
-    /// A fill whose group order differs from its subscription goes last.
+    /// Whether this is a fill whose group order differs from that of its subscription. Such a fill
+    /// goes last.
     pub fill_in_other_order: bool,
-    /// The Group ID, or `u64::MAX - id` for descending order.
+    /// The Group ID, or `u64::MAX` minus the Group ID if the newest group goes first.
     pub group: u64,
-    /// Within a group, fill data (`false`) goes first.
+    /// Whether the data belongs to the subscription itself. Within a group, a fill goes first.
     pub from_subscription: bool,
+    /// The Subgroup ID.
     pub subgroup: u64,
 }
 
 impl RankInRequest {
+    /// Creates a rank from its fields.
     pub const fn new(
         fill_in_other_order: bool,
         group: u64,
@@ -207,151 +315,251 @@ impl PartialOrd for SendPriority {
     }
 }
 
-/// `Win` and `Rout`: the data plane, to and from the application. Every
-/// terminal for data is in line, behind the data that it ends.
+/// A piece of a track, on its way to or from the application: through `handle_write` if this side
+/// publishes, and out of `poll_read` if it subscribes.
 ///
-/// Writing works on a PUBLISH before it is accepted, unless `forward` is off.
-/// A new stream starts blocked. Wait for `FlowControlState::Unblocked`.
+/// Everything that ends data is in line behind it, so there is nothing to wait for elsewhere.
+///
+/// A publisher may write as soon as it has sent its SUBSCRIBE_OK or FETCH_OK. For a PUBLISH, it may
+/// write even before the answer, unless `forward` is off. How much each stream takes is up to
+/// [`Event::FlowControl`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TrackData {
+    /// The subscription or the FETCH.
     pub request_id: RequestId,
+    /// The piece.
     pub item: TrackItem,
 }
 
 impl TrackData {
+    /// Creates the message from its two parts.
     pub fn new(request_id: RequestId, item: TrackItem) -> Self {
         Self { request_id, item }
     }
 }
 
-/// `Ein`: the control plane, from the application.
+/// What the application wants from the session. It goes in with `handle_event`.
+///
+/// If a command is refused, `handle_event` returns an [`Error`](crate::Error), and nothing has
+/// changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 #[allow(clippy::large_enum_variant)] // As `ControlMessage`.
 pub enum Command {
-    /// A request, an answer, or a message on a request that is already open.
+    /// Sends a message on the stream of a request.
+    ///
+    /// A request opens that stream, and needs a new [`RequestId::Local`]. An answer goes to the ID
+    /// with which the request has come. [`ReplyContext`](crate::ReplyContext) makes sure that the
+    /// answer fits, and [`MoQSession::at`](crate::MoQSession::at) spares you from writing the
+    /// command.
     Control {
+        /// The request that the message starts, answers, or belongs to.
         request_id: RequestId,
+        /// The message.
         message: ControlMessage,
     },
-    /// Ends a request that we made, or stops serving one. `None` is a normal
-    /// end by FIN, only for whoever serves a namespace request.
+    /// Ends a request that this side has made, or stops serving one of the peer.
     Cancel {
+        /// The request.
         request_id: RequestId,
+        /// The reason. `None` is a normal end, and is only for whoever serves a request about
+        /// namespaces.
         code: Option<ResetStreamErrorCode>,
     },
-    /// No more objects will join this subgroup. Sent at once, even if objects
-    /// still wait outside the core: it starts the subgroup delivery timeout.
+    /// Says that the application has all objects of a subgroup, even if it has not written them all
+    /// yet.
+    ///
+    /// The subgroup delivery timeout starts here. Without this command, it starts with
+    /// [`TrackItem::EndOfSubgroup`]. So it is only for an application that keeps objects back while
+    /// a stream is blocked.
     SubgroupComplete {
+        /// The subscription.
         request_id: RequestId,
+        /// The stream of the subgroup.
         data_stream_id: DataStreamId,
+        /// When the last object was there.
         at: Instant,
     },
-    /// Whether the application takes more data of this subscription. While it is
-    /// blocked, `poll_read` returns nothing of it, not even its end, and the
-    /// transport stops reading its streams.
+    /// Pauses or resumes the data of a subscription or a FETCH.
+    ///
+    /// While it is blocked, `poll_read` returns nothing of it, not even its end, and the transport
+    /// stops reading its streams. A pause should be short, because the peer has only so many
+    /// streams for all requests together: see
+    /// [`MoQSettings::max_unread_streams`](crate::MoQSettings::max_unread_streams).
     FlowControl {
+        /// A request for which data comes in.
         request_id: RequestId,
+        /// Whether to pause or to resume.
         state: FlowControlState,
     },
-    /// For the whole session. Drains it, and closes it with GOAWAY_TIMEOUT if
-    /// requests are still open after the timeout.
+    /// Asks the peer to move the whole session elsewhere, and drains this one.
+    ///
+    /// If requests are still open after [`Goaway::timeout`], the session closes with
+    /// [`GOAWAY_TIMEOUT`](SessionCloseErrorCode::GOAWAY_TIMEOUT).
     Goaway(Goaway),
-    /// Refuse new requests, close when the open ones have ended.
+    /// Refuses new requests, and closes the session when the open ones have ended.
     Drain,
-    /// At once, with a reason of the application: a PATH that the server does not
-    /// have, or a token that does not authorize the client.
+    /// Closes the session at once.
     Close {
+        /// The code for the peer. For example, a server that does not have the PATH of the client
+        /// closes with [`INVALID_PATH`](SessionCloseErrorCode::INVALID_PATH).
         code: SessionCloseErrorCode,
+        /// The reason, for people.
         reason: String,
     },
 }
 
+/// Whether data can flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FlowControlState {
+    /// No more for now.
     Blocked,
+    /// There is room.
     Unblocked,
 }
 
-/// `Eout`: the control plane, to the application.
+/// What the application has to know. It comes out of `poll_event`.
+///
+/// Some events are optional, and only come if [`EventSettings`](crate::EventSettings) turns them
+/// on. An application that does not poll them fast enough loses the oldest optional ones, and never
+/// any of the others.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
-    /// The peer's SETUP arrived. Requests may follow.
+    /// The SETUP of the peer has arrived. Requests may follow.
+    ///
+    /// A server checks PATH, AUTHORITY and the tokens here. If it does not accept them, it answers
+    /// with [`Command::Close`].
     Setup(Setup),
-    /// The same type as in `Command`, from the peer.
+    /// A message has arrived on the stream of a request.
+    ///
+    /// If it is a request, it has a new [`RequestId::Peer`], and waits for an answer.
+    /// [`dispatch`](crate::dispatch) hands it to a [`Publisher`](crate::Publisher) or a
+    /// [`Subscriber`](crate::Subscriber).
     Control {
+        /// The request that the message starts, answers, or belongs to.
         request_id: RequestId,
+        /// The message.
         message: ControlMessage,
     },
-    /// The peer ended a request that it made, or stopped serving ours. Also if an
-    /// update of a track that we publish has failed: that ends it too. `None`: a
-    /// normal end by FIN. All namespaces reported on the request are gone.
+    /// The peer has ended one of its requests, or does not serve one of ours any more.
+    ///
+    /// For a track that this side publishes, it also comes if an update of the subscription has
+    /// failed, since that ends the subscription as well. If the request was about namespaces, all
+    /// those that were reported on it are gone.
     Cancel {
+        /// The request. Its ID is not valid any more.
         request_id: RequestId,
+        /// The reason, or `None` for a normal end.
         code: Option<ResetStreamErrorCode>,
     },
-    /// Whether this stream can take more objects. A new stream starts blocked. An
-    /// application that writes to a blocked stream may get `TooFarBehind`; the
-    /// item was not taken then, and may come again after the next `Unblocked`.
+    /// Whether a stream that this side publishes can take more.
+    ///
+    /// A new stream starts out blocked: wait for [`Unblocked`](FlowControlState::Unblocked) before
+    /// writing large objects. Whoever writes to a blocked stream may get
+    /// [`TooFarBehind`](crate::MoQPublishError::TooFarBehind). In that case the item was not taken,
+    /// and can come again when the stream is not blocked any more.
     FlowControl {
+        /// The subscription or the FETCH.
         request_id: RequestId,
+        /// The stream, as the application has named it.
         data_stream_id: DataStreamId,
+        /// Whether it is blocked now.
         state: FlowControlState,
     },
-    /// Terminal for a stream that we were sending, if it did not end with our
-    /// own `EndOf...` or `Reset`: a timeout, or STOP_SENDING from the peer.
+    /// A stream that this side publishes has ended early: a delivery timeout has passed, or the
+    /// peer does not want it any more.
+    ///
+    /// It does not come for a stream that the application itself has ended.
     DeliveryCancelled {
+        /// The subscription or the FETCH.
         request_id: RequestId,
+        /// The stream. It takes nothing more.
         data_stream_id: DataStreamId,
+        /// The reason.
         code: ResetStreamErrorCode,
     },
-    /// Every byte of a stream that we sent was acknowledged. May also come after the
-    /// request has ended. Optional, with `EventSettings::delivery`.
+    /// The peer has acknowledged every byte of a stream that this side has sent.
+    ///
+    /// Optional, with [`EventSettings::delivery`](crate::EventSettings::delivery). It can also come
+    /// after the request has ended.
     Delivered {
+        /// The subscription or the FETCH.
         request_id: RequestId,
+        /// The stream.
         data_stream_id: DataStreamId,
-        /// Since the subgroup was complete, as for its delivery timeout.
+        /// The time since the subgroup was complete, counted as for its delivery timeout.
         latency: Duration,
     },
-    /// Optional.
+    /// A report about a request for which this side is the publisher.
+    ///
+    /// Optional, with [`EventSettings::stats`](crate::EventSettings::stats).
     PublisherStats {
+        /// The request.
         request_id: RequestId,
+        /// What has happened.
         event: MoQStatsEvent,
     },
-    /// Optional.
+    /// A report about a request for which this side is the subscriber.
+    ///
+    /// Optional, with [`EventSettings::stats`](crate::EventSettings::stats).
     SubscriberStats {
+        /// The request.
         request_id: RequestId,
+        /// What has happened.
         event: MoQStatsEvent,
     },
-    /// One direction of the session has reached its limit (`BufferingThresholds`),
-    /// or has room again. In bytes. Optional, with `EventSettings::stats`.
-    Buffered { send: usize, receive: usize },
-    /// One control message, encoded. For logs, but it may hold authorization
-    /// tokens. Optional.
+    /// The session has reached one of the limits in
+    /// [`BufferingThresholds`](crate::BufferingThresholds), or has room again.
+    ///
+    /// Optional, with [`EventSettings::stats`](crate::EventSettings::stats).
+    Buffered {
+        /// Bytes that the transport has not accepted yet.
+        send: usize,
+        /// Bytes that the application has not read yet.
+        receive: usize,
+    },
+    /// A control message has gone out or come in, as bytes. It may hold authorization tokens, so
+    /// take care where you log it.
+    ///
+    /// Optional, with [`EventSettings::frames`](crate::EventSettings::frames).
     Frame {
+        /// Which way it went.
         direction: Direction,
+        /// The stream that it was on.
         stream_id: StreamId,
+        /// The encoded message.
         message: Bytes,
     },
-    /// The application polled too slowly: this many optional events are gone.
-    Lost { count: u64 },
-    /// The peer is going away. From now on we can make no new requests.
+    /// The application has polled too slowly, so optional events were thrown away.
+    Lost {
+        /// How many.
+        count: u64,
+    },
+    /// The peer is going away. New requests are refused from now on, and those that are open should
+    /// end soon.
+    ///
+    /// A new session can go to [`Goaway::new_session_uri`].
     Goaway(Goaway),
-    /// Always the last event. If the connection was lost without a code, this
-    /// is INTERNAL_ERROR and `by_peer` is false.
+    /// The session has ended. This is always the last event, and it comes after all data was read.
     Closed {
+        /// The reason. It is [`INTERNAL_ERROR`](SessionCloseErrorCode::INTERNAL_ERROR) if the
+        /// connection was lost.
         code: SessionCloseErrorCode,
+        /// Whether the peer has closed the session.
         by_peer: bool,
     },
 }
 
+/// Which way a message went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Direction {
+    /// From this side to the peer.
     Sent,
+    /// From the peer to this side.
     Received,
 }
 
