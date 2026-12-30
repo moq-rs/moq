@@ -1,0 +1,26 @@
+name: semver
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  semver:
+    name: Check SemVer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Compares the API with the last release on crates.io. A breaking change fails until the
+      # version in Cargo.toml allows it: 0.2.0 after 0.1.x.
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          # The others are not published from here.
+          package: moqp,moqr,moqt
+          # As on docs.rs. The transports on `quiche` build BoringSSL.
+          feature-group: all-features
