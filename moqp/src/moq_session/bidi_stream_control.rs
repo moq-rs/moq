@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use super::fetch::{FetchData, FetchReceiveState};
+use super::namespaces::{Namespaces, names_a_track};
 use super::request_update::{ReceivedUpdate, SentUpdate};
 use super::track_publisher::TrackPublisher;
 use super::track_receive_state::{PausedData, SubscribeTrackReceiveState};
 use super::{MoQSession, api_error};
-use crate::compat18::has_max_request_updates;
+use crate::compat18::{fin_cancels, has_max_request_updates};
 use crate::moq_codec::MoQControlCodec;
 use crate::moq_delivery_timer::DeliveryTimeouts;
 use crate::moq_framer::{Frame, FrameType, StreamContext, parse_frame};
@@ -20,7 +21,7 @@ use crate::{
     FullTrackName, GroupOrder, LocationFilter, PublishDone, PublishDoneStatusCode,
     PublishOkParameters, PublishParameters, RequestError, RequestErrorCode, RequestId,
     RequestUpdateParameters, ResetStreamErrorCode, SendPriority, SessionCloseErrorCode, StreamId,
-    SubscribeParameters, SubscribeRange, TransportAction, to_subscribe_range,
+    SubscribeParameters, SubscribeRange, TrackNamespace, TransportAction, to_subscribe_range,
 };
 
 /// Bytes of messages that wait until we have answered what came before them.
@@ -30,7 +31,7 @@ pub(crate) const MAX_UNREAD_REQUEST_BYTES: usize = 128 << 10;
 /// 9.20.7.
 const DEFAULT_SUBSCRIBER_PRIORITY: u8 = 128;
 
-/// SUBSCRIBE, PUBLISH, FETCH or TRACK_STATUS, until both sides are done with it.
+/// Any request, until both sides are done with it.
 #[derive(Debug)]
 pub(super) struct Request {
     pub(super) request: FrameType,
@@ -38,10 +39,14 @@ pub(super) struct Request {
     pub(super) is_ours: bool,
     /// Its Request ID on the wire.
     pub(super) wire_id: u64,
+    /// Of a request about namespaces: the namespace or the prefix, and no name.
     pub(super) full_track_name: FullTrackName,
     /// `None`: it waits for credit, with `unsent`.
     pub(super) stream_id: Option<StreamId>,
     unsent: Vec<(Bytes, bool)>,
+    /// Bytes of our messages, and how many of them the transport has accepted.
+    handed: u64,
+    pub(super) written: u64,
     pub(super) codec: MoQControlCodec,
     /// The OK was sent or received.
     pub(super) accepted: bool,
@@ -71,6 +76,8 @@ pub(super) enum Track {
     Fetch(FetchReceiveState),
     /// TRACK_STATUS: there is no data.
     Status,
+    /// PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS.
+    Namespaces(Namespaces),
 }
 
 impl Request {
@@ -89,6 +96,8 @@ impl Request {
             full_track_name,
             stream_id: None,
             unsent: Vec::new(),
+            handed: 0,
+            written: 0,
             codec,
             accepted: false,
             send_ended: false,
@@ -117,7 +126,34 @@ impl Request {
             Track::Publisher(_) => true,
             Track::Subscriber(_) | Track::Fetch(_) => false,
             Track::Status => !self.is_ours,
+            Track::Namespaces(_) => self.is_ours == (self.request == FrameType::PublishNamespace),
         }
+    }
+
+    /// We are the side that ends it in good order, and that the other side can only stop.
+    pub(super) fn is_served_by_us(&self) -> bool {
+        match self.track {
+            Track::Namespaces(_) => !self.is_ours,
+            _ => self.is_publisher(),
+        }
+    }
+
+    /// Whoever has made the request may change it, and so may the subscriber of a PUBLISH.
+    pub(super) fn may_be_updated(&self, by_us: bool) -> bool {
+        let by_subscriber = self.is_subscription() && by_us != self.is_publisher();
+        !matches!(self.track, Track::Status) && (by_us == self.is_ours || by_subscriber)
+    }
+
+    /// Those that it has, or may get from an update.
+    pub(super) fn prefixes(&self) -> impl Iterator<Item = &TrackNamespace> {
+        let sent = self.sent_updates.iter().map(SentUpdate::prefix);
+        let received = self.received_updates.iter().map(ReceivedUpdate::prefix);
+        let current = &self.full_track_name.track_namespace;
+        std::iter::once(current).chain(sent.chain(received).flatten())
+    }
+
+    pub(super) fn unwritten(&self) -> u64 {
+        self.handed.saturating_sub(self.written)
     }
 
     pub(super) fn is_subscription(&self) -> bool {
@@ -129,7 +165,7 @@ impl Request {
         match &self.track {
             Track::Publisher(_) => self.is_ending(),
             Track::Fetch(fetch) => self.accepted && fetch.data == FetchData::Ended,
-            Track::Subscriber(_) | Track::Status => false,
+            Track::Subscriber(_) | Track::Status | Track::Namespaces(_) => false,
         }
     }
 
@@ -141,7 +177,7 @@ impl Request {
                 None => publisher.publish_done.is_some(),
             },
             Track::Subscriber(subscriber) => subscriber.publish_done.is_some(),
-            Track::Fetch(_) | Track::Status => false,
+            Track::Fetch(_) | Track::Status | Track::Namespaces(_) => false,
         }
     }
 }
@@ -363,6 +399,7 @@ impl MoQSession {
             return; // The peer has stopped listening, or PUBLISH_DONE was the end.
         }
         request.send_ended |= fin;
+        request.handed += message.len() as u64;
         match request.stream_id {
             Some(stream_id) => self.send_message(stream_id, message, fin),
             None => request.unsent.push((message, fin)),
@@ -416,6 +453,10 @@ impl MoQSession {
             request.receive_ended |= std::mem::take(&mut fin);
             let ended = request.receive_ended;
             let pause = !may_read && request.codec.buffered() >= MAX_UNREAD_REQUEST_BYTES;
+            if ended && !request.is_ours && !may_read && fin_cancels(self.version, request.request)
+            {
+                return self.on_namespace_request_finished(request_id);
+            }
             if request.paused != pause && (pause || may_read) && !ended {
                 request.paused = pause;
                 self.act(TransportAction::SetReadable {
@@ -473,8 +514,35 @@ impl MoQSession {
             Frame::FetchOk(ok) if is_ours && request.request == FrameType::Fetch && !accepted => {
                 self.on_fetch_ok(request_id, ok);
             }
-            // The codec has checked that it fits the request.
+            // The codec has checked that these fit the request.
             Frame::TrackStatusOk(ok) if is_ours => self.on_track_status_ok(request_id, ok),
+            Frame::PublishNamespaceOk(ok) if is_ours => {
+                self.on_publish_namespace_ok(request_id, ok);
+            }
+            Frame::SubscribeNamespaceOk(ok) if is_ours => {
+                self.on_subscribe_namespace_ok(request_id, ok);
+            }
+            Frame::SubscribeTracksOk(ok) if is_ours => {
+                self.on_subscribe_tracks_ok(request_id, ok);
+            }
+            Frame::Namespace(namespace)
+                if is_ours && accepted && request.request == FrameType::SubscribeNamespace =>
+            {
+                self.on_namespace(request_id, namespace);
+            }
+            Frame::NamespaceDone(done)
+                if is_ours && accepted && request.request == FrameType::SubscribeNamespace =>
+            {
+                self.on_namespace_done(request_id, done);
+            }
+            Frame::PublishBlocked(blocked)
+                if is_ours && accepted && request.request == FrameType::SubscribeTracks =>
+            {
+                self.on_publish_blocked(request_id, blocked);
+            }
+            Frame::RequestError(error) if names_a_track(request.request, &error) => {
+                self.violation("a REDIRECT of a namespace names a track");
+            }
             Frame::RequestError(error) if is_ours && !accepted => {
                 self.on_request_rejected(request_id, error);
             }
@@ -484,10 +552,7 @@ impl MoQSession {
             Frame::RequestUpdate {
                 request_id: wire_id,
                 params,
-            } if accepted
-                && (!is_ours || is_publisher)
-                && request.request != FrameType::TrackStatus =>
-            {
+            } if accepted && request.may_be_updated(false) => {
                 self.on_request_update(request_id, wire_id, params);
             }
             Frame::PublishDone {
@@ -519,6 +584,16 @@ impl MoQSession {
             Track::Subscriber(_) => request.is_ending(),
             Track::Fetch(_) => request.accepted,
             Track::Status => !request.is_ours,
+            // Whoever serves it has nothing more to report.
+            Track::Namespaces(_) if request.is_ours && request.accepted => {
+                return self.on_namespace_request_finished(request_id);
+            }
+            Track::Namespaces(_)
+                if !request.is_ours && fin_cancels(self.version, request.request) =>
+            {
+                return self.on_namespace_request_finished(request_id);
+            }
+            Track::Namespaces(_) => !request.is_ours,
         };
         if is_complete {
             // Updates that have no answer will not get one.
@@ -537,6 +612,7 @@ impl MoQSession {
         request.receive_ended = true;
         // After PUBLISH_DONE, nothing is missing on this stream.
         if request.is_publisher() || !request.is_ending() {
+            self.stats_ended(request_id, false);
             self.on_request_failed(request_id, code, "the peer reset the request");
         }
     }
@@ -558,8 +634,9 @@ impl MoQSession {
             self.act(TransportAction::ResetStream { stream_id, code });
         }
         if let Some(request) = self.requests.get(&request_id)
-            && request.is_publisher()
+            && request.is_served_by_us()
         {
+            self.stats_ended(request_id, false);
             self.on_request_failed(request_id, code, "the peer cancelled the request");
         }
     }
@@ -580,10 +657,13 @@ impl MoQSession {
             return Ok(());
         }
         let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
-        let code = code.ok_or(api_error("a subscription ends with a code or PublishDone"))?;
+        let Some(code) = code else {
+            return self.finish_namespace_request(request_id);
+        };
         if request.is_publisher() && request.is_ending() {
             return Err(Error::UnknownId); // It has ended for the application.
         }
+        self.stats_ended(request_id, true);
         self.discard_data(request_id);
         self.abandon_request(request_id, code);
         Ok(())
@@ -637,7 +717,7 @@ impl MoQSession {
             }
         } else if is_unanswered {
             self.emit_request_error(request_id, code, reason);
-        } else if request.accepted {
+        } else if request.accepted && request.is_subscription() {
             let publish_done = PublishDone::new(to_publish_done(code), reason);
             self.end_subscription(request_id, code, publish_done);
         } else {

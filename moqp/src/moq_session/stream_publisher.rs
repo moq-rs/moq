@@ -563,6 +563,10 @@ impl MoQSession {
         } else if let Some(sent) = self.egress.data_stream(stream_id) {
             self.unsent_bytes -= accepted(sent.handed, &mut sent.written, total);
             self.update_room();
+        } else if let Some(request_id) = self.request_streams.get(&stream_id)
+            && let Some(request) = self.requests.get_mut(request_id)
+        {
+            request.written = request.written.max(total);
         }
     }
 
