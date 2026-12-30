@@ -488,3 +488,52 @@ fn the_ids_of_our_updates(#[values(Draft18, Draft22)] version: Version) {
     assert_eq!(last_id(&mut pair, Local(1), message), 2);
     assert_eq!(last_id(&mut pair, Local(2), subscribe_to("z")), 4);
 }
+
+/// Only a SUBSCRIBE may ask for a new group without knowing the track (9.20.19).
+#[rstest]
+#[case::dynamic(Some(1), None, true)]
+#[case::not_dynamic(Some(0), None, false)]
+#[case::not_there(None, None, false)]
+#[case::nobody_knows(Some(0), Some(false), true)]
+fn a_new_group(
+    #[values(Draft18, Draft22)] version: Version,
+    #[case] dynamic_groups: Option<u64>,
+    #[case] include_properties: Option<bool>,
+    #[case] is_allowed: bool,
+) {
+    let properties = dynamic_groups.map(|value| {
+        let value = PropertyValue::Integer(value);
+        encode_properties([(property::DYNAMIC_GROUPS, value)]).unwrap()
+    });
+    let properties = properties.unwrap_or_default();
+    let mut params = RequestUpdateParameters::default();
+    params.new_group_request = Some(4);
+
+    let mut pair = Pair::connected(version, Options::default());
+    let mut subscribe = SubscribeRequest::new(track("a"));
+    subscribe.params.new_group_request = Some(3);
+    subscribe.params.include_properties = include_properties;
+    pair.control(Client, Local(0), Message::Subscribe(subscribe))
+        .unwrap();
+    pair.run(&mut Choices::default());
+    let mut ok = SubscribeOk::default();
+    ok.extensions = properties.clone();
+    pair.control(Server, Peer(0), Message::SubscribeOk(ok))
+        .unwrap();
+    pair.run(&mut Choices::default());
+    let update = Message::RequestUpdate(RequestUpdate::new(Local(0), params));
+    let result = pair.control(Client, Local(1), update);
+    assert_eq!(result.is_ok(), is_allowed, "{result:?}");
+
+    if include_properties.is_none() {
+        let mut publish = PublishRequest::new(track("b"));
+        publish.extensions = properties;
+        pair.control(Server, Local(0), Message::Publish(publish))
+            .unwrap();
+        pair.run(&mut Choices::default());
+        let mut ok = PublishOk::default();
+        ok.params.new_group_request = Some(4);
+        let result = pair.control(Client, Peer(0), Message::PublishOk(ok));
+        assert_eq!(result.is_ok(), is_allowed, "{result:?}");
+    }
+}

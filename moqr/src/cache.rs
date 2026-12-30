@@ -159,16 +159,25 @@ fn location_of(header: &ObjectHeader) -> AbsoluteLocation {
 
 /// PRIOR_GROUP_ID_GAP and PRIOR_OBJECT_ID_GAP (10.8, 10.9). Those that relays must not change
 /// are nested.
-fn gaps_of(extensions: &Extensions) -> (Option<u64>, Option<u64>) {
-    fn read(extensions: Extensions, gaps: &mut (Option<u64>, Option<u64>)) -> Option<Bytes> {
+fn gaps_of(extensions: &Extensions) -> Result<(Option<u64>, Option<u64>), MoQPublishError> {
+    fn set(gap: &mut Option<u64>, value: u64) -> Result<(), MoQPublishError> {
+        if gap.replace(value).is_some() {
+            return Err(malformed("an object has the same gap twice"));
+        }
+        Ok(())
+    }
+    fn read(
+        extensions: Extensions,
+        gaps: &mut (Option<u64>, Option<u64>),
+    ) -> Result<Option<Bytes>, MoQPublishError> {
         let mut immutable = None;
         for (key, value) in Properties::new(extensions).map_while(Result::ok) {
             match (key, value) {
                 (property::PRIOR_GROUP_ID_GAP, PropertyValue::Integer(gap)) => {
-                    gaps.0.get_or_insert(gap);
+                    set(&mut gaps.0, gap)?;
                 }
                 (property::PRIOR_OBJECT_ID_GAP, PropertyValue::Integer(gap)) => {
-                    gaps.1.get_or_insert(gap);
+                    set(&mut gaps.1, gap)?;
                 }
                 (property::IMMUTABLE_PROPERTIES, PropertyValue::Bytes(nested)) => {
                     immutable = Some(nested);
@@ -176,15 +185,15 @@ fn gaps_of(extensions: &Extensions) -> (Option<u64>, Option<u64>) {
                 _ => {}
             }
         }
-        immutable
+        Ok(immutable)
     }
     let mut gaps = (None, None);
     if !extensions.is_empty()
-        && let Some(immutable) = read(extensions.clone(), &mut gaps)
+        && let Some(immutable) = read(extensions.clone(), &mut gaps)?
     {
-        read(immutable, &mut gaps);
+        read(immutable, &mut gaps)?;
     }
-    gaps
+    Ok(gaps)
 }
 
 /// Without the rest of the packets that it has come in, which would stay as well.
@@ -262,7 +271,7 @@ impl Track {
         if self.stated_missing.find(location).is_some() {
             return Err(malformed("an object that does not exist"));
         }
-        let (group_gap, object_gap) = gaps_of(&header.extensions);
+        let (group_gap, object_gap) = gaps_of(&header.extensions)?;
         if let Some(gap) = object_gap {
             let first = id.checked_sub(gap);
             let first = first.ok_or(malformed("the gap is larger than the Object ID"))?;
@@ -884,7 +893,7 @@ impl MoQCache {
             }
             old_bytes = bytes_of(known);
         }
-        let (group_gap, _) = gaps_of(&header.extensions);
+        let (group_gap, _) = gaps_of(&header.extensions)?;
         let Some(group) = track.groups.get_mut(&header.group) else {
             return Ok(());
         };

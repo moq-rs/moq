@@ -63,6 +63,7 @@ pub(super) struct SubscribeTrackReceiveState {
     pub(super) default_group_order: Option<GroupOrder>,
     /// For range filters.
     default_priority: Option<u8>,
+    pub(super) has_dynamic_groups: bool,
     // Draft 18 only.
     /// FETCHes of ours that stand in for a fill, and that have not ended.
     pub(super) fill_fetches: BTreeSet<RequestId>,
@@ -88,6 +89,7 @@ impl SubscribeTrackReceiveState {
             .max(properties.subgroup_delivery_timeout);
         self.default_group_order = properties.default_publisher_group_order;
         self.default_priority = properties.default_publisher_priority;
+        self.has_dynamic_groups = properties.dynamic_groups == Some(true);
     }
 
     /// Whether something has to come that has not begun.
