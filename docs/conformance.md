@@ -1,12 +1,12 @@
 # Conformance table
 
 Which rules of [draft 18](rfc/draft-ietf-moq-transport-18.txt) and [draft 22](rfc/draft-ietf-moq-transport-22.txt) the library follows,
-and which test shows it. Each phase of the work adds the rules of its own area. So far: setup, GOAWAY and closing, framing, the encoding of messages, streams and datagrams, subscriptions with their data, priorities, delivery timeouts, and range filters.
+and which test shows it. Each phase of the work adds the rules of its own area. All areas have their rules here now; note 3 lists what is left out.
 
 - **Rule** is a summary in our own words. The text of the draft decides.
 - **Level**: `MUST` and `SHOULD` stand also for their negative forms. Where a draft states a format or an action without such a word, it is `MUST`. A `MAY` is listed only if we have to cope with a peer that uses it.
 - **18** and **22** are the sections of the drafts. `-` means that the rule does not exist there.
-- **Phase** is when it is built. **Test** is the name of the test, or the reason why there is none. Empty: not written yet.
+- **Phase** is when it is built. **Test** is the name of the test, or the reason why there is none.
 - "Close X" means: close the session with the code X. Where a draft names no code, the rule says so and gives our choice.
 
 ## Session establishment
@@ -183,6 +183,57 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | DEL-5 | A stream that is reset in the middle of an object is no error, but a FIN there is: close PROTOCOL_VIOLATION | SHOULD | 11.4 | 11.3 | 3 | a_reset_in_an_object |
 | DEL-6 | A relay changes no field of an object | MUST | 9.7 | 7.8 | 3 | every_field_gets_through (the core; the relay in phase 11) |
 
+## FETCH
+
+| ID | Rule | Level | 18 | 22 | Phase | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| FET-1 | A FETCH gets exactly one FETCH_OK or error, before, between or behind the data | MUST | 5.2, 10.13 | 3.2 | 7 | a_fetch_in_every_order, a_fetch_that_is_refused |
+| FET-2 | An empty range gets INVALID_RANGE | MUST | 10.12.3 | 3.2 | 7 | a_range_that_is_empty |
+| FET-3 | The groups come in the order that was asked for, the objects of a group always from the first | MUST | 10.12.3 | 3.2.1, 11.4.1 | 7 | the_newest_group_first, a_fetch_from_the_newest_group |
+| FET-4 | Only objects in the range are sent, and each once | MUST | 10.12.3 | 3.3.1 | 7 | mistakes_of_the_publisher |
+| FET-5 | To cancel, both streams end | MUST | 5.2 | 3.2.4 | 7 | a_fetch_that_is_cancelled, a_subscriber_that_gives_up_a_fetch |
+| FET-6 | An End Location before the start: close PROTOCOL_VIOLATION | MUST | 10.13 | 9.12 | 7 | an_answer_that_cannot_be |
+| FET-7 | A stream for a FETCH that is not there is stopped | SHOULD | 11.4.4 | 11.4 | 7 | a_stream_of_no_fetch |
+| FET-8 | After an update that failed, the data stream is reset | MUST | - | 9.5.1 | 7 | a_failed_update_of_a_fetch |
+| FET-9 | Objects that came too late are a gap of their own kind; at 18 they are unknown | MUST | 10.2.5 | 3.2.2, 9.20.5 | 7, 11 | objects_that_timed_out, a_fetch_does_not_wait_for_ever |
+
+## Fills and joining FETCHes
+
+| ID | Rule | Level | 18 | 22 | Phase | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| FIL-1 | A fill brings what was there before the subscription began, and together they bring each object once | MUST | 10.12.2 | 3.4 | 7 | a_late_subscriber_gets_everything_once |
+| FIL-2 | A fill that fails still opens its stream, and resets it | MUST | - | 3.4.1 | 7 | a_fill_that_fails, a_fill_that_fails_is_reset |
+| FIL-3 | If the subscription is cancelled, its fills are reset | MUST | - | 3.4.1 | 7 | a_subscription_with_a_fill_is_cancelled |
+| FIL-4 | There is no fill while the subscription is paused, and none if there is nothing | MUST | - | 3.4, 3.4.1 | 7 | a_paused_subscription_has_no_fill, nothing_to_fill |
+| FIL-5 | A joining FETCH needs a subscription that is there and not paused: otherwise INVALID_JOINING_REQUEST_ID or INVALID_RANGE | MUST | 10.12.2 | - | 7 | joining_fetches_that_are_refused, a_joining_fetch_behind_an_update |
+
+## TRACK_STATUS, notifications and properties
+
+| ID | Rule | Level | 18 | 22 | Phase | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| STA-1 | TRACK_STATUS has one answer, and nothing after it | MUST | 10.14 | 9.13 | 7 | a_track_status_in_every_order, a_track_status_is_no_subscription |
+| STA-2 | PUBLISH_STATE_NOTIFY comes only from the publisher of a subscription. Otherwise: close PROTOCOL_VIOLATION | MUST | - | 9.10 | 7 | a_notification, a_notification_that_cannot_be |
+| STA-3 | After SUBSCRIBE, a new group is asked for only if the track has DYNAMIC_GROUPS | MUST | 10.2.13 | 9.20.19 | 13 | a_new_group |
+| PRO-1 | A value that a property cannot have: close PROTOCOL_VIOLATION | MUST | 12.4 to 12.6 | 10.5, 10.6 | 3 | bad_track_properties |
+| PRO-2 | A property also counts inside IMMUTABLE_PROPERTIES | MUST | 12.7 | 10.7 | 3 | track_properties, a_property_may_stand_anywhere |
+| PRO-3 | IMMUTABLE_PROPERTIES twice, or inside themselves, make the track malformed | MUST | 12.7 | 10.7 | 3, 13 | bad_track_properties |
+| PRO-4 | With INCLUDE_PROPERTIES 0, the answer has no properties | SHOULD | - | 9.20.21 | 7, 11 | properties_of_the_track_can_be_left_out |
+
+## Namespaces
+
+| ID | Rule | Level | 18 | 22 | Phase | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| NSP-1 | The first message of the answer is the OK or the error. Anything else: close PROTOCOL_VIOLATION | MUST | 6.1, 6.2, 10.18, 10.19 | 3.6, 4.1, 4.2 | 8 | a_request_in_every_order, reports_that_break_a_rule |
+| NSP-2 | A prefix that overlaps with another one of the same type gets PREFIX_OVERLAP, also in an update | MUST | 10.9.2, 10.18, 10.19 | 3.6, 4.2, 9.5.2, 9.20.20 | 8 | prefixes_that_overlap, a_new_prefix_that_overlaps |
+| NSP-3 | NAMESPACE_DONE comes only behind its NAMESPACE. Otherwise: close PROTOCOL_VIOLATION | MUST | 10.18 | 4.2 | 8 | reports_that_break_a_rule, reports_that_we_cannot_send |
+| NSP-4 | The end of the stream is the end of all its namespaces | SHOULD | 10.18 | 4.2.2 | 8 | ends_of_a_subscription_to_namespaces |
+| NSP-5 | After an update that failed, whoever got it closes the stream | MUST | - | 9.5.1 | 8 | an_update_that_fails |
+| NSP-6 | The application learns how PUBLISH_NAMESPACE was answered | SHOULD | 6.2 | 4.1 | 8 | a_request_in_every_order |
+| NSP-7 | Nobody publishes below `.` and `.session`, and a request for them gets DOES_NOT_EXIST. Other names with a period go to the application | MUST | 3.2.1, 3.2.2 | 2.4.3, 6.5 | 8 | reserved_namespaces |
+| NSP-8 | A REDIRECT of such a request names no track: otherwise close PROTOCOL_VIOLATION | MUST | 10.6.1 | 9.4.1 | 8 | a_redirect_that_names_a_track |
+| NSP-9 | Only a server sends a URI in a REDIRECT. A server that gets one: close PROTOCOL_VIOLATION | MUST | 10.6.1 | 9.4.1 | 13 | a_redirect_to_another_server |
+| NSP-10 | The peer cannot fill our memory with namespaces | SHOULD | 13.7.1 | 15.7.1 | 8 | too_many_namespaces, reports_that_nobody_reads |
+
 ## Range filters
 
 | ID | Rule | Level | 18 | 22 | Phase | Test |
@@ -212,7 +263,7 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | PRI-3 | Control streams go first, then request streams, then objects | SHOULD | 7.2 | 5.1.2 | 2, 5 | the_control_stream_comes_first_with_our_setup (the order in which we ask), important_ones_go_first, numbers_for_the_library_follow_the_order (the transport) |
 | PRI-4 | A new subscriber priority also counts for what is not sent yet | SHOULD | 7.1 | 5.1.1 | 4 | a_new_priority_for_open_streams, a_new_priority_for_blocked_streams, a_priority_in_the_answer_to_a_publish |
 | PRI-5 | A priority that nobody sets is 128 | SHOULD | 7.3 | 5.1.3 | 3 | a_priority_in_the_answer_to_a_publish, the_priority_of_a_stream |
-| PRI-6 | Objects of a fill and of its subscription have an order among them | SHOULD | - | 5.1.2 | 7 | |
+| PRI-6 | Objects of a fill and of its subscription have an order among them | SHOULD | - | 5.1.2 | 7 | a_fill_and_its_subscription_have_an_order |
 
 ## Delivery timeouts
 
@@ -237,11 +288,35 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | GOA-3 | A second GOAWAY on the same stream: close PROTOCOL_VIOLATION | MUST | 10.4 | 9.2 | 2, 7 | goaway_with_mistakes (control stream; request streams in phase 7) |
 | GOA-4 | After a GOAWAY on the control stream, the receiver starts no new requests | SHOULD | 10.4 | 9.2 | 2 | after_a_goaway_we_make_no_requests |
 | GOA-5 | The sender closes with GOAWAY_TIMEOUT if requests are still open after its timeout | MUST | 10.4 | 9.2 | 2 | goaway_timeout |
-| GOA-6 | On a request stream, the sender resets the stream with GOING_AWAY after its timeout | SHOULD | 10.4 | 9.2 | 7 | |
+| GOA-6 | On a request stream, the sender resets the stream with GOING_AWAY after its timeout | SHOULD | 10.4 | 9.2 | 7 | a_goaway_that_nobody_follows, a_goaway_for_a_fetch, a_goaway_for_one_request |
 | GOA-7 | On the control stream, GOAWAY holds a Request ID at 18, and none at 22 | MUST | 10.4 | 9.2 | 1 | messages_match_the_drafts |
 | GOA-8 | That Request ID has the wrong parity: close INVALID_REQUEST_ID | MUST | 10.4 | - | 2 | goaway_with_mistakes |
 | GOA-9 | Requests at or above that Request ID, and later ones, get REQUEST_ERROR with GOING_AWAY | MUST | 10.4 | - | 3 | requests_that_are_refused, a_draining_session_refuses_requests |
 | END-1 | The session is closed with a code that fits the reason | SHOULD | 3.5 | 12.2 | 2 | closing, the_application_can_close_with_a_reason, setup_timeout, goaway_timeout, and all tests that close |
+
+## Relays
+
+| ID | Rule | Level | 18 | 22 | Phase | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| REL-1 | Any number of subscribers share one subscription, and SUBSCRIBE_OK waits for that of the publisher | MUST | 9.4 | 7.4 | 11 | many_subscribers_share_a_subscription, the_error_of_the_publisher_comes_back |
+| REL-2 | SUBSCRIBE goes to all publishers that match | MUST | 9.5 | 7.6 | - | Not done: only the best one is asked (see note 13) |
+| REL-3 | While all subscribers are paused, so is the publisher. The first one that is not starts it again | MUST | 9.5 | 7.2, 7.6 | 11 | a_track_that_nobody_wants_now_is_paused, a_paused_subscriber_starts_a_paused_subscription |
+| REL-4 | A PUBLISH goes to everybody with SUBSCRIBE_TRACKS for it, but not to somebody whose SUBSCRIBE waited for it | MUST | 9.5 | 7.6 | 11 | a_published_track_goes_to_whoever_wants_it, nobody_gets_a_track_twice |
+| REL-5 | NAMESPACE goes to everybody with SUBSCRIBE_NAMESPACE for it | MUST | 6.2, 9.5 | 4.2 | 11 | namespaces_come_and_go |
+| REL-6 | Only who may do so can publish | MUST | 9.5 | 7.6, 15.3.3 | 11 | only_what_is_allowed_can_be_published (by prefix; tokens are up to the application) |
+| REL-7 | With RENDEZVOUS_TIMEOUT, a SUBSCRIBE waits for its publisher, then gets TIMEOUT. Without: DOES_NOT_EXIST at once | MUST | 10.2.6 | 9.20.6 | 11 | a_subscriber_may_come_before_its_publisher, a_subscriber_waits_only_for_a_while |
+| REL-8 | LARGEST_OBJECT is the largest that the publisher has named or sent | MUST | 10.2.11 | 9.20.17 | 11 | a_published_track_goes_to_whoever_wants_it, who_comes_late_begins_with_the_next_object |
+| REL-9 | A new group is asked for once, with the largest number | MUST | 10.2.13 | 9.20.19 | 11 | requests_for_a_new_group_go_to_the_publisher_once, requests_for_a_new_group_become_one |
+| REL-10 | The publisher does not see the priority, the group order and the delivery timeouts of one subscriber | SHOULD | 7.3, 10.2.3 | 5.1.3, 9.20.3 | 13 | settings_of_one_subscriber_are_not_for_the_publisher |
+| REL-11 | Objects of a stream keep their order, and none is left out in the middle | MUST | 9.4 | 7.4, 11.3.2 | 11 | whatever_happens_the_right_objects_arrive, random_steps_leave_nothing_behind |
+| REL-12 | What several publishers send is passed on once | SHOULD | 9.3 | 7.3 | 11 | a_new_publisher_takes_the_place_of_the_old_one, another_source_can_take_over |
+| REL-13 | A mandatory property that nobody knows: the subscriber gets UNSUPPORTED_EXTENSION | MUST | 2.5.1 | 3.7 | 13 | a_mandatory_property_that_the_relay_does_not_know |
+| REL-14 | A malformed track ends for all subscribers with MALFORMED_TRACK, and leaves the cache | MUST | 2.4.2 | 12.1 | 11 | a_malformed_track_ends_for_everybody |
+| REL-15 | An object that comes again with something else, or after a gap or an end that excludes it, makes the track malformed. So do two gaps of the same kind in one object | MUST | 9.1, 12.8, 12.9 | 7.1, 10.8, 10.9 | 11, 13 | a_malformed_track_is_noticed, a_fetch_finds_a_malformed_track_too |
+| REL-16 | No object leaves the cache after MAX_CACHE_DURATION | MUST | 12.3 | 10.3 | 11 | objects_expire, a_track_may_forbid_the_cache |
+| REL-17 | A FETCH gets what the cache has, and the publisher is asked for what is unknown | MUST | 9.1, 10.12.3 | 3.2, 7.1 | 11 | a_fetch_is_served_from_the_cache, the_publisher_fills_the_gaps_of_the_cache, a_fetch_gets_what_there_is |
+| REL-18 | FILL_TIMEOUT limits how long a FETCH waits. 0: not at all | MUST | 10.2.5 | 9.20.5 | 11 | a_fetch_does_not_wait_for_ever |
+| REL-19 | A relay that receives GOAWAY makes no new requests there | SHOULD | 9.5.1 | 9.2 | 11 | a_publisher_that_goes_away_gets_no_new_subscriptions |
 
 ## Unknown values
 
@@ -256,7 +331,9 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 1. **PUBLISH_OK at draft 18.** The table of message types in section 10 still lists `0x1E`. Section 10.5 and the change log say that
    PUBLISH is answered by REQUEST_OK, and that PUBLISH_OK is only a short name for it. We follow those, as moxygen does.
 2. **MAX_REQUEST_UPDATES.** A value of 0 is not "none allowed" but "no limit", so it protects nothing.
-3. **Not covered yet:** the rules for `.session` and other reserved namespaces, 0-RTT, session migration, and the token cache.
+3. **Not built:** 0-RTT, session-level tracks, and the cache for authorization tokens. We say so with MAX_AUTH_TOKEN_CACHE_SIZE 0, which
+   is the default, and a peer that uses it all the same is refused (REQ-5). Rules that only bind the application, as how to choose names
+   or groups, are not in the tables.
 4. **End of a FETCH at draft 18.** The draft contradicts itself on whether it is inclusive. We follow the definition of the field, as
    moxygen does.
 5. **IDs of an End of Range.** The drafts do not say clearly whether they are absolute or deltas. We take them as absolute, as moxygen
@@ -278,3 +355,6 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
     replace all old ones of that type, in every set.
 12. **Filters towards the publisher.** The relay asks for all objects, and filters on the way to the subscriber. So its cache has no holes,
     and one subscription serves everybody. It does not save traffic between the relay and the publisher.
+13. **Several publishers.** The relay subscribes to the one with the longest namespace, and among equals to the last. If that one refuses
+    or goes away, the next one is asked. moxygen does the same. Two publishers that both send with PUBLISH are not joined either: the
+    last one has the track.
