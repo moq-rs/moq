@@ -1,7 +1,7 @@
 //! Raw TS on one track. The oracle consumes arrival order separately from bytes.
 use super::*;
 use std::{cell::Cell, io::Write, path::Path};
-use tokio::time::timeout_at;
+use tokio::{sync::watch, time::timeout_at};
 
 const PACKET: usize = 188;
 const CHUNK: usize = 32 * PACKET;
@@ -89,6 +89,7 @@ impl Record {
         mut sub: Option<SubscriptionHandle>,
         restart: bool,
         deadline: Instant,
+        ready: watch::Sender<bool>,
     ) -> Result<()> {
         loop {
             if sub.is_none() {
@@ -110,6 +111,7 @@ impl Record {
                     }
                 }
             }
+            ready.send_replace(true);
             let mut current = sub.take().unwrap();
             let end = loop {
                 match timeout_at(deadline, next(&mut current)).await {
@@ -126,6 +128,7 @@ impl Record {
                     Err(_) => break "deadline".into(),
                 }
             };
+            ready.send_replace(false);
             self.ends.push(end);
             if !restart || self.objects.iter().any(|o| o.group >= 9) || Instant::now() >= deadline {
                 break;
@@ -173,6 +176,7 @@ pub(super) async fn test(case: Case, run: &mut Run<'_>, source: &Source) -> Resu
     let mut announcement = None;
     let mut namespaces = Vec::new();
     let mut join_offset = 0;
+    let (ready, mut subscribed) = watch::channel(false);
     let receive = async {
         if late {
             sleep_until(t0 + Duration::from_millis(8500)).await;
@@ -188,6 +192,7 @@ pub(super) async fn test(case: Case, run: &mut Run<'_>, source: &Source) -> Resu
                 initial,
                 restart,
                 t0 + SECOND * if restart { 40 } else { 30 },
+                ready,
             )
             .await
     };
@@ -221,8 +226,12 @@ pub(super) async fn test(case: Case, run: &mut Run<'_>, source: &Source) -> Resu
                 .starts
                 .partition_point(|&offset| offset < 9 * fixture.rate);
             let mut forward = forwarding(&track);
-            while !forward {
+            // A relay can request forwarding before the next downstream
+            // SUBSCRIBE_OK. Releasing the RAP then can lose the group head.
+            // The recovery clock still starts at PUBLISH_NAMESPACE.
+            while !forward || !*subscribed.borrow_and_update() {
                 tokio::select! {
+                    changed=subscribed.changed()=>changed?,
                     r=update(&mut track,&mut forward)=>r?,
                     req=new.next_request()=>match req?{
                         Some(Request::PublishNamespace(n))=>{namespaces.push(n.accept(PublishNamespaceOk::default())?);}
