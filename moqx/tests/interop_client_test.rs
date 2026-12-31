@@ -3,14 +3,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-fn example(name: &str) -> Command {
-    let file = format!("examples/{name}{}", std::env::consts::EXE_SUFFIX);
-    let exe = std::env::current_exe().unwrap();
-    let program = exe
-        .ancestors()
-        .map(|dir| dir.join(&file))
-        .find(|p| p.is_file())
-        .unwrap();
+fn app(program: &str) -> Command {
     let mut cmd = Command::new(program);
     for key in [
         "RELAY_URL",
@@ -29,7 +22,7 @@ fn example(name: &str) -> Command {
 }
 
 fn client() -> Command {
-    example("moq_interop_client")
+    app(env!("CARGO_BIN_EXE_moq_interop_client"))
 }
 
 #[test]
@@ -164,7 +157,7 @@ fn both_drafts_on_both_transports() {
     std::fs::write(&cert, made.cert.pem()).unwrap();
     std::fs::write(&key, made.signing_key.serialize_pem()).unwrap();
     let mut relay = Relay(
-        example("moq_relay_server")
+        app(env!("CARGO_BIN_EXE_moq_relay_server"))
             .args(["--listen", "127.0.0.1:0", "--endpoint", "/", "--cert"])
             .arg(&cert)
             .arg("--key")

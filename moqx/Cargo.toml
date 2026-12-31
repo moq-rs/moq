@@ -1,6 +1,7 @@
 [package]
-name = "examples"
-description = "Examples of MOQ"
+name = "moqx"
+description = "Async MoQ X Apps for publish/subscribe client and relay server"
+documentation = "https://docs.rs/moqx"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -8,14 +9,13 @@ rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-publish = false
+keywords.workspace = true
+categories.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
-
-[dev-dependencies]
 moqp.workspace = true
 moqt.workspace = true
 moqr.workspace = true
@@ -33,31 +33,32 @@ serde_yaml_ng.workspace = true
 bytes.workspace = true
 sansio.workspace = true
 rand.workspace = true
-ctrlc.workspace = true
-rcgen.workspace = true
 anyhow.workspace = true
 
-[[example]]
+[dev-dependencies]
+rcgen.workspace = true
+
+[[bin]]
 name = "chat_client"
-path = "examples/chat/client.rs"
+path = "bin/chat/client.rs"
 bench = false
 
-[[example]]
+[[bin]]
 name = "moq_date_server"
-path = "examples/date/moq_date_server.rs"
+path = "bin/date/moq_date_server.rs"
 bench = false
 
-[[example]]
+[[bin]]
 name = "moq_text_client"
-path = "examples/text/moq_text_client.rs"
+path = "bin/text/moq_text_client.rs"
 bench = false
 
-[[example]]
+[[bin]]
 name = "moq_relay_server"
-path = "examples/relay/moq_relay_server.rs"
+path = "bin/relay/moq_relay_server.rs"
 bench = false
 
-[[example]]
+[[bin]]
 name = "moq_interop_client"
-path = "examples/interop/moq_interop_client.rs"
+path = "bin/interop/moq_interop_client.rs"
 bench = false

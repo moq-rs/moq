@@ -1,7 +1,7 @@
-# Cargo loads every workspace member, even for a single example.
+# Cargo loads every workspace member, even for a single binary.
 **
 !Cargo.toml
-!examples/
+!moqx/
 !interop/
 !moqp/
 !moqr/

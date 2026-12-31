@@ -83,13 +83,13 @@ The [documentation](https://docs.rs/moqr) has a complete example.
 
 ## A complete relay
 
-[`moq_relay_server`](https://github.com/moq-rs/moq/tree/master/examples/examples/relay/moq_relay_server.rs) is
+[`moq_relay_server`](https://github.com/moq-rs/moq/tree/master/moqx/bin/relay/moq_relay_server.rs) is
 a relay for QUIC and WebTransport on one port. Its loop is in
-[`relay.rs`](https://github.com/moq-rs/moq/tree/master/examples/examples/util/relay.rs), with one task for each
+[`relay.rs`](https://github.com/moq-rs/moq/tree/master/moqx/src/relay.rs), with one task for each
 session:
 
 ```bash
-cargo run -p examples --example moq_relay_server -- --cert cert.pem --key key.pem
+cargo run -p moqx --bin moq_relay_server -- --cert cert.pem --key key.pem
 ```
 
 ## Settings
@@ -143,8 +143,8 @@ If all SUBSCRIBE_TRACKS together have too many ranges, a new one is refused with
 ## One track for many, without a relay
 
 `MoQSubscriptionForwarder` is the part that gives one track to many subscribers. It also works on its own, for
-a publisher that serves its subscribers itself, like the chat among the
-[examples](https://github.com/moq-rs/moq/tree/master/examples).
+a publisher that serves its subscribers itself, like the chat in
+[MoQ X Apps](https://github.com/moq-rs/moq/tree/master/moqx).
 
 ## Documentation
 

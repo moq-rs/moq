@@ -1,8 +1,5 @@
 //! Subscribes to a track and prints its objects, as moxygen's `moqtextclient` does.
 
-#[path = "../util/mod.rs"]
-mod util;
-
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -11,10 +8,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use moqt::proto::{
+use moqp::{
     AbsoluteLocation, DataStreamId, FullTrackName, LocationFilter, SubscribeRequest, TrackItem,
     TrackNamespace, Version,
 };
+use moqx::util;
 
 #[derive(Parser)]
 struct Args {

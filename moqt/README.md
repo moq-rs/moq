@@ -48,7 +48,7 @@ tokio = { version = "1", features = ["full"] }
 ## A client
 
 This program subscribes to the track of the
-[date server](https://github.com/moq-rs/moq/tree/master/examples#the-time) and prints its objects. It trusts the
+[date server](https://github.com/moq-rs/moq/tree/master/moqx#the-time) and prints its objects. It trusts the
 certificate in `cert.pem`, and nothing else.
 
 ```rust,no_run
@@ -228,16 +228,17 @@ cargo bench -p moqt --bench throughput
 
 `TOKIO_WORKER_THREADS` sets the number of threads.
 
-## Examples
+## MoQ X Apps
 
 | Program | What it shows |
 | --- | --- |
-| [`moq_date_server`](https://github.com/moq-rs/moq/tree/master/examples/examples/date/moq_date_server.rs) | publishes a track, as a server or to a relay |
-| [`moq_text_client`](https://github.com/moq-rs/moq/tree/master/examples/examples/text/moq_text_client.rs) | subscribes to a track |
-| [`chat_client`](https://github.com/moq-rs/moq/tree/master/examples/examples/chat/client.rs) | several peers that publish and subscribe |
-| [`moq_relay_server`](https://github.com/moq-rs/moq/tree/master/examples/examples/relay/moq_relay_server.rs) | stands between them, with [`moqr`](https://crates.io/crates/moqr) |
+| [`moq_date_server`](https://github.com/moq-rs/moq/tree/master/moqx/bin/date/moq_date_server.rs) | publishes a track, as a server or to a relay |
+| [`moq_text_client`](https://github.com/moq-rs/moq/tree/master/moqx/bin/text/moq_text_client.rs) | subscribes to a track |
+| [`chat_client`](https://github.com/moq-rs/moq/tree/master/moqx/bin/chat/client.rs) | several peers that publish and subscribe |
+| [`moq_relay_server`](https://github.com/moq-rs/moq/tree/master/moqx/bin/relay/moq_relay_server.rs) | stands between them, with [`moqr`](https://crates.io/crates/moqr) |
+| [`moq_interop_client`](https://github.com/moq-rs/moq/tree/master/moqx/bin/interop/moq_interop_client.rs) | tests a relay and reports TAP 14 results |
 
-[How to run them](https://github.com/moq-rs/moq/tree/master/examples)
+[How to run them](https://github.com/moq-rs/moq/tree/master/moqx)
 
 ## Documentation
 

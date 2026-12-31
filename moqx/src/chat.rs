@@ -11,22 +11,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use moqr::MoQSubscriptionForwarder;
-use moqt::proto::{
+use moqp::{
     BeginSubgroupOptions, DataStreamId, FullTrackName, LocationFilter, ObjectHeader, ObjectStatus,
     PublishDone, PublishDoneStatusCode, PublishNamespace, PublishNamespaceOk, ReceivedItem,
     RequestError, RequestErrorCode, RequestId, SubgroupIdFormat, SubscribeNamespace,
     SubscribeNamespaceOk, SubscribeRequest, TrackConsumer, TrackItem, TrackNamespace,
 };
+use moqr::MoQSubscriptionForwarder;
 use moqt::{Error, IncomingRequest, MoQSession, NamespaceEvent, NamespacePublishHandle, Request};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::timeout;
 
-#[path = "../util/forwarder.rs"]
-pub mod forwarder;
-
-use forwarder::Forwarder;
+use crate::forwarder::Forwarder;
 
 /// How long the others have for our last words.
 const FAREWELL: Duration = Duration::from_secs(2);

@@ -7,25 +7,20 @@
 //! SIGUSR1 sends GOAWAY to all clients. Ctrl-C and SIGTERM, with which systemd and Docker stop a
 //! program, close all sessions.
 
-#[path = "../util/relay.rs"]
-mod relay;
-#[path = "../util/mod.rs"]
-mod util;
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::pin;
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Parser};
+use moqp::{Goaway, SessionCloseErrorCode, TrackNamespace, Version};
 use moqr::{CacheSettings, RelaySettings};
-use moqt::proto::{Goaway, SessionCloseErrorCode, TrackNamespace, Version};
 use moqt::transport::quic::quinn::transport_config;
 use moqt::transport::web_transport::quinn::{QuinnWebTransport, server_config};
 use moqt::{Config, Connection, MoQRelaySession, Transport};
+use moqx::relay::Relay;
+use moqx::util;
 use tokio::task::JoinSet;
-
-use relay::Relay;
 
 #[derive(Parser)]
 struct Args {

@@ -21,13 +21,8 @@ use pki_types::{CertificateDer, PrivateKeyDer};
 /// Nothing here takes longer, unless it hangs.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `cargo test` builds the examples, next to the tests.
-fn example(name: &str) -> Command {
-    let test = std::env::current_exe().unwrap();
-    let file = format!("examples/{name}{}", std::env::consts::EXE_SUFFIX);
-    let programs = test.ancestors().map(|folder| folder.join(&file));
-    let program = programs.into_iter().find(|program| program.exists());
-    let mut command = Command::new(program.expect("run `cargo build --examples` first"));
+fn app(program: &str) -> Command {
+    let mut command = Command::new(program);
     command
         .env("RUST_LOG", "info")
         .stdin(Stdio::null())
@@ -100,7 +95,7 @@ struct DateServer {
 impl DateServer {
     fn start(name: &str, mode: &str) -> Self {
         let certificate = Certificate::new(name);
-        let mut command = example("moq_date_server");
+        let mut command = app(env!("CARGO_BIN_EXE_moq_date_server"));
         command
             .args(["--listen", "127.0.0.1:0", "--mode", mode])
             .arg("--cert")
@@ -124,7 +119,7 @@ impl DateServer {
     }
 
     fn client(&self, arguments: &[&str]) -> Program {
-        let mut command = example("moq_text_client");
+        let mut command = app(env!("CARGO_BIN_EXE_moq_text_client"));
         command
             .args(["--connect-url", &format!("moqt://{}", self.address)])
             .arg("--ca")
@@ -204,7 +199,7 @@ fn a_track_that_is_not_there() {
 
 #[test]
 fn a_version_that_nobody_knows() {
-    let mut command = example("moq_date_server");
+    let mut command = app(env!("CARGO_BIN_EXE_moq_date_server"));
     command.args(["--versions", "22,17"]);
     let output = Program::start(command).output();
     assert!(!output.status.success());
@@ -273,7 +268,7 @@ async fn assert_a_relay_gets_the_time(name: &str, version: Version, versions: &s
     let transport = QuinnTransport::server(runtime, local, quic).unwrap();
     let address = transport.local_addr().unwrap();
 
-    let mut command = example("moq_date_server");
+    let mut command = app(env!("CARGO_BIN_EXE_moq_date_server"));
     command
         .args(["--relay-url", &format!("moqt://{address}/live")])
         .arg("--ca")

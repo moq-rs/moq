@@ -2,11 +2,11 @@
 FROM rust:1-bookworm AS builder
 WORKDIR /build
 COPY . .
-RUN cargo build --release -p examples --example moq_interop_client --example moq_relay_server
+RUN cargo build --release -p moqx --bin moq_interop_client --bin moq_relay_server
 
 # Only used by loopback CI. No relay is shipped with a client.
 FROM scratch AS loopback
-COPY --from=builder /build/target/release/examples/moq_relay_server /
+COPY --from=builder /build/target/release/moq_relay_server /
 
 FROM debian:trixie-slim AS tools
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg python3 \
@@ -22,7 +22,7 @@ RUN set -eu; for f in manifest.py make-fixture.sh; do \
     echo '6d4c16063f572e4d57ad02dbca3c2e624917a360d87529f05121e8c74ec755df  manifest.py' | sha256sum -c -; \
     echo '7b8710ba3f13f7be3ddfee7f1ad0c825a117713713b1bde6e71b5e77275cc628  make-fixture.sh' | sha256sum -c -; \
     bash make-fixture.sh fixture
-COPY --from=builder /build/target/release/examples/moq_interop_client /usr/local/bin/
+COPY --from=builder /build/target/release/moq_interop_client /usr/local/bin/
 ENV MEDIA_PROFILE=cmsf
 USER 1000:65534
 
@@ -40,7 +40,7 @@ RUN set -eu; for f in make-fixture.sh check-ts.py; do \
     echo '7bd0d30c1b78b76ea9d3ace188cdd31f4ce14e97764c6bf1e69192e62daf725b  check-ts.py' | sha256sum -c -; \
     echo 'e456ef5dd5a6487f34e669195385a8bc00b06b6ab220c12f3302e51725d63ec0  make-fixture.sh' | sha256sum -c -; \
     mkdir fixture; bash make-fixture.sh fixture/fixture.ts
-COPY --from=builder /build/target/release/examples/moq_interop_client /usr/local/bin/
+COPY --from=builder /build/target/release/moq_interop_client /usr/local/bin/
 ENV MEDIA_PROFILE=ts
 USER 1000:65534
 
@@ -84,9 +84,9 @@ RUN sed -i '/^def run_media(/,/^def main(/ { \
     s/"--paced", "--loop", //; \
     s/f"namespace published namespace={namespace}" in output/"[moqt-session] live: awaiting subscriptions" in output/; \
     }' client.py
-COPY examples/examples/interop/media/live.py /app/live.py
+COPY moqx/bin/interop/media/live.py /app/live.py
 ENV MOQXR_ADAPTER=/app/live.py
-COPY --from=builder /build/target/release/examples/moq_interop_client /usr/local/bin/
+COPY --from=builder /build/target/release/moq_interop_client /usr/local/bin/
 ENV MEDIA_PROFILE=player
 USER 1000:65534
 ENTRYPOINT ["moq_interop_client"]

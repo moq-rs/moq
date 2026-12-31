@@ -84,8 +84,8 @@
 //! }
 //! ```
 //!
-//! The examples of the repository have [a loop for real
-//! sessions](https://github.com/moq-rs/moq/tree/master/examples/examples/util/relay.rs), with one
+//! MoQ X Apps provides [a loop for real
+//! sessions](https://github.com/moq-rs/moq/tree/master/moqx/src/relay.rs), with one
 //! task for each of them.
 //!
 //! # What to rely on

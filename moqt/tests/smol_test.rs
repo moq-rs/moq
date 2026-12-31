@@ -2,7 +2,7 @@
 //! tests with real sockets are on `tokio`.
 
 #[allow(dead_code)]
-#[path = "../../examples/examples/util/relay.rs"]
+#[path = "../../moqx/src/relay.rs"]
 mod relay;
 #[path = "common/sockets.rs"]
 mod sockets;

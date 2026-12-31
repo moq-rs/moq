@@ -4,7 +4,7 @@
 // One range is not the numbers in it.
 #![allow(clippy::single_range_in_vec_init)]
 
-#[path = "../../examples/examples/util/relay.rs"]
+#[path = "../../moqx/src/relay.rs"]
 mod relay;
 #[macro_use]
 #[path = "common/sockets.rs"]

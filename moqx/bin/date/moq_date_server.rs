@@ -6,9 +6,6 @@
 //! Without `--relay-url` it is a server, and everybody can subscribe. With it, it is
 //! a client that publishes to a relay.
 
-#[path = "../util/mod.rs"]
-mod util;
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::pin;
@@ -17,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
-use moqt::proto::{
+use moqp::{
     AbsoluteLocation, BeginSubgroupOptions, FullTrackName, LocationFilter, ObjectHeader,
     ObjectStatus, PublishRequest, RequestError, RequestErrorCode, RequestUpdate, RequestUpdateOk,
     ResetStreamErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRange, TrackNamespace, Version,
@@ -28,6 +25,7 @@ use moqt::{
     Config, Connection, Error, IncomingRequest, MoQSession, Request, StreamPublisher,
     TrackPublisher, Transport,
 };
+use moqx::util;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::sleep_until;
@@ -323,7 +321,7 @@ async fn main() -> Result<()> {
 mod tests {
     use std::sync::Arc;
 
-    use moqt::proto::{SubscribeRequest, TrackItem};
+    use moqp::{SubscribeRequest, TrackItem};
     use moqt::transport::quic::quinn::client_config;
     use moqt::transport::quic::quinn::rustls::{
         self, RootCertStore, pki_types::PrivatePkcs8KeyDer,
@@ -390,8 +388,8 @@ mod tests {
         if let Some((_, stream)) = publisher.stream.take() {
             stream.end_of_subgroup().unwrap();
         }
-        let ended = moqt::proto::PublishDoneStatusCode::TRACK_ENDED;
-        let done = moqt::proto::PublishDone::new(ended, "");
+        let ended = moqp::PublishDoneStatusCode::TRACK_ENDED;
+        let done = moqp::PublishDone::new(ended, "");
         publisher.track.publish_done(done).unwrap();
 
         let mut seen = std::collections::BTreeMap::new();

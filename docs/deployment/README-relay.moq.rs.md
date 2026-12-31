@@ -1,6 +1,6 @@
 # MoQ relay deployment - relay.moq.rs
 
-This guide deploys [`moq_relay_server`](../../examples/examples/relay/moq_relay_server.rs) on a public host, so that
+This guide deploys [`moq_relay_server`](../../moqx/bin/relay/moq_relay_server.rs) on a public host, so that
 other implementations of MoQT can test against it. The host is the one of `appr.tc`, and the relay runs next to
 AppRTC. If AppRTC leaves the host, nothing in this guide changes.
 
@@ -183,8 +183,8 @@ On the host:
 
 ```bash
 cd /opt/moq
-cargo build --release -p examples --example moq_relay_server --example moq_date_server --example moq_text_client
-cd target/release/examples
+cargo build --release -p moqx --bin moq_relay_server --bin moq_date_server --bin moq_text_client
+cd target/release
 sudo install -m 755 moq_relay_server moq_date_server moq_text_client /usr/local/bin/
 ```
 
@@ -294,13 +294,13 @@ From **another** machine, with a checkout, read the time with `moq_text_client`.
 transport. Over QUIC:
 
 ```bash
-RUST_LOG=info cargo run -p examples --example moq_text_client -- --connect-url moqt://relay.moq.rs --ca /etc/ssl/cert.pem --objects 3
+RUST_LOG=info cargo run -p moqx --bin moq_text_client -- --connect-url moqt://relay.moq.rs --ca /etc/ssl/cert.pem --objects 3
 ```
 
 Over WebTransport:
 
 ```bash
-RUST_LOG=info cargo run -p examples --example moq_text_client -- --connect-url https://relay.moq.rs --ca /etc/ssl/cert.pem --objects 3
+RUST_LOG=info cargo run -p moqx --bin moq_text_client -- --connect-url https://relay.moq.rs --ca /etc/ssl/cert.pem --objects 3
 ```
 
 Each says `connected with Draft22 over QUIC` or `over WebTransport`, prints three objects, one each second, and ends. Most of
@@ -378,5 +378,5 @@ because they use others, and so does the time, unless it is `moq-date`.
 
 ## CLI reference
 
-Run `moq_relay_server --help` for the authoritative options. The [README of the examples](../../examples#with-a-relay) has a
+Run `moq_relay_server --help` for the authoritative options. The [MoQ X Apps README](../../moqx#with-a-relay) has a
 table of them.

@@ -1,14 +1,49 @@
-# Examples
+<h1 align="center">
+ <a href="https://moq.rs"><img src="https://raw.githubusercontent.com/moq-rs/moq-rs.github.io/master/res/moq-rs.png" alt="moq.rs"></a>
+ <br>
+</h1>
+<p align="center">
+ <a href="https://github.com/moq-rs/moq/actions">
+  <img src="https://github.com/moq-rs/moq/workflows/cargo/badge.svg" alt="Build status">
+ </a>
+ <a href="https://deps.rs/repo/github/moq-rs/moq">
+  <img src="https://deps.rs/repo/github/moq-rs/moq/status.svg" alt="Dependency status">
+ </a>
+ <a href="https://crates.io/crates/moqx">
+  <img src="https://img.shields.io/crates/v/moqx.svg" alt="crates.io">
+ </a>
+ <a href="https://docs.rs/moqx">
+  <img src="https://docs.rs/moqx/badge.svg" alt="Documentation">
+ </a>
+ <a href="https://doc.rust-lang.org/1.6.0/complement-project-faq.html#why-dual-mitasl2-license">
+  <img src="https://img.shields.io/badge/license-MIT%2FApache--2.0-blue" alt="License: MIT/Apache 2.0">
+ </a>
+</p>
+<p align="center">
+ Media over QUIC - X Apps
+</p>
 
-Five programs built on [`moqt`](../moqt).
+`moqx` provides five command-line applications for Media over QUIC. The programs
+in [`bin/`](bin) use the components in [`src/`](src) to connect peers, forward
+tracks and run a relay. They use [`moqp`](https://docs.rs/moqp) for protocol
+types, [`moqt`](https://docs.rs/moqt) for async sessions and
+[`moqr`](https://docs.rs/moqr) for routing and caching.
+
+From the workspace root, run `cargo install --path moqx` to install all five
+programs. To install a published release from crates.io, use
+`cargo install moqx --locked`. Add `--bin moq_relay_server` to install only the
+relay. Run any installed program with `--help` to see its options.
+
+The examples below use `cargo run` from the workspace root and work without
+installation. The applications use Tokio and Quinn by default.
 
 | Program | What it does |
 | --- | --- |
-| [`moq_date_server`](examples/date/moq_date_server.rs) | publishes the time. Every minute is a group, with an object for the date and one for each second |
-| [`moq_text_client`](examples/text/moq_text_client.rs) | subscribes to a track and prints its objects |
-| [`chat_client`](examples/chat/client.rs) | a chat. Everybody publishes a track, and subscribes to those of the others |
-| [`moq_relay_server`](examples/relay/moq_relay_server.rs) | a relay with a cache, for QUIC and WebTransport on one port |
-| [`moq_interop_client`](examples/interop/moq_interop_client.rs) | tests a relay and reports the results in TAP 14 |
+| [`moq_date_server`](bin/date/moq_date_server.rs) | publishes the time. Every minute is a group, with an object for the date and one for each second |
+| [`moq_text_client`](bin/text/moq_text_client.rs) | subscribes to a track and prints its objects |
+| [`chat_client`](bin/chat/client.rs) | a chat. Everybody publishes a track, and subscribes to those of the others |
+| [`moq_relay_server`](bin/relay/moq_relay_server.rs) | a relay with a cache, for QUIC and WebTransport on one port |
+| [`moq_interop_client`](bin/interop/moq_interop_client.rs) | tests a relay and reports the results in TAP 14 |
 
 Contents: [a certificate](#a-certificate), [the time](#the-time), [with a relay](#with-a-relay),
 [the chat](#the-chat), [interop client](#interop-client), [common options](#common-options), [what to take from here](#what-to-take-from-here).
@@ -32,11 +67,11 @@ Without the last line, it would be the certificate of an authority, and clients 
 Without a relay, the date server waits for subscribers itself. Run each program in a terminal of its own:
 
 ```bash
-cargo run -p examples --example moq_date_server -- --cert cert.pem --key key.pem
+cargo run -p moqx --bin moq_date_server -- --cert cert.pem --key key.pem
 ```
 
 ```bash
-cargo run -p examples --example moq_text_client -- --connect-url moqt://localhost:9667 --ca cert.pem
+cargo run -p moqx --bin moq_text_client -- --connect-url moqt://localhost:9667 --ca cert.pem
 ```
 
 The client prints one number each second, and the date when a minute begins. More options:
@@ -52,18 +87,18 @@ The client prints one number each second, and the date when a minute begins. Mor
 ## With a relay
 
 ```bash
-cargo run -p examples --example moq_relay_server -- --cert cert.pem --key key.pem
+cargo run -p moqx --bin moq_relay_server -- --cert cert.pem --key key.pem
 ```
 
 It listens on port 9668, and its path is `/moq-relay`. The date server publishes there, and any number of
 clients read:
 
 ```bash
-cargo run -p examples --example moq_date_server -- --relay-url moqt://localhost:9668/moq-relay --ca cert.pem
+cargo run -p moqx --bin moq_date_server -- --relay-url moqt://localhost:9668/moq-relay --ca cert.pem
 ```
 
 ```bash
-cargo run -p examples --example moq_text_client -- --connect-url moqt://localhost:9668/moq-relay --ca cert.pem
+cargo run -p moqx --bin moq_text_client -- --connect-url moqt://localhost:9668/moq-relay --ca cert.pem
 ```
 
 | Option of the relay | Default | |
@@ -84,17 +119,17 @@ and end it. [This guide](../docs/deployment/README-relay.moq.rs.md) shows how to
 Everybody needs another name. Each line goes to all others in the same chat, and `/leave` ends it:
 
 ```bash
-cargo run -p examples --example chat_client -- --connect-url moqt://localhost:9668/moq-relay --ca cert.pem --chat-id room --username bob
+cargo run -p moqx --bin chat_client -- --connect-url moqt://localhost:9668/moq-relay --ca cert.pem --chat-id room --username bob
 ```
 
 It also works without a relay. One of them listens, and the others connect to it:
 
 ```bash
-cargo run -p examples --example chat_client -- --listen '[::]:9777' --cert cert.pem --key key.pem --chat-id room --username bob
+cargo run -p moqx --bin chat_client -- --listen '[::]:9777' --cert cert.pem --key key.pem --chat-id room --username bob
 ```
 
 ```bash
-cargo run -p examples --example chat_client -- --connect-url moqt://localhost:9777 --ca cert.pem --chat-id room --username alice
+cargo run -p moqx --bin chat_client -- --connect-url moqt://localhost:9777 --ca cert.pem --chat-id room --username alice
 ```
 
 ## Interop client
@@ -104,8 +139,8 @@ against a relay. Select one with `--test`. The client acts as both publisher and
 It writes TAP 14 to stdout and logs to stderr. Use `--list` to see the test names.
 
 ```bash
-cargo run -p examples --example moq_interop_client -- --relay moqt://relay.moq.rs:443
-cargo run -p examples --example moq_interop_client -- --relay https://relay.moq.rs:443 --draft 18 --test data-subgroup-basic
+cargo run -p moqx --bin moq_interop_client -- --relay moqt://relay.moq.rs:443
+cargo run -p moqx --bin moq_interop_client -- --relay https://relay.moq.rs:443 --draft 18 --test data-subgroup-basic
 ```
 
 For the local relay above use `--relay moqt://127.0.0.1:9668/moq-relay --ca cert.pem`.
@@ -197,14 +232,15 @@ the URL is not in the certificate.
 
 | File | What is in it |
 | --- | --- |
-| [`util/mod.rs`](examples/util/mod.rs) | certificates, and a connection to a host with several addresses |
-| [`util/forwarder.rs`](examples/util/forwarder.rs) | one track for many subscribers, with `MoQSubscriptionForwarder` and a task for each of them |
-| [`util/relay.rs`](examples/util/relay.rs) | the loop around `MoQRelay`, with a task for each session |
+| [`src/chat.rs`](src/chat.rs) | publish a chat track, discover peers and subscribe to their messages |
+| [`src/util.rs`](src/util.rs) | certificates, and a connection to a host with several addresses |
+| [`src/forwarder.rs`](src/forwarder.rs) | one track for many subscribers, with `MoQSubscriptionForwarder` and a task for each of them |
+| [`src/relay.rs`](src/relay.rs) | the loop around `MoQRelay`, with a task for each session |
 
 ## Tests
 
 The tests in [`tests`](tests) start these programs and look at what they print:
 
 ```bash
-cargo test -p examples
+cargo test -p moqx
 ```
