@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use moqp::{
+use moqt::proto::{
     BeginSubgroupOptions, FullTrackName, GroupOrder, ObjectHeader, ObjectStatus, Properties,
     PropertyValue, PublishDone, PublishDoneStatusCode, PublishNamespace, ReceivedItem,
     SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackItem, TrackNamespace, property,

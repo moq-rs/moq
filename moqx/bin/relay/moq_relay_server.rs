@@ -13,8 +13,8 @@ use std::pin::pin;
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Parser};
-use moqp::{Goaway, SessionCloseErrorCode, TrackNamespace, Version};
 use moqr::{CacheSettings, RelaySettings};
+use moqt::proto::{Goaway, SessionCloseErrorCode, TrackNamespace, Version};
 use moqt::transport::quic::quinn::transport_config;
 use moqt::transport::web_transport::quinn::{QuinnWebTransport, server_config};
 use moqt::{Config, Connection, MoQRelaySession, Transport};

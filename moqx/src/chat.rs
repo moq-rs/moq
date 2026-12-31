@@ -11,13 +11,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use moqp::{
+use moqr::MoQSubscriptionForwarder;
+use moqt::proto::{
     BeginSubgroupOptions, DataStreamId, FullTrackName, LocationFilter, ObjectHeader, ObjectStatus,
     PublishDone, PublishDoneStatusCode, PublishNamespace, PublishNamespaceOk, ReceivedItem,
     RequestError, RequestErrorCode, RequestId, SubgroupIdFormat, SubscribeNamespace,
     SubscribeNamespaceOk, SubscribeRequest, TrackConsumer, TrackItem, TrackNamespace,
 };
-use moqr::MoQSubscriptionForwarder;
 use moqt::{Error, IncomingRequest, MoQSession, NamespaceEvent, NamespacePublishHandle, Request};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};

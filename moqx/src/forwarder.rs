@@ -6,8 +6,8 @@ use std::future::pending;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use moqp::{DataStreamId, ResetStreamErrorCode, SubscribeRequest, TrackItem};
 use moqr::{MoQSubscriptionForwarder, SubscriberId};
+use moqt::proto::{DataStreamId, ResetStreamErrorCode, SubscribeRequest, TrackItem};
 use moqt::{Error, IncomingRequest, StreamPublisher};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;

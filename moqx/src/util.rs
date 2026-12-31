@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use moqp::Version;
+use moqt::proto::Version;
 use moqt::transport::quic::quinn::quinn::ClientConfig;
 use moqt::transport::quic::quinn::rustls::pki_types::pem::PemObject;
 use moqt::transport::quic::quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
