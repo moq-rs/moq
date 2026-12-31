@@ -53,7 +53,7 @@ jobs:
               failed=1
               if [[ "$profile" == player ]]; then
                 # Show the upstream diagnostic only for this credential-free loopback URL.
-                docker run --rm --network host --entrypoint python3 media:player /app/client.py \
+                docker run --rm --network host --entrypoint python3 media:player /app/live.py \
                   --test publish-subscribe-media --verbose --relay moqt://127.0.0.1:4443 --tls-disable-verify || true
               fi
             fi

@@ -173,8 +173,9 @@ TSDuck, and `MEDIA_TS_CHECKER` pointing to the matching `check-ts.py`. The
 from [runner PR 209](https://github.com/englishm/moq-interop-runner/pull/209)
 because the base runner lacks the step, multi-program and restart modes.
 The player image supplies the reference adapter (`MOQXR_ADAPTER`), publisher
-(`MOQXR_BIN`), subscriber (`MOQY_BIN`) and video (`MOQXR_FIXTURE`). The adapter
-handles TLS verification and does not expose the native session metadata.
+(`MOQXR_BIN`), subscriber (`MOQY_BIN`) and video (`MOQXR_FIXTURE`). FFmpeg loops the bundled H.264 fixture at its native rate and passes fragmented
+MP4 to moqxr over stdin without transcoding. Live input lets moqxr republish
+the catalog once a second. The adapter handles TLS verification and does not expose the native session metadata.
 
 The [media workflow](../.github/workflows/interop-media.yml) tests the four
 images against a loopback relay. They are built separately from the published

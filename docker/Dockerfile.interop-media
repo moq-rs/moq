@@ -70,19 +70,29 @@ RUN set -eu; \
 FROM debian:trixie-slim AS player
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl python3 \
-    libavcodec61 libavutil59 libswscale8 libswresample5 libsdl2-2.0-0 \
+    ffmpeg libsdl2-2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=moqy /opt/player /opt/player
 ENV MOQY_BIN=/opt/player/bin/moqy
 RUN set -eu; \
-    curl -fsSL https://github.com/openmoq/moqxr/releases/download/v0.4.10/openmoq-publisher-v0.4.10-Linux.tar.gz -o pub.tgz; \
+    curl -fsSL https://github.com/openmoq/moqxr/releases/download/v0.4.31/openmoq-publisher-v0.4.31-Linux.tar.gz -o pub.tgz; \
     curl -fsSL https://raw.githubusercontent.com/openmoq/moqxr/d6a19ab103ab64c0743b7e83272c72cc9cd5b6dd/tests/fixtures/locmaf-publisher.mp4 -o fixture.mp4; \
     curl -fsSL https://raw.githubusercontent.com/englishm/moq-interop-runner/5de67780c38a559d1fd6ce38618f7cf0007d3626/builds/moqxr/client.py -o client.py; \
-    echo '93f76d62894a091f27fd1bc007d960d08ae9f5d0bb612fac02fbb8302af6ebd2  pub.tgz' | sha256sum -c -; \
+    echo '4501ef06df3cc80946ce7bd8646d6407e3da0f6748f64ad84094ae6cbbde0e90  pub.tgz' | sha256sum -c -; \
     echo '66e3890ac4f60d166f4e6d87b94bd4dc21d9791648518466fa77526f0f23bc83  fixture.mp4' | sha256sum -c -; \
     echo 'e9f68f3bba50272e33d4ce54407c80e0038d64188b4566a2e7cbb92a54a0cd2f  client.py' | sha256sum -c -; \
     tar xzf pub.tgz; rm pub.tgz; \
-    ln -s openmoq-publisher-v0.4.10-Linux/openmoq-publisher openmoq-publisher
+    ln -s openmoq-publisher-v0.4.31-Linux/openmoq-publisher openmoq-publisher
+# Adapt only publisher input and the readiness marker in the pinned adapter.
+# In draft 22 moqxr logs "live: awaiting subscriptions" after REQUEST_OK.
+# Keep the upstream player shutdown, eight-second deadline and frame oracle.
+RUN sed -i '/^def run_media(/,/^def main(/ { \
+    s/"--input", os.environ.get("MOQXR_FIXTURE", ".*"),/"--input", "-",/; \
+    s/"--paced", "--loop", //; \
+    s/f"namespace published namespace={namespace}" in output/"[moqt-session] live: awaiting subscriptions" in output/; \
+    }' client.py
+COPY examples/examples/interop/media/live.py /app/live.py
+ENV MOQXR_ADAPTER=/app/live.py
 COPY --from=builder /build/target/release/examples/moq_interop_client /usr/local/bin/
 ENV MEDIA_PROFILE=player
 USER 1000:65534
