@@ -1,13 +1,14 @@
 //! Test a relay with the moq-interop-runner client interface. Only TAP goes to stdout.
 mod cases;
 mod data;
+mod tap;
 mod tls;
 #[path = "../util/mod.rs"]
 mod util;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -15,6 +16,7 @@ use clap::{Parser, ValueEnum};
 use moqt::MoQSession;
 use moqt::proto::Version;
 use moqt::transport::quic::quinn::{quinn::ConnectionId, rustls::ClientConfig};
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 use cases::Case;
@@ -62,8 +64,8 @@ fn drafts(value: &str) -> Result<&'static [Version]> {
 
 struct Session {
     role: &'static str,
-    session: MoQSession,
-    cid: u128,
+    session: Option<MoQSession>,
+    cid: Arc<OnceLock<u128>>,
 }
 
 struct Run<'a> {
@@ -72,110 +74,111 @@ struct Run<'a> {
     sessions: Vec<Session>,
 }
 
+/// Bound each protocol wait independently of the scenario deadline.
+async fn wait_for<T>(limit: Duration, what: &str, operation: impl Future<Output = T>) -> Result<T> {
+    timeout(limit, operation).await.with_context(|| {
+        format!(
+            "timed out waiting for {what} after {} ms",
+            limit.as_millis()
+        )
+    })
+}
+
 impl Run<'_> {
     async fn connect(&mut self, role: &'static str) -> Result<MoQSession> {
-        let mut cid = 0;
+        // Keep the Initial DCID even when SETUP fails or the scenario times out.
+        self.sessions.push(Session {
+            role,
+            session: None,
+            cid: Arc::default(),
+        });
+        let attempt = self.sessions.last_mut().unwrap();
         let connect = util::connect_with(
             &self.args.relay,
             self.tls.clone(),
             self.args.draft,
             Duration::from_millis(900),
             |config| {
-                let id = rand::random::<u128>();
-                cid = id;
+                attempt.cid = Arc::default();
+                let cid = attempt.cid.clone();
                 config.initial_dst_cid_provider(Arc::new(move || {
+                    let id = cid.get_or_init(rand::random::<u128>);
                     ConnectionId::new(&id.to_be_bytes())
                 }));
             },
         );
-        let session = timeout(Duration::from_secs(5), connect)
-            .await
-            .context("SETUP timed out")?
+        let session = wait_for(Duration::from_secs(5), &format!("{role} SETUP"), connect)
+            .await?
             .with_context(|| format!("{role} SETUP"))?;
-        self.sessions.push(Session {
-            role,
-            session: session.clone(),
-            cid,
-        });
+        attempt.session = Some(session.clone());
         Ok(session)
     }
 
-    fn check_sessions(&self) -> Result<()> {
-        for s in &self.sessions {
-            ensure!(
-                !s.session.with(|core, _| core.is_closed())?,
-                "{} session closed",
-                s.role
-            );
+    // Drain in parallel so a five-session scenario has one shutdown deadline.
+    // Unlike close(), drain() returns the transport or protocol error.
+    async fn finish(&self) -> Result<()> {
+        let mut drains = JoinSet::new();
+        for attempt in &self.sessions {
+            if let Some(session) = &attempt.session {
+                ensure!(
+                    !session.with(|core, _| core.is_closed())?,
+                    "{} session closed",
+                    attempt.role
+                );
+                let role = attempt.role;
+                let session = session.clone();
+                drains.spawn(async move {
+                    session
+                        .drain()
+                        .await
+                        .with_context(|| format!("{role} shutdown"))
+                });
+            }
+        }
+        while let Some(result) = drains.join_next().await {
+            result??;
         }
         Ok(())
-    }
-
-    fn report(&self, index: usize, test: Case, elapsed: Duration, outcome: &Result<()>) {
-        let status = if outcome.is_ok() { "ok" } else { "not ok" };
-        println!("{status} {index} - {}", test.name());
-        println!("  ---\n  duration_ms: {}", elapsed.as_millis());
-        if let Err(error) = outcome {
-            // A peer's reason phrase must not inject TAP records or YAML.
-            let message: String = format!("{error:#}")
-                .chars()
-                .map(|c| {
-                    if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-                        ' '
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            println!("  message: '{}'", message.replace('\'', "''"));
-        }
-        if !self.sessions.is_empty() {
-            println!("  sessions:");
-        }
-        for s in &self.sessions {
-            let version = s.session.version().alpn();
-            println!("    {}:\n      moqt_version: {version}", s.role);
-            if self.args.relay.is_web_transport {
-                println!(
-                    "      transport: webtransport-h3\n      alpn: h3\n      webtransport_protocol: {version}"
-                );
-            } else {
-                println!("      transport: quic\n      alpn: {version}");
-            }
-            println!(
-                "      quic_initial_destination_connection_id: \"{:032x}\"",
-                s.cid
-            );
-        }
-        println!("  ...");
     }
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<ExitCode> {
-    let args = Args::parse();
+async fn main() -> ExitCode {
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        Err(error) if !error.use_stderr() => error.exit(),
+        Err(error) => {
+            let _ = error.print();
+            println!("TAP version 14\n1..1");
+            return tap::bail_out("invalid client configuration (see stderr)");
+        }
+    };
     let all = Case::value_variants();
     if args.list {
         for test in all {
             println!("{}", test.name());
         }
-        return Ok(ExitCode::SUCCESS);
+        return ExitCode::SUCCESS;
     }
     let tests: Vec<_> = all
         .iter()
         .copied()
         .filter(|t| args.test.is_empty() || args.test == t.name())
         .collect();
+    tap::header(&args, tests.len().max(1));
     if tests.is_empty() {
-        eprintln!("Unknown test: {}", args.test);
-        return Ok(ExitCode::from(127));
+        return tap::unsupported(&args.test);
     }
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or(if args.verbose { "debug" } else { "warn" }),
-    )
-    .init();
-    let tls = tls::config(&args.ca, args.tls_disable_verify)?;
-    println!("TAP version 14\n1..{}", tests.len());
+    let mut logger =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"));
+    if args.verbose {
+        logger.filter_module(module_path!(), log::LevelFilter::Debug);
+    }
+    logger.init();
+    let tls = match tls::config(&args.ca, args.tls_disable_verify) {
+        Ok(tls) => tls,
+        Err(error) => return tap::bail_out(&format!("TLS initialization failed: {error:#}")),
+    };
     let mut exit = ExitCode::SUCCESS;
     for (i, test) in tests.into_iter().enumerate() {
         let mut run = Run {
@@ -183,20 +186,30 @@ async fn main() -> Result<ExitCode> {
             tls: &tls,
             sessions: Vec::new(),
         };
+        log::debug!("running {}", test.name());
         let start = Instant::now();
-        let result = timeout(test.limit(), test.run(&mut run))
-            .await
-            .context("test deadline exceeded")
-            .and_then(|r| r)
-            .and_then(|_| run.check_sessions());
-        run.report(i + 1, test, start.elapsed(), &result);
+        let result = wait_for(test.limit(), &test.name(), async {
+            test.run(&mut run).await?;
+            wait_for(
+                Duration::from_secs(2),
+                "graceful session shutdown",
+                run.finish(),
+            )
+            .await?
+        })
+        .await
+        .and_then(|result| result);
+        if let Err(error) = tap::report(&run, i + 1, test, start.elapsed(), &result) {
+            return tap::bail_out(&format!("cannot encode diagnostics: {error}"));
+        }
         if result.is_err() {
             exit = ExitCode::FAILURE;
-        }
-        for session in run.sessions {
-            let _ = timeout(Duration::from_millis(200), session.session.close()).await;
+            // A failed or cancelled scenario may still have active requests.
+            for session in run.sessions.into_iter().filter_map(|s| s.session) {
+                let _ = timeout(Duration::from_millis(200), session.close()).await;
+            }
         }
     }
     sleep(Duration::from_millis(200)).await;
-    Ok(exit)
+    exit
 }

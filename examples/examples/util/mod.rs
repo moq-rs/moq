@@ -31,7 +31,7 @@ pub fn parse_versions(text: &str) -> Result<Version> {
 #[derive(Debug, Clone)]
 pub struct Url {
     /// `moqt` has only one kind of URI. The transport decides.
-    uri: MoQUri,
+    pub(super) uri: MoQUri,
     pub is_web_transport: bool,
 }
 
