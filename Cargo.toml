@@ -7,26 +7,26 @@ members = [
     "interop", # Interop Tests
     "reserved/moqa", # Agent
     "reserved/moqb", # Broker
-    "reserved/moqc", # Async MoQ Publish/Subscribe Client App
+    "reserved/moqc", # Client
     "reserved/moqd", # Delegator
-    "reserved/moqe", # Extension # To be published
-    "reserved/moqf", # Format    # To be published
-    "reserved/moqg", # Geocode   # To be published
-    "reserved/moqh", # High Profile
-    "reserved/moqi", # Integration
-    "reserved/moqj", # Javascript
-    "reserved/moqk", # Kia
+    "reserved/moqe", # Extension
+    "reserved/moqf", # Format
+    "reserved/moqg", # Geocode
+    "reserved/moqh", # Hub
+    "reserved/moqi", # Interface
+    "reserved/moqj", # Josn
+    "reserved/moqk", # Kernel
     "reserved/moql", # Lite/LOC
     "reserved/moqm", # Media
     "reserved/moqn", # Network
     "reserved/moqo", # Operation
-    "reserved/moqq", # Quic
-    "reserved/moqs", # Async MoQ Relay Server App
+    "reserved/moqq", # QoS
+    "reserved/moqs", # Server
     "reserved/moqu", # Universal
     "reserved/moqv", # Video/Voice
     "reserved/moqw", # WebAssembly
-    "reserved/moqy", # Yet
-    "reserved/moqz", # Zoo # To be published
+    "reserved/moqy", # Yet Another MoQ
+    "reserved/moqz", # Zero-RTT
 ]
 resolver = "2"
 
