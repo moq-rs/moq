@@ -160,8 +160,7 @@ docker run --rm -e RELAY_URL=moqt://relay.moq.rs:443 moq-media:cmsf --test cmsf-
 | Docker target and profile | Scenarios | Verification |
 | --- | --- | --- |
 | `cmsf` | `cmsf-live-join`, `cmsf-late-join-idle-catalog` | Catalog, manifest hashes, ordering, FFprobe frame counts and live delivery |
-| `ts` | `ts-carriage-integrity`, `ts-late-subscriber`, `ts-clock-step`, `ts-multi-program` | Raw TS on track `ts`, checked against the fixture and arrival log |
-| `restart` | `ts-publisher-restart` | Abrupt publisher loss at 8 s, new session at 9 s and recovery within 5 s |
+| `ts` | `ts-carriage-integrity`, `ts-late-subscriber` | Raw TS on track `ts`, checked against the fixture and arrival log |
 | `player` | `publish-subscribe-media` | Draft 22 only. The runner’s moqxr/moqy adapter requires two decoded frames and a clean player exit |
 
 For native runs, pass `--profile` and set `MEDIA_FIXTURE_DIR` to the generated
@@ -169,15 +168,14 @@ fixture directory. Each run picks a fresh 128-bit ID. For debugging, set
 `MEDIA_RUN_ID` to 32 lowercase hexadecimal digits. CMSF requires FFprobe. The catalog stays idle for 70 seconds
 by default. Set `MEDIA_IDLE_SECS` for development runs. TS also requires Python,
 TSDuck, and `MEDIA_TS_CHECKER` pointing to the matching `check-ts.py`. The
-[media Dockerfile](../docker/Dockerfile.interop-media) pins the extended scripts
-from [runner PR 209](https://github.com/englishm/moq-interop-runner/pull/209)
-because the base runner lacks the step, multi-program and restart modes.
+[media Dockerfile](../docker/Dockerfile.interop-media) pins the fixture generator and checker
+to the same runner revision as the TAP parser.
 The player image supplies the reference adapter (`MOQXR_ADAPTER`), publisher
 (`MOQXR_BIN`), subscriber (`MOQY_BIN`) and video (`MOQXR_FIXTURE`). FFmpeg loops the bundled H.264 fixture at its native rate and passes fragmented
 MP4 to moqxr over stdin without transcoding. Live input lets moqxr republish
 the catalog once a second. The adapter handles TLS verification and does not expose the native session metadata.
 
-The [media workflow](../.github/workflows/interop-media.yml) tests the four
+The [media workflow](../.github/workflows/interop-media.yml) tests the three
 images against a loopback relay. They are built separately from the published
 control client.
 
