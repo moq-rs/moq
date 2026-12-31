@@ -115,13 +115,12 @@ jobs:
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-      # Also fails when moqp or moqr reads a clock (their clippy.toml), or when a
-      # public type is not `#[non_exhaustive]` (the workspace lints).
+      # Check the workspace lints, including await_holding_lock, on every transport.
       - name: Run clippy
         uses: actions-rs/cargo@v1
         with:
           command: clippy
-          args: --workspace --all-targets
+          args: --workspace --all-targets --all-features
       - name: Check formating
         uses: actions-rs/cargo@v1
         with:
