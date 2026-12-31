@@ -26,8 +26,7 @@ bytes.workspace = true
 log.workspace = true
 thiserror.workspace = true
 quinn.workspace = true
-## Only what works on any runtime. `quinn` needs the same.
-tokio = { workspace = true, features = ["sync"] }
+event-listener.workspace = true
 boring = { workspace = true, optional = true }
 quiche = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
