@@ -6,37 +6,42 @@ use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use moqt::proto::{
     BeginSubgroupOptions, FullTrackName, GroupOrder, ObjectHeader, ObjectStatus, Properties,
-    PropertyValue, PublishDone, PublishDoneStatusCode, ReceivedItem, SubgroupIdFormat, SubscribeOk,
-    SubscribeRequest, TrackItem, TrackNamespace, property,
+    PropertyValue, PublishDone, PublishDoneStatusCode, PublishNamespace, ReceivedItem,
+    SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackItem, TrackNamespace, property,
 };
 use moqt::{MoQSession, Request, SubscriptionHandle, TrackPublisher};
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 
-use super::{Run, cases::announce};
+use super::{Run, wait_for};
 
 const TUPLE: &str = "moq-test-00/0/0/0/2/4/5/64/32/2/1/1/0/-1/-1/0";
 const PHASE: Duration = Duration::from_secs(5);
 
 pub(super) async fn test(run: &mut Run<'_>, prefix: TrackNamespace) -> Result<()> {
     let publisher = run.connect("publisher").await?;
-    let _published = timeout(PHASE, announce(&publisher, &prefix))
-        .await
-        .context("PUBLISH_NAMESPACE timed out")??;
+    let request = PublishNamespace::new(prefix.clone());
+    let _published = wait_for(
+        PHASE,
+        "PUBLISH_NAMESPACE response",
+        publisher.publish_namespace(request),
+    )
+    .await??;
     let subscriber = run.connect("subscriber").await?;
     let namespace = prefix.join(&TrackNamespace::new(TUPLE.split('/')));
     let mut req = SubscribeRequest::new(FullTrackName::new(namespace, "track"));
     req.params.group_order = Some(GroupOrder::OldestFirst);
     let subscribe = async { Ok(subscriber.subscribe(req).await?) };
-    let ((track, tuple), subscription) = timeout(PHASE, async {
-        tokio::try_join!(accept(&publisher, &prefix), subscribe)
-    })
-    .await
-    .context("SUBSCRIBE timed out")??;
-    timeout(Duration::from_secs(10), async {
-        tokio::try_join!(send(track, tuple), receive(subscription))
-    })
-    .await
-    .context("object delivery timed out")??;
+    let ((track, tuple), subscription) =
+        wait_for(PHASE, "upstream and downstream SUBSCRIBE", async {
+            tokio::try_join!(accept(&publisher, &prefix), subscribe)
+        })
+        .await??;
+    wait_for(
+        Duration::from_secs(10),
+        "object delivery and PUBLISH_DONE",
+        async { tokio::try_join!(send(track, tuple), receive(subscription)) },
+    )
+    .await??;
     Ok(())
 }
 

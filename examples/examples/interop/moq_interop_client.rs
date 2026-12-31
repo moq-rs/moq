@@ -16,6 +16,7 @@ use clap::{Parser, ValueEnum};
 use moqt::MoQSession;
 use moqt::proto::Version;
 use moqt::transport::quic::quinn::{quinn::ConnectionId, rustls::ClientConfig};
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 use cases::Case;
@@ -73,6 +74,16 @@ struct Run<'a> {
     sessions: Vec<Session>,
 }
 
+/// Bound each protocol wait independently of the scenario deadline.
+async fn wait_for<T>(limit: Duration, what: &str, operation: impl Future<Output = T>) -> Result<T> {
+    timeout(limit, operation).await.with_context(|| {
+        format!(
+            "timed out waiting for {what} after {} ms",
+            limit.as_millis()
+        )
+    })
+}
+
 impl Run<'_> {
     async fn connect(&mut self, role: &'static str) -> Result<MoQSession> {
         // Keep the Initial DCID even when SETUP fails or the scenario times out.
@@ -96,15 +107,17 @@ impl Run<'_> {
                 }));
             },
         );
-        let session = timeout(Duration::from_secs(5), connect)
-            .await
-            .context("SETUP timed out")?
+        let session = wait_for(Duration::from_secs(5), &format!("{role} SETUP"), connect)
+            .await?
             .with_context(|| format!("{role} SETUP"))?;
         attempt.session = Some(session.clone());
         Ok(session)
     }
 
-    fn check_sessions(&self) -> Result<()> {
+    // Drain in parallel so a five-session scenario has one shutdown deadline.
+    // Unlike close(), drain() returns the transport or protocol error.
+    async fn finish(&self) -> Result<()> {
+        let mut drains = JoinSet::new();
         for attempt in &self.sessions {
             if let Some(session) = &attempt.session {
                 ensure!(
@@ -112,7 +125,18 @@ impl Run<'_> {
                     "{} session closed",
                     attempt.role
                 );
+                let role = attempt.role;
+                let session = session.clone();
+                drains.spawn(async move {
+                    session
+                        .drain()
+                        .await
+                        .with_context(|| format!("{role} shutdown"))
+                });
             }
+        }
+        while let Some(result) = drains.join_next().await {
+            result??;
         }
         Ok(())
     }
@@ -161,19 +185,26 @@ async fn main() -> ExitCode {
             sessions: Vec::new(),
         };
         let start = Instant::now();
-        let result = timeout(test.limit(), test.run(&mut run))
-            .await
-            .context("test deadline exceeded")
-            .and_then(|r| r)
-            .and_then(|_| run.check_sessions());
+        let result = wait_for(test.limit(), &test.name(), async {
+            test.run(&mut run).await?;
+            wait_for(
+                Duration::from_secs(2),
+                "graceful session shutdown",
+                run.finish(),
+            )
+            .await?
+        })
+        .await
+        .and_then(|result| result);
         if let Err(error) = tap::report(&run, i + 1, test, start.elapsed(), &result) {
             return tap::bail_out(&format!("cannot encode diagnostics: {error}"));
         }
         if result.is_err() {
             exit = ExitCode::FAILURE;
-        }
-        for session in run.sessions.into_iter().filter_map(|s| s.session) {
-            let _ = timeout(Duration::from_millis(200), session.close()).await;
+            // A failed or cancelled scenario may still have active requests.
+            for session in run.sessions.into_iter().filter_map(|s| s.session) {
+                let _ = timeout(Duration::from_millis(200), session.close()).await;
+            }
         }
     }
     sleep(Duration::from_millis(200)).await;

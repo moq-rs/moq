@@ -11,10 +11,12 @@ use moqt::{
     Error, MoQSession, NamespaceEvent, PublishNamespaceHandle, Request, SubscribeNamespaceHandle,
     TrackPublisher,
 };
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 
-use super::{Run, data};
+use super::{Run, data, wait_for};
 use NamespaceEvent::{Namespace, NamespaceDone};
+
+const RESPONSE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(super) enum Case {
@@ -37,30 +39,36 @@ impl Case {
 
     pub(super) fn limit(self) -> Duration {
         Duration::from_millis(match self {
-            Self::SetupOnly => 2000,
+            Self::SetupOnly | Self::SubscribeError | Self::RendezvousTimeout => 2000,
             Self::AnnounceSubscribe => 3000,
             Self::SubscribeBeforeAnnounce => 3500,
             Self::SubscribeNamespaceLifecycle => 5000,
             Self::PublishNamespaceMultiPublisherRetention => 8000,
             Self::DataSubgroupBasic => 30000,
-            _ => 7000, // Allow SETUP before the two-second request deadline.
+            Self::AnnounceOnly | Self::PublishNamespaceDone => 7000, // Allow SETUP before the two-second request deadline.
         })
     }
 
     pub(super) async fn run(self, run: &mut Run<'_>) -> Result<()> {
-        let prefix = TrackNamespace::new([
-            "moq-test".to_owned(),
-            self.name(),
-            format!("{:032x}", rand::random::<u128>()),
-        ]);
+        // The original scenarios specify a fixed namespace. The discovery
+        // and data-plane scenarios require a unique prefix per run.
+        let prefix = match self {
+            Self::SubscribeNamespaceLifecycle
+            | Self::PublishNamespaceMultiPublisherRetention
+            | Self::DataSubgroupBasic => TrackNamespace::new([
+                "moq-test".to_owned(),
+                self.name(),
+                format!("{:032x}", rand::random::<u128>()),
+            ]),
+            _ => TrackNamespace::new(["moq-test", "interop"]),
+        };
         match self {
             Self::SetupOnly => {
                 run.connect("client").await?;
             }
             Self::AnnounceOnly | Self::PublishNamespaceDone => {
                 let publisher = run.connect("publisher").await?;
-                let handle =
-                    timeout(Duration::from_secs(2), announce(&publisher, &prefix)).await??;
+                let handle = announce(&publisher, &prefix).await?;
                 if matches!(self, Self::PublishNamespaceDone) {
                     handle.publish_namespace_done();
                 }
@@ -77,7 +85,7 @@ impl Case {
                 if rendezvous {
                     req.params.rendezvous_timeout = Some(Duration::from_millis(500));
                 }
-                match timeout(Duration::from_secs(2), subscriber.subscribe(req)).await? {
+                match wait_for(RESPONSE, "REQUEST_ERROR", subscriber.subscribe(req)).await? {
                     Err(Error::Request(e))
                         if !rendezvous || e.error_code == RequestErrorCode::TIMEOUT => {}
                     Err(e) => return Err(e.into()),
@@ -91,7 +99,7 @@ impl Case {
                 let req = subscription(prefix);
                 let name = req.full_track_name.clone();
                 let _pair = tokio::try_join!(accept(&publisher, &name), async {
-                    Ok(subscriber.subscribe(req).await?)
+                    Ok(wait_for(RESPONSE, "SUBSCRIBE_OK", subscriber.subscribe(req)).await??)
                 })?;
             }
             Self::SubscribeBeforeAnnounce => subscribe_first(run, prefix).await?,
@@ -114,17 +122,23 @@ fn subscription(namespace: TrackNamespace) -> SubscribeRequest {
     SubscribeRequest::new(FullTrackName::new(namespace, "test-track"))
 }
 
-pub(super) async fn announce(
+async fn announce(
     session: &MoQSession,
     namespace: &TrackNamespace,
 ) -> Result<PublishNamespaceHandle> {
-    Ok(session
-        .publish_namespace(PublishNamespace::new(namespace.clone()))
-        .await?)
+    let request = PublishNamespace::new(namespace.clone());
+    Ok(wait_for(
+        RESPONSE,
+        "PUBLISH_NAMESPACE response",
+        session.publish_namespace(request),
+    )
+    .await??)
 }
 
-pub(super) async fn accept(session: &MoQSession, name: &FullTrackName) -> Result<TrackPublisher> {
-    let Some(Request::Subscribe(request)) = session.next_request().await? else {
+async fn accept(session: &MoQSession, name: &FullTrackName) -> Result<TrackPublisher> {
+    let Some(Request::Subscribe(request)) =
+        wait_for(RESPONSE, "upstream SUBSCRIBE", session.next_request()).await??
+    else {
         bail!("expected an upstream SUBSCRIBE")
     };
     ensure!(
@@ -138,7 +152,11 @@ async fn subscribe_first(run: &mut Run<'_>, prefix: TrackNamespace) -> Result<()
     let subscriber = run.connect("subscriber").await?;
     let req = subscription(prefix.clone());
     let name = req.full_track_name.clone();
-    let subscribe = subscriber.subscribe(req);
+    let subscribe = wait_for(
+        Duration::from_millis(3500),
+        "SUBSCRIBE_OK or REQUEST_ERROR",
+        subscriber.subscribe(req),
+    );
     tokio::pin!(subscribe);
     // Always run the publisher, even if the relay immediately rejects SUBSCRIBE.
     let publish = async {
@@ -164,7 +182,7 @@ async fn subscribe_first(run: &mut Run<'_>, prefix: TrackNamespace) -> Result<()
             }
         }
     };
-    match result {
+    match result? {
         Ok(_) | Err(Error::Request(_)) => Ok(()),
         Err(e) => Err(e.into()),
     }
@@ -176,13 +194,22 @@ async fn watch(
     prefix: &TrackNamespace,
 ) -> Result<SubscribeNamespaceHandle> {
     let session = run.connect(role).await?;
-    Ok(session
-        .subscribe_namespace(SubscribeNamespace::new(prefix.clone()))
-        .await?)
+    let request = SubscribeNamespace::new(prefix.clone());
+    Ok(wait_for(
+        RESPONSE,
+        "SUBSCRIBE_NAMESPACE response",
+        session.subscribe_namespace(request),
+    )
+    .await??)
 }
 
 async fn expect(handle: &mut SubscribeNamespaceHandle, event: NamespaceEvent) -> Result<()> {
-    let next = handle.next().await?;
+    let what = match event {
+        Namespace(_) => "NAMESPACE",
+        NamespaceDone(_) => "NAMESPACE_DONE",
+        _ => "namespace event",
+    };
+    let next = wait_for(RESPONSE, what, handle.next()).await??;
     ensure!(
         next.as_ref() == Some(&event),
         "expected {event:?}, got {next:?}"
@@ -194,16 +221,16 @@ async fn retention(run: &mut Run<'_>, prefix: TrackNamespace) -> Result<()> {
     let shared = prefix.join(&TrackNamespace::new(["shared"]));
     let sync = prefix.join(&TrackNamespace::new(["sync"]));
     let mut observer = watch(run, "observer", &prefix).await?;
-    let first = run.connect("publisher1").await?;
+    let first = run.connect("publisher_1").await?;
     let retained = announce(&first, &shared).await?;
     expect(&mut observer, Namespace(shared.clone())).await?;
 
-    let second = run.connect("publisher2").await?;
+    let second = run.connect("publisher_2").await?;
     let duplicate = announce(&second, &shared).await?;
     let barrier = announce(&second, &sync).await?;
     // A relay may repeat the shared announcement for the second publisher.
     loop {
-        match observer.next().await? {
+        match wait_for(RESPONSE, "synchronization NAMESPACE", observer.next()).await?? {
             Some(Namespace(n)) if n == shared => continue,
             Some(Namespace(n)) if n == sync => break,
             other => bail!("expected synchronization namespace, got {other:?}"),
@@ -213,8 +240,8 @@ async fn retention(run: &mut Run<'_>, prefix: TrackNamespace) -> Result<()> {
     barrier.publish_namespace_done();
     expect(&mut observer, NamespaceDone(sync)).await?;
 
-    let mut a = watch(run, "subscriber1", &prefix).await?;
-    let mut b = watch(run, "subscriber2", &prefix).await?;
+    let mut a = watch(run, "subscriber_1", &prefix).await?;
+    let mut b = watch(run, "subscriber_2", &prefix).await?;
     expect(&mut a, Namespace(shared.clone())).await?;
     expect(&mut b, Namespace(shared.clone())).await?;
     retained.publish_namespace_done();

@@ -214,3 +214,124 @@ fn both_drafts_on_both_transports() {
     );
     std::fs::remove_file(cert).unwrap();
 }
+
+#[test]
+fn silent_relay_reports_a_failed_setup_with_its_initial_connection_id() {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let output = client()
+        .args([
+            "--tls-disable-verify",
+            "-t",
+            "setup-only",
+            "-r",
+            &format!("moqt://{}", socket.local_addr().unwrap()),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let tap = String::from_utf8(output.stdout).unwrap();
+    assert!(tap.contains("not ok 1 - setup-only"), "{tap}");
+    assert!(tap.contains("timed out"), "{tap}");
+    assert!(!tap.contains("moqt_version:"));
+    let mut initial = [0; 2048];
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let (size, _) = socket.recv_from(&mut initial).unwrap();
+    // Long header: first byte, version, DCID length, DCID.
+    assert!(size >= 1200);
+    assert_eq!(initial[5], 16);
+    let id = u128::from_be_bytes(initial[6..22].try_into().unwrap());
+    assert!(tap.contains(&format!("{id:032x}")), "{tap}");
+}
+
+#[tokio::test]
+async fn a_missing_reply_and_a_stalled_shutdown_both_fail() {
+    use moqt::proto::{PublishNamespace, PublishNamespaceOk, TrackNamespace, Version};
+    use moqt::transport::quic::quinn::{QuinnTransport, rustls, server_config, transport_config};
+    use moqt::{Config, MoQSession, Request, Transport, default_runtime};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let made = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![made.cert.der().clone()], key.into())
+        .unwrap();
+    let config = server_config(tls, Version::ALL, transport_config()).unwrap();
+    let runtime = default_runtime().unwrap();
+    let transport =
+        QuinnTransport::server(runtime.clone(), "127.0.0.1:0".parse().unwrap(), config).unwrap();
+    let url = format!("moqt://{}", transport.local_addr().unwrap());
+    let limit = Duration::from_secs(10);
+
+    for stall_shutdown in [false, true] {
+        let child = tokio::process::Command::from(client())
+            .kill_on_drop(true)
+            .args([
+                "-r",
+                &url,
+                "--tls-disable-verify",
+                "-t",
+                "publish-namespace-done",
+            ])
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (session, request) = timeout(limit, async {
+            let connection = transport.accept().await.unwrap();
+            let session = MoQSession::accept(runtime.clone(), connection, Config::default())
+                .await
+                .unwrap();
+            let Some(Request::PublishNamespace(request)) = session.next_request().await.unwrap()
+            else {
+                panic!("expected PUBLISH_NAMESPACE")
+            };
+            (session, request)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            request.track_namespace,
+            TrackNamespace::new(["moq-test", "interop"])
+        );
+        let pending =
+            session.publish_namespace(PublishNamespace::new(TrackNamespace::new(["pending"])));
+        tokio::pin!(pending);
+        let _published = if stall_shutdown {
+            // Leave a peer request open before acknowledging the client's
+            // announcement. The client cannot drain this session cleanly.
+            assert!(
+                timeout(Duration::from_millis(100), &mut pending)
+                    .await
+                    .is_err()
+            );
+            Some(request.accept(PublishNamespaceOk::default()).unwrap())
+        } else {
+            None
+        };
+        let output = timeout(limit, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        let tap = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{tap}");
+        assert!(tap.contains("not ok 1 - publish-namespace-done"), "{tap}");
+        let phase = if stall_shutdown {
+            "graceful session shutdown"
+        } else {
+            "PUBLISH_NAMESPACE response"
+        };
+        assert!(
+            tap.contains(&format!("timed out waiting for {phase}")),
+            "{tap}"
+        );
+        assert!(tap.contains("moqt_version: moqt-22"));
+    }
+}
