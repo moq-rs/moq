@@ -49,7 +49,14 @@ jobs:
             jobs[$profile]=$!
           done
           for profile in player cmsf ts restart; do
-            wait "${jobs[$profile]}" || failed=1
+            if ! wait "${jobs[$profile]}"; then
+              failed=1
+              if [[ "$profile" == player ]]; then
+                # Show the upstream diagnostic only for this credential-free loopback URL.
+                docker run --rm --network host --entrypoint python3 media:player /app/client.py \
+                  --test publish-subscribe-media --verbose --relay moqt://127.0.0.1:4443 --tls-disable-verify || true
+              fi
+            fi
             cat "$profile.tap"
             parse_tap_file "$profile.tap"
             [[ "$TAP_FORMAT" == tap14 && "$TAP_PASSED" == "${counts[$profile]}" && "$TAP_FAILED" == 0 ]] || failed=1
