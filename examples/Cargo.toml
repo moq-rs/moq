@@ -22,7 +22,7 @@ moqr.workspace = true
 
 tokio = { workspace = true, features = ["full"] }
 env_logger.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 chrono.workspace = true
 log.workspace = true
 serde.workspace = true
@@ -51,4 +51,9 @@ bench = false
 [[example]]
 name = "moq_relay_server"
 path = "examples/relay/moq_relay_server.rs"
+bench = false
+
+[[example]]
+name = "moq_interop_client"
+path = "examples/interop/moq_interop_client.rs"
 bench = false

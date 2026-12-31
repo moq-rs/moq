@@ -32,7 +32,7 @@ pub fn parse_versions(text: &str) -> Result<Version> {
 pub struct Url {
     /// `moqt` has only one kind of URI. The transport decides.
     uri: MoQUri,
-    is_web_transport: bool,
+    pub is_web_transport: bool,
 }
 
 /// A `clap` parser: `moqt://` for QUIC, and `https://` for WebTransport.
@@ -100,14 +100,36 @@ const LIMIT: Duration = Duration::from_secs(5);
 
 /// Returns when the server has answered. The session keeps what it needs of the transport.
 pub async fn connect(url: &Url, ca: &Path, versions: &[Version]) -> Result<MoQSession> {
-    let (tls, uri) = (client_tls(ca)?, &url.uri);
+    connect_with(url, client_tls(ca)?, versions, LIMIT, |_| {}).await
+}
+
+/// Configure each address attempt independently, for example to record its initial CID.
+pub async fn connect_with(
+    url: &Url,
+    tls: rustls::ClientConfig,
+    versions: &[Version],
+    limit: Duration,
+    mut configure: impl FnMut(&mut ClientConfig),
+) -> Result<MoQSession> {
+    let uri = &url.uri;
     let quic = match url.is_web_transport {
         true => web_transport::client_config(tls, transport_config())?,
         false => client_config(tls, versions, transport_config())?,
     };
     let mut result = Err(anyhow!("the host has no address"));
-    for addr in tokio::net::lookup_host((uri.host(), uri.port())).await? {
-        let session = timeout(LIMIT, connect_to(addr, url, versions, quic.clone())).await;
+    let mut addresses = tokio::net::lookup_host((uri.host(), uri.port()))
+        .await?
+        .peekable();
+    while let Some(addr) = addresses.next() {
+        // There is no reason to cut short the last attempt for a fallback.
+        let limit = if addresses.peek().is_some() {
+            limit
+        } else {
+            LIMIT
+        };
+        let mut attempt = quic.clone();
+        configure(&mut attempt);
+        let session = timeout(limit, connect_to(addr, url, versions, attempt)).await;
         result = session.unwrap_or_else(|_| Err(anyhow!("{addr} does not answer")));
         match &result {
             Ok(_) => break,
