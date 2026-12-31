@@ -1,0 +1,256 @@
+//! Media profiles have independent runner time budgets. Keep the control image small.
+mod cmsf;
+mod ts;
+
+use super::{Case, Run, wait_for};
+use anyhow::{Context, Result, bail, ensure};
+use bytes::Bytes;
+use clap::ValueEnum;
+use moqt::{MoQSession, Request, SubscriptionHandle, TrackPublisher, proto::*};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
+use tokio::{
+    process::Command,
+    time::{Instant, sleep, sleep_until},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum Profile {
+    Control,
+    Cmsf,
+    Ts,
+    Restart,
+    Player,
+}
+
+#[derive(Default)]
+pub(super) struct Report {
+    pub(super) fields: BTreeMap<String, Value>,
+    checks: Vec<String>,
+}
+impl Report {
+    fn set(&mut self, key: &str, value: impl Into<Value>) {
+        self.fields.insert(key.into(), value.into());
+    }
+    fn pass(&mut self, name: &str) {
+        self.checks
+            .push(format!("ok {} - {name}", self.checks.len() + 1));
+    }
+    pub(super) fn print(&self, name: &str, outcome: &Result<()>) {
+        if self.fields.is_empty() {
+            return;
+        }
+        let failed = outcome.is_err() && !self.checks.iter().any(|s| s.starts_with("not ok"));
+        let count = self.checks.len() + usize::from(failed);
+        println!("# Subtest: {name}\n    1..{count}");
+        for point in &self.checks {
+            println!("    {point}");
+        }
+        if failed {
+            println!(
+                "    not ok {count} - {}",
+                self.fields
+                    .get("failed_check")
+                    .and_then(Value::as_str)
+                    .unwrap_or("delivery")
+            );
+        }
+    }
+}
+
+impl Run<'_> {
+    async fn end(&mut self, role: &str) -> Result<()> {
+        let attempt = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.role == role)
+            .context("missing session")?;
+        let session = attempt.session.as_ref().context("missing SETUP")?;
+        ensure!(
+            !session.with(|core, _| core.is_closed())?,
+            "{role} closed early"
+        );
+        session.close().await;
+        attempt.finished = true;
+        Ok(())
+    }
+}
+
+pub(super) async fn test(case: Case, run: &mut Run<'_>) -> Result<()> {
+    let id = format!("{:032x}", rand::random::<u128>());
+    run.media.set("run_id", id.clone());
+    let dir =
+        PathBuf::from(env::var_os("MEDIA_FIXTURE_DIR").unwrap_or_else(|| "/app/fixture".into()));
+    if case.profile() == Profile::Player {
+        return player(run, &id).await;
+    }
+    let ns = TrackNamespace::new(["moq-test".to_owned(), case.name(), id]);
+    let publisher = run.connect("publisher").await?;
+    let _announcement = wait_for(
+        Duration::from_secs(5),
+        "PUBLISH_NAMESPACE",
+        publisher.publish_namespace(PublishNamespace::new(ns.clone())),
+    )
+    .await??;
+    let source = Source { publisher, ns, dir };
+    if case.profile() == Profile::Cmsf {
+        cmsf::test(case, run, &source).await
+    } else {
+        ts::test(case, run, &source).await
+    }
+}
+
+// This proposal specifically requires the runner's moqxr publisher and moqy player.
+// Leave process supervision and the clean-exit/frame-count oracle to that adapter.
+async fn player(run: &mut Run<'_>, id: &str) -> Result<()> {
+    ensure!(
+        run.args.draft.contains(&Version::Draft22),
+        "player requires draft 22"
+    );
+    let mut url = run.args.relay.uri.to_string();
+    if run.args.relay.is_web_transport {
+        url = url.replacen("moqt://", "https://", 1);
+    }
+    let result = Command::new("python3")
+        .arg(env::var_os("MOQXR_ADAPTER").unwrap_or_else(|| "/app/client.py".into()))
+        .args(["--test", "publish-subscribe-media"])
+        .env("MOQ_MEDIA_NAMESPACE", format!("moq-test/interop/{id}"))
+        .env("RELAY_URL", url)
+        .env("MOQ_CLIENT_VERSION", "draft-22")
+        .env(
+            "TLS_DISABLE_VERIFY",
+            if run.args.tls_disable_verify {
+                "1"
+            } else {
+                "0"
+            },
+        )
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    ensure!(
+        result.status.success()
+            && String::from_utf8_lossy(&result.stdout)
+                .lines()
+                .any(|l| l == "ok 1 - publish-subscribe-media"),
+        "moqxr/moqy did not confirm clean playback of two frames ({})",
+        result.status
+    );
+    run.media.pass("decode");
+    Ok(())
+}
+
+struct Source {
+    publisher: MoQSession,
+    ns: TrackNamespace,
+    dir: PathBuf,
+}
+impl Source {
+    fn name(&self, name: &'static str) -> FullTrackName {
+        FullTrackName::new(self.ns.clone(), name)
+    }
+    async fn publish(&self, name: &'static str) -> Result<TrackPublisher> {
+        Ok(self
+            .publisher
+            .publish(PublishRequest::new(self.name(name)))
+            .await?)
+    }
+    async fn subscribe(&self, s: &MoQSession, name: &'static str) -> Result<SubscriptionHandle> {
+        let mut req = SubscribeRequest::new(self.name(name));
+        req.params.group_order = Some(GroupOrder::OldestFirst);
+        if name == "catalog" && s.version() == Version::Draft22 {
+            let mut fill = FillParameters::default();
+            fill.filter = Some(LocationFilter::RelativeStart(1));
+            req.params.fill = Some(fill);
+        }
+        Ok(s.subscribe(req).await?)
+    }
+}
+
+struct Object {
+    group: u64,
+    id: u64,
+    data: Bytes,
+    at: Instant,
+}
+async fn next(sub: &mut SubscriptionHandle) -> Result<Option<Object>> {
+    while let Some(item) = sub.next_object().await? {
+        match item {
+            ReceivedItem::Object(o) if o.header.status == ObjectStatus::Normal => {
+                ensure!(o.header.subgroup == Some(0), "unexpected subgroup");
+                return Ok(Some(Object {
+                    group: o.header.group,
+                    id: o.header.id,
+                    data: o.payload,
+                    at: Instant::now(),
+                }));
+            }
+            ReceivedItem::TooLarge { .. } => bail!("oversized object"),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+fn header(group: u64, id: u64) -> ObjectHeader {
+    let mut h = ObjectHeader::new(group, id);
+    h.subgroup = Some(0);
+    h.priority = Some(128);
+    h
+}
+
+// Each group owns a stream. A pushed track may start with Forward=0, then
+// become wanted halfway through a group. Never send a suppressed prefix.
+async fn update(track: &mut TrackPublisher, forward: &mut bool) -> Result<()> {
+    let request = track
+        .next_update()
+        .await?
+        .context("publisher track ended")?;
+    *forward = request.params.forward.unwrap_or(*forward);
+    request.accept(RequestUpdateOk::default())?;
+    Ok(())
+}
+
+async fn send_group(
+    track: &mut TrackPublisher,
+    forward: &mut bool,
+    group: u64,
+    objects: impl Iterator<Item = (Instant, Bytes)>,
+) -> Result<()> {
+    let mut stream = None;
+    for (i, (at, payload)) in objects.enumerate() {
+        loop {
+            tokio::select! {
+                r=update(track,forward)=>r?,
+                _=sleep_until(at)=>break,
+            }
+        }
+        if !*forward {
+            continue;
+        }
+        if stream.is_none() {
+            let mut opts = BeginSubgroupOptions::default();
+            opts.begins_with_first_object = i == 0;
+            stream = Some(
+                track
+                    .begin_subgroup(group, SubgroupIdFormat::Zero, Some(128), opts)
+                    .await?,
+            );
+        }
+        stream
+            .as_mut()
+            .unwrap()
+            .object(header(group, i as u64), payload)
+            .await?;
+    }
+    if let Some(stream) = stream {
+        stream.end_of_subgroup()?;
+    }
+    Ok(())
+}
+fn forwarding(track: &TrackPublisher) -> bool {
+    track
+        .publish_ok()
+        .and_then(|ok| ok.params.forward)
+        .unwrap_or(true)
+}

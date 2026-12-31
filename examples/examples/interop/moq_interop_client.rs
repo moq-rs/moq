@@ -1,6 +1,7 @@
 //! Test a relay with the moq-interop-runner client interface. Only TAP goes to stdout.
 mod cases;
 mod data;
+mod media;
 mod tap;
 mod tls;
 #[path = "../util/mod.rs"]
@@ -26,7 +27,10 @@ struct Args {
     /// moqt:// for native QUIC or https:// for WebTransport
     #[arg(short, long, env="RELAY_URL", default_value="https://localhost:4443", value_parser=util::parse_url)]
     relay: util::Url,
-    /// Run one test (default: all)
+    /// Select the suite advertised to the runner
+    #[arg(long, env = "MEDIA_PROFILE", value_enum, default_value = "control")]
+    profile: media::Profile,
+    /// Run one test in this suite
     #[arg(short, long, env = "TESTCASE", default_value = "")]
     test: String,
     /// Print test names and exit
@@ -63,6 +67,7 @@ fn drafts(value: &str) -> Result<&'static [Version]> {
 }
 
 struct Session {
+    finished: bool,
     role: &'static str,
     session: Option<MoQSession>,
     cid: Arc<OnceLock<u128>>,
@@ -72,6 +77,7 @@ struct Run<'a> {
     args: &'a Args,
     tls: &'a ClientConfig,
     sessions: Vec<Session>,
+    media: media::Report,
 }
 
 /// Bound each protocol wait independently of the scenario deadline.
@@ -90,6 +96,7 @@ impl Run<'_> {
         self.sessions.push(Session {
             role,
             session: None,
+            finished: false,
             cid: Arc::default(),
         });
         let attempt = self.sessions.last_mut().unwrap();
@@ -118,7 +125,7 @@ impl Run<'_> {
     // Unlike close(), drain() returns the transport or protocol error.
     async fn finish(&self) -> Result<()> {
         let mut drains = JoinSet::new();
-        for attempt in &self.sessions {
+        for attempt in self.sessions.iter().filter(|s| !s.finished) {
             if let Some(session) = &attempt.session {
                 ensure!(
                     !session.with(|core, _| core.is_closed())?,
@@ -153,7 +160,10 @@ async fn main() -> ExitCode {
             return tap::bail_out("invalid client configuration (see stderr)");
         }
     };
-    let all = Case::value_variants();
+    let all = Case::value_variants()
+        .iter()
+        .copied()
+        .filter(|c| c.profile() == args.profile);
     if args.list {
         for test in all {
             println!("{}", test.name());
@@ -161,8 +171,6 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let tests: Vec<_> = all
-        .iter()
-        .copied()
         .filter(|t| args.test.is_empty() || args.test == t.name())
         .collect();
     tap::header(&args, tests.len().max(1));
@@ -185,6 +193,7 @@ async fn main() -> ExitCode {
             args: &args,
             tls: &tls,
             sessions: Vec::new(),
+            media: Default::default(),
         };
         log::debug!("running {}", test.name());
         let start = Instant::now();
