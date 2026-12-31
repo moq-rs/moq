@@ -20,14 +20,5 @@
  </a>
 </p>
 <p align="center">
- Media over QUIC - Subscriber
+ Media over QUIC - Relay Server App
 </p>
-
-This name is reserved for later, and the crate is empty. These crates of
-[the same project](https://github.com/moq-rs/moq) are in use:
-
-| Crate | For |
-| --- | --- |
-| [`moqt`](https://crates.io/crates/moqt) | applications. It has one type of session for clients, servers, publishers and subscribers |
-| [`moqr`](https://crates.io/crates/moqr) | relays |
-| [`moqp`](https://crates.io/crates/moqp) | the protocol itself, without I/O |

@@ -1,13 +1,14 @@
 [workspace]
 members = [
-    "moqp", # Sans-IO MoQ Protocol
-    "moqr", # Sans-IO MoQ Relay
-    "moqt", # Async MoQ Transport
+    "moqp", # Sans-IO MoQ Protocol Library
+    "moqr", # Sans-IO MoQ Relay Library
+    "moqt", # Async MoQ Transport Library
+    "moqc", # Async MoQ Publish/Subscribe Client App
+    "moqs", # Async MoQ Relay Server App
     "examples", # Examples
-    "interop", # Interop Tests with other implementations
+    "interop", # Interop Tests
     "reserved/moqa", # Agent
     "reserved/moqb", # Broker
-    "reserved/moqc", # Client
     "reserved/moqd", # Delegator
     "reserved/moqe", # Extension # To be published
     "reserved/moqf", # Format    # To be published
@@ -21,7 +22,6 @@ members = [
     "reserved/moqn", # Network
     "reserved/moqo", # Operation
     "reserved/moqq", # Quic
-    "reserved/moqs", # Server
     "reserved/moqu", # Universal
     "reserved/moqv", # Video/Voice
     "reserved/moqw", # WebAssembly
