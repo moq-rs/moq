@@ -1,0 +1,14 @@
+# Cargo loads every workspace member, even for a single example.
+**
+!Cargo.toml
+!examples/
+!interop/
+!moqp/
+!moqr/
+!moqt/
+!reserved/
+**/target
+**/.git
+**/.idea
+**/*.pem
+**/*.key

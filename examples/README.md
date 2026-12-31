@@ -1,7 +1,6 @@
 # Examples
 
-Four complete programs on [`moqt`](../moqt), to run, to read and to copy from. They do the same as `moqdateserver`,
-`moqtextclient`, `moqchatclient` and `moqrelayserver` of moxygen, and work together with those.
+Five programs built on [`moqt`](../moqt).
 
 | Program | What it does |
 | --- | --- |
@@ -9,9 +8,10 @@ Four complete programs on [`moqt`](../moqt), to run, to read and to copy from. T
 | [`moq_text_client`](examples/text/moq_text_client.rs) | subscribes to a track and prints its objects |
 | [`chat_client`](examples/chat/client.rs) | a chat. Everybody publishes a track, and subscribes to those of the others |
 | [`moq_relay_server`](examples/relay/moq_relay_server.rs) | a relay with a cache, for QUIC and WebTransport on one port |
+| [`moq_interop_client`](examples/interop/moq_interop_client.rs) | tests a relay and reports the results in TAP 14 |
 
 Contents: [a certificate](#a-certificate), [the time](#the-time), [with a relay](#with-a-relay),
-[the chat](#the-chat), [common options](#common-options), [what to take from here](#what-to-take-from-here).
+[the chat](#the-chat), [interop client](#interop-client), [common options](#common-options), [what to take from here](#what-to-take-from-here).
 
 ## A certificate
 
@@ -97,12 +97,47 @@ cargo run -p examples --example chat_client -- --listen '[::]:9777' --cert cert.
 cargo run -p examples --example chat_client -- --connect-url moqt://localhost:9777 --ca cert.pem --chat-id room --username alice
 ```
 
+## Interop client
+
+Run the ten [moq-interop-runner](https://github.com/englishm/moq-interop-runner) scenarios
+against a relay, or select one with `--test`. The client acts as both publisher and subscriber.
+It writes TAP 14 to stdout and logs to stderr. Use `--list` to see the test names.
+
+```bash
+cargo run -p examples --example moq_interop_client -- --relay moqt://relay.moq.rs:443
+cargo run -p examples --example moq_interop_client -- --relay https://relay.moq.rs:443 --draft 18 --test data-subgroup-basic
+```
+
+For the local relay above use `--relay moqt://127.0.0.1:9668/moq-relay --ca cert.pem`.
+The client verifies certificates by default. Only use `--tls-disable-verify` with a test relay.
+
+Build the client image from the repository root. The public relay runs separately.
+
+```bash
+docker build -f docker/Dockerfile.interop -t moq-interop-client .
+docker run --rm -e RELAY_URL=https://relay.moq.rs:443 -e MOQ_CLIENT_VERSION=moq-transport-22 moq-interop-client
+```
+
+| Environment | Option | Default |
+| --- | --- | --- |
+| `RELAY_URL` | `-r`, `--relay` | `https://localhost:4443` |
+| `TESTCASE` | `-t`, `--test` | all tests |
+| `MOQ_CLIENT_VERSION` | `--draft` | negotiate, or pin `moq-transport-18` or `moq-transport-22` |
+| `TLS_DISABLE_VERIFY` | `--tls-disable-verify` | off |
+| `SSL_CERT_FILE` | `--ca` | system PEM bundle on Debian and macOS |
+| `VERBOSE` | `-v`, `--verbose` | off |
+
+Exit codes are 0 for success, 1 for a failed test and 127 for an unknown test.
+The [image workflow](../.github/workflows/interop-client.yml) runs the runner's `make test-external`
+against both public endpoints at both drafts. Successful builds on `master` publish
+`ghcr.io/moq-rs/moq-interop-client` with the commit SHA and `latest` tags.
+
 ## Common options
 
 | | |
 | --- | --- |
 | `--help` | shows all options of a program |
-| `--versions 18`, `--versions 22` | chooses a draft. Without it, both sides use 22 if they can |
+| `--versions 18`, `--versions 22` | chooses a draft (`--draft` for the interop client). Without it, both sides use 22 if they can |
 | `RUST_LOG=info` | an environment variable: shows what happens. `RUST_LOG=debug` shows more |
 
 A URL with `moqt://` stands for QUIC, and one with `https://` for WebTransport. The relay takes both on the same port.
