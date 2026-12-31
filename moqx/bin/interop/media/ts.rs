@@ -1,7 +1,7 @@
 //! Raw TS on one track. The oracle consumes arrival order separately from bytes.
 use super::*;
 use std::{cell::Cell, io::Write, path::Path};
-use tokio::time::timeout_at;
+use tokio::{sync::watch, time::timeout_at};
 
 const PACKET: usize = 188;
 const CHUNK: usize = 32 * PACKET;
@@ -10,9 +10,10 @@ const SECOND: Duration = Duration::from_secs(1);
 struct Fixture {
     data: Bytes,
     starts: Vec<usize>,
+    rate: usize,
 }
 impl Fixture {
-    fn parse(data: Bytes) -> Result<Self> {
+    fn parse(data: Bytes, multiplex: bool) -> Result<Self> {
         ensure!(data.len().is_multiple_of(PACKET), "partial TS packet");
         let mut starts = Vec::new();
         for (i, p) in data.as_chunks::<PACKET>().0.iter().enumerate() {
@@ -25,24 +26,35 @@ impl Fixture {
             }
         }
         ensure!(starts.len() >= 10, "missing random access points");
-        Ok(Self { data, starts })
+        // The runner encodes CBR at 2 Mbit/s and doubles the packet rate for MPTS.
+        let rate = if multiplex { 500000 } else { 250000 };
+        Ok(Self { data, starts, rate })
     }
-    // The runner fixture has a constant mux rate of 2 Mbit/s.
-    fn time(offset: usize) -> Duration {
-        Duration::from_secs_f64(offset as f64 / 250_000.0)
+    fn time(&self, offset: usize) -> Duration {
+        Duration::from_secs_f64(offset as f64 / self.rate as f64)
     }
     async fn send(
         &self,
         track: &mut TrackPublisher,
         t0: Instant,
         opened: &Cell<u64>,
+        range: std::ops::Range<usize>,
+        limit: usize,
         enabled: bool,
     ) -> Result<()> {
         let mut forward = enabled || forwarding(track);
-        for i in 0..self.starts.len() {
+        for i in range {
             let start = self.starts[i];
-            let end = self.starts.get(i + 1).copied().unwrap_or(self.data.len());
-            let at = t0 + Self::time(start);
+            let end = self
+                .starts
+                .get(i + 1)
+                .copied()
+                .unwrap_or(self.data.len())
+                .min(limit);
+            if start >= end {
+                break;
+            }
+            let at = t0 + self.time(start);
             while Instant::now() < at {
                 tokio::select! {
                     r=update(track,&mut forward)=>r?,
@@ -52,7 +64,7 @@ impl Fixture {
             opened.set(i as u64);
             let chunks = (start..end).step_by(CHUNK).map(|offset| {
                 (
-                    t0 + Self::time(offset),
+                    t0 + self.time(offset),
                     self.data.slice(offset..end.min(offset + CHUNK)),
                 )
             });
@@ -62,16 +74,89 @@ impl Fixture {
     }
 }
 
+#[derive(Default)]
+struct Record {
+    objects: Vec<Object>,
+    ends: Vec<String>,
+    bytes: usize,
+    join: Option<(u64, u64)>,
+}
+impl Record {
+    async fn receive(
+        &mut self,
+        source: &Source,
+        subscriber: &MoQSession,
+        mut sub: Option<SubscriptionHandle>,
+        restart: bool,
+        deadline: Instant,
+        ready: watch::Sender<bool>,
+    ) -> Result<()> {
+        loop {
+            if sub.is_none() {
+                match timeout_at(deadline, source.subscribe(subscriber, "ts")).await {
+                    Ok(Ok(s)) => sub = Some(s),
+                    Ok(Err(e)) if restart => {
+                        self.ends.push(format!("subscribe: {e}"));
+                        ensure!(
+                            !subscriber.with(|c, _| c.is_closed())?,
+                            "subscriber session lost"
+                        );
+                        sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        self.ends.push("subscription deadline".into());
+                        break;
+                    }
+                }
+            }
+            ready.send_replace(true);
+            let mut current = sub.take().unwrap();
+            let end = loop {
+                match timeout_at(deadline, next(&mut current)).await {
+                    Ok(Ok(Some(o))) => {
+                        self.bytes += o.data.len();
+                        ensure!(
+                            self.bytes <= 16 * 1024 * 1024 && self.objects.len() < 100_000,
+                            "excess TS data"
+                        );
+                        self.objects.push(o);
+                    }
+                    Ok(Ok(None)) => break "end".into(),
+                    Ok(Err(e)) => break format!("error: {e}"),
+                    Err(_) => break "deadline".into(),
+                }
+            };
+            ready.send_replace(false);
+            self.ends.push(end);
+            if !restart || self.objects.iter().any(|o| o.group >= 9) || Instant::now() >= deadline {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn test(case: Case, run: &mut Run<'_>, source: &Source) -> Result<()> {
     let late = matches!(case, Case::TsLateSubscriber);
-    let args: &[&str] = if late { &["--late-join"] } else { &[] };
+    let restart = matches!(case, Case::TsPublisherRestart);
+    let multi = matches!(case, Case::TsMultiProgram);
+    let (file, args): (&str, &[&str]) = match case {
+        Case::TsClockStep => ("fixture-step.ts", &["--expect-step"]),
+        Case::TsMultiProgram => ("fixture-mpts.ts", &["--programs", "3"]),
+        Case::TsPublisherRestart => ("fixture.ts", &["--restart-at", "8"]),
+        Case::TsLateSubscriber => ("fixture.ts", &["--late-join"]),
+        _ => ("fixture.ts", &[]),
+    };
     run.media.set("media_format", "mpeg-ts");
     run.media
         .set("ts_packaging", "raw 188-byte packets, track ts, subgroup 0");
-    let path = source.dir.join("fixture.ts");
-    let fixture = Fixture::parse(fs::read(&path)?.into())?;
+    let path = source.dir.join(file);
+    let fixture = Fixture::parse(fs::read(&path)?.into(), multi)?;
     let mut track = source.publish("ts").await?;
     let subscriber = run.connect("subscriber").await?;
+    let mut record = Record::default();
     let opened = Cell::new(0);
     let mut initial = None;
     if !late {
@@ -88,52 +173,104 @@ pub(super) async fn test(case: Case, run: &mut Run<'_>, source: &Source) -> Resu
         ensure!(forward, "track still suppressed after subscription");
     }
     let t0 = Instant::now();
-    let deadline = t0 + SECOND * 30;
-    let mut join = None;
+    let mut announcement = None;
+    let mut namespaces = Vec::new();
     let mut join_offset = 0;
+    let (ready, mut subscribed) = watch::channel(false);
     let receive = async {
         if late {
             sleep_until(t0 + Duration::from_millis(8500)).await;
             join_offset = t0.elapsed().as_millis() as u64;
             let g = opened.get();
             initial = Some(source.subscribe(&subscriber, "ts").await?);
-            join = Some((g, opened.get()));
+            record.join = Some((g, opened.get()));
         }
-        let mut sub = initial.context("missing TS subscription")?;
-        let mut bytes = 0;
-        let mut objects = Vec::new();
-        let end = loop {
-            match timeout_at(deadline, next(&mut sub)).await {
-                Ok(Ok(Some(o))) => {
-                    bytes += o.data.len();
-                    ensure!(
-                        bytes <= 16 * 1024 * 1024 && objects.len() < 100_000,
-                        "excess TS data"
-                    );
-                    objects.push(o);
-                }
-                Ok(Ok(None)) => break "end".to_owned(),
-                Ok(Err(e)) => break format!("error: {e}"),
-                Err(_) => break "deadline".to_owned(),
-            }
-        };
-        Ok::<_, anyhow::Error>((objects, bytes, end))
+        record
+            .receive(
+                source,
+                &subscriber,
+                initial,
+                restart,
+                t0 + SECOND * if restart { 40 } else { 30 },
+                ready,
+            )
+            .await
     };
     let send = async {
-        fixture.send(&mut track, t0, &opened, !late).await?;
+        let mut start = 0;
+        if restart {
+            // Keep the track alive until the connection closes. Dropping it
+            // first would send a clean end and test a different failure.
+            fixture
+                .send(
+                    &mut track,
+                    t0,
+                    &opened,
+                    0..fixture.starts.len(),
+                    8 * fixture.rate / PACKET * PACKET,
+                    true,
+                )
+                .await?;
+            sleep_until(t0 + SECOND * 8).await;
+            run.end("publisher").await?;
+            sleep_until(t0 + SECOND * 9).await;
+            let new = run.connect("publisher_2").await?;
+            let at = Instant::now();
+            announcement = Some((
+                at,
+                new.publish_namespace(PublishNamespace::new(source.ns.clone()))
+                    .await?,
+            ));
+            track = new.publish(PublishRequest::new(source.name("ts"))).await?;
+            start = fixture
+                .starts
+                .partition_point(|&offset| offset < 9 * fixture.rate);
+            let mut forward = forwarding(&track);
+            // A relay can request forwarding before the next downstream
+            // SUBSCRIBE_OK. Releasing the RAP then can lose the group head.
+            // The recovery clock still starts at PUBLISH_NAMESPACE.
+            while !forward || !*subscribed.borrow_and_update() {
+                tokio::select! {
+                    changed=subscribed.changed()=>changed?,
+                    r=update(&mut track,&mut forward)=>r?,
+                    req=new.next_request()=>match req?{
+                        Some(Request::PublishNamespace(n))=>{namespaces.push(n.accept(PublishNamespaceOk::default())?);}
+                        Some(_)=>continue,
+                        None=>bail!("restarted publisher session lost"),
+                    }
+                }
+            }
+        }
+        fixture
+            .send(
+                &mut track,
+                t0,
+                &opened,
+                start..fixture.starts.len(),
+                fixture.data.len(),
+                !late,
+            )
+            .await?;
         sleep_until(t0 + SECOND * 20).await;
         track.publish_done(PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, ""))?;
         Ok::<_, anyhow::Error>(())
     };
-    let (_, (mut objects, bytes, end)) =
-        timeout_at(deadline, async { tokio::try_join!(send, receive) })
-            .await
-            .context("TS delivery deadline")??;
+    timeout_at(t0 + SECOND * if restart { 40 } else { 30 }, async {
+        tokio::try_join!(send, receive)
+    })
+    .await
+    .context("TS delivery deadline")??;
     run.end("subscriber").await?;
-    run.end("publisher").await?;
+    run.end(if restart { "publisher_2" } else { "publisher" })
+        .await?;
     let report = &mut run.media;
-    report.set("track_end", end);
+    report.set("track_end", record.ends.last().cloned());
     report.set("join_offset_ms", join_offset);
+    if restart {
+        report.set("subscriptions", record.ends.len());
+        report.set("subscription_ends", json!(record.ends));
+    }
+    let mut objects = record.objects;
     ensure!(!objects.is_empty(), "no TS objects delivered");
     let dir = tempfile::tempdir()?;
     let log = dir.path().join("objects.txt");
@@ -152,7 +289,7 @@ pub(super) async fn test(case: Case, run: &mut Run<'_>, source: &Source) -> Resu
     let first = objects[0].group;
     report.set("first_group", first);
     report.set("last_group", objects.last().unwrap().group);
-    report.set("bytes_received", bytes);
+    report.set("bytes_received", record.bytes);
     report.set("objects_received", objects.len());
     report.set(
         "groups_received",
@@ -162,7 +299,7 @@ pub(super) async fn test(case: Case, run: &mut Run<'_>, source: &Source) -> Resu
             .count(),
     );
     let checked = oracle(report, &path, &log, &data, args).await;
-    if let Some((g, ok)) = join {
+    if let Some((g, ok)) = record.join {
         report.set("join_group", g);
         report.set("join_group_ok", ok);
         report.set("failed_check", "join-point");
@@ -172,6 +309,19 @@ pub(super) async fn test(case: Case, run: &mut Run<'_>, source: &Source) -> Resu
             ok + 1
         );
         report.pass("join-point");
+    }
+    if let Some((at, _)) = announcement {
+        report.set("failed_check", "recovery");
+        let recovered = objects
+            .iter()
+            .filter(|o| o.group >= 9)
+            .map(|o| o.at)
+            .min()
+            .context("no restarted data")?;
+        let delay = recovered.duration_since(at);
+        report.set("recovery_ms", delay.as_millis() as u64);
+        ensure!(delay <= SECOND * 5, "recovery exceeded five seconds");
+        report.pass("recovery");
     }
     report.fields.remove("failed_check");
     checked

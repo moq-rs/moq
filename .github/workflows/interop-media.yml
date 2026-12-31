@@ -1,7 +1,7 @@
 name: interop media
 on:
   pull_request:
-    branches: [ master ]
+    branches: [ master, feature/interop-client-media ]
   push:
     branches: [ master ]
   workflow_dispatch:
@@ -26,10 +26,10 @@ jobs:
       - name: Build loopback relay and media clients
         run: |
           docker build --target loopback -f docker/Dockerfile.interop-media --output type=local,dest=bin .
-          for profile in player cmsf ts; do
+          for profile in player cmsf ts restart; do
             docker build --target "$profile" -f docker/Dockerfile.interop-media -t "media:$profile" .
           done
-      - name: Verify all five scenarios with the runner TAP parser
+      - name: Verify all eight scenarios with the runner TAP parser
         shell: bash
         run: |
           openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost -keyout key.pem -out cert.pem
@@ -37,10 +37,10 @@ jobs:
           relay=$!
           trap 'kill "$relay"' EXIT
           source runner/lib/tap-parser.sh
-          declare -A counts=([cmsf]=2 [ts]=2 [player]=1)
+          declare -A counts=([cmsf]=2 [ts]=4 [restart]=1 [player]=1)
           declare -A jobs
           failed=0
-          for profile in player cmsf ts; do
+          for profile in player cmsf ts restart; do
             docker run --rm "media:$profile" --list | tee "$profile.list"
             [[ $(wc -l < "$profile.list") == "${counts[$profile]}" ]]
             timeout 120 docker run --rm --network host --memory=256m --cpus=0.5 \
@@ -48,7 +48,7 @@ jobs:
               -e MOQ_CLIENT_VERSION=moq-transport-22 "media:$profile" > "$profile.tap" &
             jobs[$profile]=$!
           done
-          for profile in player cmsf ts; do
+          for profile in player cmsf ts restart; do
             if ! wait "${jobs[$profile]}"; then
               failed=1
               if [[ "$profile" == player ]]; then

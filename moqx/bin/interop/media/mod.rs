@@ -19,6 +19,7 @@ pub(super) enum Profile {
     Control,
     Cmsf,
     Ts,
+    Restart,
     Player,
 }
 
