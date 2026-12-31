@@ -13,7 +13,11 @@ use moqt::{
 };
 use tokio::time::sleep;
 
-use super::{Run, data, wait_for};
+use super::{
+    Run, data,
+    media::{self, Profile},
+    wait_for,
+};
 use NamespaceEvent::{Namespace, NamespaceDone};
 
 const RESPONSE: Duration = Duration::from_secs(2);
@@ -30,9 +34,23 @@ pub(super) enum Case {
     SubscribeNamespaceLifecycle,
     PublishNamespaceMultiPublisherRetention,
     DataSubgroupBasic,
+    PublishSubscribeMedia,
+    CmsfLiveJoin,
+    CmsfLateJoinIdleCatalog,
+    TsCarriageIntegrity,
+    TsLateSubscriber,
 }
 
 impl Case {
+    pub(super) fn profile(self) -> Profile {
+        match self {
+            Self::PublishSubscribeMedia => Profile::Player,
+            Self::CmsfLiveJoin | Self::CmsfLateJoinIdleCatalog => Profile::Cmsf,
+            Self::TsCarriageIntegrity | Self::TsLateSubscriber => Profile::Ts,
+            _ => Profile::Control,
+        }
+    }
+
     pub(super) fn name(self) -> String {
         self.to_possible_value().unwrap().get_name().to_owned()
     }
@@ -45,6 +63,9 @@ impl Case {
             Self::SubscribeNamespaceLifecycle => 5000,
             Self::PublishNamespaceMultiPublisherRetention => 8000,
             Self::DataSubgroupBasic => 30000,
+            Self::CmsfLiveJoin | Self::PublishSubscribeMedia => 35000,
+            Self::CmsfLateJoinIdleCatalog => 115000,
+            Self::TsCarriageIntegrity | Self::TsLateSubscriber => 45000,
             Self::AnnounceOnly | Self::PublishNamespaceDone => 7000, // Allow SETUP before the two-second request deadline.
         })
     }
@@ -113,6 +134,9 @@ impl Case {
             }
             Self::PublishNamespaceMultiPublisherRetention => retention(run, prefix).await?,
             Self::DataSubgroupBasic => data::test(run, prefix).await?,
+            // Do not reserve space for the largest media future in every control
+            // scenario. Debug builds can overflow the Windows main thread stack.
+            case => return Box::pin(media::test(case, run)).await,
         }
         Ok(())
     }

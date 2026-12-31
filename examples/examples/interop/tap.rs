@@ -56,7 +56,9 @@ pub(super) fn unsupported(name: &str) -> ExitCode {
 }
 
 #[derive(Serialize)]
-struct Diagnostics {
+struct Diagnostics<'a> {
+    #[serde(flatten)]
+    fields: &'a BTreeMap<String, serde_json::Value>,
     duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
@@ -111,6 +113,7 @@ pub(super) fn report(
         );
     }
     let yaml = serde_yaml_ng::to_string(&Diagnostics {
+        fields: &run.media.fields,
         duration_ms: elapsed.as_millis() as u64,
         message: outcome
             .as_ref()
@@ -118,6 +121,7 @@ pub(super) fn report(
             .map(|error| one_line(&format!("{error:#}"))),
         sessions,
     })?;
+    run.media.print(&test.name(), outcome);
     let status = if outcome.is_ok() { "ok" } else { "not ok" };
     println!("{status} {index} - {}", test.name());
     println!("  ---");

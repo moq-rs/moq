@@ -26,6 +26,9 @@ clap = { workspace = true, features = ["env"] }
 chrono.workspace = true
 log.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+sha2.workspace = true
 serde_yaml_ng.workspace = true
 bytes.workspace = true
 sansio.workspace = true

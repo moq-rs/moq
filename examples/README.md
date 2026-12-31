@@ -99,8 +99,8 @@ cargo run -p examples --example chat_client -- --connect-url moqt://localhost:97
 
 ## Interop client
 
-Run the ten [moq-interop-runner](https://github.com/englishm/moq-interop-runner) scenarios
-against a relay, or select one with `--test`. The client acts as both publisher and subscriber.
+The default profile runs ten [moq-interop-runner](https://github.com/englishm/moq-interop-runner) scenarios
+against a relay. Select one with `--test`. The client acts as both publisher and subscriber.
 It writes TAP 14 to stdout and logs to stderr. Use `--list` to see the test names.
 
 ```bash
@@ -121,7 +121,8 @@ docker run --rm -e RELAY_URL=https://relay.moq.rs:443 -e MOQ_CLIENT_VERSION=moq-
 | Environment | Option | Default |
 | --- | --- | --- |
 | `RELAY_URL` | `-r`, `--relay` | `https://localhost:4443` |
-| `TESTCASE` | `-t`, `--test` | all tests |
+| `TESTCASE` | `-t`, `--test` | all tests in the selected profile |
+| `MEDIA_PROFILE` | `--profile` | `control` in the standard image |
 | `MOQ_CLIENT_VERSION` | `--draft` | negotiate, or pin `moq-transport-18` or `moq-transport-22` |
 | `TLS_DISABLE_VERIFY` | `--tls-disable-verify` | off |
 | `SSL_CERT_FILE` | `--ca` | system PEM bundle on Debian and macOS |
@@ -143,6 +144,40 @@ data delivery scenarios use a random prefix for each run.
 The [image workflow](../.github/workflows/interop-client.yml) runs the runner's `make test-external`
 against both public endpoints at both drafts. Successful builds on `master` publish
 `ghcr.io/moq-rs/moq-interop-client` with the commit SHA and `latest` tags.
+
+### Media scenarios
+
+Each media image advertises its own cases through `--list` so the runner can give
+each profile a separate 120-second budget. Use a Linux amd64 build for the pinned
+TSDuck and player packages. From the repository root, for example,
+
+```bash
+docker build --platform linux/amd64 -f docker/Dockerfile.interop-media --target cmsf -t moq-media:cmsf .
+docker run --rm moq-media:cmsf --list
+docker run --rm -e RELAY_URL=moqt://relay.moq.rs:443 moq-media:cmsf --test cmsf-live-join
+```
+
+| Docker target and profile | Scenarios | Verification |
+| --- | --- | --- |
+| `cmsf` | `cmsf-live-join`, `cmsf-late-join-idle-catalog` | Catalog, manifest hashes, ordering, FFprobe frame counts and live delivery |
+| `ts` | `ts-carriage-integrity`, `ts-late-subscriber` | Raw TS on track `ts`, checked against the fixture and arrival log |
+| `player` | `publish-subscribe-media` | Draft 22 only. The runner’s moqxr/moqy adapter requires two decoded frames and a clean player exit |
+
+For native runs, pass `--profile` and set `MEDIA_FIXTURE_DIR` to the generated
+fixture directory. Each run picks a fresh 128-bit ID. For debugging, set
+`MEDIA_RUN_ID` to 32 lowercase hexadecimal digits. CMSF requires FFprobe. The catalog stays idle for 70 seconds
+by default. Set `MEDIA_IDLE_SECS` for development runs. TS also requires Python,
+TSDuck, and `MEDIA_TS_CHECKER` pointing to the matching `check-ts.py`. The
+[media Dockerfile](../docker/Dockerfile.interop-media) pins the fixture generator and checker
+to the same runner revision as the TAP parser.
+The player image supplies the reference adapter (`MOQXR_ADAPTER`), publisher
+(`MOQXR_BIN`), subscriber (`MOQY_BIN`) and video (`MOQXR_FIXTURE`). FFmpeg loops the bundled H.264 fixture at its native rate and passes fragmented
+MP4 to moqxr over stdin without transcoding. Live input lets moqxr republish
+the catalog once a second. The adapter handles TLS verification and does not expose the native session metadata.
+
+The [media workflow](../.github/workflows/interop-media.yml) tests the three
+images against a loopback relay. They are built separately from the published
+control client.
 
 ## Common options
 
