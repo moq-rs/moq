@@ -16,7 +16,6 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
-moqp.workspace = true
 moqt.workspace = true
 moqr.workspace = true
 

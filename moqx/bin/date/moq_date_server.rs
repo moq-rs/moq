@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
-use moqp::{
+use moqt::proto::{
     AbsoluteLocation, BeginSubgroupOptions, FullTrackName, LocationFilter, ObjectHeader,
     ObjectStatus, PublishRequest, RequestError, RequestErrorCode, RequestUpdate, RequestUpdateOk,
     ResetStreamErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRange, TrackNamespace, Version,
@@ -321,7 +321,7 @@ async fn main() -> Result<()> {
 mod tests {
     use std::sync::Arc;
 
-    use moqp::{SubscribeRequest, TrackItem};
+    use moqt::proto::{SubscribeRequest, TrackItem};
     use moqt::transport::quic::quinn::client_config;
     use moqt::transport::quic::quinn::rustls::{
         self, RootCertStore, pki_types::PrivatePkcs8KeyDer,
@@ -388,8 +388,8 @@ mod tests {
         if let Some((_, stream)) = publisher.stream.take() {
             stream.end_of_subgroup().unwrap();
         }
-        let ended = moqp::PublishDoneStatusCode::TRACK_ENDED;
-        let done = moqp::PublishDone::new(ended, "");
+        let ended = moqt::proto::PublishDoneStatusCode::TRACK_ENDED;
+        let done = moqt::proto::PublishDone::new(ended, "");
         publisher.track.publish_done(done).unwrap();
 
         let mut seen = std::collections::BTreeMap::new();

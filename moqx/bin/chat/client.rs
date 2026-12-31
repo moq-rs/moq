@@ -11,7 +11,7 @@ use std::pin::pin;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use moqp::Version;
+use moqt::proto::Version;
 use moqt::transport::quic::quinn::{QuinnTransport, server_config, transport_config};
 use moqt::{Config, Connection, MoQSession, Transport};
 use moqx::chat::{Chat, ChatEvent, Person};

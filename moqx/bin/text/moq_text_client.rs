@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use moqp::{
+use moqt::proto::{
     AbsoluteLocation, DataStreamId, FullTrackName, LocationFilter, SubscribeRequest, TrackItem,
     TrackNamespace, Version,
 };

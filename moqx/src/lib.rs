@@ -1,8 +1,8 @@
 //! MoQ X Apps provides shared components for the command-line programs in
 //! [`bin/`](https://github.com/moq-rs/moq/tree/master/moqx/bin).
 //!
-//! [`moqp`] defines protocol messages and objects. [`moqt`] provides async
-//! sessions and transports. [`moqr`] routes subscriptions and caches objects.
+//! [`moqt`] provides async sessions and transports and re-exports protocol types
+//! through [`moqt::proto`]. [`moqr`] routes subscriptions and caches objects.
 //!
 //! Use [`util::connect`] to open a session, [`chat::Chat`] to publish and
 //! subscribe on multiple sessions, or [`relay::Relay`] to route between peers.
@@ -14,7 +14,7 @@
 //!
 //! ```no_run
 //! use std::path::Path;
-//! use moqp::{FullTrackName, ReceivedItem, SubscribeRequest, TrackNamespace, Version};
+//! use moqt::proto::{FullTrackName, ReceivedItem, SubscribeRequest, TrackNamespace, Version};
 //! use moqx::util::{connect, parse_url};
 //!
 //! #[tokio::main]

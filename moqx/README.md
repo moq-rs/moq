@@ -25,8 +25,8 @@
 
 `moqx` provides five command-line applications for Media over QUIC. The programs
 in [`bin/`](bin) use the components in [`src/`](src) to connect peers, forward
-tracks and run a relay. They use [`moqp`](https://docs.rs/moqp) for protocol
-types, [`moqt`](https://docs.rs/moqt) for async sessions and
+tracks and run a relay. They use [`moqt`](https://docs.rs/moqt) for async
+sessions, its `moqt::proto` re-export for protocol types and
 [`moqr`](https://docs.rs/moqr) for routing and caching.
 
 From the workspace root, run `cargo install --path moqx` to install all five
