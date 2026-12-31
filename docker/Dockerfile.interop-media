@@ -1,0 +1,72 @@
+# syntax=docker/dockerfile:1
+FROM rust:1-bookworm AS builder
+WORKDIR /build
+COPY . .
+RUN cargo build --release -p examples --example moq_interop_client --example moq_relay_server
+
+# Only used by loopback CI. No relay is shipped with a client.
+FROM scratch AS loopback
+COPY --from=builder /build/target/release/examples/moq_relay_server /
+
+FROM debian:trixie-slim AS tools
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg python3 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+ENV MEDIA_FIXTURE_DIR=/app/fixture
+ENTRYPOINT ["moq_interop_client"]
+
+FROM tools AS cmsf
+ARG RUNNER=5de67780c38a559d1fd6ce38618f7cf0007d3626
+RUN set -eu; for f in manifest.py make-fixture.sh; do \
+    curl -fsSL "https://raw.githubusercontent.com/englishm/moq-interop-runner/$RUNNER/lib/media/cmsf/$f" -o "$f"; done; \
+    echo '6d4c16063f572e4d57ad02dbca3c2e624917a360d87529f05121e8c74ec755df  manifest.py' | sha256sum -c -; \
+    echo '7b8710ba3f13f7be3ddfee7f1ad0c825a117713713b1bde6e71b5e77275cc628  make-fixture.sh' | sha256sum -c -; \
+    bash make-fixture.sh fixture
+COPY --from=builder /build/target/release/examples/moq_interop_client /usr/local/bin/
+ENV MEDIA_PROFILE=cmsf
+USER 1000:65534
+
+FROM tools AS ts
+# The three additional generator/oracle modes are in runner PR 209.
+ARG TS_RUNNER=bd177946b96b4c1112b1295fbff9f8cd1f8dce2c
+RUN set -eu; \
+    curl -fsSL https://github.com/tsduck/tsduck/releases/download/v3.45-4798/tsduck_3.45-4798.debian13_amd64.deb -o /tmp/tsduck.deb; \
+    echo 'b9960bb4347384342e583f3df7301c1c23489956ad0acf3e8f05703ff36c2259  /tmp/tsduck.deb' | sha256sum -c -; \
+    apt-get update; apt-get install -y --no-install-recommends /tmp/tsduck.deb; \
+    rm -rf /var/lib/apt/lists/* /tmp/tsduck.deb
+RUN set -eu; for f in make-fixture.sh check-ts.py splice-step.py; do \
+    curl -fsSL "https://raw.githubusercontent.com/englishm/moq-interop-runner/$TS_RUNNER/lib/media/mpeg-ts/$f" -o "$f"; done; \
+    echo 'bca7e9fc229b26c79fb35f9de4093a36ff3890dfad28ac0cf07198c3ee51929e  check-ts.py' | sha256sum -c -; \
+    echo '8bbbb14fb7ceb6503b51b309219338cb5c236ef716b6e707537cfc55fddca04d  make-fixture.sh' | sha256sum -c -; \
+    echo 'd3f4087029cf866a192549a73fb713f62f0302ab3ecca54dcdb532dd1067dc56  splice-step.py' | sha256sum -c -; \
+    mkdir fixture; bash make-fixture.sh fixture/fixture.ts; \
+    bash make-fixture.sh --step fixture/fixture-step.ts; \
+    bash make-fixture.sh --mpts fixture/fixture-mpts.ts
+COPY --from=builder /build/target/release/examples/moq_interop_client /usr/local/bin/
+ENV MEDIA_PROFILE=ts
+USER 1000:65534
+
+FROM ts AS restart
+ENV MEDIA_PROFILE=restart
+
+# The functional probe requires these two specific programs and their FFmpeg ABI.
+FROM ubuntu:24.04 AS player
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl python3 \
+    libavcodec60 libavutil58 libswscale7 libswresample4 libsdl2-2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    curl -fsSL https://github.com/mondain/moqy/releases/download/v0.1.1/moqy-v0.1.1-linux-x86_64.tar.gz -o player.tgz; \
+    curl -fsSL https://github.com/openmoq/moqxr/releases/download/v0.4.31/openmoq-publisher-v0.4.31-Linux.tar.gz -o pub.tgz; \
+    curl -fsSL https://raw.githubusercontent.com/openmoq/moqxr/d6a19ab103ab64c0743b7e83272c72cc9cd5b6dd/tests/fixtures/locmaf-publisher.mp4 -o fixture.mp4; \
+    curl -fsSL https://raw.githubusercontent.com/englishm/moq-interop-runner/5de67780c38a559d1fd6ce38618f7cf0007d3626/builds/moqxr/client.py -o client.py; \
+    echo '6b98f3767ca491f812d4102263d8fd6b47d4ab3ea2a15f99ba7c9f7efa8f9120  player.tgz' | sha256sum -c -; \
+    echo '4501ef06df3cc80946ce7bd8646d6407e3da0f6748f64ad84094ae6cbbde0e90  pub.tgz' | sha256sum -c -; \
+    echo '66e3890ac4f60d166f4e6d87b94bd4dc21d9791648518466fa77526f0f23bc83  fixture.mp4' | sha256sum -c -; \
+    echo 'e9f68f3bba50272e33d4ce54407c80e0038d64188b4566a2e7cbb92a54a0cd2f  client.py' | sha256sum -c -; \
+    tar xzf player.tgz; tar xzf pub.tgz; rm player.tgz pub.tgz; \
+    ln -s moqy-v0.1.1-linux-x86_64/bin/moqy moqy; ln -s openmoq-publisher-v0.4.31-Linux/openmoq-publisher openmoq-publisher
+COPY --from=builder /build/target/release/examples/moq_interop_client /usr/local/bin/
+ENV MEDIA_PROFILE=player
+USER 1000:65534
+ENTRYPOINT ["moq_interop_client"]
