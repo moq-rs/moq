@@ -58,6 +58,7 @@ thiserror = "2.0.27"
 log = "0.4.35"
 rand = "0.10.5"
 serde = { version = "1.0.230", features = ["derive"] }
+serde_yaml_ng = "0.10"
 
 # runtimes and transport of moqt
 quinn = { version = "0.11.12", default-features = false, features = ["log"] }
