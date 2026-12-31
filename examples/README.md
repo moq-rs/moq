@@ -127,7 +127,19 @@ docker run --rm -e RELAY_URL=https://relay.moq.rs:443 -e MOQ_CLIENT_VERSION=moq-
 | `SSL_CERT_FILE` | `--ca` | system PEM bundle on Debian and macOS |
 | `VERBOSE` | `-v`, `--verbose` | off |
 
-Exit codes are 0 for success, 1 for a failed test and 127 for an unknown test.
+The client follows the runner’s [test client interface](https://github.com/englishm/moq-interop-runner/blob/main/docs/TEST-CLIENT-INTERFACE.md).
+Explicit options override environment variables. The TAP header identifies the client version,
+relay authority and draft selection. Each session reports the negotiated draft when available.
+
+- A successful run exits with 0. A failed test reports `not ok` and the run exits with 1.
+- A fatal configuration error emits `Bail out!` and exits with 1.
+- An unsupported test requested by name emits one `# SKIP` point and exits with 127.
+  The default suite and `--list` include only implemented scenarios.
+
+The original announcement scenarios share the runner’s `moq-test/interop` namespace.
+Avoid running them concurrently against the same relay. The namespace discovery and
+data delivery scenarios use a random prefix for each run.
+
 The [image workflow](../.github/workflows/interop-client.yml) runs the runner's `make test-external`
 against both public endpoints at both drafts. Successful builds on `master` publish
 `ghcr.io/moq-rs/moq-interop-client` with the commit SHA and `latest` tags.

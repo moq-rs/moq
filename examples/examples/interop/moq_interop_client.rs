@@ -169,10 +169,12 @@ async fn main() -> ExitCode {
     if tests.is_empty() {
         return tap::unsupported(&args.test);
     }
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or(if args.verbose { "debug" } else { "warn" }),
-    )
-    .init();
+    let mut logger =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"));
+    if args.verbose {
+        logger.filter_module(module_path!(), log::LevelFilter::Debug);
+    }
+    logger.init();
     let tls = match tls::config(&args.ca, args.tls_disable_verify) {
         Ok(tls) => tls,
         Err(error) => return tap::bail_out(&format!("TLS initialization failed: {error:#}")),
@@ -184,6 +186,7 @@ async fn main() -> ExitCode {
             tls: &tls,
             sessions: Vec::new(),
         };
+        log::debug!("running {}", test.name());
         let start = Instant::now();
         let result = wait_for(test.limit(), &test.name(), async {
             test.run(&mut run).await?;

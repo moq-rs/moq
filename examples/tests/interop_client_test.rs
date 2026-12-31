@@ -191,10 +191,15 @@ fn both_drafts_on_both_transports() {
     let single = client()
         .env("TLS_DISABLE_VERIFY", "1")
         .env("TESTCASE", "unknown")
+        .env("RELAY_URL", "moqt://localhost:1")
+        .env("VERBOSE", "1")
+        .env("RUST_LOG", "warn")
         .args(["-r", &url, "-t", "setup-only"])
         .output()
         .unwrap();
     assert!(single.status.success());
+    assert!(String::from_utf8_lossy(&single.stderr).contains("running setup-only"));
+    assert!(!String::from_utf8_lossy(&single.stdout).contains("running setup-only"));
     assert!(
         String::from_utf8(single.stdout)
             .unwrap()

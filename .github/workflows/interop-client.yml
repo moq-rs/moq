@@ -35,6 +35,26 @@ jobs:
           ref: 5de67780c38a559d1fd6ce38618f7cf0007d3626
           path: runner
           persist-credentials: false
+      - name: Check test discovery, skips and fatal configuration failures
+        working-directory: runner
+        shell: bash
+        run: |
+          source lib/tap-parser.sh
+          docker run --rm "$IMAGE:$GITHUB_SHA" --list > tests.txt
+          grep -Fx setup-only tests.txt
+          [[ $(wc -l < tests.txt) -eq 10 ]]
+
+          status=0
+          docker run --rm -e TESTCASE=unsupported-test "$IMAGE:$GITHUB_SHA" > skip.tap || status=$?
+          [[ $status == 127 ]]
+          parse_tap_file skip.tap
+          [[ $TAP_FORMAT == tap14 && $TAP_SKIPPED == 1 && $TAP_TOTAL == 1 ]]
+
+          status=0
+          docker run --rm -e SSL_CERT_FILE=/missing.pem "$IMAGE:$GITHUB_SHA" > fatal.tap || status=$?
+          [[ $status == 1 ]]
+          grep -Fx 'TAP version 14' fatal.tap
+          grep -F 'Bail out! TLS initialization failed' fatal.tap
       - name: Test both drafts over QUIC and WebTransport
         working-directory: runner
         shell: bash
