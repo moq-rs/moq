@@ -20,13 +20,13 @@
  Media over QUIC in Rust!
 </p>
 <p align="center">
-    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/uncheck.png">MoQ X Apps &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqx"><img src="https://img.shields.io/crates/v/moqx.svg" alt="moqx"></a>
+    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/check.png">MoQ-X Apps &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqx"><img src="https://img.shields.io/crates/v/moqx.svg" alt="moqx"></a>
     <br>
-    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/uncheck.png">MoQ-Transport &nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqt"><img src="https://img.shields.io/crates/v/moqt.svg"></a>
+    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/check.png">MoQ-Transport &nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqt"><img src="https://img.shields.io/crates/v/moqt.svg"></a>
     <br>
-    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/uncheck.png">MoQ-Relay &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqr"><img src="https://img.shields.io/crates/v/moqr.svg"></a>
+    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/check.png">MoQ-Relay &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqr"><img src="https://img.shields.io/crates/v/moqr.svg"></a>
     <br>
-    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/uncheck.png">MoQ-Protocol &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqp"><img src="https://img.shields.io/crates/v/moqp.svg"></a>
+    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/check.png">MoQ-Protocol &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqp"><img src="https://img.shields.io/crates/v/moqp.svg"></a>
 </p>
 
 A Rust implementation of [Media over QUIC Transport][draft] (MOQT), the protocol of the IETF to publish and to
@@ -35,7 +35,7 @@ applications, and a relay.
 
 - **Drafts [18](docs/rfc/draft-ietf-moq-transport-18.txt) and
   [22](docs/rfc/draft-ietf-moq-transport-22.txt)** of `draft-ietf-moq-transport`, with one interface for both
-- **QUIC and WebTransport,** each on `quinn` or on Cloudflare's `quiche`
+- **QUIC and WebTransport,** each on `quinn` or on `quiche`
 - **`tokio`, `smol`,** or a runtime of yours
 - **A relay with a cache,** for peers at different drafts and on different transports
 - **Interop tests** against Google's QUICHE and Meta's moxygen, for every pull request
@@ -45,8 +45,8 @@ applications, and a relay.
 | Crate | What it is | |
 | --- | --- | --- |
 | [`moqx`](moqx) | **MoQ X Apps.** Command-line applications and shared utilities | [docs](https://docs.rs/moqx) |
-| [`moqt`](moqt) | **For applications.** Async sessions over QUIC and WebTransport | [docs](https://docs.rs/moqt) |
-| [`moqr`](moqr) | **For relays.** Routing, forwarder and cache, without I/O | [docs](https://docs.rs/moqr) |
+| [`moqt`](moqt) | **For applications.** Async libary of sessions over QUIC and WebTransport | [docs](https://docs.rs/moqt) |
+| [`moqr`](moqr) | **For relays.** Routing, forwarder and cache, as a Sans-IO library | [docs](https://docs.rs/moqr) |
 | [`moqp`](moqp) | **The protocol.** Types, codec and session, as a Sans-IO library | [docs](https://docs.rs/moqp) |
 
 [MoQ X Apps](moqx) has a date server, a text client, a chat, a relay and an
@@ -56,12 +56,13 @@ applications, and a relay.
 ```text
                       MoQ X Apps
            publishers, subscribers, relays
-               +<------- moqx ------> +
+               +<------- moqx ------->+
                |                      |
              moqt  <------------->  moqr
                |                      |
                +-------> moqp <-------+
                |
+               v
    runtime: tokio, smol, or your own
    transport: QUIC or WebTransport on quinn or quiche, or your own
 ```
