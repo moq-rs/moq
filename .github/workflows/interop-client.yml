@@ -1,0 +1,61 @@
+name: interop client
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+  workflow_dispatch:
+
+concurrency:
+  group: interop-client-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/moq-rs/moq-interop-client
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the client
+        run: |
+          docker buildx build --load --platform linux/amd64 -f docker/Dockerfile.interop \
+            -t "$IMAGE:latest" -t "$IMAGE:$GITHUB_SHA" .
+      - uses: actions/checkout@v4
+        with:
+          repository: englishm/moq-interop-runner
+          ref: 5de67780c38a559d1fd6ce38618f7cf0007d3626
+          path: runner
+          persist-credentials: false
+      - name: Test both drafts over QUIC and WebTransport
+        working-directory: runner
+        shell: bash
+        run: |
+          source lib/tap-parser.sh
+          for url in moqt://relay.moq.rs:443 https://relay.moq.rs:443; do
+            for draft in 18 22; do
+              timeout 120 make test-external RELAY_URL="$url" TLS_DISABLE_VERIFY=false \
+                MOQ_CLIENT_VERSION="moq-transport-$draft" CLIENT_IMAGE="$IMAGE:$GITHUB_SHA" \
+                EXTRA_DOCKER_RUN_ARGS="--memory=256m --cpus=0.5" | tee client.tap
+              parse_tap_file client.tap
+              parse_negotiated_versions client.tap
+              [[ "$TAP_FORMAT" == tap14 && "$TAP_PASSED" == 10 && "$TAP_FAILED" == 0 ]]
+              [[ "$TAP_NEGOTIATED" == "draft-$draft" ]]
+            done
+          done
+      - name: Publish the tested client
+        if: github.repository == 'moq-rs/moq' && github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"

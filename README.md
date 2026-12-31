@@ -46,7 +46,8 @@ applications, and a relay.
 | [`moqr`](moqr) | **For relays.** Routing, forwarder and cache, without I/O | [docs](https://docs.rs/moqr) |
 | [`moqp`](moqp) | **The protocol.** Types, codec and session, as a Sans-IO library | [docs](https://docs.rs/moqp) |
 
-[`examples`](examples) has a date server, a text client, a chat and a relay, ready to run.
+[`examples`](examples) has a date server, a text client, a chat, a relay and an
+[interop client](examples#interop-client) for testing relays.
 [`interop`](interop) has the tests against other implementations. The names in `reserved` are for later.
 
 ```text
