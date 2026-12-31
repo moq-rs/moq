@@ -9,6 +9,7 @@ license = "MIT/Apache-2.0"
 documentation = "https://docs.rs/moqg"
 homepage = "https://moq.rs"
 repository = "https://github.com/moq-rs/moq"
+#TODO: to be published
 publish = false
 
 [lints]

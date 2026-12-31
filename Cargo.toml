@@ -9,9 +9,9 @@ members = [
     "reserved/moqb", # Broker
     "reserved/moqc", # Client
     "reserved/moqd", # Delegator
-    "reserved/moqe", # Extension
-    "reserved/moqf", # Format
-    "reserved/moqg", # Geocode
+    "reserved/moqe", # Extension # To be published
+    "reserved/moqf", # Format    # To be published
+    "reserved/moqg", # Geocode   # To be published
     "reserved/moqh", # High Profile
     "reserved/moqi", # Integration
     "reserved/moqj", # Javascript
@@ -19,11 +19,15 @@ members = [
     "reserved/moql", # Lite/LOC
     "reserved/moqm", # Media
     "reserved/moqn", # Network
+    "reserved/moqo", # Operation
+    "reserved/moqq", # Quic
     "reserved/moqs", # Server
+    "reserved/moqu", # Universal
+    "reserved/moqv", # Video/Voice
     "reserved/moqw", # WebAssembly
     "reserved/moqx", # X?
-    # To be published
-    "reserved/moqo", "reserved/moqq", "reserved/moqu", "reserved/moqv", "reserved/moqy", "reserved/moqz",
+    "reserved/moqy", # Yet
+    "reserved/moqz", # Zoo # To be published
 ]
 resolver = "2"
 
