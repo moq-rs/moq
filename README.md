@@ -67,7 +67,7 @@ An application needs only `moqt`:
 
 ```toml
 [dependencies]
-moqt = "0.1.0"
+moqt = "0.1.1"
 ```
 
 To subscribe to a track, and to print the size of each object:
