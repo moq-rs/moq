@@ -77,7 +77,12 @@ impl Run<'_> {
 }
 
 pub(super) async fn test(case: Case, run: &mut Run<'_>) -> Result<()> {
-    let id = format!("{:032x}", rand::random::<u128>());
+    let id =
+        env::var("MEDIA_RUN_ID").unwrap_or_else(|_| format!("{:032x}", rand::random::<u128>()));
+    ensure!(
+        id.len() == 32 && id.bytes().all(|b| matches!(b,b'0'..=b'9' | b'a'..=b'f')),
+        "MEDIA_RUN_ID must contain 32 lowercase hex digits"
+    );
     run.media.set("run_id", id.clone());
     let dir =
         PathBuf::from(env::var_os("MEDIA_FIXTURE_DIR").unwrap_or_else(|| "/app/fixture".into()));
@@ -113,7 +118,8 @@ async fn player(run: &mut Run<'_>, id: &str) -> Result<()> {
     }
     let result = Command::new("python3")
         .arg(env::var_os("MOQXR_ADAPTER").unwrap_or_else(|| "/app/client.py".into()))
-        .args(["--test", "publish-subscribe-media"])
+        .args(["--test", "publish-subscribe-media", "--verbose"])
+        .env("SSL_CERT_FILE", &run.args.ca)
         .env("MOQ_MEDIA_NAMESPACE", format!("moq-test/interop/{id}"))
         .env("RELAY_URL", url)
         .env("MOQ_CLIENT_VERSION", "draft-22")
@@ -128,14 +134,26 @@ async fn player(run: &mut Run<'_>, id: &str) -> Result<()> {
         .kill_on_drop(true)
         .output()
         .await?;
+    let tap = String::from_utf8_lossy(&result.stdout);
+    // Only expose the numeric result. The adapter echoes the full relay URL.
+    let frames = tap.lines().find_map(|line| {
+        let (_, counts) = line.split_once("displayed ")?;
+        counts
+            .split_once(" frames, decoded ")?
+            .0
+            .parse::<u64>()
+            .ok()
+    });
+    run.media.set("decoded_frames", frames);
+    run.media.set("failed_check", "decode");
     ensure!(
         result.status.success()
-            && String::from_utf8_lossy(&result.stdout)
-                .lines()
-                .any(|l| l == "ok 1 - publish-subscribe-media"),
+            && frames.is_some_and(|n| n >= 2)
+            && tap.lines().any(|l| l == "ok 1 - publish-subscribe-media"),
         "moqxr/moqy did not confirm clean playback of two frames ({})",
         result.status
     );
+    run.media.fields.remove("failed_check");
     run.media.pass("decode");
     Ok(())
 }

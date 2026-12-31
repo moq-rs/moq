@@ -15,6 +15,8 @@ fn example(name: &str) -> Command {
     for key in [
         "RELAY_URL",
         "TESTCASE",
+        "MEDIA_PROFILE",
+        "MEDIA_RUN_ID",
         "VERBOSE",
         "RUST_LOG",
         "SSL_CERT_FILE",
@@ -55,6 +57,66 @@ fn list_and_select() {
             .unwrap()
             .ends_with("1..1\nok 1 - unknown-test # SKIP not implemented\n")
     );
+}
+
+#[test]
+fn media_discovery_is_scoped_to_the_image() {
+    for (profile, expected) in [
+        (
+            "cmsf",
+            &["cmsf-live-join", "cmsf-late-join-idle-catalog"][..],
+        ),
+        (
+            "ts",
+            &[
+                "ts-carriage-integrity",
+                "ts-late-subscriber",
+                "ts-clock-step",
+                "ts-multi-program",
+            ],
+        ),
+        ("restart", &["ts-publisher-restart"]),
+        ("player", &["publish-subscribe-media"]),
+    ] {
+        let output = client()
+            .env("MEDIA_PROFILE", profile)
+            .arg("--list")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let other = client()
+            .args(["--profile", profile, "--test", "setup-only"])
+            .output()
+            .unwrap();
+        assert_eq!(other.status.code(), Some(127));
+    }
+    let invalid = client()
+        .args(["--profile", "cmsf", "-t", "cmsf-live-join"])
+        .env("MEDIA_RUN_ID", "not/a/tuple")
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(
+        String::from_utf8(invalid.stdout)
+            .unwrap()
+            .contains("MEDIA_RUN_ID must contain")
+    );
+    let output = client()
+        .env("MEDIA_PROFILE", "ts")
+        .args(["--profile", "player", "--draft", "18"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let tap = String::from_utf8(output.stdout).unwrap();
+    assert!(tap.contains("not ok 1 - publish-subscribe-media"));
+    assert!(tap.contains("requires draft 22"));
 }
 
 #[test]

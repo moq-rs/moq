@@ -171,9 +171,12 @@ pub(super) async fn test(case: Case, run: &mut Run<'_>, source: &Source) -> Resu
     }
     let t0 = Instant::now();
     let mut announcement = None;
+    let mut namespaces = Vec::new();
+    let mut join_offset = 0;
     let receive = async {
         if late {
             sleep_until(t0 + Duration::from_millis(8500)).await;
+            join_offset = t0.elapsed().as_millis() as u64;
             let g = opened.get();
             initial = Some(source.subscribe(&subscriber, "ts").await?);
             record.join = Some((g, opened.get()));
@@ -219,7 +222,14 @@ pub(super) async fn test(case: Case, run: &mut Run<'_>, source: &Source) -> Resu
                 .partition_point(|&offset| offset < 9 * fixture.rate);
             let mut forward = forwarding(&track);
             while !forward {
-                update(&mut track, &mut forward).await?;
+                tokio::select! {
+                    r=update(&mut track,&mut forward)=>r?,
+                    req=new.next_request()=>match req?{
+                        Some(Request::PublishNamespace(n))=>{namespaces.push(n.accept(PublishNamespaceOk::default())?);}
+                        Some(_)=>continue,
+                        None=>bail!("restarted publisher session lost"),
+                    }
+                }
             }
         }
         fixture
@@ -236,13 +246,17 @@ pub(super) async fn test(case: Case, run: &mut Run<'_>, source: &Source) -> Resu
         track.publish_done(PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, ""))?;
         Ok::<_, anyhow::Error>(())
     };
-    tokio::try_join!(send, receive)?;
+    timeout_at(t0 + SECOND * if restart { 40 } else { 30 }, async {
+        tokio::try_join!(send, receive)
+    })
+    .await
+    .context("TS delivery deadline")??;
     run.end("subscriber").await?;
     run.end(if restart { "publisher_2" } else { "publisher" })
         .await?;
     let report = &mut run.media;
     report.set("track_end", record.ends.last().cloned());
-    report.set("join_offset_ms", if late { 8500 } else { 0 });
+    report.set("join_offset_ms", join_offset);
     if restart {
         report.set("subscriptions", record.ends.len());
         report.set("subscription_ends", json!(record.ends));
