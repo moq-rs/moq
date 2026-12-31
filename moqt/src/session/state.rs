@@ -7,6 +7,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use bytes::Bytes;
+use event_listener::Event as Signal;
 use moqp::{
     Command, ControlMessage, DataStreamId, Event, FlowControlState, Goaway, MoQPublishError,
     RequestError, RequestErrorCode, RequestId, RequestUpdate, ResetStreamErrorCode,
@@ -14,7 +15,6 @@ use moqp::{
     TransportInput, Version,
 };
 use sansio::Protocol;
-use tokio::sync::Notify;
 
 use super::events::Events;
 use super::relay_session::SessionOutput;
@@ -34,10 +34,10 @@ pub(crate) struct MoQSessionRef {
 /// the `State`.
 #[derive(Debug, Default)]
 pub(super) struct Shared {
-    pub(super) request_received: Notify,
-    pub(super) event_received: Notify,
+    pub(super) request_received: Signal,
+    pub(super) event_received: Signal,
     /// The session has begun, or has ended, or the peer has been told that.
-    pub(super) phase_changed: Notify,
+    pub(super) phase_changed: Signal,
 }
 
 /// Every handle prints this, and the state is long.
@@ -69,15 +69,15 @@ impl MoQSessionRef {
         action(&mut state)
     }
 
-    /// Looks again whenever `notify` says that there is news.
+    /// Rechecks the session state whenever the signal fires.
     pub(super) async fn wait<T>(
         &self,
-        notify: &Notify,
+        signal: &Signal,
         mut look: impl FnMut(&mut State) -> Poll<T>,
     ) -> T {
         loop {
-            // Before the look: it notices everything from here on.
-            let notified = notify.notified();
+            // Listen before checking state so a change before the await cannot be missed.
+            event_listener::listener!(signal => notified);
             if let Poll::Ready(result) = self.with(&mut look) {
                 return result;
             }
@@ -389,7 +389,7 @@ impl State {
             }
         }
         if self.raw.as_ref().is_some_and(|raw| !raw.next.is_empty()) {
-            self.shared.event_received.notify_waiters();
+            self.shared.event_received.notify(usize::MAX);
         }
     }
 
@@ -442,7 +442,7 @@ impl State {
                     setup.authority = Some(uri.authority().to_owned());
                 }
                 self.setup = Some(Arc::new(setup));
-                self.shared.phase_changed.notify_waiters();
+                self.shared.phase_changed.notify(usize::MAX);
             }
             Event::Control {
                 request_id,
@@ -480,7 +480,7 @@ impl State {
     /// For `next_event`.
     fn report(&mut self, event: Event) {
         self.events.push(event);
-        self.shared.event_received.notify_waiters();
+        self.shared.event_received.notify(usize::MAX);
     }
 
     fn on_control(&mut self, request_id: RequestId, message: ControlMessage) {
@@ -494,7 +494,7 @@ impl State {
             | ControlMessage::SubscribeTracks(_) => {
                 self.tracks.insert(request_id, Track::default());
                 self.requests.push_back((request_id, message));
-                self.shared.request_received.notify_waiters();
+                self.shared.request_received.notify(usize::MAX);
                 self.refuse_if_alone();
             }
             ControlMessage::RequestUpdate(update) if has_handle(update.existing_request_id) => {
@@ -996,7 +996,7 @@ impl State {
             tracks.for_each(|track| wake(&mut track.beginner));
             if let Some(raw) = &mut self.raw {
                 raw.has_room = true;
-                self.shared.event_received.notify_waiters();
+                self.shared.event_received.notify(usize::MAX);
             }
         }
     }
@@ -1206,9 +1206,9 @@ impl State {
         answers.for_each(|answer| wake(&mut answer.waker));
         let writers = self.writers.values_mut();
         writers.for_each(|writer| wake(&mut writer.waker));
-        self.shared.request_received.notify_waiters();
-        self.shared.event_received.notify_waiters();
-        self.shared.phase_changed.notify_waiters();
+        self.shared.request_received.notify(usize::MAX);
+        self.shared.event_received.notify(usize::MAX);
+        self.shared.phase_changed.notify(usize::MAX);
     }
 
     // --- For the driver
@@ -1286,7 +1286,7 @@ impl State {
         });
         self.is_told = true;
         self.core = None;
-        self.shared.phase_changed.notify_waiters();
+        self.shared.phase_changed.notify(usize::MAX);
     }
 }
 

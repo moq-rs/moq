@@ -159,6 +159,28 @@ fn answers_of_the_application(#[values(Draft18, Draft22)] version: Version) {
     simulation.finish();
 }
 
+/// Each waiter has its own task so that waking just one cannot advance the others.
+#[rstest]
+fn closing_wakes_all_waiters(#[values(Draft18, Draft22)] version: Version) {
+    let simulation = Simulation::new(&Options::new(version));
+    let (client, server) = simulation.sessions();
+    let runtime = &simulation.runtime;
+    for _ in 0..2 {
+        let requests = client.clone();
+        runtime.spawn(Box::pin(async move {
+            assert!(requests.next_request().await.unwrap().is_none());
+        }));
+        let events = client.clone();
+        runtime.spawn(Box::pin(async move {
+            assert!(events.next_event().await.unwrap().is_none());
+        }));
+    }
+    runtime.run_for(ms(10));
+    runtime.block_on(client.close());
+    drop((client, server));
+    simulation.finish();
+}
+
 /// Without a `MoQSession`, nobody can fetch a request. What is open goes on.
 #[rstest]
 fn nobody_takes_requests_any_more(#[values(Draft18, Draft22)] version: Version) {

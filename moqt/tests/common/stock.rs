@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use event_listener::Event;
 use moqt::proto::{
     AbsoluteLocation, BeginSubgroupOptions, DataStreamId, Fetch, FetchOk, FillParameters,
     FullTrackName, GroupOrder, LocationFilter, ObjectHeader, PublishDone, PublishDoneStatusCode,
@@ -15,7 +16,6 @@ use moqt::{
     Error, FetchStreamPublisher, IncomingRequest, MoQSession, Request, Runtime, SubscriptionHandle,
     TrackPublisher,
 };
-use tokio::sync::Notify;
 
 type Objects = BTreeMap<AbsoluteLocation, Bytes>;
 
@@ -24,7 +24,7 @@ type Objects = BTreeMap<AbsoluteLocation, Bytes>;
 pub struct Stock {
     /// Also whether these are all.
     objects: Mutex<(Objects, bool)>,
-    changed: Notify,
+    changed: Event,
 }
 
 fn header(location: AbsoluteLocation) -> ObjectHeader {
@@ -43,12 +43,12 @@ impl Stock {
         let mut objects = self.objects.lock().unwrap();
         assert!(largest(&objects.0).is_none_or(|largest| largest < location));
         objects.0.insert(location, payload.into());
-        self.changed.notify_waiters();
+        self.changed.notify(usize::MAX);
     }
 
     pub fn finish(&self) {
         self.objects.lock().unwrap().1 = true;
-        self.changed.notify_waiters();
+        self.changed.notify(usize::MAX);
     }
 
     pub fn objects(&self) -> Objects {
@@ -125,7 +125,7 @@ impl Stock {
     ) -> Result<(), Error> {
         let mut open = None;
         loop {
-            let changed = self.changed.notified();
+            event_listener::listener!(self.changed => changed);
             let (next, is_all) = {
                 let objects = self.objects.lock().unwrap();
                 let mut new = objects.0.iter();

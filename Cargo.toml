@@ -68,6 +68,7 @@ sha2 = "0.10"
 serde_yaml_ng = "0.10"
 
 # runtimes and transport of moqt
+event-listener = "5.4.2"
 quinn = { version = "0.11.12", default-features = false, features = ["log"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std"] }
 # The one of `quiche`.
