@@ -15,7 +15,7 @@ use moqt::{
 };
 use tokio::time::sleep;
 
-use super::chat::forwarder::Forwarder;
+use moqx::forwarder::Forwarder;
 
 /// Of each group. Then the group ends.
 const OBJECTS_PER_GROUP: u64 = 5;

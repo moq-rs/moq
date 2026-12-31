@@ -4,17 +4,11 @@
 
 #![allow(dead_code, unused_imports)] // No test program needs everything.
 
-/// The example, with our own `Chat` and the forwarder that serves it.
-#[path = "../../examples/examples/chat/chat.rs"]
-pub mod chat;
 mod filters;
 mod namespaces;
 mod peer;
-#[path = "../../examples/examples/util/relay.rs"]
-mod relay;
 mod relay_server;
-#[path = "../../examples/examples/util/mod.rs"]
-mod sessions;
+use moqx::{relay, util as sessions};
 mod track;
 mod transport;
 
@@ -29,7 +23,7 @@ use anyhow::{Context, Result, ensure};
 use moqt::proto::Version;
 use moqt::{Config, MoQSession, Request, Transport};
 
-use chat::forwarder::Forwarder;
+use moqx::forwarder::Forwarder;
 
 pub use filters::{Filtered, ensure_no_filters_go_to, fetch_filtered, subscribe_filtered};
 pub use namespaces::Namespaces;

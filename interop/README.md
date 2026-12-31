@@ -54,8 +54,7 @@ clients with plain QUIC on the same port, which has its own tests.
 
 ## What is tested
 
-The tests also run the parts of our examples that need no transport of their own: the chat, the
-forwarder that gives one track to many subscribers, and the relay. The tests of the relay begin with
+The tests also use the chat, forwarder and relay from [MoQ X Apps](../moqx). The tests of the relay begin with
 `our_relay`: there it is between the peer's own programs, which may be at different drafts, and
 sometimes a session of ours is with them.
 

@@ -20,11 +20,13 @@
  Media over QUIC in Rust!
 </p>
 <p align="center">
-    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/uncheck.png">MoQ-Transport &nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqt"><img src="https://img.shields.io/crates/v/moqt.svg"></a>
+    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/check.png">MoQ-X Apps &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqx"><img src="https://img.shields.io/crates/v/moqx.svg" alt="moqx"></a>
     <br>
-    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/uncheck.png">MoQ-Relay &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqr"><img src="https://img.shields.io/crates/v/moqr.svg"></a>
+    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/check.png">MoQ-Transport &nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqt"><img src="https://img.shields.io/crates/v/moqt.svg"></a>
     <br>
-    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/uncheck.png">MoQ-Protocol &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqp"><img src="https://img.shields.io/crates/v/moqp.svg"></a>
+    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/check.png">MoQ-Relay &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqr"><img src="https://img.shields.io/crates/v/moqr.svg"></a>
+    <br>
+    <img src="https://raw.githubusercontent.com/moq-rs/moq/master/resources/check.png">MoQ-Protocol &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href="https://crates.io/crates/moqp"><img src="https://img.shields.io/crates/v/moqp.svg"></a>
 </p>
 
 A Rust implementation of [Media over QUIC Transport][draft] (MOQT), the protocol of the IETF to publish and to
@@ -33,7 +35,7 @@ applications, and a relay.
 
 - **Drafts [18](docs/rfc/draft-ietf-moq-transport-18.txt) and
   [22](docs/rfc/draft-ietf-moq-transport-22.txt)** of `draft-ietf-moq-transport`, with one interface for both
-- **QUIC and WebTransport,** each on `quinn` or on Cloudflare's `quiche`
+- **QUIC and WebTransport,** each on `quinn` or on `quiche`
 - **`tokio`, `smol`,** or a runtime of yours
 - **A relay with a cache,** for peers at different drafts and on different transports
 - **Interop tests** against Google's QUICHE and Meta's moxygen, for every pull request
@@ -42,23 +44,27 @@ applications, and a relay.
 
 | Crate | What it is | |
 | --- | --- | --- |
-| [`moqt`](moqt) | **For applications.** Async sessions over QUIC and WebTransport | [docs](https://docs.rs/moqt) |
-| [`moqr`](moqr) | **For relays.** Routing, forwarder and cache, without I/O | [docs](https://docs.rs/moqr) |
+| [`moqx`](moqx) | **MoQ X Apps.** Command-line applications and shared utilities | [docs](https://docs.rs/moqx) |
+| [`moqt`](moqt) | **For applications.** Async libary of sessions over QUIC and WebTransport | [docs](https://docs.rs/moqt) |
+| [`moqr`](moqr) | **For relays.** Routing, forwarder and cache, as a Sans-IO library | [docs](https://docs.rs/moqr) |
 | [`moqp`](moqp) | **The protocol.** Types, codec and session, as a Sans-IO library | [docs](https://docs.rs/moqp) |
 
-[`examples`](examples) has a date server, a text client, a chat, a relay and an
-[interop client](examples#interop-client) for testing relays.
+[MoQ X Apps](moqx) has a date server, a text client, a chat, a relay and an
+[interop client](moqx#interop-client) for testing relays.
 [`interop`](interop) has the tests against other implementations. The names in `reserved` are for later.
 
 ```text
-        your application          your relay
+                      MoQ X Apps
+           publishers, subscribers, relays
+               +<------- moqx ------->+
                |                      |
              moqt  <------------->  moqr
                |                      |
                +-------> moqp <-------+
                |
-   runtime: tokio, smol
-   transport: QUIC or WebTransport, on quinn or on Cloudflare's quiche
+               v
+   runtime: tokio, smol, or your own
+   transport: QUIC or WebTransport on quinn or quiche, or your own
 ```
 
 ## Quick start
@@ -88,6 +94,10 @@ The README of [`moqt`](moqt#a-client) has the whole program, and a server.
 
 ## Try it
 
+Build all five applications from the workspace with `cargo build -p moqx --bins`.
+To install them locally, run `cargo install --path moqx`. The commands below
+run directly from the workspace.
+
 A server needs a certificate. This makes one for the own machine. It must not be the certificate of an
 authority, which OpenSSL would make otherwise:
 
@@ -101,18 +111,18 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 Then a relay, somebody who publishes the time, and somebody who reads it, each in a terminal:
 
 ```bash
-cargo run -p examples --example moq_relay_server -- --cert cert.pem --key key.pem
+cargo run -p moqx --bin moq_relay_server -- --cert cert.pem --key key.pem
 ```
 
 ```bash
-cargo run -p examples --example moq_date_server -- --relay-url moqt://localhost:9668/moq-relay --ca cert.pem
+cargo run -p moqx --bin moq_date_server -- --relay-url moqt://localhost:9668/moq-relay --ca cert.pem
 ```
 
 ```bash
-cargo run -p examples --example moq_text_client -- --connect-url moqt://localhost:9668/moq-relay --ca cert.pem
+cargo run -p moqx --bin moq_text_client -- --connect-url moqt://localhost:9668/moq-relay --ca cert.pem
 ```
 
-It prints one number each second. [`examples`](examples) has more, among them a chat.
+It prints one number each second. See the [chat walkthrough](moqx#the-chat) to publish and subscribe from the same app.
 
 ## What works
 

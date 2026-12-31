@@ -1,9 +1,5 @@
 //! The chat, between peers that talk directly to each other, and as programs.
 
-#[allow(dead_code)]
-#[path = "../examples/chat/chat.rs"]
-mod chat;
-
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -33,8 +29,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
-use chat::forwarder::Forwarder;
-use chat::{Chat, ChatEvent, Person};
+use moqx::chat::{Chat, ChatEvent, Person};
+use moqx::forwarder::Forwarder;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -499,15 +495,11 @@ impl Program {
     /// Somebody who chats.
     fn start(user: &str, args: &[&str]) -> Self {
         let user = ["--chat-id", "room", "--username", user];
-        Self::run("chat_client", &[&user, args].concat())
+        Self::run(env!("CARGO_BIN_EXE_chat_client"), &[&user, args].concat())
     }
 
-    fn run(name: &str, args: &[&str]) -> Self {
-        let test = std::env::current_exe().unwrap();
-        let file = format!("examples/{name}{}", std::env::consts::EXE_SUFFIX);
-        let mut programs = test.ancestors().map(|folder| folder.join(&file));
-        let program = programs.find(|program| program.exists());
-        let mut child = Command::new(program.expect("run `cargo build --examples` first"))
+    fn run(program: &str, args: &[&str]) -> Self {
+        let mut child = Command::new(program)
             .args(args)
             .env("RUST_LOG", "info")
             .stdin(Stdio::piped())
@@ -656,7 +648,10 @@ fn three_programs_chat() {
 fn relay(pem: &Pem, args: &[&str]) -> (Program, String) {
     let (cert, key) = (pem.0.to_str().unwrap(), pem.1.to_str().unwrap());
     let listen = ["--listen", "127.0.0.1:0", "--cert", cert, "--key", key];
-    let mut relay = Program::run("moq_relay_server", &[&listen, args].concat());
+    let mut relay = Program::run(
+        env!("CARGO_BIN_EXE_moq_relay_server"),
+        &[&listen, args].concat(),
+    );
     let address = relay.address();
     (relay, address + "/moq-relay")
 }
@@ -726,11 +721,12 @@ fn the_relay_tells_the_time() {
             "--versions",
             version,
         ];
-        let _date = Program::run("moq_date_server", &args);
+        let _date = Program::run(env!("CARGO_BIN_EXE_moq_date_server"), &args);
         relay.wait_for("a client with ");
         let args = ["--connect-url", &uri, "--ca", cert, "--objects", "2"];
         // The PUBLISH may come after the first of them, who asks again then.
-        let first = std::iter::repeat_with(|| Program::run("moq_text_client", &args));
+        let first =
+            std::iter::repeat_with(|| Program::run(env!("CARGO_BIN_EXE_moq_text_client"), &args));
         let is_there = |mut client: Program| client.end().success();
         assert!(first.take(50).any(is_there));
         let versions = ["18", "22", "22,18"];
@@ -739,7 +735,7 @@ fn the_relay_tells_the_time() {
             let args = ["--connect-url", url, "--ca", cert, "--objects", "2"];
             let clients = versions.map(|versions| {
                 let args = [&args[..], &["--versions", versions]].concat();
-                Program::run("moq_text_client", &args)
+                Program::run(env!("CARGO_BIN_EXE_moq_text_client"), &args)
             });
             clients.map(|client| (client, transport))
         });
@@ -753,7 +749,7 @@ fn the_relay_tells_the_time() {
 #[test]
 fn other_schemes_are_refused() {
     let args = ["--ca", "cert.pem", "--connect-url", "http://127.0.0.1"];
-    let mut client = Program::run("moq_text_client", &args);
+    let mut client = Program::run(env!("CARGO_BIN_EXE_moq_text_client"), &args);
     client.wait_for("it has to begin with moqt:// or https://");
     assert!(!client.end().success());
 }

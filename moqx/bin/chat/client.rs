@@ -5,24 +5,19 @@
 //! There can be several, and both at once. So three can chat without a relay: the first one
 //! listens, the second one connects to it and listens, and the third one connects to both.
 
-#[path = "../util/mod.rs"]
-mod util;
-
-mod chat;
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::pin;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use moqt::proto::Version;
+use moqp::Version;
 use moqt::transport::quic::quinn::{QuinnTransport, server_config, transport_config};
 use moqt::{Config, Connection, MoQSession, Transport};
+use moqx::chat::{Chat, ChatEvent, Person};
+use moqx::util;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-
-use chat::{Chat, ChatEvent, Person};
 
 #[derive(Parser)]
 struct Args {
@@ -75,11 +70,12 @@ fn listen(args: &Args) -> Result<Option<QuinnTransport>> {
 }
 
 fn print(event: ChatEvent) {
-    let name = |Person { user, device }| format!("{user} ({device})");
+    let name = |Person { user, device, .. }| format!("{user} ({device})");
     match event {
         ChatEvent::Joined(person) => println!("* {} is here", name(person)),
         ChatEvent::Said(person, text) => println!("{}: {text}", person.user),
         ChatEvent::Left(person) => println!("* {} has left", name(person)),
+        _ => {}
     }
 }
 

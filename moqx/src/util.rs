@@ -1,6 +1,4 @@
-//! What the examples share: certificates, versions and the way to a server.
-
-#![allow(dead_code)] // No example needs everything.
+//! TLS configuration, version selection and client connections.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
@@ -8,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use moqt::proto::Version;
+use moqp::Version;
 use moqt::transport::quic::quinn::quinn::ClientConfig;
 use moqt::transport::quic::quinn::rustls::pki_types::pem::PemObject;
 use moqt::transport::quic::quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -29,9 +27,10 @@ pub fn parse_versions(text: &str) -> Result<Version> {
 
 /// Where a server is, and how to talk to it.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Url {
     /// `moqt` has only one kind of URI. The transport decides.
-    pub(super) uri: MoQUri,
+    pub uri: MoQUri,
     pub is_web_transport: bool,
 }
 

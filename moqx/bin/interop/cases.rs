@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 use clap::ValueEnum;
-use moqt::proto::{
+use moqp::{
     FullTrackName, PublishNamespace, RequestErrorCode, SubscribeNamespace, SubscribeOk,
     SubscribeRequest, TrackNamespace,
 };

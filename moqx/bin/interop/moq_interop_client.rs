@@ -4,8 +4,6 @@ mod data;
 mod media;
 mod tap;
 mod tls;
-#[path = "../util/mod.rs"]
-mod util;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
+use moqp::Version;
 use moqt::MoQSession;
-use moqt::proto::Version;
 use moqt::transport::quic::quinn::{quinn::ConnectionId, rustls::ClientConfig};
+use moqx::util;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 

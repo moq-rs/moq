@@ -28,8 +28,8 @@ use moqt::{Error, MoQSession, NamespaceEvent, NamespacePublishHandle, Request, T
 use rstest::rstest;
 use tokio::sync::mpsc;
 
-use util::chat::forwarder::Forwarder;
-use util::chat::{Chat, ChatEvent, Person};
+use moqx::chat::{Chat, ChatEvent, Person};
+use moqx::forwarder::Forwarder;
 use util::{
     Certificate, Filtered, IS_WEB_TRANSPORT, Mode, Object, Peer, Receiver, RelayServer, Server,
     connect, connect_with, drafts, ensure_no_filters_go_to, fetch_all, fetch_filtered, fetchable,

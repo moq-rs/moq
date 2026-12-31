@@ -3,7 +3,7 @@ members = [
     "moqp", # Sans-IO MoQ Protocol Library
     "moqr", # Sans-IO MoQ Relay Library
     "moqt", # Async MoQ Transport Library
-    "examples", # Examples
+    "moqx", # Async MoQ X Apps
     "interop", # Interop Tests
     "reserved/moqa", # Agent
     "reserved/moqb", # Broker
@@ -25,7 +25,6 @@ members = [
     "reserved/moqu", # Universal
     "reserved/moqv", # Video/Voice
     "reserved/moqw", # WebAssembly
-    "reserved/moqx", # X?
     "reserved/moqy", # Yet
     "reserved/moqz", # Zoo # To be published
 ]
@@ -54,6 +53,7 @@ exhaustive_enums = "deny"
 moqp = { version = "0.1.1", path = "moqp" }
 moqt = { version = "0.1.1", path = "moqt" }
 moqr = { version = "0.1.1", path = "moqr" }
+moqx = { version = "0.1.1", path = "moqx" }
 
 # common dependencies
 sansio = "2.0.0"
@@ -79,7 +79,6 @@ rcgen = "0.14.12"
 env_logger = "0.11.13"
 chrono = "0.4.46"
 clap = { version = "4.6.10", features = ["derive"] }
-ctrlc = "3.5.4"
 rstest = "0.29.1"
 anyhow = "1.0.105"
 smol = "2.0.2"
