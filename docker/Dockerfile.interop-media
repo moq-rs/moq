@@ -27,11 +27,13 @@ ENV MEDIA_PROFILE=cmsf
 USER 1000:65534
 
 FROM tools AS ts
+# The continuity oracle treats every line from tsp as a packet error.
+ENV TSDUCK_NO_VERSION_CHECK=1
 # The three additional generator/oracle modes are in runner PR 209.
 ARG TS_RUNNER=bd177946b96b4c1112b1295fbff9f8cd1f8dce2c
 RUN set -eu; \
-    curl -fsSL https://github.com/tsduck/tsduck/releases/download/v3.45-4798/tsduck_3.45-4798.debian13_amd64.deb -o /tmp/tsduck.deb; \
-    echo 'b9960bb4347384342e583f3df7301c1c23489956ad0acf3e8f05703ff36c2259  /tmp/tsduck.deb' | sha256sum -c -; \
+    curl -fsSL https://github.com/tsduck/tsduck/releases/download/v3.46-5001/tsduck_3.46-5001.debian13_amd64.deb -o /tmp/tsduck.deb; \
+    echo '7b20fc28f83a52936738d2edfb894aae30ac5f47ed679db0cbb20834c3784399  /tmp/tsduck.deb' | sha256sum -c -; \
     apt-get update; apt-get install -y --no-install-recommends /tmp/tsduck.deb; \
     rm -rf /var/lib/apt/lists/* /tmp/tsduck.deb
 RUN set -eu; for f in make-fixture.sh check-ts.py splice-step.py; do \

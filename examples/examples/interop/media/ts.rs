@@ -328,6 +328,7 @@ async fn oracle(
     let checker = env::var_os("MEDIA_TS_CHECKER").unwrap_or_else(|| "/app/check-ts.py".into());
     let result = Command::new("python3")
         .arg(checker)
+        .env("TSDUCK_NO_VERSION_CHECK", "1")
         .arg("--fixture")
         .arg(path)
         .arg("--received")

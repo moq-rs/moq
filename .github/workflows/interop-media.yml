@@ -38,13 +38,19 @@ jobs:
           trap 'kill "$relay"' EXIT
           source runner/lib/tap-parser.sh
           declare -A counts=([cmsf]=2 [ts]=4 [restart]=1 [player]=1)
+          declare -A jobs
           failed=0
           for profile in player cmsf ts restart; do
             docker run --rm "media:$profile" --list | tee "$profile.list"
             [[ $(wc -l < "$profile.list") == "${counts[$profile]}" ]]
             timeout 120 docker run --rm --network host --memory=256m --cpus=0.5 \
               -e RELAY_URL=moqt://127.0.0.1:4443 -e TLS_DISABLE_VERIFY=1 \
-              -e MOQ_CLIENT_VERSION=moq-transport-22 "media:$profile" | tee "$profile.tap" || failed=1
+              -e MOQ_CLIENT_VERSION=moq-transport-22 "media:$profile" > "$profile.tap" &
+            jobs[$profile]=$!
+          done
+          for profile in player cmsf ts restart; do
+            wait "${jobs[$profile]}" || failed=1
+            cat "$profile.tap"
             parse_tap_file "$profile.tap"
             [[ "$TAP_FORMAT" == tap14 && "$TAP_PASSED" == "${counts[$profile]}" && "$TAP_FAILED" == 0 ]] || failed=1
           done
