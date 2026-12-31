@@ -16,6 +16,8 @@ fn example(name: &str) -> Command {
         "RELAY_URL",
         "TESTCASE",
         "VERBOSE",
+        "RUST_LOG",
+        "SSL_CERT_FILE",
         "TLS_DISABLE_VERIFY",
         "MOQ_CLIENT_VERSION",
     ] {
@@ -37,6 +39,55 @@ fn list_and_select() {
     assert!(names.lines().any(|n| n == "data-subgroup-basic"));
     let unknown = client().env("TESTCASE", "unknown").output().unwrap();
     assert_eq!(unknown.status.code(), Some(127));
+    assert!(
+        String::from_utf8(unknown.stdout)
+            .unwrap()
+            .ends_with("1..1\nok 1 - unknown # SKIP not implemented\n")
+    );
+
+    let injected = client()
+        .args(["--test", "x # TODO\nnot ok 2"])
+        .output()
+        .unwrap();
+    assert_eq!(injected.status.code(), Some(127));
+    assert!(
+        String::from_utf8(injected.stdout)
+            .unwrap()
+            .ends_with("1..1\nok 1 - unknown-test # SKIP not implemented\n")
+    );
+}
+
+#[test]
+fn initialization_errors_bail_out() {
+    let missing = Path::new(env!("CARGO_TARGET_TMPDIR")).join("missing-ca.pem");
+    let output = client()
+        .arg("--ca")
+        .arg(missing)
+        .args([
+            "-r",
+            "https://localhost:4443/private?token=secret",
+            "-t",
+            "setup-only",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let tap = String::from_utf8(output.stdout).unwrap();
+    assert!(tap.starts_with("TAP version 14\n# moq_interop_client v"));
+    assert!(tap.contains("# Relay: https://localhost:4443\n"));
+    assert!(!tap.contains("secret"));
+    assert!(tap.contains("1..1\nBail out! TLS initialization failed"));
+    let invalid = client()
+        .env("TLS_DISABLE_VERIFY", "maybe")
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(
+        String::from_utf8(invalid.stdout)
+            .unwrap()
+            .starts_with("TAP version 14\n1..1\nBail out!")
+    );
+    assert!(!invalid.stderr.is_empty());
 }
 
 struct Relay(std::process::Child);
@@ -93,7 +144,32 @@ fn both_drafts_on_both_transports() {
                 "{tap}\n{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(tap.starts_with("TAP version 14\n1..10\n"));
+            assert!(tap.starts_with("TAP version 14\n# moq_interop_client v"));
+            assert!(tap.contains(&format!(
+                "# Relay: {scheme}://{address}\n# Draft: draft-{draft}\n1..10\n"
+            )));
+            let diagnostics: Vec<serde_yaml_ng::Value> = tap
+                .split("  ---\n")
+                .skip(1)
+                .map(|block| {
+                    serde_yaml_ng::from_str(block.split_once("  ...\n").unwrap().0).unwrap()
+                })
+                .collect();
+            assert_eq!(diagnostics.len(), 10);
+            for diag in &diagnostics {
+                assert!(diag["duration_ms"].is_u64());
+                for session in diag["sessions"].as_mapping().unwrap().values() {
+                    let cid = session["quic_initial_destination_connection_id"]
+                        .as_str()
+                        .unwrap();
+                    assert_eq!(cid.len(), 32);
+                    assert!(
+                        cid.bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    );
+                    assert_eq!(session["moqt_version"], format!("moqt-{draft}"));
+                }
+            }
             assert_eq!(tap.lines().filter(|l| l.starts_with("ok ")).count(), 10);
             assert_eq!(
                 tap.matches(&format!("moqt_version: moqt-{draft}\n"))
@@ -122,7 +198,7 @@ fn both_drafts_on_both_transports() {
     assert!(
         String::from_utf8(single.stdout)
             .unwrap()
-            .starts_with("TAP version 14\n1..1\nok 1 - setup-only")
+            .contains("1..1\nok 1 - setup-only")
     );
     let wrong = client()
         .arg("--ca")
