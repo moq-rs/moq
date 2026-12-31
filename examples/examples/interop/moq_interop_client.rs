@@ -198,7 +198,7 @@ async fn main() -> ExitCode {
         log::debug!("running {}", test.name());
         let start = Instant::now();
         let result = wait_for(test.limit(), &test.name(), async {
-            test.run(&mut run).await?;
+            Box::pin(test.run(&mut run)).await?;
             wait_for(
                 Duration::from_secs(2),
                 "graceful session shutdown",

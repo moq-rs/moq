@@ -99,9 +99,9 @@ pub(super) async fn test(case: Case, run: &mut Run<'_>) -> Result<()> {
     .await??;
     let source = Source { publisher, ns, dir };
     if case.profile() == Profile::Cmsf {
-        cmsf::test(case, run, &source).await
+        Box::pin(cmsf::test(case, run, &source)).await
     } else {
-        ts::test(case, run, &source).await
+        Box::pin(ts::test(case, run, &source)).await
     }
 }
 

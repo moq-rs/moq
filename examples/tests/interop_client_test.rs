@@ -98,6 +98,7 @@ fn media_discovery_is_scoped_to_the_image() {
         assert_eq!(other.status.code(), Some(127));
     }
     let invalid = client()
+        .arg("--tls-disable-verify")
         .args(["--profile", "cmsf", "-t", "cmsf-live-join"])
         .env("MEDIA_RUN_ID", "not/a/tuple")
         .output()
@@ -110,6 +111,7 @@ fn media_discovery_is_scoped_to_the_image() {
     );
     let output = client()
         .env("MEDIA_PROFILE", "ts")
+        .arg("--tls-disable-verify")
         .args(["--profile", "player", "--draft", "18"])
         .output()
         .unwrap();

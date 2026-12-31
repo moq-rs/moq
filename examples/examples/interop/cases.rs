@@ -145,7 +145,9 @@ impl Case {
             }
             Self::PublishNamespaceMultiPublisherRetention => retention(run, prefix).await?,
             Self::DataSubgroupBasic => data::test(run, prefix).await?,
-            case => return media::test(case, run).await,
+            // Do not reserve space for the largest media future in every control
+            // scenario. Debug builds can overflow the Windows main thread stack.
+            case => return Box::pin(media::test(case, run)).await,
         }
         Ok(())
     }
