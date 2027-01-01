@@ -40,8 +40,8 @@ It has no sockets, no tasks and no clock. For a relay that is ready to run, see
 
 ```toml
 [dependencies]
-moqr = "0.1.1"
-moqp = "0.1.1"
+moqr = "0.2"
+moqp = "0.2"
 sansio = "2"
 ```
 
