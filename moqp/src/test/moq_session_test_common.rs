@@ -623,6 +623,64 @@ pub(super) struct Endpoint {
     invariants: Invariants,
     last_output: Instant,
     last_data: Instant,
+    /// Takes what waits in any order, one at a time. `None`: as a driver does.
+    pub(super) drain: Option<Choices>,
+    /// Of all that came out.
+    pub(super) record: Option<Record>,
+}
+
+/// A hash over all output of a session, to compare two builds of it. It costs time, so only some
+/// tests keep one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Record {
+    start: Instant,
+    hash: u64,
+    pub(super) entries: u64,
+}
+
+impl Record {
+    pub(super) fn new(start: Instant) -> Self {
+        Self {
+            start,
+            hash: 0xCBF2_9CE4_8422_2325,
+            entries: 0,
+        }
+    }
+
+    pub(super) fn hash(&self) -> u64 {
+        self.hash
+    }
+
+    /// FNV-1a, which is the same everywhere.
+    fn add(&mut self, text: &str) {
+        for byte in text.bytes() {
+            self.hash = (self.hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3);
+        }
+    }
+
+    fn note(&mut self, now: Option<Instant>, output: &impl std::fmt::Debug) {
+        self.entries += 1;
+        let since = now.map(|now| now - self.start);
+        self.add(&format!("{since:?} "));
+        // An `Instant` is another one in each run.
+        let text = format!("{output:?}");
+        let mut parts = text.split("Instant {");
+        self.add(parts.next().unwrap_or_default());
+        for part in parts {
+            self.add(part.split_once('}').map_or("", |(_, rest)| rest));
+        }
+    }
+
+    fn note_data(&mut self, data: &Timed<TrackData>) {
+        if let TrackItem::BeginObject { at, .. } | TrackItem::Datagram { at, .. } =
+            &data.message.item
+        {
+            // Some are older than the session.
+            let age = data.now.saturating_duration_since(*at);
+            self.add(&format!("{age:?}"));
+        }
+        self.note(Some(data.now), &data.message);
+    }
 }
 
 impl Endpoint {
@@ -639,6 +697,8 @@ impl Endpoint {
             invariants: Invariants::default(),
             last_output: now,
             last_data: now,
+            drain: None,
+            record: None,
         }
     }
 
@@ -671,6 +731,9 @@ impl Endpoint {
 
     pub(super) fn command(&mut self, now: Instant, command: Command) -> Result<(), Error> {
         let result = self.session.handle_event(Timed::new(now, command.clone()));
+        if let Some(record) = &mut self.record {
+            record.note(None, &result);
+        }
         if result.is_ok() {
             self.invariants.on_command(&command);
         }
@@ -680,6 +743,9 @@ impl Endpoint {
     pub(super) fn write(&mut self, now: Instant, data: TrackData) -> Result<(), Error> {
         let TrackData { request_id, item } = data.clone();
         let result = self.session.at(now).consume(request_id, item);
+        if let Some(record) = &mut self.record {
+            record.note(None, &result);
+        }
         if result.is_ok() {
             self.invariants.on_write(&data);
         }
@@ -690,61 +756,120 @@ impl Endpoint {
     /// are returned, the rest is in the fields.
     pub(super) fn poll(&mut self, present: Instant) -> Vec<TransportAction> {
         let mut actions = Vec::new();
-        loop {
-            let count = actions.len();
-            self.poll_actions(present, &mut actions);
-            let mut is_idle = actions.len() == count;
-            while let Some(event) = self.session.poll_event() {
-                is_idle = false;
-                assert_eq!(self.closed(), None, "{event:?} after `Closed`");
-                self.invariants.on_event(&event.message);
-                match event.message {
-                    Event::PublisherStats { .. }
-                    | Event::SubscriberStats { .. }
-                    | Event::Delivered { .. }
-                    | Event::Frame { .. }
-                    | Event::Buffered { .. }
-                    | Event::Lost { .. } => self.optional.push(event.message),
-                    message => {
-                        self.check_time(event.now, present);
-                        self.events.push(message);
-                    }
+        if let Some(mut order) = self.drain.take() {
+            self.poll_in_any_order(present, &mut actions, &mut order);
+            self.drain = Some(order);
+        } else {
+            loop {
+                let mut is_idle = true;
+                while self.poll_action(present, &mut actions) {
+                    is_idle = false;
+                }
+                while self.poll_event(present) {
+                    is_idle = false;
+                }
+                while self.poll_data(present) {
+                    is_idle = false;
+                }
+                if is_idle {
+                    break;
                 }
             }
-            while self.reads
-                && let Some(data) = self.session.poll_read()
-            {
-                is_idle = false;
-                assert!(self.last_data <= data.now && data.now <= present);
-                self.last_data = data.now;
-                assert_eq!(self.closed(), None, "{data:?} after `Closed`");
-                self.invariants.on_read(&data.message);
-                self.data.push(data.message);
+        }
+        self.session.check_counters();
+        if let Some(record) = &mut self.record {
+            record.note(self.session.poll_timeout(), &"timeout");
+        }
+        actions
+    }
+
+    /// Until all three have nothing more, whoever was asked last.
+    fn poll_in_any_order(
+        &mut self,
+        present: Instant,
+        actions: &mut Vec<TransportAction>,
+        order: &mut Choices,
+    ) {
+        let mut idle = [false; 3];
+        while idle != [true; 3] {
+            let plane = order.next(3);
+            let has_more = match plane {
+                0 => self.poll_action(present, actions),
+                1 => self.poll_event(present),
+                _ => self.poll_data(present),
+            };
+            if has_more {
+                idle = [false; 3];
             }
-            if is_idle {
-                return actions;
-            }
+            idle[plane] = !has_more;
         }
     }
 
-    fn poll_actions(&mut self, present: Instant, actions: &mut Vec<TransportAction>) {
-        while let Some(action) = self.session.poll_write() {
-            assert!(self.close.is_none(), "an action after CloseSession");
-            assert!(action.now <= present);
-            match &action.message {
-                TransportAction::CloseSession { code, reason } => {
-                    self.close = Some((*code, reason.clone()));
-                }
-                TransportAction::CreateUniStream { .. } => {
-                    self.uni_credit = self.uni_credit.checked_sub(1).expect("no credit");
-                }
-                TransportAction::CreateBidiStream { .. } => {
-                    self.bidi_credit = self.bidi_credit.checked_sub(1).expect("no credit");
-                }
-                _ => {}
-            }
-            actions.push(action.message);
+    fn poll_event(&mut self, present: Instant) -> bool {
+        let Some(event) = self.session.poll_event() else {
+            return false;
+        };
+        assert_eq!(self.closed(), None, "{event:?} after `Closed`");
+        if let Some(record) = &mut self.record {
+            record.note(Some(event.now), &event.message);
         }
+        self.invariants.on_event(&event.message);
+        match event.message {
+            Event::PublisherStats { .. }
+            | Event::SubscriberStats { .. }
+            | Event::Delivered { .. }
+            | Event::Frame { .. }
+            | Event::Buffered { .. }
+            | Event::Lost { .. } => self.optional.push(event.message),
+            message => {
+                self.check_time(event.now, present);
+                self.events.push(message);
+            }
+        }
+        true
+    }
+
+    fn poll_data(&mut self, present: Instant) -> bool {
+        if !self.reads {
+            return false;
+        }
+        let Some(data) = self.session.poll_read() else {
+            return false;
+        };
+        assert!(self.last_data <= data.now && data.now <= present);
+        self.last_data = data.now;
+        assert_eq!(self.closed(), None, "{data:?} after `Closed`");
+        if let Some(record) = &mut self.record {
+            record.note_data(&data);
+        }
+        self.invariants.on_read(&data.message);
+        self.data.push(data.message);
+        true
+    }
+
+    fn poll_action(&mut self, present: Instant, actions: &mut Vec<TransportAction>) -> bool {
+        let Some(action) = self.session.poll_write() else {
+            return false;
+        };
+        assert!(self.close.is_none(), "an action after CloseSession");
+        assert!(action.now <= present);
+        if let Some(record) = &mut self.record {
+            record.note(Some(action.now), &action.message);
+        }
+        match &action.message {
+            TransportAction::CloseSession { code, reason } => {
+                self.close = Some((*code, reason.clone()));
+            }
+            TransportAction::CreateUniStream { .. } => {
+                self.uni_credit = self.uni_credit.checked_sub(1).expect("no credit");
+            }
+            TransportAction::CreateBidiStream { .. } => {
+                self.bidi_credit = self.bidi_credit.checked_sub(1).expect("no credit");
+            }
+            _ => {}
+        }
+        actions.push(action.message);
+        true
     }
 }
 
@@ -1531,6 +1656,29 @@ impl Pair {
             }
         }
         true
+    }
+
+    /// Time passes, but nobody tells the sessions.
+    pub(super) fn let_time_pass(&mut self, time: Duration) {
+        self.now += time;
+    }
+
+    pub(super) fn handle_timeout(&mut self, role: Role) {
+        let now = self.now;
+        self.end(role).session.handle_timeout(now).unwrap();
+        self.collect(role);
+    }
+
+    /// Changes a byte that is under way, as a peer that breaks the rules would.
+    pub(super) fn damage(&mut self, choices: &mut Choices) {
+        let halves = self.streams.values_mut().flat_map(|s| &mut s.halves);
+        let mut halves: Vec<_> = halves.filter(|half| !half.data.is_empty()).collect();
+        if !halves.is_empty() {
+            let index = choices.next(halves.len());
+            let data = &mut halves[index].data;
+            let at = choices.next(data.len().min(40));
+            data[at] = [0, 1, 2, 4, 0x7F, 0xFF][choices.next(6)];
+        }
     }
 
     fn announce(&mut self, id: u64, receiver: Role) {

@@ -14,6 +14,7 @@ mod moq_session_delivery_timeout_tests;
 mod moq_session_fetch_tests;
 mod moq_session_fill_tests;
 mod moq_session_flow_control_tests;
+mod moq_session_host_tests;
 mod moq_session_namespace_tests;
 mod moq_session_object_delivery_tests;
 mod moq_session_publish_tests;

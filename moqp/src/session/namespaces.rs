@@ -6,12 +6,12 @@ use std::collections::BTreeSet;
 use bytes::Bytes;
 
 use super::bidi_stream_control::{Request, Track, TrackSettings};
+use super::request_stream::RequestStream;
 use super::{MoQSession, api_error};
-use crate::codec::MoQControlCodec;
 use crate::framer::{Frame, FrameType, StreamContext, is_name_too_long};
 use crate::{
     ControlMessage, Error, Event, FullTrackName, MoQStatsEvent, RequestError, RequestErrorCode,
-    RequestId, ResetStreamErrorCode, StreamId, TrackNamespace,
+    RequestId, ResetStreamErrorCode, TrackNamespace,
 };
 
 /// What a namespace takes in memory, next to its fields.
@@ -112,13 +112,13 @@ impl MoQSession {
         request: FrameType,
         namespace: TrackNamespace,
         settings: TrackSettings,
-        codec: MoQControlCodec,
+        stream: RequestStream,
     ) -> Request {
         Request::new(
-            self.now,
+            self.context.now(),
             request,
             FullTrackName::new(namespace, ""),
-            codec,
+            stream,
             settings,
             Track::Namespaces(Namespaces::default()),
         )
@@ -134,8 +134,8 @@ impl MoQSession {
         frame: Frame,
     ) -> Result<(), Error> {
         let message = self.encode(StreamContext::None, frame)?;
-        let codec = MoQControlCodec::new();
-        let request = self.new_namespace_request(request, namespace, settings, codec);
+        let stream = RequestStream::waiting();
+        let request = self.new_namespace_request(request, namespace, settings, stream);
         self.add_our_request(request_id, request, message);
         Ok(())
     }
@@ -143,22 +143,21 @@ impl MoQSession {
     #[allow(clippy::too_many_arguments)] // What a request comes with.
     pub(super) fn add_namespace_request(
         &mut self,
-        stream_id: StreamId,
+        stream: RequestStream,
         wire_id: u64,
-        codec: MoQControlCodec,
-        fin: bool,
         request: FrameType,
         namespace: TrackNamespace,
         settings: TrackSettings,
         message: ControlMessage,
     ) {
+        let ended = stream.stream_id().filter(|_| stream.has_receive_ended());
         let request = self
-            .new_namespace_request(request, namespace, settings, codec)
-            .on_stream(stream_id, wire_id, fin);
-        self.add_peer_request(stream_id, request, message);
-        if fin {
+            .new_namespace_request(request, namespace, settings, stream)
+            .of_peer(wire_id);
+        self.add_peer_request(request, message);
+        if let Some(stream_id) = ended {
             // At draft 18, it may be cancelled already.
-            self.read_request_stream(stream_id, true);
+            self.read_request_stream(stream_id, false);
         }
     }
 
@@ -183,7 +182,7 @@ impl MoQSession {
         ok: ControlMessage,
         success: MoQStatsEvent,
     ) {
-        if let Some(request) = self.requests.get_mut(&request_id) {
+        if let Some(request) = self.requests.get_mut(request_id) {
             request.accepted = true;
         }
         self.stats(request_id, success);
@@ -208,7 +207,7 @@ impl MoQSession {
         self.requests.iter().any(|(request_id, request)| {
             request.request == kind
                 && request.is_ours == is_ours
-                && Some(*request_id) != except
+                && Some(request_id) != except
                 && request.prefixes().any(|other| overlaps(prefix, other))
         })
     }
@@ -240,7 +239,7 @@ impl MoQSession {
 
     /// What follows on the stream is relative to the new prefix (9.5.2).
     pub(super) fn set_prefix(&mut self, request_id: RequestId, prefix: &TrackNamespace) {
-        if let Some(request) = self.requests.get_mut(&request_id)
+        if let Some(request) = self.requests.get_mut(request_id)
             && let Track::Namespaces(namespaces) = &mut request.track
         {
             namespaces.set_prefix(prefix);
@@ -249,7 +248,7 @@ impl MoQSession {
     }
 
     pub(super) fn namespace_prefix(&self, request_id: RequestId) -> Option<&TrackNamespace> {
-        let request = self.requests.get(&request_id)?;
+        let request = self.requests.get(request_id)?;
         matches!(request.track, Track::Namespaces(_))
             .then_some(&request.full_track_name.track_namespace)
     }
@@ -262,7 +261,7 @@ impl MoQSession {
         request_id: RequestId,
         kind: FrameType,
     ) -> Result<&TrackNamespace, Error> {
-        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
         if request.is_ours || request.request != kind {
             return Err(api_error("the message does not fit its request"));
         }
@@ -275,9 +274,9 @@ impl MoQSession {
     /// If the peer does not read what we have to say, the request ends (4.2.2).
     pub(super) fn queue_report(&mut self, request_id: RequestId, message: Bytes) {
         self.queue_on_request(request_id, message, false);
-        let limit = self.settings.max_namespace_bytes as u64;
-        let request = self.requests.get(&request_id);
-        if request.is_some_and(|request| request.unwritten() > limit) {
+        let limit = self.context.settings().max_namespace_bytes as u64;
+        let request = self.requests.get(request_id);
+        if request.is_some_and(|request| request.stream.unwritten() > limit) {
             let code = ResetStreamErrorCode::TOO_FAR_BEHIND;
             self.emit_cancel(request_id, code);
             self.abandon_request(request_id, code);
@@ -288,7 +287,7 @@ impl MoQSession {
 
     /// We have served it, and there is nothing more to report.
     pub(super) fn finish_namespace_request(&mut self, request_id: RequestId) -> Result<(), Error> {
-        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
         if !matches!(request.track, Track::Namespaces(_)) {
             return Err(api_error("a subscription ends with a code or PublishDone"));
         }
@@ -305,7 +304,7 @@ impl MoQSession {
 
     /// The peer has sent a FIN that ends it.
     pub(super) fn on_namespace_request_finished(&mut self, request_id: RequestId) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let accepted = request.accepted;
@@ -330,7 +329,7 @@ impl MoQSession {
 
     /// As in moxygen, only the end of a request that was accepted counts.
     pub(super) fn stats_ended(&mut self, request_id: RequestId, by_us: bool) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let by_requester = request.is_ours == by_us;

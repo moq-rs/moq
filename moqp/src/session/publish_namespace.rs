@@ -3,10 +3,10 @@
 use super::MoQSession;
 use super::bidi_stream_control::{TrackSettings, check_our_tokens};
 use super::namespaces::check_published_namespace;
-use crate::codec::MoQControlCodec;
+use super::request_stream::RequestStream;
 use crate::framer::{Frame, FrameType};
 use crate::{
-    ControlMessage, Error, MoQStatsEvent, PublishNamespace, PublishNamespaceOk, RequestId, StreamId,
+    ControlMessage, Error, MoQStatsEvent, PublishNamespace, PublishNamespaceOk, RequestId,
 };
 
 const KIND: FrameType = FrameType::PublishNamespace;
@@ -22,7 +22,7 @@ impl MoQSession {
         let namespace = publish_namespace.track_namespace.clone();
         check_published_namespace(&namespace)?;
         let frame = Frame::PublishNamespace {
-            request_id: self.next_request_id,
+            request_id: self.requests.next_wire_id(),
             publish_namespace,
         };
         let none = TrackSettings::without_data();
@@ -31,19 +31,15 @@ impl MoQSession {
 
     pub(super) fn on_publish_namespace(
         &mut self,
-        stream_id: StreamId,
+        stream: RequestStream,
         wire_id: u64,
-        codec: MoQControlCodec,
-        fin: bool,
         publish_namespace: PublishNamespace,
     ) {
         if self.check_peer_tokens(&publish_namespace.auth_tokens) {
             let namespace = publish_namespace.track_namespace.clone();
             let message = ControlMessage::PublishNamespace(publish_namespace);
             let none = TrackSettings::without_data();
-            self.add_namespace_request(
-                stream_id, wire_id, codec, fin, KIND, namespace, none, message,
-            );
+            self.add_namespace_request(stream, wire_id, KIND, namespace, none, message);
         }
     }
 
@@ -61,8 +57,8 @@ impl MoQSession {
         request_id: RequestId,
         ok: PublishNamespaceOk,
     ) {
-        if let Some(request) = self.requests.get(&request_id) {
-            let latency = self.now.saturating_duration_since(request.since);
+        if let Some(request) = self.requests.get(request_id) {
+            let latency = self.context.now().saturating_duration_since(request.since);
             self.stats(request_id, MoQStatsEvent::PublishNamespaceLatency(latency));
         }
         let success = MoQStatsEvent::PublishNamespaceSuccess;

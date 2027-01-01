@@ -4,22 +4,19 @@
 //! the application does not see the difference. That FETCH is in `MoQSession::requests`
 //! like any other, under a name that the application never gets.
 
-use bytes::BytesMut;
-
 use super::bidi_stream_control::{Request, Track, TrackSettings};
-use super::fetch::{FetchData, FetchReceiveState, to_reset_code};
-use super::fetch_stream::ExpectedFetch;
-use super::stream_publisher::{FetchStream, StreamPublisher};
-use super::track_publisher::MAX_HEADER_BYTES;
+use super::fetch::{FetchReceiveState, to_reset_code};
+use super::receive_streams::{ExpectedFetch, FetchData};
+use super::request_stream::RequestStream;
+use super::send_streams::FetchStream;
 use super::{MoQSession, api_error};
-use crate::codec::{MoQControlCodec, MoQObjectStreamWriter};
 use crate::compat18::{FetchType, JoiningStart, fill_to_18, fills_are_fetches};
 use crate::framer::{Frame, FrameType, StreamContext};
 use crate::timers::TimerId;
 use crate::{
     AbsoluteLocation, DataStreamId, Error, Fetch, FetchParameters, FillParameters, GroupOrder,
-    LocationFilter, MoQPublishError, RangeFilters, RequestError, RequestErrorCode, RequestId,
-    ResetStreamErrorCode, SubscribeRange, SubscribeRequest, TrackItem, to_fetch_range,
+    LocationFilter, RangeFilters, RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode,
+    SubscribeRange, SubscribeRequest, TrackItem, to_fetch_range,
 };
 
 /// The oldest one has waited in vain.
@@ -63,7 +60,7 @@ impl MoQSession {
         let Some(fill) = params.fill.take() else {
             return Ok(None);
         };
-        if !fills_are_fetches(self.version) {
+        if !fills_are_fetches(self.context.version()) {
             params.fill = Some(fill.clone());
             return Ok(Some(FillPlan::Parameter(fill)));
         }
@@ -99,17 +96,18 @@ impl MoQSession {
     ) {
         match (plan, joining) {
             (FillPlan::Parameter(fill), _) => {
-                self.expect_fetch(wire_id, ExpectedFetch::fill(request_id, None, &fill));
+                self.receive
+                    .expect_fetch(wire_id, ExpectedFetch::fill(request_id, None, &fill));
             }
             (FillPlan::Join(_, fetch), Some(message)) => {
                 let fetch_id = self.add_fill_fetch(request_id, &fetch, message);
-                if let Some(state) = self.fetch_state(fetch_id) {
+                if let Some(state) = self.requests.fetch(fetch_id) {
                     state.instead_of_joining = Some(Box::new(fetch));
                 }
             }
             (FillPlan::Join(..), None) => {}
             (FillPlan::AfterOk(fetch), _) => {
-                if let Some(subscriber) = self.subscriber(request_id) {
+                if let Some(subscriber) = self.requests.subscriber(request_id) {
                     subscriber.fill_after_ok = Some(fetch);
                 }
             }
@@ -127,8 +125,8 @@ impl MoQSession {
         params.filter = None;
         let frame = Frame::JoiningFetch {
             // The SUBSCRIBE goes first.
-            request_id: self.next_request_id + 2,
-            joining_request_id: self.next_request_id,
+            request_id: self.requests.next_wire_id() + 2,
+            joining_request_id: self.requests.next_wire_id(),
             start: *start,
             params,
         };
@@ -141,14 +139,14 @@ impl MoQSession {
         fetch: &Fetch,
         message: bytes::Bytes,
     ) -> RequestId {
-        let wire_id = self.next_request_id;
+        let wire_id = self.requests.next_wire_id();
         // The session names the requests of the peer, and counts from the other end.
         let request_id = RequestId::Peer(u64::MAX - wire_id);
         let request = Request::new(
-            self.now,
+            self.context.now(),
             FrameType::Fetch,
             fetch.full_track_name.clone(),
-            MoQControlCodec::new(),
+            RequestStream::waiting(),
             TrackSettings::from_fetch(&fetch.params),
             Track::Fetch(FetchReceiveState {
                 fill_of: Some(subscription),
@@ -156,8 +154,8 @@ impl MoQSession {
             }),
         );
         let expected = ExpectedFetch::fill_fetch(request_id, subscription, &fetch.params);
-        self.expect_fetch(wire_id, expected);
-        if let Some(subscriber) = self.subscriber(subscription) {
+        self.receive.expect_fetch(wire_id, expected);
+        if let Some(subscriber) = self.requests.subscriber(subscription) {
             subscriber.fill_fetches.insert(request_id);
         }
         self.add_our_request(request_id, request, message);
@@ -166,12 +164,12 @@ impl MoQSession {
 
     /// The subscription is accepted, so its fills can be read.
     pub(super) fn release_fills(&mut self, request_id: RequestId) {
-        let Some(subscriber) = self.subscriber(request_id) else {
+        let Some(subscriber) = self.requests.subscriber(request_id) else {
             return;
         };
         let largest = subscriber.largest;
-        self.forget_empty_fill(request_id, None, largest);
-        let Some(subscriber) = self.subscriber(request_id) else {
+        self.receive.forget_empty_fill(request_id, None, largest);
+        let Some(subscriber) = self.requests.subscriber(request_id) else {
             return;
         };
         let failed = subscriber.failed_fill.take();
@@ -182,7 +180,13 @@ impl MoQSession {
         if let Some(fetch) = after_ok {
             self.fetch_fill(request_id, fetch, largest);
         }
-        self.release_fill_streams(request_id);
+        for stream_id in self.receive.held_fills(request_id) {
+            let (context, output) = (&self.context, &mut self.output);
+            let ended = self.receive.release_fill(context, output, stream_id);
+            self.on_streams_read(ended);
+        }
+        self.receive
+            .resume_data_streams(&self.context, &mut self.output);
     }
 
     /// `largest`: what SUBSCRIBE_OK says. The subscription delivers what is behind it.
@@ -201,7 +205,7 @@ impl MoQSession {
             end: range.end,
         });
         let frame = Frame::Fetch {
-            request_id: self.next_request_id,
+            request_id: self.requests.next_wire_id(),
             fetch: fetch.clone(),
         };
         match self.encode(StreamContext::None, frame) {
@@ -216,7 +220,7 @@ impl MoQSession {
     /// the subscription may have ended before the FETCH came. What it had to fill is still
     /// there, and a FETCH of its own can get it.
     fn fetch_instead_of_joining(&mut self, subscription: RequestId, fetch: Fetch) {
-        let Some(request) = self.requests.get_mut(&subscription) else {
+        let Some(request) = self.requests.get_mut(subscription) else {
             return;
         };
         let is_accepted = request.accepted;
@@ -233,14 +237,14 @@ impl MoQSession {
         self.fetch_fill(subscription, fetch, largest);
         if has_ended {
             // This one gets as much time as the first.
-            let wait = self.settings.publish_done_stream_count_timeout;
+            let wait = self.context.settings().publish_done_stream_count_timeout;
             self.arm(TimerId::PublishDoneStreamCount(subscription), wait);
         }
     }
 
     /// The application waits for a fill that will not come.
     fn fail_fill(&mut self, request_id: RequestId, code: ResetStreamErrorCode) {
-        let Some(request) = self.requests.get_mut(&request_id) else {
+        let Some(request) = self.requests.get_mut(request_id) else {
             return;
         };
         let is_accepted = request.accepted;
@@ -250,12 +254,13 @@ impl MoQSession {
         if !is_accepted {
             subscriber.failed_fill = Some(code);
         } else if subscriber.largest.is_some() {
-            let data_stream_id = self.next_data_stream_id();
-            let begin = TrackItem::BeginFill {
+            let begin = |data_stream_id| TrackItem::BeginFill {
                 data_stream_id,
                 update: None,
             };
-            self.deliver_failed(request_id, begin, code);
+            let (context, output) = (&self.context, &mut self.output);
+            self.receive
+                .deliver_failed(context, output, request_id, begin, code);
         }
     }
 
@@ -267,20 +272,18 @@ impl MoQSession {
         error: RequestError,
     ) {
         if error.error_code == RequestErrorCode::INVALID_JOINING_REQUEST_ID
-            && let Some(state) = self.fetch_state(fetch_id)
-            && state.data == FetchData::NotBegun
+            && self.receive.fetch(fetch_id) == Some(FetchData::NotBegun)
+            && let Some(state) = self.requests.fetch(fetch_id)
             && let Some(fetch) = state.instead_of_joining.take()
         {
-            state.data = FetchData::Ended;
+            self.receive.end_fetch(fetch_id);
             // Before the first one ends, because PUBLISH_DONE may only wait for that.
             self.fetch_instead_of_joining(subscription, *fetch);
         }
         if error.error_code == RequestErrorCode::INVALID_RANGE {
             // There is nothing to fill. Then a fill has no stream.
-            if let Some(fetch) = self.fetch_state(fetch_id)
-                && fetch.data == FetchData::NotBegun
-            {
-                fetch.data = FetchData::Ended;
+            if self.receive.fetch(fetch_id) == Some(FetchData::NotBegun) {
+                self.receive.end_fetch(fetch_id);
             }
         }
         self.on_fill_fetch_failed(fetch_id, subscription, to_reset_code(error.error_code));
@@ -293,20 +296,22 @@ impl MoQSession {
         subscription: RequestId,
         code: ResetStreamErrorCode,
     ) {
-        let Some(fetch) = self.fetch_state(fetch_id) else {
+        let Some(data) = self.receive.end_fetch(fetch_id) else {
             return;
         };
-        match std::mem::replace(&mut fetch.data, FetchData::Ended) {
+        match data {
             FetchData::NotBegun => self.fail_fill(subscription, code),
             FetchData::Open(stream_id) => {
-                let has_begun = self.reset_receiver(stream_id, subscription, code);
-                self.stop_data_stream(stream_id, code);
+                let (context, output) = (&self.context, &mut self.output);
+                let has_begun =
+                    self.receive
+                        .reset_receiver(context, output, stream_id, subscription, code);
+                self.receive
+                    .stop_data_stream(context, output, stream_id, code);
                 if !has_begun {
                     self.fail_fill(subscription, code);
                 }
-                if let Some(subscriber) = self.subscriber(subscription) {
-                    subscriber.open_streams.remove(&stream_id);
-                }
+                self.receive.forget_stream(subscription, stream_id);
             }
             FetchData::Ended => {}
         }
@@ -314,7 +319,7 @@ impl MoQSession {
     }
 
     fn end_fill_fetch(&mut self, fetch_id: RequestId, subscription: RequestId) {
-        if let Some(subscriber) = self.subscriber(subscription) {
+        if let Some(subscriber) = self.requests.subscriber(subscription) {
             subscriber.fill_fetches.remove(&fetch_id);
         }
         // PUBLISH_DONE may have waited for the fill.
@@ -333,12 +338,11 @@ impl MoQSession {
 
     /// PUBLISH_DONE was there long ago. What has not begun will not come.
     pub(super) fn give_up_fill_fetches(&mut self, request_id: RequestId) {
-        let Some(subscriber) = self.subscriber(request_id) else {
+        let Some(subscriber) = self.requests.subscriber(request_id) else {
             return;
         };
         for fetch_id in subscriber.fill_fetches.clone() {
-            let state = self.fetch_state(fetch_id).map(|fetch| fetch.data);
-            if state == Some(FetchData::NotBegun) {
+            if self.receive.fetch(fetch_id) == Some(FetchData::NotBegun) {
                 let code = ResetStreamErrorCode::CANCELLED;
                 self.on_fill_fetch_failed(fetch_id, request_id, code);
                 self.abandon_request(fetch_id, code);
@@ -357,7 +361,7 @@ impl MoQSession {
         fill: &FillParameters,
         largest: Option<AbsoluteLocation>,
     ) {
-        let Some(request) = self.requests.get_mut(&request_id) else {
+        let Some(request) = self.requests.get_mut(request_id) else {
             return;
         };
         let filter = fill.filter.unwrap_or(request.settings.filter);
@@ -389,13 +393,12 @@ impl MoQSession {
         data_stream_id: DataStreamId,
         update: Option<RequestId>,
     ) -> Result<(), Error> {
-        let version = self.version;
-        let has_room = self.has_room_for(MAX_HEADER_BYTES);
-        let request = self.requests.get_mut(&request_id).ok_or(Error::UnknownId)?;
+        let name = (request_id, data_stream_id);
+        let request = self.requests.get_mut(request_id).ok_or(Error::UnknownId)?;
         let Track::Publisher(publisher) = &mut request.track else {
             return Err(Error::UnknownId);
         };
-        if publisher.streams.contains_key(&data_stream_id) {
+        if self.send.contains(name) {
             return Err(Error::IdInUse);
         }
         let requested = publisher.requested_fills.iter();
@@ -407,14 +410,10 @@ impl MoQSession {
                 "no fill was asked for, or there is nothing to fill",
             ));
         };
-        if !has_room {
-            return Err(MoQPublishError::TooFarBehind.into());
-        }
+        self.send.check_room_for_stream(&self.context)?;
         let fill = publisher.requested_fills.remove(index);
         let order_of_subscription = publisher.group_order(&request.settings);
         let group_order = fill.group_order.unwrap_or(order_of_subscription);
-        let mut buf = BytesMut::new();
-        let writer = MoQObjectStreamWriter::fetch(&mut buf, version, fill.wire_id, group_order);
         let kind = FetchStream {
             is_fill: true,
             in_other_order: group_order != order_of_subscription,
@@ -423,8 +422,7 @@ impl MoQSession {
             priority: fill.priority,
             reset: None,
         };
-        let stream = StreamPublisher::for_fetch(writer, buf.freeze(), kind, fill.range_filters);
-        self.add_stream(request_id, data_stream_id, stream);
+        self.add_fetch_stream(name, fill.wire_id, kind, fill.range_filters);
         Ok(())
     }
 }

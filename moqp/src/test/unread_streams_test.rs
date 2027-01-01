@@ -5,7 +5,7 @@ use std::time::Duration;
 use rstest::rstest;
 
 use super::moq_session_test_common::*;
-use crate::session::track_receive_state::MAX_HELD_STREAMS;
+use crate::session::receive_streams::MAX_HELD_STREAMS;
 use crate::*;
 
 use ControlMessage as Message;

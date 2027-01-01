@@ -1,56 +1,78 @@
 //! One session with one peer: the state machine at the center of this crate.
 //!
-//! The modules below each have one part of it. Those with the name of a message handle that message
-//! in both directions. The others:
+//! [`MoQSession`] consists of parts. Each has its own fields, which nobody else can change, and does
+//! not know the others:
+//!
+//! - `context`: the time, the version, and the settings. All parts can read it.
+//! - `output`: the only way out, for actions, events and timers. It also knows whether the session
+//!   has ended.
+//! - `stream_credit`: how many streams we may open.
+//! - `control_streams`: both control streams, and how far the setup and the end are.
+//! - `peer_streams`: streams of the peer that no other part has yet.
+//! - `requests`: all requests, with the names that they have on the wire and for the application.
+//!   The stream of a request is in `request_stream`.
+//! - `send_streams`: the data that we send.
+//! - `receive_streams`: the data that we receive.
+//!
+//! A part gets what it needs as arguments, and returns what has to happen elsewhere. The session
+//! asks one part, and gives the answer to the next. This is in the other modules. Those with the
+//! name of a message handle that message in both directions. The rest:
 //!
 //! - `setup` and `goaway`: how a session begins and ends.
-//! - `streams`: the streams of the peer, from their first byte to their last, and the statistics.
+//! - `streams`: which part gets what arrives on a stream, and the statistics.
 //! - `bidi_stream_control`: what all requests have in common.
-//! - `track_publisher` and `stream_publisher`: the data that we send.
-//! - `track_receive_state` and `fetch_stream`: the data that we receive.
+//! - `track_publisher` and `track_receive_state`: what the data of a track means for its request.
 //! - `fill`: the fills of subscriptions.
 
 pub(crate) mod bidi_stream_control;
+mod context;
+mod control_streams;
 mod fetch;
-mod fetch_stream;
 mod fill;
 mod goaway;
 pub(crate) mod joining_fetch;
 mod namespaces;
+mod output;
+pub(crate) mod peer_streams;
 mod publish;
 mod publish_namespace;
 pub(crate) mod range_filters;
+pub(crate) mod receive_streams;
+pub(crate) mod request_stream;
 mod request_update;
+mod requests;
+pub(crate) mod send_streams;
 pub(crate) mod setup;
-pub(crate) mod stream_publisher;
-pub(crate) mod streams;
+mod stream_credit;
+mod streams;
 mod subscribe;
 mod subscribe_namespace;
 mod subscribe_tracks;
+#[cfg(test)]
+mod test;
 mod track_publisher;
-pub(crate) mod track_receive_state;
+mod track_receive_state;
 mod track_status;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 
-use self::bidi_stream_control::Request;
 pub(crate) use self::bidi_stream_control::TrackSettings;
-use self::fetch_stream::ExpectedFetch;
-use self::stream_publisher::{SendRoom, UnsentBytes};
-use self::streams::{EarlyStreams, PeerStream};
-use self::track_receive_state::{HeldDatagrams, PausedData, QueuedData, TrackAliases};
-use crate::egress_ack_tracker::EgressAckTracker;
+use self::context::Context;
+use self::control_streams::ControlStreams;
+use self::output::Output;
+use self::peer_streams::PeerStreams;
+use self::receive_streams::ReceiveStreams;
+use self::request_stream::Finished;
+use self::requests::Requests;
+use self::send_streams::SendStreams;
+use self::stream_credit::StreamCredit;
 use crate::error::ParseError;
-use crate::event_queue::EventQueue;
-use crate::framer::{Frame, StreamContext, write_frame};
-use crate::peer_request_ids::PeerRequestIds;
-use crate::timers::{TimerId, Timers};
-use crate::uni_stream_queue::UniStreamQueue;
+use crate::framer::{Frame, StreamContext};
+use crate::timers::TimerId;
 use crate::{
-    Command, ControlMessage, DataStreamId, Direction, Error, Event, MoQPublishError, RequestId,
+    Command, ControlMessage, Direction, Error, Event, MoQPublishError, RequestId,
     ResetStreamErrorCode, SessionCloseErrorCode, Setup, StreamId, Timed, TrackData, TrackNamespace,
     TransportAction, TransportInput, Version,
 };
@@ -251,95 +273,14 @@ fn api_error(reason: &'static str) -> Error {
 /// nothing more to do after it. A session that is dropped sends nothing.
 #[derive(Debug)]
 pub struct MoQSession {
-    /// The latest time that we were given.
-    now: Instant,
-    version: Version,
-    role: Role,
-    transport_type: TransportType,
-    settings: MoQSettings,
-
-    actions: VecDeque<Timed<TransportAction>>,
-    data: VecDeque<QueuedData>,
-    events: EventQueue,
-    /// `Event::Closed`, which waits for all the others and for the data.
-    closing: Option<Timed<Event>>,
-    closed: bool,
-    timers: Timers,
-
-    /// Of the streams that we open.
-    next_stream_id: u64,
-    uni_credit: u64,
-    bidi_credit: u64,
-    max_datagram_size: Option<usize>,
-    /// `None`: it waits for credit, and `control_messages` with it.
-    control_stream: Option<StreamId>,
-    /// Our SETUP, and maybe a GOAWAY.
-    control_messages: Vec<Bytes>,
-    peer_control_stream: Option<StreamId>,
-    peer_setup_received: bool,
-
-    peer_streams: HashMap<StreamId, PeerStream>,
-    early_streams: EarlyStreams,
-    egress: EgressAckTracker,
-
-    /// On the wire.
-    next_request_id: u64,
-    peer_request_ids: PeerRequestIds,
-    /// The name of the next incoming request, for the application.
-    next_peer_request: u64,
-
-    requests: BTreeMap<RequestId, Request>,
-    /// Updates that wait for an answer, and their requests.
-    updates: HashMap<RequestId, RequestId>,
-    request_streams: HashMap<StreamId, RequestId>,
-    /// Of the peer. They wait for a subscription.
-    joining_fetches: Vec<StreamId>,
-    /// Requests of ours that wait for credit.
-    waiting_requests: VecDeque<RequestId>,
-    /// On each request.
-    max_request_updates: usize,
-    /// 0: no limit.
-    peer_max_request_updates: u64,
-    /// In the filters of each request. 0: there may be none.
-    max_filter_ranges: usize,
-    peer_max_filter_ranges: u64,
-
-    // Data that we send.
-    next_track_alias: u64,
-    data_streams: HashMap<StreamId, (RequestId, DataStreamId)>,
-    /// They wait for credit.
-    waiting_streams: UniStreamQueue,
-    /// Of all data streams: accepted from the application, but not yet by the
-    /// transport.
-    unsent_bytes: UnsentBytes,
-    send_room: SendRoom,
-    /// The application has not polled the event that says so.
-    cancelled_streams: HashSet<(RequestId, DataStreamId)>,
-
-    // Data that we receive.
-    next_data_stream_id: u64,
-    /// By the Request ID in their FETCH_HEADER.
-    expected_fetches: HashMap<u64, ExpectedFetch>,
-    aliases: TrackAliases,
-    /// Nobody can take their data yet. In the order in which they came.
-    held_streams: Vec<StreamId>,
-    /// When the last data came, on a stream or in a datagram.
-    last_data: Instant,
-    held_datagrams: HeldDatagrams,
-    /// Not taken by the application yet.
-    received_bytes: usize,
-    /// We stopped reading them.
-    paused_streams: BTreeSet<StreamId>,
-    /// Open streams with data that nobody takes now, and since when.
-    unread_streams: BTreeSet<(Instant, StreamId)>,
-    /// The application does not take their data now. They may have ended.
-    paused_requests: BTreeMap<RequestId, PausedData>,
-    /// `Event::Buffered` has said so.
-    receive_is_full: bool,
-
-    draining: bool,
-    goaway_sent: bool,
-    goaway_received: bool,
+    context: Context,
+    output: Output,
+    credit: StreamCredit,
+    control: ControlStreams,
+    peer_streams: PeerStreams,
+    requests: Requests,
+    send: SendStreams,
+    receive: ReceiveStreams,
 }
 
 /// Fails to compile if `MoQSession` cannot move to another thread.
@@ -375,78 +316,31 @@ impl MoQSession {
         settings: MoQSettings,
     ) -> Result<Self, Error> {
         let setup = setup::check_our_setup(role, transport_type, setup)?;
-        let max_request_updates = setup.max_request_updates.unwrap_or(u64::MAX);
-        let max_filter_ranges = setup.max_filter_ranges.unwrap_or(0);
+        let requests = Requests::new(role, &setup);
+        let context = Context::new(now, version, role, transport_type, settings);
+        let setup = context.encode(StreamContext::None, Frame::Setup(setup))?;
         let mut session = Self {
-            now,
-            version,
-            role,
-            transport_type,
-            settings,
-            actions: VecDeque::new(),
-            data: VecDeque::new(),
-            events: EventQueue::default(),
-            closing: None,
-            closed: false,
-            timers: Timers::default(),
-            next_stream_id: 0,
-            uni_credit: 0,
-            bidi_credit: 0,
-            max_datagram_size: None,
-            control_stream: None,
-            control_messages: Vec::new(),
-            peer_control_stream: None,
-            peer_setup_received: false,
-            peer_streams: HashMap::new(),
-            early_streams: EarlyStreams::default(),
-            egress: EgressAckTracker::default(),
-            next_request_id: role.first_request_id(),
-            peer_request_ids: PeerRequestIds::new(role.peer().first_request_id()),
-            next_peer_request: 0,
-            requests: BTreeMap::new(),
-            updates: HashMap::new(),
-            request_streams: HashMap::new(),
-            joining_fetches: Vec::new(),
-            waiting_requests: VecDeque::new(),
-            max_request_updates: usize::try_from(max_request_updates).unwrap_or(usize::MAX),
-            peer_max_request_updates: 0,
-            max_filter_ranges: usize::try_from(max_filter_ranges).unwrap_or(usize::MAX),
-            peer_max_filter_ranges: 0,
-            next_track_alias: 0,
-            data_streams: HashMap::new(),
-            waiting_streams: UniStreamQueue::default(),
-            unsent_bytes: UnsentBytes::default(),
-            send_room: SendRoom::default(),
-            cancelled_streams: HashSet::new(),
-            next_data_stream_id: 0,
-            expected_fetches: HashMap::new(),
-            aliases: TrackAliases::default(),
-            held_streams: Vec::new(),
-            last_data: now,
-            held_datagrams: HeldDatagrams::default(),
-            received_bytes: 0,
-            paused_streams: BTreeSet::new(),
-            unread_streams: BTreeSet::new(),
-            paused_requests: BTreeMap::new(),
-            receive_is_full: false,
-            draining: false,
-            goaway_sent: false,
-            goaway_received: false,
+            context,
+            output: Output::default(),
+            credit: StreamCredit::default(),
+            control: ControlStreams::new(setup),
+            peer_streams: PeerStreams::default(),
+            requests,
+            send: SendStreams::default(),
+            receive: ReceiveStreams::new(now),
         };
-        let setup = session.encode(StreamContext::None, Frame::Setup(setup))?;
-        session.control_messages.push(setup);
         session.arm(TimerId::Setup, settings.setup_timeout);
         Ok(session)
     }
 
     /// Returns the version that the session speaks.
     pub fn version(&self) -> Version {
-        self.version
+        self.context.version()
     }
 
     /// Returns the side that the session is on.
     pub fn role(&self) -> Role {
-        self.role
+        self.context.role()
     }
 
     /// Returns `true` if the session has ended.
@@ -454,7 +348,7 @@ impl MoQSession {
     /// Nothing more goes in. Events and data may still wait to be polled, with [`Event::Closed`]
     /// behind them.
     pub fn is_closed(&self) -> bool {
-        self.closed
+        self.output.is_closed()
     }
 
     /// Returns the namespace of a request about namespaces, or `None` if there is no such request.
@@ -469,121 +363,90 @@ impl MoQSession {
     /// be left when all have ended.
     #[cfg(test)]
     pub(crate) fn leftovers(&self) -> Vec<(&'static str, usize)> {
-        let mut leftovers = vec![
-            ("requests", self.requests.len()),
-            ("updates", self.updates.len()),
-            ("request streams", self.request_streams.len()),
-            ("waiting requests", self.waiting_requests.len()),
-            ("data streams", self.data_streams.len()),
-            ("waiting streams", self.waiting_streams.len()),
-            ("streams that wait for room", self.send_room.waiting.len()),
-            ("privileged streams", self.send_room.leftovers()),
-            ("unsent bytes", self.unsent_bytes.total()),
-            ("cancelled streams", self.cancelled_streams.len()),
-            ("aliases", self.aliases.len()),
-            ("held streams", self.held_streams.len()),
-            ("expected FETCHes", self.expected_fetches.len()),
-            ("joining FETCHes", self.joining_fetches.len()),
-            ("received bytes", self.received_bytes),
-            ("paused streams", self.paused_streams.len()),
-            ("unread streams", self.unread_streams.len()),
-            ("paused requests", self.paused_requests.len()),
-        ];
+        let mut leftovers = self.requests.leftovers();
+        leftovers.extend(self.send.leftovers());
+        leftovers.extend(self.receive.leftovers());
         leftovers.retain(|(_, count)| *count > 0);
         leftovers
     }
 
     #[cfg(test)]
     pub(crate) fn buffered_bytes(&self) -> (usize, usize) {
-        (self.unsent_bytes.total(), self.received_bytes)
+        (self.send.unsent_bytes(), self.receive.received_bytes())
     }
 
     #[cfg(test)]
     pub(crate) fn held_datagram_bytes(&self) -> usize {
-        self.held_datagrams.bytes()
+        self.receive.held_datagram_bytes()
+    }
+
+    /// Adds up again what the session counts as it goes.
+    #[cfg(test)]
+    pub(crate) fn check_counters(&self) {
+        self.send.check();
+        self.receive.check();
+        for (request_id, request) in self.requests.iter() {
+            let selection = self.receive.selection(request_id);
+            assert_eq!(selection, request.selection().as_ref(), "{request_id:?}");
+        }
+        self.peer_streams.check();
+        // What `Event::Buffered` says.
+        assert_eq!(self.output.buffered(), self.buffered_bytes());
     }
 
     // --- Output
 
-    /// Nothing goes out behind CloseSession.
-    fn act(&mut self, action: TransportAction) {
-        if !self.closed {
-            self.actions.push_back(Timed::new(self.now, action));
+    /// A control or request stream has our FIN.
+    fn track_finished(&mut self, finished: Finished) {
+        if let Some(stream_id) = finished {
+            self.send
+                .on_other_finished(&self.context, &mut self.output, stream_id);
         }
+    }
+
+    fn on_written(&mut self, stream_id: StreamId, total: u64) {
+        if let Some(request_id) = self.requests.by_stream(stream_id) {
+            if let Some(request) = self.requests.get_mut(request_id) {
+                request.stream.on_written(total);
+            }
+            return;
+        }
+        let (context, output) = (&self.context, &mut self.output);
+        let ended = self.send.on_written(context, output, stream_id, total);
+        self.on_data_stream_sent(ended);
+    }
+
+    fn on_delivery_timeout(&mut self, stream_id: StreamId) {
+        self.send
+            .on_delivery_timeout(&self.context, &mut self.output, stream_id);
+        self.check_for_close_on_drain();
+    }
+
+    fn act(&mut self, action: TransportAction) {
+        self.output.act(&self.context, action);
     }
 
     fn emit(&mut self, event: Event) {
-        self.events.push(Timed::new(self.now, event));
-    }
-
-    /// The buffers have reached a limit, or are empty enough again.
-    fn emit_buffered(&mut self) {
-        if self.settings.events.stats && !self.closed {
-            let event = Event::Buffered {
-                send: self.unsent_bytes.total(),
-                receive: self.received_bytes,
-            };
-            self.events.push_optional(Timed::new(self.now, event));
-        }
+        self.output.emit(&self.context, event);
     }
 
     fn emit_frame(&mut self, direction: Direction, stream_id: StreamId, message: &Bytes) {
-        if self.settings.events.frames {
-            let event = Event::Frame {
-                direction,
-                stream_id,
-                message: message.clone(),
-            };
-            self.events.push_optional(Timed::new(self.now, event));
-        }
+        self.output
+            .emit_frame(&self.context, direction, stream_id, message);
     }
 
     fn encode(&self, context: StreamContext, frame: Frame) -> Result<Bytes, Error> {
-        let mut message = BytesMut::new();
-        write_frame(&mut message, self.version, context, frame)?;
-        Ok(message.freeze())
-    }
-
-    /// Sends one control message, on the control stream or a request stream.
-    fn send_message(&mut self, stream_id: StreamId, message: Bytes, fin: bool) {
-        self.emit_frame(Direction::Sent, stream_id, &message);
-        self.act(TransportAction::WriteStreamData {
-            stream_id,
-            data: message,
-            fin,
-        });
-        if fin {
-            self.track_egress(stream_id, None);
-        }
+        self.context.encode(context, frame)
     }
 
     fn arm(&mut self, id: TimerId, after: Duration) {
-        self.timers.arm(id, self.now.checked_add(after));
-    }
-
-    /// We have waited since `since` for streams that have to come, and the timer has expired.
-    /// They may still be on their way, behind other data or because we do not read. `None`: it
-    /// was long enough.
-    fn more_time(&self, since: Instant) -> Option<Duration> {
-        let limits = self.settings;
-        let busy = if self.paused_streams.is_empty() {
-            self.last_data
-        } else {
-            self.now
-        };
-        let quiet = self.now.saturating_duration_since(busy);
-        let waited = self.now.saturating_duration_since(since);
-        let more = limits
-            .publish_done_stream_count_timeout
-            .saturating_sub(quiet)
-            .min(limits.max_publish_done_timeout.saturating_sub(waited));
-        (!more.is_zero()).then_some(more)
+        self.output.arm(&self.context, id, after);
     }
 
     // --- The end
 
     fn close_with(&mut self, code: SessionCloseErrorCode, reason: impl Into<String>) {
-        if !self.closed {
+        if !self.output.is_closed() {
             let reason = reason.into();
             log::debug!("closing the session with {code:?}: {reason}");
             self.act(TransportAction::CloseSession { code, reason });
@@ -605,26 +468,16 @@ impl MoQSession {
 
     /// Nothing comes after this but the events and the data that wait already.
     fn end(&mut self, code: SessionCloseErrorCode, by_peer: bool) {
-        self.closed = true;
-        let request_ids: Vec<_> = self.requests.keys().copied().collect();
-        for request_id in request_ids {
+        self.output.end();
+        for request_id in self.requests.ids() {
             let code = ResetStreamErrorCode::SESSION_CLOSED;
             self.on_request_failed(request_id, code, "the session has ended");
         }
-        self.resume_all_requests();
-        self.timers = Timers::default();
-        self.control_messages.clear();
-        self.joining_fetches.clear();
-        self.drop_held_streams();
-        self.peer_streams.clear();
-        self.early_streams = EarlyStreams::default();
-        self.held_datagrams = HeldDatagrams::default();
-        self.paused_streams.clear();
-        self.unread_streams.clear();
-        self.egress = EgressAckTracker::default();
-        self.unsent_bytes = UnsentBytes::default();
-        self.send_room = SendRoom::default();
-        self.closing = Some(Timed::new(self.now, Event::Closed { code, by_peer }));
+        self.requests.end();
+        self.receive.end(&self.context, &mut self.output);
+        self.peer_streams = PeerStreams::default();
+        self.send.end(&mut self.output);
+        self.output.finish(&self.context, code, by_peer);
     }
 
     // --- Commands
@@ -665,7 +518,7 @@ impl MoQSession {
     }
 
     fn check_open(&self, request_id: RequestId) -> Result<(), Error> {
-        if self.requests.contains_key(&request_id) || self.updates.contains_key(&request_id) {
+        if self.requests.is_in_use(request_id) {
             Ok(())
         } else {
             Err(Error::UnknownId)
@@ -682,8 +535,8 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
 
     /// From the transport. Never an `Err`.
     fn handle_read(&mut self, input: Timed<TransportInput>) -> Result<(), Error> {
-        self.now = self.now.max(input.now);
-        if self.closed {
+        self.context.advance(input.now);
+        if self.output.is_closed() {
             return Ok(());
         }
         match input.message {
@@ -701,26 +554,27 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
                 self.on_stop_sending(stream_id, code)
             }
             TransportInput::Datagram(data) => {
-                self.last_data = self.now;
+                self.receive.on_data(&self.context);
                 self.on_datagram(&data);
             }
             TransportInput::UniStreamCredit { additional } => {
-                self.uni_credit = self.uni_credit.saturating_add(additional);
+                self.credit.add_uni(additional);
                 self.open_control_stream();
                 self.open_waiting_streams();
             }
             TransportInput::BidiStreamCredit { additional } => {
-                self.bidi_credit = self.bidi_credit.saturating_add(additional);
+                self.credit.add_bidi(additional);
                 self.open_request_streams();
             }
-            TransportInput::MaxDatagramSize(size) => self.max_datagram_size = size,
+            TransportInput::MaxDatagramSize(size) => self.credit.set_max_datagram_size(size),
             TransportInput::Finished { stream_id } => {
-                self.on_finished(stream_id);
+                self.send
+                    .on_finished(&self.context, &mut self.output, stream_id);
                 self.check_for_close_on_drain();
             }
             TransportInput::Written { stream_id, total } => self.on_written(stream_id, total),
             TransportInput::SessionEnd { code } => {
-                self.actions.clear(); // Nobody can carry them out.
+                self.output.drop_actions();
                 let by_peer = code.is_some();
                 self.end(
                     code.unwrap_or(SessionCloseErrorCode::INTERNAL_ERROR),
@@ -733,16 +587,16 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
 
     /// To the transport.
     fn poll_write(&mut self) -> Option<Timed<TransportAction>> {
-        if std::mem::take(&mut self.send_room.may_open) {
+        if self.send.take_may_open() {
             self.open_waiting_streams();
         }
-        self.actions.pop_front()
+        self.output.poll_action()
     }
 
     /// Data plane, from the application.
     fn handle_write(&mut self, data: Timed<TrackData>) -> Result<(), Error> {
-        self.now = self.now.max(data.now);
-        if self.closed {
+        self.context.advance(data.now);
+        if self.output.is_closed() {
             return Err(Error::Closed);
         }
         self.on_track_data(data.message)
@@ -750,13 +604,13 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
 
     /// Data plane, to the application.
     fn poll_read(&mut self) -> Option<Timed<TrackData>> {
-        self.next_data()
+        self.receive.next_data(&self.context, &mut self.output)
     }
 
     /// Control plane, from the application.
     fn handle_event(&mut self, command: Timed<Command>) -> Result<(), Error> {
-        self.now = self.now.max(command.now);
-        if self.closed {
+        self.context.advance(command.now);
+        if self.output.is_closed() {
             return Err(Error::Closed);
         }
         match command.message {
@@ -769,7 +623,7 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
                 request_id,
                 data_stream_id,
                 at,
-            } => self.subgroup_complete(request_id, data_stream_id, at),
+            } => self.subgroup_complete((request_id, data_stream_id), at),
             Command::FlowControl { request_id, state } => self.flow_control(request_id, state),
             Command::Goaway(goaway) => self.goaway(goaway),
             Command::Drain => {
@@ -785,7 +639,7 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
 
     /// Control plane, to the application.
     fn poll_event(&mut self) -> Option<Timed<Event>> {
-        let event = self.events.pop();
+        let event = self.output.poll_event(!self.receive.has_data());
         if let Some(Event::DeliveryCancelled {
             request_id,
             data_stream_id,
@@ -793,21 +647,14 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
         }) = event.as_ref().map(|event| &event.message)
         {
             // From now on, the application knows.
-            self.cancelled_streams
-                .remove(&(*request_id, *data_stream_id));
+            self.send.on_cancel_polled((*request_id, *data_stream_id));
         }
-        event.or_else(|| {
-            if self.data.is_empty() {
-                self.closing.take()
-            } else {
-                None // `Closed` is the last thing that the application sees.
-            }
-        })
+        event
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
-        self.now = self.now.max(now);
-        while let Some(id) = self.timers.pop_expired(self.now) {
+        self.context.advance(now);
+        while let Some(id) = self.output.pop_expired(&self.context) {
             match id {
                 TimerId::Setup => self.close_with(
                     SessionCloseErrorCode::CONTROL_MESSAGE_TIMEOUT,
@@ -815,13 +662,18 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
                 ),
                 TimerId::Goaway(None) => self.on_goaway_timeout(),
                 TimerId::Goaway(Some(id)) => self.on_request_goaway_timeout(id),
-                TimerId::UnknownAlias(stream_id) => self.on_unknown_alias_timeout(stream_id),
+                TimerId::UnknownAlias(stream_id) => {
+                    let code = ResetStreamErrorCode::CANCELLED;
+                    let (context, output) = (&self.context, &mut self.output);
+                    self.receive
+                        .stop_data_stream(context, output, stream_id, code);
+                }
                 TimerId::UnreadStreams => self.give_up_unread_streams(),
                 TimerId::PublishDoneStreamCount(id) => self.on_publish_done_timeout(id),
                 TimerId::FetchData(id) => self.on_fetch_data_timeout(id),
                 TimerId::JoiningFetch(stream_id) => self.on_joining_fetch_timeout(stream_id),
                 TimerId::DataStream(request_id, data_stream_id) => {
-                    self.on_data_stream_timeout(request_id, data_stream_id);
+                    self.check_data_stream_deadline((request_id, data_stream_id));
                 }
                 TimerId::Delivery(stream_id) => self.on_delivery_timeout(stream_id),
                 TimerId::DrainFlush => self.close_with(SessionCloseErrorCode::NO_ERROR, ""),
@@ -831,12 +683,12 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
     }
 
     fn poll_timeout(&mut self) -> Option<Instant> {
-        self.timers.next()
+        self.output.next_timeout()
     }
 
     /// May be called again. What was written before is sent first.
     fn close(&mut self, now: Instant) -> Result<(), Error> {
-        self.now = self.now.max(now);
+        self.context.advance(now);
         self.close_with(SessionCloseErrorCode::NO_ERROR, "");
         Ok(())
     }

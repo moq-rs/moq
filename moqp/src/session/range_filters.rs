@@ -41,7 +41,7 @@ impl MoQSession {
             return Ok(new);
         }
         // That is so at draft 18 too, and before the peer's SETUP is there.
-        if self.peer_max_filter_ranges == 0 {
+        if self.requests.peer_max_filter_ranges() == 0 {
             return Err(Error::NotSupported("the peer takes no range filters"));
         }
         new.try_update(filters).map_err(api_error)?;
@@ -53,7 +53,7 @@ impl MoQSession {
             let of_fill = RangeFilters::try_from(&fill.range_filters[..])?;
             ranges += of_fill.range_count();
         }
-        if ranges as u64 > self.peer_max_filter_ranges {
+        if ranges as u64 > self.requests.peer_max_filter_ranges() {
             return Err(api_error("more ranges than the peer takes in filters"));
         }
         Ok(new)
@@ -72,7 +72,7 @@ impl MoQSession {
             return Ok(new);
         }
         let invalid = |reason| RequestError::new(RequestErrorCode::INVALID_FILTER, reason);
-        let max = self.max_filter_ranges;
+        let max = self.requests.max_filter_ranges();
         new.try_update(filters).map_err(invalid)?;
         let mut ranges = new.range_count();
         if let Some(fill) = fill {
@@ -90,7 +90,8 @@ impl MoQSession {
     /// The SUBSCRIBE_TRACKS that a PUBLISH in this namespace belongs to. There is only one,
     /// because their prefixes do not overlap (3.6).
     fn tracks_request(&self, is_ours: bool, namespace: &TrackNamespace) -> Option<&Request> {
-        self.requests.values().find(|request| {
+        let mut requests = self.requests.iter().map(|(_, request)| request);
+        requests.find(|request| {
             request.request == FrameType::SubscribeTracks
                 && request.is_ours == is_ours
                 && request.accepted

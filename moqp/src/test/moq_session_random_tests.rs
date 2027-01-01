@@ -47,9 +47,11 @@ struct Counts {
     given_up: usize,
 }
 
-struct Random {
-    pair: Pair,
-    choices: Choices,
+pub(super) struct Random {
+    pub(super) pair: Pair,
+    pub(super) choices: Choices,
+    /// The host is slow: a session hears of a timeout long after it was due.
+    pub(super) late_timeouts: bool,
     /// For new names. Each is used once.
     next_id: u64,
     /// The group of each stream that we send, and its next object.
@@ -60,7 +62,7 @@ struct Random {
 }
 
 impl Random {
-    fn new(version: Version, seed: u64) -> Self {
+    pub(super) fn new(version: Version, seed: u64) -> Self {
         let mut settings = MoQSettings::default();
         settings.setup_timeout = Duration::from_secs(10_000);
         if seed % 8 < 4 {
@@ -90,6 +92,7 @@ impl Random {
         Self {
             pair,
             choices,
+            late_timeouts: false,
             next_id: 0,
             streams: BTreeMap::new(),
             fills: Default::default(),
@@ -525,7 +528,7 @@ impl Random {
         }
     }
 
-    fn step(&mut self) {
+    pub(super) fn step(&mut self) {
         let role = self.pick(&ROLES).unwrap();
         match self.choices.next(40) {
             0..14 => self.act(role),
@@ -541,7 +544,14 @@ impl Random {
             }
             18 => {
                 let time = [10, 100, 3_000][self.choices.next(3)];
-                self.pair.wait(Duration::from_millis(time));
+                let time = Duration::from_millis(time);
+                if self.late_timeouts {
+                    return match self.choices.next(3) {
+                        0 => self.pair.handle_timeout(role),
+                        _ => self.pair.let_time_pass(time),
+                    };
+                }
+                self.pair.wait(time);
                 for end in &mut self.pair.ends {
                     let timeout = end.session.poll_timeout();
                     assert!(timeout.is_none_or(|timeout| timeout > self.pair.now));
@@ -574,6 +584,42 @@ impl Random {
             let streams = 60;
             let limit = PER_SESSION + streams * MAX_PIECE * 64 / 2;
             assert!(received <= limit, "{received}");
+        }
+    }
+
+    /// Nobody has broken a rule, so everything can be brought to its end.
+    pub(super) fn end_everything(&mut self) {
+        for role in ROLES {
+            self.pair.give_credit(role, 1_000);
+            self.pair.give_bidi_credit(role, 1_000);
+        }
+        self.pair.run(&mut self.choices);
+        for role in [Server, Client] {
+            // Everything is through, so nobody has to wait any more.
+            let end = self.pair.end(role);
+            for (id, stream) in end.sending() {
+                assert!(end.is_unblocked(id, stream), "{id:?} {stream:?}");
+            }
+            for (id, kind) in self.pair.end(role).open() {
+                if kind != Kind::Update {
+                    self.pair.cancel(role, id).unwrap();
+                }
+            }
+            for (id, stream) in self.pair.end(role).sending() {
+                let reset = TrackItem::Reset {
+                    data_stream_id: stream,
+                    code: CANCELLED,
+                };
+                self.pair.write(role, id, reset).unwrap();
+            }
+        }
+        for _ in 0..3 {
+            self.pair.run(&mut self.choices);
+            self.pair.wait(Duration::from_secs(2));
+        }
+        self.pair.assert_clean();
+        for end in &mut self.pair.ends {
+            assert_eq!(end.session.poll_timeout(), None);
         }
     }
 
@@ -670,39 +716,7 @@ fn random_applications(
                 assert_eq!(end.session.leftovers(), []);
             }
         } else {
-            // Nobody has broken a rule, so everything can be brought to its end.
-            for role in ROLES {
-                random.pair.give_credit(role, 1_000);
-                random.pair.give_bidi_credit(role, 1_000);
-            }
-            random.pair.run(&mut random.choices);
-            for role in [Server, Client] {
-                // Everything is through, so nobody has to wait any more.
-                let end = random.pair.end(role);
-                for (id, stream) in end.sending() {
-                    assert!(end.is_unblocked(id, stream), "{id:?} {stream:?}");
-                }
-                for (id, kind) in random.pair.end(role).open() {
-                    if kind != Kind::Update {
-                        random.pair.cancel(role, id).unwrap();
-                    }
-                }
-                for (id, stream) in random.pair.end(role).sending() {
-                    let reset = TrackItem::Reset {
-                        data_stream_id: stream,
-                        code: CANCELLED,
-                    };
-                    random.pair.write(role, id, reset).unwrap();
-                }
-            }
-            for _ in 0..3 {
-                random.pair.run(&mut random.choices);
-                random.pair.wait(Duration::from_secs(2));
-            }
-            random.pair.assert_clean();
-            for end in &mut random.pair.ends {
-                assert_eq!(end.session.poll_timeout(), None);
-            }
+            random.end_everything();
         }
         random.count(&mut counts);
         counts.paused += random.pair.pauses;

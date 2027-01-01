@@ -2,15 +2,15 @@
 
 use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
 use super::namespaces::{has_uri, names_a_track};
+use super::request_stream::RequestStream;
 use super::track_publisher::TrackPublisher;
 use super::track_receive_state::SubscribeTrackReceiveState;
 use super::{MoQSession, api_error};
-use crate::codec::MoQControlCodec;
 use crate::compat18::allows_one_subscription_per_track;
 use crate::framer::{Frame, FrameType, StreamContext};
 use crate::{
     ControlMessage, Error, Event, Extensions, FullTrackName, MoQStatsEvent, RangeFilters,
-    RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, Role, StreamId, SubscribeOk,
+    RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, Role, SubscribeOk,
     SubscribeRequest, TrackProperties, to_subscribe_range,
 };
 
@@ -39,14 +39,14 @@ impl MoQSession {
         let filter = subscribe.params.filter;
         let fill = self.plan_fill(&mut subscribe)?;
         let request = Request::new(
-            self.now,
+            self.context.now(),
             FrameType::Subscribe,
             subscribe.full_track_name.clone(),
-            MoQControlCodec::new(),
+            RequestStream::waiting(),
             settings,
             Track::Subscriber(SubscribeTrackReceiveState::default()),
         );
-        let wire_id = self.next_request_id;
+        let wire_id = self.requests.next_wire_id();
         let frame = Frame::Subscribe {
             request_id: wire_id,
             subscribe,
@@ -67,8 +67,8 @@ impl MoQSession {
     /// At draft 18, whether there is a subscription to the track already with us
     /// in this role.
     pub(super) fn is_duplicate(&self, full_track_name: &FullTrackName, as_publisher: bool) -> bool {
-        allows_one_subscription_per_track(self.version)
-            && self.requests.values().any(|request| {
+        allows_one_subscription_per_track(self.context.version())
+            && self.requests.iter().any(|(_, request)| {
                 request.is_subscription()
                     && request.is_publisher() == as_publisher
                     && !request.is_ending()
@@ -77,7 +77,7 @@ impl MoQSession {
     }
 
     pub(super) fn on_subscribe_ok(&mut self, request_id: RequestId, alias: u64, ok: SubscribeOk) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let full_track_name = request.full_track_name.clone();
@@ -88,7 +88,8 @@ impl MoQSession {
             Ok(properties) => properties,
             Err(Some(error)) => {
                 // The publisher thinks that all is well, so it has to be told.
-                self.end_alias(alias);
+                self.receive
+                    .end_alias(&self.context, &mut self.output, alias);
                 self.stats_rejected(request_id, FrameType::Subscribe, error.error_code);
                 self.emit(Event::Control {
                     request_id,
@@ -99,16 +100,17 @@ impl MoQSession {
             Err(None) => return,
         };
         self.add_alias(request_id, alias);
-        let Some(request) = self.requests.get_mut(&request_id) else {
+        let Some(request) = self.requests.get_mut(request_id) else {
             return;
         };
         request.accepted = true;
         request.settings.range = to_subscribe_range(request.settings.filter, ok.largest);
         if let Track::Subscriber(subscriber) = &mut request.track {
-            subscriber.set_properties(&properties);
-            subscriber.largest = ok.largest;
+            subscriber.accept(ok.largest, &properties);
         }
-        let latency = self.now.saturating_duration_since(request.since);
+        let latency = self.context.now().saturating_duration_since(request.since);
+        self.receive.set_properties(request_id, &properties);
+        self.on_selection_changed(request_id);
         self.stats(request_id, MoQStatsEvent::SubscribeSuccess);
         self.stats(request_id, MoQStatsEvent::SubscribeLatency(latency));
         self.emit(Event::Control {
@@ -123,10 +125,8 @@ impl MoQSession {
 
     pub(super) fn on_subscribe(
         &mut self,
-        stream_id: StreamId,
+        stream: RequestStream,
         wire_id: u64,
-        codec: MoQControlCodec,
-        fin: bool,
         subscribe: SubscribeRequest,
     ) {
         if !self.check_peer_tokens(&subscribe.params.auth_tokens) {
@@ -147,32 +147,30 @@ impl MoQSession {
         let range_filters = match checked {
             Ok(range_filters) => range_filters,
             Err(error) => {
-                return self.reject_request(stream_id, FrameType::Subscribe, error, fin);
+                return self.reject_request(stream, FrameType::Subscribe, error);
             }
         };
         let request = Request::new(
-            self.now,
+            self.context.now(),
             FrameType::Subscribe,
             subscribe.full_track_name.clone(),
-            codec,
+            stream,
             TrackSettings::from_subscribe(params, None)
                 .with_range_filters(range_filters)
                 .with_properties(params.include_properties),
             Track::Publisher(TrackPublisher::unanswered(params.fill.clone())),
         )
-        .on_stream(stream_id, wire_id, fin);
-        self.add_peer_request(stream_id, request, ControlMessage::Subscribe(subscribe));
+        .of_peer(wire_id);
+        self.add_peer_request(request, ControlMessage::Subscribe(subscribe));
     }
 
     pub(super) fn add_peer_request(
         &mut self,
-        stream_id: StreamId,
         request: Request,
         message: ControlMessage,
     ) -> RequestId {
-        let request_id = self.next_peer_request();
-        self.requests.insert(request_id, request);
-        self.request_streams.insert(stream_id, request_id);
+        let request_id = self.requests.name_peer_request();
+        self.add_request(request_id, request);
         self.emit(Event::Control {
             request_id,
             message,
@@ -188,15 +186,15 @@ impl MoQSession {
         self.check_answer(request_id, FrameType::Subscribe)?;
         let properties = self.answer_properties(request_id, &mut ok.extensions)?;
         let largest = ok.largest;
-        let track_alias = self.next_track_alias;
+        let track_alias = self.send.next_track_alias();
         let frame = Frame::SubscribeOk {
             track_alias,
             subscribe_ok: ok,
         };
         let message = self.encode_on_request(request_id, frame)?;
-        self.next_track_alias += 1;
+        self.send.use_track_alias();
         self.queue_on_request(request_id, message, false);
-        if let Some(request) = self.requests.get_mut(&request_id) {
+        if let Some(request) = self.requests.get_mut(request_id) {
             let settings = &mut request.settings;
             settings.range = to_subscribe_range(settings.filter, largest);
             let wire_id = request.wire_id;
@@ -222,7 +220,7 @@ impl MoQSession {
         extensions: &mut Extensions,
     ) -> Result<TrackProperties, Error> {
         let properties = TrackProperties::try_from(&*extensions)?;
-        let request = self.requests.get(&request_id);
+        let request = self.requests.get(request_id);
         if request.is_some_and(|request| !request.settings.include_properties) {
             *extensions = Extensions::new();
         }
@@ -231,9 +229,9 @@ impl MoQSession {
 
     /// Reads what has waited for the answer.
     pub(super) fn accept(&mut self, request_id: RequestId) {
-        if let Some(request) = self.requests.get_mut(&request_id) {
+        if let Some(request) = self.requests.get_mut(request_id) {
             request.accepted = true;
-            if let Some(stream_id) = request.stream_id {
+            if let Some(stream_id) = request.stream.stream_id() {
                 self.read_request_stream(stream_id, false);
             }
         }
@@ -242,7 +240,7 @@ impl MoQSession {
 
     /// Whether the peer waits for this answer from us.
     pub(super) fn check_answer(&self, request_id: RequestId, kind: FrameType) -> Result<(), Error> {
-        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
         if request.is_ours || request.accepted || request.request != kind {
             return Err(api_error("the answer does not fit its request"));
         }
@@ -255,13 +253,13 @@ impl MoQSession {
         request_id: RequestId,
         error: RequestError,
     ) -> Result<(), Error> {
-        if self.role == Role::Client && has_uri(&error) {
+        if self.context.role() == Role::Client && has_uri(&error) {
             return Err(api_error("a client sends no URI in a REDIRECT"));
         }
-        if self.updates.contains_key(&request_id) {
+        if self.requests.updated_by(request_id).is_some() {
             return self.answer_request_update(request_id, Err(error));
         }
-        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
         let kind = request.request;
         self.check_answer(request_id, kind)?;
         if names_a_track(kind, &error) {

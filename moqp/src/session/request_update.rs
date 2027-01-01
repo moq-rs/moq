@@ -1,8 +1,8 @@
 //! REQUEST_UPDATE and its answers (9.5), for every request but TRACK_STATUS.
 
 use super::bidi_stream_control::{Request, Track, check_our_tokens};
-use super::fetch_stream::ExpectedFetch;
 use super::namespaces::check_requested_namespace;
+use super::receive_streams::ExpectedFetch;
 use super::{MoQSession, api_error};
 use crate::compat18::{fills_are_fetches, has_max_request_updates};
 use crate::framer::Frame;
@@ -10,7 +10,6 @@ use crate::{
     AbsoluteLocation, ControlMessage, Error, Event, LocationFilter, MoQStatsEvent, PublishDone,
     PublishDoneStatusCode, RangeFilters, RequestError, RequestId, RequestUpdate, RequestUpdateOk,
     RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode, TrackNamespace,
-    to_subscribe_range,
 };
 
 /// We wait for the answer.
@@ -28,13 +27,9 @@ impl SentUpdate {
         self.params.track_namespace_prefix.as_ref()
     }
 
-    /// Whether its location filter selects an object. `None`: it has none.
-    pub(super) fn may_select(&self, location: AbsoluteLocation) -> Option<bool> {
-        Some(match self.params.filter? {
-            // Where it starts, only the answer tells.
-            LocationFilter::NextObject | LocationFilter::RelativeStart(_) => true,
-            filter => to_subscribe_range(filter, None).contains(location),
-        })
+    /// What it asks for, and all range filters after it.
+    pub(super) fn selection(&self) -> (Option<LocationFilter>, RangeFilters) {
+        (self.params.filter, self.range_filters.clone())
     }
 }
 
@@ -87,24 +82,23 @@ impl MoQSession {
         update_id: Option<RequestId>,
         params: RequestUpdateParameters,
     ) -> Result<(), Error> {
-        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
         if !request.may_be_updated(true) {
             return Err(api_error("only the other side changes this request"));
         }
         if request.is_ending() {
             return Err(Error::UnknownId); // The last of it is on its way.
         }
-        if !request.accepted || request.send_ended {
+        if !request.accepted || request.stream.has_send_ended() {
             return Err(api_error("the request is not established"));
         }
         // The peer's SETUP is there: it has sent the OK, or the request.
-        let limit = self.peer_max_request_updates;
-        if limit > 0 && request.sent_updates.len() as u64 >= limit {
+        if !self.requests.may_send_update(request) {
             return Err(api_error("too many updates wait for an answer"));
         }
         check_our_tokens(&params.auth_tokens)?;
         check_new_group_request(request, params.new_group_request)?;
-        if params.fill.is_some() && fills_are_fetches(self.version) {
+        if params.fill.is_some() && fills_are_fetches(self.context.version()) {
             return Err(Error::NotSupported("a fill of a running subscription"));
         }
         let latest = request.sent_updates.back();
@@ -114,40 +108,43 @@ impl MoQSession {
         if let Some(prefix) = &params.track_namespace_prefix {
             self.check_our_prefix(request.request, prefix, Some(request_id))?;
         }
-        let wire_id = self.next_request_id;
+        let wire_id = self.requests.next_wire_id();
         let frame = Frame::RequestUpdate {
-            request_id: self.next_request_id,
+            request_id: self.requests.next_wire_id(),
             params: params.clone(),
         };
         let message = self.encode_on_request(request_id, frame)?;
-        self.use_request_id();
+        self.requests.use_wire_id();
         if let Some(fill) = &params.fill {
-            self.expect_fetch(wire_id, ExpectedFetch::fill(request_id, update_id, fill));
+            self.receive
+                .expect_fetch(wire_id, ExpectedFetch::fill(request_id, update_id, fill));
         }
         self.queue_on_request(request_id, message, false);
         if let Some(update_id) = update_id {
-            self.updates.insert(update_id, request_id);
+            self.requests.add_update(update_id, request_id);
         }
         self.note_filter(request_id, params.filter);
-        if let Some(request) = self.requests.get_mut(&request_id) {
+        if let Some(request) = self.requests.get_mut(request_id) {
             request.sent_updates.push_back(SentUpdate {
                 request_id: update_id,
                 params,
                 range_filters,
             });
         }
+        self.on_selection_changed(request_id);
         Ok(())
     }
 
     fn next_sent_update(&mut self, request_id: RequestId) -> Option<SentUpdate> {
         let update = self
             .requests
-            .get_mut(&request_id)?
+            .get_mut(request_id)?
             .sent_updates
             .pop_front()?;
         if let Some(update_id) = update.request_id {
-            self.updates.remove(&update_id);
+            self.requests.remove_update(update_id);
         }
+        self.on_selection_changed(request_id);
         Some(update)
     }
 
@@ -162,7 +159,8 @@ impl MoQSession {
             ok.largest,
         );
         if update.params.fill.is_some() {
-            self.forget_empty_fill(request_id, update.request_id, ok.largest);
+            self.receive
+                .forget_empty_fill(request_id, update.request_id, ok.largest);
         }
         if let Some(request_id) = update.request_id {
             self.emit(Event::Control {
@@ -209,8 +207,8 @@ impl MoQSession {
         if !self.check_peer_request_id(wire_id) || !self.check_peer_tokens(&params.auth_tokens) {
             return;
         }
-        let update_id = self.next_peer_request();
-        let Some(request) = self.requests.get(&request_id) else {
+        let update_id = self.requests.name_peer_request();
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let prefix = params.track_namespace_prefix.as_ref();
@@ -223,17 +221,17 @@ impl MoQSession {
         let latest = latest.map_or(&request.settings.range_filters, |last| &last.range_filters);
         let checked_filters =
             self.check_peer_range_filters(latest, &params.range_filters, params.fill.as_ref());
-        let Some(request) = self.requests.get_mut(&request_id) else {
-            return;
-        };
-        if has_max_request_updates(self.version)
-            && request.received_updates.len() >= self.max_request_updates
+        if has_max_request_updates(self.context.version())
+            && !self.requests.has_room_for_update(request)
         {
             return self.close_with(
                 SessionCloseErrorCode::TOO_MANY_REQUEST_UPDATES,
                 "too many updates wait for an answer",
             );
         }
+        let Some(request) = self.requests.get_mut(request_id) else {
+            return;
+        };
         if request.is_ending() {
             return; // PUBLISH_DONE will answer it.
         }
@@ -249,7 +247,7 @@ impl MoQSession {
             range_filters,
             answer: refused.map(Err),
         });
-        self.updates.insert(update_id, request_id);
+        self.requests.add_update(update_id, request_id);
         self.stats(request_id, MoQStatsEvent::RequestUpdate);
         if is_refused {
             self.send_update_answers(request_id);
@@ -266,14 +264,17 @@ impl MoQSession {
         update_id: RequestId,
         answer: Result<RequestUpdateOk, RequestError>,
     ) -> Result<(), Error> {
-        let request_id = *self.updates.get(&update_id).ok_or(Error::UnknownId)?;
+        let request_id = self
+            .requests
+            .updated_by(update_id)
+            .ok_or(Error::UnknownId)?;
         // It may have to wait, but its mistakes are found now.
         let frame = match &answer {
             Ok(ok) => Frame::RequestUpdateOk(ok.clone()),
             Err(error) => Frame::RequestError(error.clone()),
         };
         self.encode_on_request(request_id, frame)?;
-        let request = self.requests.get_mut(&request_id);
+        let request = self.requests.get_mut(request_id);
         let update = request
             .and_then(|request| {
                 let mut updates = request.received_updates.iter_mut();
@@ -292,7 +293,7 @@ impl MoQSession {
 
     /// As many as are ready, in their order.
     fn send_update_answers(&mut self, request_id: RequestId) {
-        while let Some(request) = self.requests.get_mut(&request_id)
+        while let Some(request) = self.requests.get_mut(request_id)
             && let Some(update) = request.received_updates.front_mut()
             && let Some(answer) = update.answer.take()
         {
@@ -309,12 +310,12 @@ impl MoQSession {
                 }
                 Err(error) => Frame::RequestError(error),
             };
-            self.updates.remove(&update_id);
+            self.requests.remove_update(update_id);
             self.send_on_request(request_id, frame, false);
             if let Some((params, range_filters, largest)) = accepted {
                 self.update_settings(request_id, &params, &range_filters, largest);
                 if let Some(fill) = &params.fill {
-                    let known = self.publisher(request_id).and_then(|p| p.largest);
+                    let known = self.requests.publisher(request_id).and_then(|p| p.largest);
                     let largest = largest.or(known);
                     self.note_requested_fill(request_id, Some(update_id), wire_id, fill, largest);
                 }
@@ -324,8 +325,8 @@ impl MoQSession {
             }
         }
         // At draft 18, more of them may have waited for this.
-        if let Some(request) = self.requests.get(&request_id)
-            && let Some(stream_id) = request.stream_id
+        if let Some(request) = self.requests.get(request_id)
+            && let Some(stream_id) = request.stream.stream_id()
         {
             self.read_request_stream(stream_id, false);
         }
@@ -343,8 +344,7 @@ impl MoQSession {
         if let Some(prefix) = &params.track_namespace_prefix {
             self.set_prefix(request_id, prefix);
         }
-        if let Some(request) = self.requests.get_mut(&request_id) {
-            let old_priority = request.settings.priority;
+        if let Some(request) = self.requests.get_mut(request_id) {
             let was_paused = !request.settings.forward;
             request.settings.update(params, range_filters, largest);
             if was_paused
@@ -353,14 +353,15 @@ impl MoQSession {
             {
                 publisher.joining_location = largest.or(publisher.largest);
             }
-            self.on_settings_changed(request_id, old_priority);
+            self.on_selection_changed(request_id);
+            self.on_settings_changed(request_id);
         }
     }
 
     /// The publisher must end the request, whoever has sent the update. If it is about
     /// namespaces, the side that has got it must.
     fn end_after_failed_update(&mut self, request_id: RequestId) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         if !request.is_served_by_us() {
@@ -370,7 +371,7 @@ impl MoQSession {
         self.cancel_data_streams(request_id, ResetStreamErrorCode::CANCELLED);
         let is_ending = self
             .requests
-            .get(&request_id)
+            .get(request_id)
             .is_some_and(Request::is_ending);
         if !is_subscription {
             // The others have no PUBLISH_DONE. The reset of the data says it for a FETCH.

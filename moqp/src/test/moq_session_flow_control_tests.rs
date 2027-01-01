@@ -9,7 +9,7 @@ use super::is_api_error;
 use super::moq_session_test_common::*;
 use crate::egress_ack_tracker::MAX_PENDING;
 use crate::framer::{Frame, FrameType};
-use crate::session::stream_publisher::MAX_IN_TRANSPORT;
+use crate::session::send_streams::MAX_IN_TRANSPORT;
 use crate::*;
 
 use ControlMessage as Message;

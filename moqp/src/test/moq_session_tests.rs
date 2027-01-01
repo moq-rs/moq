@@ -8,9 +8,9 @@ use super::hex;
 use super::moq_session_test_common::*;
 use crate::event_queue::{MAX_OPTIONAL_BYTES, MAX_OPTIONAL_EVENTS};
 use crate::framer::{Frame, FrameType, StreamContext, write_padding_stream};
+use crate::session::peer_streams::MAX_EARLY_STREAMS;
 use crate::session::range_filters::DEFAULT_MAX_FILTER_RANGES;
 use crate::session::setup::{DEFAULT_MAX_REQUEST_UPDATES, is_authority, is_path};
-use crate::session::streams::MAX_EARLY_STREAMS;
 use crate::*;
 
 use ControlMessage as Message;

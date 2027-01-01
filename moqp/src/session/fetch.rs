@@ -6,16 +6,16 @@
 use std::time::Instant;
 
 use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
-use super::fetch_stream::ExpectedFetch;
+use super::receive_streams::{ExpectedFetch, FetchData};
+use super::request_stream::RequestStream;
 use super::track_publisher::{FetchResponse, TrackPublisher};
 use super::{MoQSession, api_error};
-use crate::codec::MoQControlCodec;
 use crate::framer::{Frame, FrameType, StreamContext};
 use crate::timers::TimerId;
 use crate::{
-    ControlMessage, DataStreamId, Error, Event, Fetch, FetchOk, LocationFilter, MoQStatsEvent,
-    RangeFilters, RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, StreamId,
-    SubscribeRange, TrackItem, to_subscribe_range,
+    ControlMessage, Error, Event, Fetch, FetchOk, LocationFilter, MoQStatsEvent, RangeFilters,
+    RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, SubscribeRange, TrackItem,
+    to_subscribe_range,
 };
 
 /// A FETCH that we made.
@@ -27,18 +27,8 @@ pub(super) struct FetchReceiveState {
     /// What to ask for if the peer does not know the subscription (any more) that this FETCH
     /// joins.
     pub(super) instead_of_joining: Option<Box<Fetch>>,
-    pub(super) data: FetchData,
     /// Since when nothing but the data is missing.
     pub(super) waits_since: Option<Instant>,
-}
-
-/// The stream with the objects.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum FetchData {
-    #[default]
-    NotBegun,
-    Open(StreamId),
-    Ended,
 }
 
 /// What `filter` selects if that does not depend on what is published.
@@ -76,31 +66,32 @@ impl MoQSession {
     fn send_fetch(&mut self, request_id: RequestId, fetch: Fetch) -> Result<(), Error> {
         check_our_tokens(&fetch.params.auth_tokens)?;
         let request = Request::new(
-            self.now,
+            self.context.now(),
             FrameType::Fetch,
             fetch.full_track_name.clone(),
-            MoQControlCodec::new(),
+            RequestStream::waiting(),
             TrackSettings::from_fetch(&fetch.params),
             Track::Fetch(FetchReceiveState::default()),
         );
         let group_order = fetch.params.group_order;
-        let wire_id = self.next_request_id;
+        let wire_id = self.requests.next_wire_id();
         let frame = Frame::Fetch {
             request_id: wire_id,
             fetch,
         };
         let message = self.encode(StreamContext::None, frame)?;
-        self.expect_fetch(wire_id, ExpectedFetch::fetch(request_id, group_order));
+        self.receive
+            .expect_fetch(wire_id, ExpectedFetch::fetch(request_id, group_order));
         self.add_our_request(request_id, request, message);
         Ok(())
     }
 
     pub(super) fn on_fetch_ok(&mut self, request_id: RequestId, ok: FetchOk) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         // A joining FETCH begins with a whole group, so there we do not know.
-        let is_fill = self.fill_of(request_id).is_some();
+        let is_fill = self.requests.fill_of(request_id).is_some();
         let range = absolute_range(request.settings.filter).filter(|_| !is_fill);
         if range.is_some_and(|range| ok.end_location < range.start) {
             return self.violation("a FETCH_OK ends before the start of its FETCH");
@@ -114,14 +105,14 @@ impl MoQSession {
             }
             Err(None) => return,
         }
-        let Some(request) = self.requests.get_mut(&request_id) else {
+        let Some(request) = self.requests.get_mut(request_id) else {
             return;
         };
         request.accepted = true;
-        let latency = self.now.saturating_duration_since(request.since);
+        let latency = self.context.now().saturating_duration_since(request.since);
         self.stats(request_id, MoQStatsEvent::FetchSuccess);
         self.stats(request_id, MoQStatsEvent::FetchLatency(latency));
-        if self.fill_of(request_id).is_none() {
+        if self.requests.fill_of(request_id).is_none() {
             self.emit(Event::Control {
                 request_id,
                 message: ControlMessage::FetchOk(ok),
@@ -139,9 +130,9 @@ impl MoQSession {
     }
 
     fn end_fetch_with_error(&mut self, request_id: RequestId, error: RequestError) {
-        let name = self.fill_of(request_id).unwrap_or(request_id);
+        let name = self.requests.fill_of(request_id).unwrap_or(request_id);
         self.stats_rejected(name, FrameType::Fetch, error.error_code);
-        if let Some(subscription) = self.fill_of(request_id) {
+        if let Some(subscription) = self.requests.fill_of(request_id) {
             return self.on_fill_fetch_error(request_id, subscription, error);
         }
         self.drop_fetch_data(request_id, to_reset_code(error.error_code));
@@ -158,83 +149,62 @@ impl MoQSession {
         code: ResetStreamErrorCode,
         reason: &str,
     ) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let is_unanswered = !request.accepted;
-        if let Some(subscription) = self.fill_of(request_id) {
+        if let Some(subscription) = self.requests.fill_of(request_id) {
             return self.on_fill_fetch_failed(request_id, subscription, code);
         }
         if is_unanswered {
             self.drop_fetch_data(request_id, code);
             self.emit_request_error(request_id, code, reason);
         } else {
-            self.reset_missing_data(request_id, code);
             self.reset_fetch_data(request_id, code);
-        }
-    }
-
-    pub(super) fn fill_of(&self, request_id: RequestId) -> Option<RequestId> {
-        match &self.requests.get(&request_id)?.track {
-            Track::Fetch(fetch) => fetch.fill_of,
-            _ => None,
-        }
-    }
-
-    pub(super) fn fetch_state(&mut self, request_id: RequestId) -> Option<&mut FetchReceiveState> {
-        match &mut self.requests.get_mut(&request_id)?.track {
-            Track::Fetch(fetch) => Some(fetch),
-            _ => None,
-        }
-    }
-
-    /// The application waits for a stream that will not come, so it gets one that is reset
-    /// at once.
-    fn reset_missing_data(&mut self, request_id: RequestId, code: ResetStreamErrorCode) {
-        let Some(fetch) = self.fetch_state(request_id) else {
-            return;
-        };
-        if fetch.data == FetchData::NotBegun {
-            fetch.data = FetchData::Ended;
-            let data_stream_id = self.next_data_stream_id();
-            self.deliver_failed(request_id, TrackItem::BeginFetch { data_stream_id }, code);
         }
     }
 
     /// REQUEST_ERROR may come when the stream is open already. It is an event, and the
     /// application sees events before data, so it is the end of the stream too.
     fn drop_fetch_data(&mut self, request_id: RequestId, code: ResetStreamErrorCode) {
-        if let Some(fetch) = self.fetch_state(request_id)
-            && let FetchData::Open(stream_id) = std::mem::replace(&mut fetch.data, FetchData::Ended)
-        {
-            self.stop_data_stream(stream_id, code);
+        let (context, output) = (&self.context, &mut self.output);
+        if let Some(FetchData::Open(stream_id)) = self.receive.end_fetch(request_id) {
+            self.receive
+                .stop_data_stream(context, output, stream_id, code);
         }
-        self.discard_data(request_id);
+        self.receive.discard_data(context, output, request_id);
     }
 
-    /// If it was open for the application.
+    /// If the application waits for a stream that will not come, it gets one that is reset at
+    /// once.
     fn reset_fetch_data(&mut self, request_id: RequestId, code: ResetStreamErrorCode) {
-        if let Some(fetch) = self.fetch_state(request_id)
-            && let FetchData::Open(stream_id) = fetch.data
-        {
-            fetch.data = FetchData::Ended;
-            self.reset_receiver(stream_id, request_id, code);
-            self.stop_data_stream(stream_id, code);
+        let (context, output) = (&self.context, &mut self.output);
+        match self.receive.end_fetch(request_id) {
+            Some(FetchData::NotBegun) => {
+                let begin = |data_stream_id| TrackItem::BeginFetch { data_stream_id };
+                self.receive
+                    .deliver_failed(context, output, request_id, begin, code);
+            }
+            Some(FetchData::Open(stream_id)) => {
+                self.receive
+                    .reset_receiver(context, output, stream_id, request_id, code);
+                self.receive
+                    .stop_data_stream(context, output, stream_id, code);
+            }
+            Some(FetchData::Ended) | None => {}
         }
     }
 
     /// The last item is on its way to the application.
     pub(super) fn on_fetch_data_ended(&mut self, request_id: RequestId) {
-        if let Some(fetch) = self.fetch_state(request_id) {
-            fetch.data = FetchData::Ended;
-            self.check_fetch_received(request_id);
-        }
+        self.receive.end_fetch(request_id);
+        self.check_fetch_received(request_id);
     }
 
     /// Whether both the answer and the data are there. An update may still wait for its
     /// answer, as long as the publisher can send one.
     pub(super) fn check_fetch_received(&mut self, request_id: RequestId) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let Track::Fetch(fetch) = &request.track else {
@@ -242,8 +212,10 @@ impl MoQSession {
         };
         // Nobody waits for the answer to a FETCH that only stands in for a fill.
         let is_answered = request.accepted || fetch.fill_of.is_some();
-        let may_have_answers = !request.sent_updates.is_empty() && !request.receive_ended;
-        if is_answered && fetch.data == FetchData::Ended && !may_have_answers {
+        let has_data = self.receive.fetch(request_id) == Some(FetchData::Ended);
+        let may_have_answers =
+            !request.sent_updates.is_empty() && !request.stream.has_receive_ended();
+        if is_answered && has_data && !may_have_answers {
             self.finish_request_stream(request_id);
             self.remove_request(request_id, ResetStreamErrorCode::CANCELLED);
             self.check_for_close_on_drain();
@@ -253,22 +225,22 @@ impl MoQSession {
     /// The publisher has nothing more to say. A stream that was reset may never show whose it
     /// was, so we do not wait for ever.
     pub(super) fn wait_for_fetch_data(&mut self, request_id: RequestId) {
-        let now = self.now;
-        if let Some(fetch) = self.fetch_state(request_id)
-            && fetch.data == FetchData::NotBegun
+        let now = self.context.now();
+        if self.receive.fetch(request_id) == Some(FetchData::NotBegun)
+            && let Some(fetch) = self.requests.fetch(request_id)
         {
             fetch.waits_since = Some(now);
-            let timeout = self.settings.publish_done_stream_count_timeout;
+            let timeout = self.context.settings().publish_done_stream_count_timeout;
             self.arm(TimerId::FetchData(request_id), timeout);
         }
     }
 
     pub(super) fn on_fetch_data_timeout(&mut self, request_id: RequestId) {
-        if let Some(fetch) = self.fetch_state(request_id)
-            && fetch.data == FetchData::NotBegun
+        if self.receive.fetch(request_id) == Some(FetchData::NotBegun)
+            && let Some(fetch) = self.requests.fetch(request_id)
         {
             if let Some(since) = fetch.waits_since
-                && let Some(more) = self.more_time(since)
+                && let Some(more) = self.receive.more_time(&self.context, since)
             {
                 return self.arm(TimerId::FetchData(request_id), more);
             }
@@ -279,14 +251,7 @@ impl MoQSession {
 
     // --- The peer fetches
 
-    pub(super) fn on_fetch(
-        &mut self,
-        stream_id: StreamId,
-        wire_id: u64,
-        codec: MoQControlCodec,
-        fin: bool,
-        fetch: Fetch,
-    ) {
+    pub(super) fn on_fetch(&mut self, stream: RequestStream, wire_id: u64, fetch: Fetch) {
         if !self.check_peer_tokens(&fetch.params.auth_tokens) {
             return;
         }
@@ -303,28 +268,28 @@ impl MoQSession {
             });
         let range_filters = match checked {
             Ok(range_filters) => range_filters,
-            Err(error) => return self.reject_request(stream_id, FrameType::Fetch, error, fin),
+            Err(error) => return self.reject_request(stream, FrameType::Fetch, error),
         };
         let response = FetchResponse::new(
             fetch.params.group_order.unwrap_or_default(),
             absolute_range(filter),
         );
         let request = Request::new(
-            self.now,
+            self.context.now(),
             FrameType::Fetch,
             fetch.full_track_name.clone(),
-            codec,
+            stream,
             TrackSettings::from_fetch(&fetch.params).with_range_filters(range_filters),
             Track::Publisher(TrackPublisher::for_fetch(response)),
         )
-        .on_stream(stream_id, wire_id, fin);
-        self.add_peer_request(stream_id, request, ControlMessage::Fetch(fetch));
+        .of_peer(wire_id);
+        self.add_peer_request(request, ControlMessage::Fetch(fetch));
     }
 
     pub(super) fn fetch_ok(&mut self, request_id: RequestId, mut ok: FetchOk) -> Result<(), Error> {
         self.check_answer(request_id, FrameType::Fetch)?;
         let properties = self.answer_properties(request_id, &mut ok.extensions)?;
-        if let Some(publisher) = self.publisher(request_id)
+        if let Some(publisher) = self.requests.publisher(request_id)
             && let Some(FetchResponse {
                 range: Some(range), ..
             }) = &publisher.fetch
@@ -334,7 +299,7 @@ impl MoQSession {
         }
         let message = self.encode_on_request(request_id, Frame::FetchOk(ok))?;
         self.queue_on_request(request_id, message, false);
-        if let Some(publisher) = self.publisher(request_id) {
+        if let Some(publisher) = self.requests.publisher(request_id) {
             publisher.set_properties(&properties);
         }
         self.stats(request_id, MoQStatsEvent::FetchSuccess);
@@ -345,7 +310,7 @@ impl MoQSession {
 
     /// Whether we have sent all that the subscriber waits for.
     pub(super) fn check_fetch_sent(&mut self, request_id: RequestId) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let Track::Publisher(publisher) = &request.track else {
@@ -354,7 +319,7 @@ impl MoQSession {
         let Some(fetch) = &publisher.fetch else {
             return;
         };
-        if !request.accepted || !fetch.has_ended || !publisher.streams.is_empty() {
+        if !request.accepted || !fetch.has_ended || self.send.has_streams(request_id) {
             return;
         }
         if let Some(code) = fetch.reset {
@@ -367,12 +332,6 @@ impl MoQSession {
             self.remove_request(request_id, ResetStreamErrorCode::CANCELLED);
             self.check_for_close_on_drain();
         }
-    }
-
-    pub(super) fn next_data_stream_id(&mut self) -> DataStreamId {
-        let data_stream_id = DataStreamId::new(self.next_data_stream_id);
-        self.next_data_stream_id += 1;
-        data_stream_id
     }
 }
 

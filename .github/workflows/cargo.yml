@@ -130,7 +130,7 @@ jobs:
       - name: Check that only the codec looks at the version
         run: |
           ! grep -rnE 'Draft(18|22)' moqp/src --include='*.rs' \
-            | grep -vE '^moqp/src/(versions|framer|codec|compat18)\.rs:|^moqp/src/test/'
+            | grep -vE '^moqp/src/(versions|framer|codec|compat18)\.rs:|^moqp/src/(session/)?test/'
       # The rest of `moqt` knows a transport and a runtime by their traits. Those of the
       # runtime come from `quinn`, by way of `lib.rs`. `tokio::sync` works on any runtime.
       # The examples in the documentation are programs of their own, so they do not count.
