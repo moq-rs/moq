@@ -65,10 +65,7 @@ impl Run<'_> {
             .find(|s| s.role == role)
             .context("missing session")?;
         let session = attempt.session.as_ref().context("missing SETUP")?;
-        ensure!(
-            !session.with(|core, _| core.is_closed())?,
-            "{role} closed early"
-        );
+        ensure!(!session.is_closed(), "{role} closed early");
         session.close().await;
         attempt.finished = true;
         Ok(())

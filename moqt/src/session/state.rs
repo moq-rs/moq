@@ -43,8 +43,8 @@ impl MoQTSessionRef {
     /// Do not wait in `action`, and do not drop a handle there: that locks it again.
     pub(crate) fn with<T>(&self, action: impl FnOnce(&mut SessionState) -> T) -> T {
         let now = self.runtime.now();
-        // Only a panic of the application can poison it: one in `MoQTSession::with`. That
-        // must not take the connection down.
+        // No code of the application runs in there, so only a mistake of ours can poison it. That
+        // must not take the connection down, or panic again while handles are dropped.
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.core.set_now(now);
         let result = action(&mut state);
@@ -206,17 +206,6 @@ impl SessionState {
         }
     }
 
-    /// Every call goes through here, so that nothing stays in the core that somebody
-    /// waits for.
-    pub(super) fn call<T>(
-        &mut self,
-        action: impl FnOnce(&mut moqp::MoQSession, Instant) -> Result<T, moqp::Error>,
-    ) -> Result<T, Error> {
-        let result = self.core.call(action);
-        self.front.sort(&mut self.core);
-        result
-    }
-
     pub(super) fn command(&mut self, command: Command) -> Result<(), Error> {
         let result = self.core.command(command);
         self.front.sort(&mut self.core);
@@ -304,7 +293,8 @@ impl SessionState {
 
     /// At once, whatever is still open.
     pub(crate) fn close(&mut self) {
-        let _ = self.call(|core, now| core.close(now));
+        let _ = self.core.call(|session, now| session.close(now));
+        self.front.sort(&mut self.core);
     }
 
     pub(crate) fn take_actions(&mut self) -> Vec<Timed<TransportAction>> {

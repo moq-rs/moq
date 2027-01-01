@@ -21,17 +21,16 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use moqt::proto::{
-    BeginSubgroupOptions, Command, ControlMessage, FullTrackName, ObjectHeader, PublishDone,
-    PublishDoneStatusCode, RequestId, ResetStreamErrorCode, SessionCloseErrorCode, StreamId,
-    SubgroupIdFormat, SubscribeOk, SubscribeRequest, Timed, TrackItem, TrackNamespace,
-    TransportAction, TransportInput, TransportType, Version,
+    BeginSubgroupOptions, Fetch, FullTrackName, ObjectHeader, PublishDone, PublishDoneStatusCode,
+    ResetStreamErrorCode, SessionCloseErrorCode, StreamId, SubgroupIdFormat, SubscribeOk,
+    SubscribeRequest, Timed, TrackItem, TrackNamespace, TransportAction, TransportInput,
+    TransportType, Version,
 };
 use moqt::{
     Config, Connected, Connection, Error, MoQTSession, MoQUri, Request, Runtime, Transport,
     TransportError,
 };
 use rstest::rstest;
-use sansio::Protocol;
 
 use runtime::{Slot, TestRuntime, timeout};
 
@@ -636,19 +635,18 @@ fn a_command_in_the_middle_of_a_round_is_not_forgotten() {
     let (transport, client, server) = sessions(&runtime);
     runtime.run_for(ms(1000));
     let session = client.clone();
+    let asked = Arc::new(Slot::default());
+    let same = asked.clone();
     *transport.meanwhile.0.lock().unwrap() = Some(Box::new(move || {
-        let command = Command::Control {
-            request_id: RequestId::Local(0),
-            message: ControlMessage::Subscribe(SubscribeRequest::new(track())),
-        };
-        let result = session.with(|core, now| core.handle_event(Timed::new(now, command)));
-        result.unwrap().unwrap();
+        // It does not wait for the answer.
+        same.set(session.fetch(Fetch::new(track())).unwrap());
     }));
     runtime.block_on(async {
         // This wakes the driver.
-        let _ = client.with(|_, _| ());
+        drop(client.clone());
         let request = timeout(&runtime, ms(100), server.next_request()).await;
         assert!(request.expect("it is forgotten").unwrap().is_some());
+        drop(asked.get().await);
     });
     drop((transport, client, server));
     runtime.finish();

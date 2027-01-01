@@ -126,11 +126,7 @@ impl Run<'_> {
         let mut drains = JoinSet::new();
         for attempt in self.sessions.iter().filter(|s| !s.finished) {
             if let Some(session) = &attempt.session {
-                ensure!(
-                    !session.with(|core, _| core.is_closed())?,
-                    "{} session closed",
-                    attempt.role
-                );
+                ensure!(!session.is_closed(), "{} session closed", attempt.role);
                 let role = attempt.role;
                 let session = session.clone();
                 drains.spawn(async move {

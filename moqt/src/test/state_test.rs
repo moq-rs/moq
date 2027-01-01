@@ -2,6 +2,7 @@
 //! transport. So it sees what the state keeps, and says when there is room.
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +18,6 @@ use moqp::{
     TrackNamespace, TransportAction, TransportInput, TransportType, Version,
 };
 use rstest::rstest;
-use sansio::Protocol;
 
 use super::mock_test::{MockRuntime, Wakes, now_or_never};
 use crate::mode::{self, Mode};
@@ -308,6 +308,21 @@ fn the_last_handle_closes_the_session_at_once(
         Some(SessionCloseErrorCode::NO_ERROR)
     );
     drop((server, track));
+}
+
+/// Only a mistake of ours can panic there. It should not take the others down.
+#[test]
+fn a_panic_under_the_lock_does_not_end_the_session() {
+    let (mut pair, client, server) = Pair::new(Version::Draft22, &Config::default());
+    let inner = pair.sides[CLIENT].inner.clone();
+    let result = catch_unwind(AssertUnwindSafe(|| inner.with(|_| panic!("a mistake"))));
+    assert!(result.is_err());
+    let (mut subscription, mut track) = subscribed(&mut pair, &client, &server);
+    let mut stream = now_or_never(begin(&mut track, 0)).unwrap();
+    pair.run();
+    now_or_never(stream.object(header(0, 0), zeros(10))).unwrap();
+    pair.run();
+    assert_eq!(received(&mut subscription).0, [10]);
 }
 
 /// All handles were dropped while the handshake was going on.
@@ -943,7 +958,7 @@ fn a_relay_gets_everything_as_it_comes(
         assert!(matches!(output, SessionOutput::Event(_)), "{output:?}");
     }
     // The end is no output, and it stays.
-    client.with(|core, now| core.close(now)).unwrap().unwrap();
+    let _ = Arc::new(Wakes::default()).poll(pin!(client.close()));
     pair.run();
     assert_eq!(now_or_never(relay.next()).unwrap(), None);
     assert_eq!(now_or_never(relay.next()).unwrap(), None);

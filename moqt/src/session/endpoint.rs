@@ -1,7 +1,5 @@
 //! The methods of a session in the mode `Endpoint`. Each request returns a handle.
 
-use std::time::Instant;
-
 use moqp::{
     Command, ControlMessage, Event, Fetch, PublishNamespace, PublishRequest, RequestId,
     ResetStreamErrorCode, SubscribeNamespace, SubscribeRequest, SubscribeTracks, TrackStatus,
@@ -210,21 +208,5 @@ impl MoQTSession<Endpoint> {
                 handles.poll_event(core)
             })
             .await
-    }
-
-    /// Does something with the session of the core, at the time that it gets as well. It
-    /// is for what has no method here.
-    ///
-    /// A request that is made there needs a `RequestId::Local` below 2^63, and its events
-    /// come from `next_event`. Its data has nowhere to go, so a subscription that is made
-    /// there is cancelled when the first data comes. Do not poll the core: what comes out
-    /// then is missing here. Nothing else happens in this session meanwhile, so do not
-    /// wait in there, and do not use a handle of this session.
-    pub fn with<T>(
-        &self,
-        action: impl FnOnce(&mut moqp::MoQSession, Instant) -> T,
-    ) -> Result<T, Error> {
-        self.handle
-            .with(|state| state.call(|core, now| Ok(action(core, now))))
     }
 }

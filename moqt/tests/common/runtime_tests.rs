@@ -3,7 +3,6 @@
 
 use std::future::poll_fn;
 use std::io;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -160,20 +159,6 @@ fn nobody_waits_for_a_task_that_is_gone() {
         assert!(simulation.connect().await.is_err());
     });
     drop((client, server));
-    simulation.finish();
-}
-
-#[test]
-fn a_panic_of_the_application_does_not_end_the_session() {
-    let (simulation, client) = start(&Options::new(Version::Draft22));
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        client.with(|_, _| panic!("a mistake of the application"))
-    }));
-    assert!(result.is_err());
-    simulation.runtime.block_on(async {
-        receive(client.subscribe(wants_one()).await.unwrap()).await;
-    });
-    drop(client);
     simulation.finish();
 }
 
