@@ -116,7 +116,9 @@ mod test;
 mod timers;
 
 pub use cache::{CacheSettings, CachedObject, MoQCache};
-pub use relay::{MoQRelay, RelayAction, RelayBacklog, RelaySettings, SessionId, SessionMessage};
+pub use relay::{
+    MoQRelay, PublisherPolicy, RelayAction, RelayBacklog, RelaySettings, SessionId, SessionMessage,
+};
 pub use subscription_forwarder::{
     ForwarderAt, ForwarderBacklog, ForwarderEvent, ForwarderSettings, MoQSubscriptionForwarder,
     SubscriberId,

@@ -10,7 +10,7 @@ use moqp::{
 
 use super::peers::Request;
 use super::tracks::{News, Released, is_final, to_downstream};
-use super::{MoQRelay, RequestKey, TimerId, TrackId, cancelled};
+use super::{MoQRelay, PublisherPolicy, RequestKey, TimerId, TrackId, cancelled};
 use crate::cache::Verdict;
 
 /// For a PUBLISH that a publisher must have sent already.
@@ -140,6 +140,14 @@ impl MoQRelay {
             let code = RequestErrorCode::UNAUTHORIZED;
             return self.peers.reject(key, code, reason);
         }
+        if self.settings.publisher_policy == PublisherPolicy::FirstWins
+            && let Some((_, track)) = self.tracks.named(&name)
+            && track.publisher().is_some_and(|other| other != key.0)
+        {
+            let reason = "another session publishes this track";
+            let code = RequestErrorCode::UNINTERESTED;
+            return self.peers.reject(key, code, reason);
+        }
         let track_id = self.open_track(&name);
         let proposed = request.params.forward.unwrap_or(true);
         let wants = self
@@ -152,7 +160,6 @@ impl MoQRelay {
             return;
         };
         let forward = proposed && (track.is_wanted() || is_offered);
-        // Who comes last has it.
         if let Some(old) = track.set_published(key, forward) {
             self.peers.remove_request(old);
             self.peers.command(old.0, cancelled(old.1));
