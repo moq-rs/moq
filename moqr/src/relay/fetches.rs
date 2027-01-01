@@ -1,6 +1,5 @@
 //! FETCHes and fills: from the cache as far as it goes, and the rest from the publisher (3.2.3).
 
-use std::collections::VecDeque;
 use std::time::Duration;
 
 use moqp::{
@@ -10,6 +9,7 @@ use moqp::{
     TrackStatusOk, to_fetch_range,
 };
 
+use super::item_queue::ItemQueue;
 use super::{
     MoQRelay, Reader, Request, RequestKey, SessionId, StatusFor, TimerId, TrackId, cancelled,
 };
@@ -69,8 +69,7 @@ pub(super) struct FetchState {
     has_begun: bool,
     pub(super) is_blocked: bool,
     /// For the subscriber.
-    queue: VecDeque<TrackItem>,
-    queued: usize,
+    queue: ItemQueue,
     upstream: Option<Upstream>,
     /// Publishers that have refused.
     failed: Vec<SessionId>,
@@ -88,7 +87,7 @@ struct Upstream {
     /// The end in its answer. Behind that, the publisher does not say that nothing is there.
     end: Option<AbsoluteLocation>,
     /// What came before its answer, while the part is not known.
-    early: Vec<TrackItem>,
+    early: ItemQueue,
     is_blocked: bool,
     /// Payload bytes that the current object still needs, and whether somebody wants them.
     missing: u64,
@@ -96,26 +95,17 @@ struct Upstream {
 }
 
 impl FetchState {
-    pub(super) fn queued_bytes(&self) -> usize {
-        self.queued
-    }
-
-    fn push(&mut self, item: TrackItem) {
-        self.queued += item.buffered_size();
-        self.queue.push_back(item);
-    }
-
-    fn pop(&mut self) -> Option<TrackItem> {
-        let item = self.queue.pop_front()?;
-        self.queued -= item.buffered_size();
-        Some(item)
+    /// What waits for the subscriber, and for the answer of the publisher.
+    pub(super) fn buffered_bytes(&self) -> usize {
+        let early = self.upstream.as_ref().map(|upstream| &upstream.early);
+        self.queue.bytes() + early.map_or(0, ItemQueue::bytes)
     }
 
     /// Nobody can tell about these.
     fn give_up_range(&mut self, id: FetchId, part: SubscribeRange, why: GivenUp) {
         let data_stream_id = id.stream();
         let end = last_in(part, self.order);
-        self.push(match why {
+        self.queue.push(match why {
             GivenUp::Failed => TrackItem::EndOfUnknownRange {
                 data_stream_id,
                 end,
@@ -188,8 +178,7 @@ impl MoQRelay {
             is_answered: false,
             has_begun: false,
             is_blocked: false,
-            queue: VecDeque::new(),
-            queued: 0,
+            queue: ItemQueue::default(),
             upstream: None,
             failed: Vec::new(),
             given_up: None,
@@ -241,8 +230,7 @@ impl MoQRelay {
             is_answered: true,
             has_begun: false,
             is_blocked: false,
-            queue: VecDeque::new(),
-            queued: 0,
+            queue: ItemQueue::default(),
             upstream: None,
             failed: Vec::new(),
             given_up: None,
@@ -303,7 +291,6 @@ impl MoQRelay {
     // --- To the subscriber
 
     pub(super) fn read_fetch(&mut self, id: FetchId) -> Option<TrackData> {
-        let max = self.settings.max_fetch_bytes;
         let state = self.fetches.get_mut(&id)?;
         let key = state.key;
         if state.is_blocked || !state.is_answered {
@@ -330,19 +317,8 @@ impl MoQRelay {
             };
             return Some(TrackData::new(key.1, item));
         }
-        let item = state.pop()?;
-        if state.queued < max / 2
-            && let Some(upstream) = &mut state.upstream
-            && upstream.is_blocked
-        {
-            upstream.is_blocked = false;
-            let (session_id, request_id) = upstream.key;
-            let command = Command::FlowControl {
-                request_id,
-                state: FlowControlState::Unblocked,
-            };
-            self.command(session_id, command);
-        }
+        let item = state.queue.pop()?;
+        self.resume_upstream(id);
         if let TrackItem::EndOfFetch { .. } | TrackItem::Reset { .. } = &item {
             let target = self.fetches.get(&id).map(|state| state.target);
             if let Some(Target::Fetch) = target {
@@ -361,7 +337,11 @@ impl MoQRelay {
             let Some(state) = self.fetches.get_mut(&id) else {
                 return;
             };
-            if state.is_done || state.upstream.is_some() || state.queued >= max / 2 {
+            if state.is_done || state.upstream.is_some() {
+                return;
+            }
+            // Without an answer, the subscriber does not read, and nothing would ever go on.
+            if state.is_answered && state.queue.bytes() >= max / 2 {
                 return;
             }
             let Some(cursor) = &mut state.cursor else {
@@ -377,7 +357,7 @@ impl MoQRelay {
                 CacheStep::Object(object) => {
                     let data_stream_id = id.stream();
                     cursor.pass(AbsoluteLocation::new(object.header.group, object.header.id));
-                    state.push(TrackItem::BeginObject {
+                    state.queue.push(TrackItem::BeginObject {
                         data_stream_id,
                         header: object.header,
                         length: object.payload.len() as u64,
@@ -386,7 +366,7 @@ impl MoQRelay {
                     let mut rest = object.payload;
                     while !rest.is_empty() {
                         let payload = rest.split_to(rest.len().min(PIECE_BYTES));
-                        state.push(TrackItem::ObjectPayload {
+                        state.queue.push(TrackItem::ObjectPayload {
                             data_stream_id,
                             payload,
                         });
@@ -413,7 +393,7 @@ impl MoQRelay {
                 },
                 CacheStep::End => {
                     let data_stream_id = id.stream();
-                    state.push(TrackItem::EndOfFetch { data_stream_id });
+                    state.queue.push(TrackItem::EndOfFetch { data_stream_id });
                     state.is_done = true;
                     self.accept_fetch(id, None);
                 }
@@ -481,9 +461,8 @@ impl MoQRelay {
         let Some(state) = self.fetches.get_mut(&id) else {
             return;
         };
-        state.queue.clear();
-        state.queued = 0;
-        state.push(TrackItem::Reset {
+        state.queue.take();
+        state.queue.push(TrackItem::Reset {
             data_stream_id: id.stream(),
             code,
         });
@@ -545,7 +524,7 @@ impl MoQRelay {
                 key: (publisher, request_id),
                 cursor: part.map(|part| FetchCursor::new(part, order)),
                 end: None,
-                early: Vec::new(),
+                early: ItemQueue::default(),
                 is_blocked: false,
                 missing: 0,
                 is_skipping: false,
@@ -579,9 +558,15 @@ impl MoQRelay {
         if let Some(cache) = &mut self.cache {
             cache.end_fetched(&state.name, id.0);
         }
-        if is_in_object {
+        if is_in_object && state.is_answered {
             // The rest of the object does not come.
             return self.reset_fetch(id, ResetStreamErrorCode::UNKNOWN_OBJECT_STATUS);
+        }
+        if is_in_object {
+            // The subscriber has read nothing yet, so the next publisher can begin again.
+            state.queue.take();
+            let whole = state.cursor.map(|cursor| cursor.range());
+            state.cursor = whole.map(|range| FetchCursor::new(range, state.order));
         }
         let (name, asks) = (state.name.clone(), state.key.0);
         let failed = state.failed.clone();
@@ -665,22 +650,26 @@ impl MoQRelay {
         if state.cursor.is_none() {
             let Some(selected) = to_fetch_range(state.filter, Some(ok.end_location)) else {
                 let error = RequestError::new(RequestErrorCode::INVALID_RANGE, "nothing is there");
+                // Its data may be on the way, or even have to wait.
+                self.remove_request(key);
+                self.command(key.0, cancelled(key.1));
                 return self.on_upstream_fetch_failed(id, error);
             };
             let cursor = FetchCursor::new(selected, state.order);
             state.cursor = Some(cursor);
             upstream.cursor = Some(cursor);
         }
-        let early = std::mem::take(&mut upstream.early);
+        let early = upstream.early.take();
         self.accept_fetch(id, Some(&ok));
         for item in early {
             self.on_fetched_item(id, key, item);
         }
+        // Not all of it may be for the subscriber.
+        self.resume_upstream(id);
     }
 
     pub(super) fn on_fetched_item(&mut self, id: FetchId, key: RequestKey, item: TrackItem) {
         let now = self.now();
-        let max = self.settings.max_fetch_bytes;
         let Some(state) = self.fetches.get_mut(&id) else {
             return;
         };
@@ -688,9 +677,8 @@ impl MoQRelay {
             return;
         };
         let Some(part) = &mut upstream.cursor else {
-            state.queued += item.buffered_size();
             upstream.early.push(item);
-            return self.hold_upstream(id, max);
+            return self.hold_upstream(id);
         };
         let stream = id.stream();
         match item {
@@ -722,7 +710,7 @@ impl MoQRelay {
                         return self.on_malformed_fetch(id, &error);
                     }
                 }
-                state.push(item);
+                state.queue.push(item);
             }
             TrackItem::ObjectPayload { payload, .. } => {
                 upstream.missing = upstream.missing.saturating_sub(payload.len() as u64);
@@ -738,7 +726,7 @@ impl MoQRelay {
                 {
                     return self.on_malformed_fetch(id, &error);
                 }
-                state.push(item);
+                state.queue.push(item);
             }
             TrackItem::EndOfNonExistentRange { end, .. } => {
                 if !part.is_ahead(end) && end != last_in(part.range(), part.order()) {
@@ -755,7 +743,7 @@ impl MoQRelay {
                         cache.found_missing(&state.name, gap);
                     }
                 }
-                state.push(TrackItem::EndOfNonExistentRange {
+                state.queue.push(TrackItem::EndOfNonExistentRange {
                     data_stream_id: stream,
                     end,
                 });
@@ -766,7 +754,7 @@ impl MoQRelay {
                 if let Some(cursor) = &mut state.cursor {
                     pass_marker(cursor, end);
                 }
-                state.push(match item {
+                state.queue.push(match item {
                     TrackItem::EndOfTimedOutRange { .. } => TrackItem::EndOfTimedOutRange {
                         data_stream_id: stream,
                         end,
@@ -809,23 +797,39 @@ impl MoQRelay {
             self.advance_fetch(id);
         }
         self.mark_fetch(id);
-        self.hold_upstream(id, max);
+        self.hold_upstream(id);
     }
 
     /// The subscriber reads more slowly than the publisher writes.
-    fn hold_upstream(&mut self, id: FetchId, max: usize) {
-        if let Some(state) = self.fetches.get_mut(&id)
-            && state.queued >= max
-            && let Some(upstream) = &mut state.upstream
-            && !upstream.is_blocked
+    fn hold_upstream(&mut self, id: FetchId) {
+        let max = self.settings.max_fetch_bytes;
+        let state = self.fetches.get(&id);
+        if state.is_some_and(|state| state.buffered_bytes() >= max) {
+            self.set_upstream_blocked(id, true);
+        }
+    }
+
+    /// There is room again.
+    fn resume_upstream(&mut self, id: FetchId) {
+        let max = self.settings.max_fetch_bytes;
+        let state = self.fetches.get(&id);
+        if state.is_some_and(|state| state.buffered_bytes() < max / 2) {
+            self.set_upstream_blocked(id, false);
+        }
+    }
+
+    fn set_upstream_blocked(&mut self, id: FetchId, is_blocked: bool) {
+        let state = self.fetches.get_mut(&id);
+        if let Some(upstream) = state.and_then(|state| state.upstream.as_mut())
+            && upstream.is_blocked != is_blocked
         {
-            upstream.is_blocked = true;
+            upstream.is_blocked = is_blocked;
             let (session_id, request_id) = upstream.key;
-            let command = Command::FlowControl {
-                request_id,
-                state: FlowControlState::Blocked,
+            let state = match is_blocked {
+                true => FlowControlState::Blocked,
+                false => FlowControlState::Unblocked,
             };
-            self.command(session_id, command);
+            self.command(session_id, Command::FlowControl { request_id, state });
         }
     }
 
@@ -886,7 +890,8 @@ impl MoQRelay {
         }
         state.given_up = Some(GivenUp::TimedOut);
         if state.is_in_object() {
-            return; // After this object.
+            // After this object. It may be too large to come before the subscriber reads.
+            return self.accept_fetch(id, None);
         }
         let upstream = state.upstream.take();
         let is_known = state.cursor.is_some();

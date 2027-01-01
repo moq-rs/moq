@@ -8,9 +8,10 @@ use moqp::ControlMessage as M;
 use moqp::Version::{Draft18, Draft22};
 use moqp::*;
 use rstest::rstest;
+use sansio::Protocol;
 
 use super::relay_net::Net;
-use crate::{CacheSettings, RelaySettings};
+use crate::{CacheSettings, MoQRelay, RelayAction, RelaySettings, SessionId, SessionMessage};
 
 const TRACK_ENDED: PublishDoneStatusCode = PublishDoneStatusCode::TRACK_ENDED;
 const DUPLICATE: RequestErrorCode = RequestErrorCode::DUPLICATE_SUBSCRIPTION;
@@ -1545,6 +1546,378 @@ fn a_slow_fetch_holds_up_its_publisher(#[values(Draft18, Draft22)] version: Vers
 // ---------------------------------------------------------------------------
 // Data that comes before the answer to its request. Each request has a stream of its own, and so
 // has its data, so this can happen at any time.
+
+/// What needs a FETCH to the publisher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    /// Only the publisher knows how much there is.
+    Everything,
+    /// The relay knows it from its subscription.
+    Range,
+    Fill,
+}
+
+/// Up to `max_fetch_bytes` of this, the publisher does not have to wait.
+const FEW: u64 = 2;
+const TOO_MANY: u64 = 20;
+
+/// Two publishers of a track, and a subscriber that wants groups 0 to 99. The FETCH is at the
+/// publisher that comes first here.
+struct EarlyData {
+    net: Net,
+    publishers: [usize; 2],
+    subscriber: usize,
+    /// Of the subscriber.
+    request: RequestId,
+    /// At the publisher.
+    fetch: RequestId,
+}
+
+impl EarlyData {
+    fn new(version: Version, wanted: Wanted, timeout: Option<Duration>) -> Self {
+        let settings = RelaySettings {
+            max_fetch_bytes: 50_000,
+            ..RelaySettings::default()
+        };
+        let mut net = Net::with(settings);
+        let second = net.publisher(version, "a");
+        let first = net.publisher(version, "a");
+        let subscriber = net.connect(version);
+        let filter = objects(at(0, 0), at(99, 0));
+        if wanted != Wanted::Everything {
+            net.request(subscriber, M::Subscribe(subscribe("a/t")));
+            let (track, _) = net.incoming_subscribe(first);
+            net.send(first, track, subscribe_ok(Some(at(99, 0))));
+            net.messages(subscriber);
+        }
+        let (subscriber, request) = if wanted == Wanted::Fill {
+            let mut fill = FillParameters::default();
+            fill.filter = Some(filter);
+            fill.fill_timeout = timeout;
+            let mut request = subscribe("a/t");
+            request.params.fill = Some(fill);
+            // One session has a track only once.
+            let link = net.connect(Draft22);
+            (link, net.request(link, M::Subscribe(request)))
+        } else {
+            let mut request = Fetch::new(name("a/t"));
+            request.params.filter = Some(filter);
+            request.params.fill_timeout = timeout;
+            (subscriber, net.request(subscriber, M::Fetch(request)))
+        };
+        let (fetch, _) = net.incoming_fetch(first);
+        Self {
+            net,
+            publishers: [first, second],
+            subscriber,
+            request,
+            fetch,
+        }
+    }
+
+    /// The answer is on its way, and the data is faster. Returns what the publisher still has.
+    fn write_early(&mut self, objects: u64) -> VecDeque<TrackItem> {
+        let (net, publisher) = (&mut self.net, self.publishers[0]);
+        net.delay_answers(publisher, true);
+        let ok = M::FetchOk(FetchOk::new(at(99, 0), false));
+        net.send(publisher, self.fetch, ok);
+        net.write(publisher, self.fetch, begin_fetch());
+        let mut early = long_objects(0..objects, net.now);
+        net.write_what_fits(publisher, self.fetch, &mut early);
+        early.extend(long_objects(objects..100, net.now));
+        early
+    }
+
+    /// Writes the rest, however often the publisher has to wait.
+    #[track_caller]
+    fn write_rest(&mut self, publisher: usize, fetch: RequestId, mut rest: VecDeque<TrackItem>) {
+        let before = rest.len();
+        let is_done = self.net.write_what_fits(publisher, fetch, &mut rest);
+        assert!(is_done, "{} of {before} items are left", rest.len());
+        self.net.write(publisher, fetch, end_of_fetch());
+    }
+
+    /// This publisher gets a FETCH now, for at least all from this group on, and has all.
+    #[track_caller]
+    fn serve_from(&mut self, publisher: usize, group: u64) {
+        let (fetch, request) = self.net.incoming_fetch(publisher);
+        let start = match request.params.filter {
+            Some(
+                LocationFilter::AbsoluteStart(start)
+                | LocationFilter::AbsoluteStartGroupEnd { start, .. }
+                | LocationFilter::AbsoluteRange { start, .. },
+            ) => start,
+            other => panic!("{other:?}"),
+        };
+        // Each group has only its object 0.
+        let first = start.group + u64::from(start.object > 0);
+        assert!(first >= group && (first == 0) == (group == 0), "{start:?}");
+        let ok = M::FetchOk(FetchOk::new(at(99, 0), false));
+        self.net.send(publisher, fetch, ok);
+        self.net.write(publisher, fetch, begin_fetch());
+        let rest = long_objects(first..100, self.net.now);
+        self.write_rest(publisher, fetch, rest);
+    }
+
+    /// The publisher has had its time. What it has sent is there, and the rest is unknown.
+    #[track_caller]
+    fn check_late_end(mut self, min_objects: usize) {
+        let result = self
+            .net
+            .try_write(self.publishers[0], self.fetch, end_of_fetch());
+        assert!(result.is_err(), "nobody has told the publisher");
+        let groups = self.groups();
+        assert!(groups.len() >= min_objects, "{groups:?}");
+        assert!(groups.iter().copied().eq(0..groups.len() as u64));
+        let received = self.net.received(self.subscriber, self.request);
+        let end = received[0].rsplit(' ').nth(1).unwrap();
+        assert!(end == "late-99.0" || end == "unknown-99.0", "{received:?}");
+        self.finish();
+    }
+
+    /// The groups of all objects that have come.
+    fn groups(&self) -> Vec<u64> {
+        let data = self.net.links[self.subscriber].data.iter();
+        let of_request = data.filter(|data| data.request_id == self.request);
+        let groups = of_request.filter_map(|data| match &data.item {
+            TrackItem::BeginObject { header, .. } => Some(header.group),
+            _ => None,
+        });
+        groups.collect()
+    }
+
+    #[track_caller]
+    fn finish(self) {
+        assert_eq!(self.net.relay.buffered_bytes(), 0);
+        self.net.finish();
+    }
+}
+
+/// The subscriber reads all the time, so the publisher does not have to wait for long.
+#[rstest]
+fn a_fetch_goes_on_when_its_data_came_before_its_answer(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(Wanted::Everything, Wanted::Range, Wanted::Fill)] wanted: Wanted,
+    #[values(0, FEW, TOO_MANY)] early: u64,
+) {
+    let mut test = EarlyData::new(version, wanted, None);
+    let rest = test.write_early(early);
+    let publisher = test.publishers[0];
+    test.net.delay_answers(publisher, false);
+    assert_eq!(test.net.relay.buffered_bytes(), 0);
+    test.write_rest(publisher, test.fetch, rest);
+    assert!(test.groups().into_iter().eq(0..100));
+    test.finish();
+}
+
+/// What the first publisher has sent does not count against the second one.
+#[rstest]
+fn another_publisher_takes_over_after_early_data(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(Wanted::Everything, Wanted::Range, Wanted::Fill)] wanted: Wanted,
+    #[values(FEW, TOO_MANY)] early: u64,
+) {
+    let mut test = EarlyData::new(version, wanted, None);
+    test.write_early(early);
+    // The answer does not come, but an error instead.
+    test.net.cancel(test.publishers[0], test.fetch);
+    // Nobody knows yet what the early data was good for. Otherwise, it stays.
+    let first_group = match wanted {
+        Wanted::Everything => 0,
+        Wanted::Range | Wanted::Fill => FEW,
+    };
+    test.serve_from(test.publishers[1], first_group);
+    assert!(test.groups().into_iter().eq(0..100), "{:?}", test.groups());
+    test.finish();
+}
+
+/// The first publisher breaks off in the middle of an object. The subscriber knows nothing of it
+/// yet, so nothing has to be reset.
+#[rstest]
+fn an_object_that_breaks_off_before_the_answer_comes_again(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(false, true)] has_another: bool,
+) {
+    let mut test = EarlyData::new(version, Wanted::Range, None);
+    let mut rest = test.write_early(FEW);
+    let [first, second] = test.publishers;
+    if !has_another {
+        test.net.disconnect(second);
+    }
+    let begin = rest.pop_front().unwrap();
+    test.net.write(first, test.fetch, begin);
+    test.net.cancel(first, test.fetch);
+    if has_another {
+        test.serve_from(second, FEW);
+        assert!(test.groups().into_iter().eq(0..100));
+    } else {
+        let (request, answer) = test.net.message(test.subscriber);
+        assert_eq!(request, test.request);
+        assert!(matches!(answer, M::RequestError(_)), "{answer:?}");
+        assert!(test.groups().is_empty());
+    }
+    test.finish();
+}
+
+/// The answer never comes, but what is there goes to the subscriber when the time is over.
+#[rstest]
+fn early_data_arrives_when_the_answer_does_not(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(Wanted::Range, Wanted::Fill)] wanted: Wanted,
+    #[values(FEW, TOO_MANY)] early: u64,
+) {
+    let mut test = EarlyData::new(version, wanted, Some(ms(100)));
+    test.write_early(early);
+    test.net.wait(ms(100));
+    test.check_late_end(FEW as usize);
+}
+
+/// The time is over in the middle of an object, which may be too large to wait for the answer as a
+/// whole. It still arrives.
+#[rstest]
+fn an_early_object_is_not_cut_off(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(Wanted::Range, Wanted::Fill)] wanted: Wanted,
+    #[values(1_000, 60_000)] size: usize,
+) {
+    let mut test = EarlyData::new(version, wanted, Some(ms(100)));
+    test.write_early(0);
+    let (publisher, fetch) = (test.publishers[0], test.fetch);
+    let begin = TrackItem::BeginObject {
+        data_stream_id: S,
+        header: ObjectHeader::new(0, 0),
+        length: size as u64,
+        at: test.net.now,
+    };
+    let payload = |len: usize| TrackItem::ObjectPayload {
+        data_stream_id: S,
+        payload: vec![0; len].into(),
+    };
+    test.net.write(publisher, fetch, begin);
+    test.net.write(publisher, fetch, payload(size - 100));
+    test.net.wait(ms(100));
+    test.net.write(publisher, fetch, payload(100));
+    let data = test.net.links[test.subscriber].data.iter();
+    let sizes = data.map(|data| match &data.item {
+        TrackItem::ObjectPayload { payload, .. } => payload.len(),
+        _ => 0,
+    });
+    assert_eq!(sizes.sum::<usize>(), size);
+    test.check_late_end(1);
+}
+
+/// A relay without sessions around it: for what no session would pass on, and for the moment
+/// between two steps.
+struct Alone {
+    relay: MoQRelay,
+    now: Instant,
+}
+
+impl Alone {
+    /// Session 0 wants something, and the others publish the same namespace.
+    fn new(publishers: u64) -> Self {
+        let settings = RelaySettings {
+            max_fetch_bytes: 50_000,
+            ..RelaySettings::default()
+        };
+        let now = Instant::now();
+        let relay = MoQRelay::new(now, settings);
+        let mut alone = Self { relay, now };
+        alone.relay.add_session(SessionId(0));
+        for session in 1..=publishers {
+            alone.relay.add_session(SessionId(session));
+            let request = PublishNamespace::new(namespace("a"));
+            alone.says(session, RequestId::Peer(0), M::PublishNamespace(request));
+        }
+        alone.messages();
+        alone
+    }
+
+    fn says(&mut self, session: u64, request_id: RequestId, message: M) {
+        let event = Event::Control {
+            request_id,
+            message,
+        };
+        let event = SessionMessage::new(SessionId(session), event);
+        self.relay
+            .handle_event(Timed::new(self.now, event))
+            .unwrap();
+    }
+
+    fn sends(&mut self, session: u64, request_id: RequestId, item: TrackItem) {
+        let data = SessionMessage::new(SessionId(session), TrackData::new(request_id, item));
+        self.relay.handle_read(Timed::new(self.now, data)).unwrap();
+    }
+
+    fn commands(&mut self) -> Vec<(u64, Command)> {
+        let actions = std::iter::from_fn(|| self.relay.poll_action());
+        let commands = actions.filter_map(|(session_id, action)| match action {
+            RelayAction::Command(command) => Some((session_id.0, command)),
+            RelayAction::Data(_) => None,
+        });
+        commands.collect()
+    }
+
+    fn messages(&mut self) -> Vec<(u64, RequestId, M)> {
+        let commands = self.commands().into_iter();
+        let messages = commands.filter_map(|(session, command)| match command {
+            Command::Control {
+                request_id,
+                message,
+            } => Some((session, request_id, message)),
+            _ => None,
+        });
+        messages.collect()
+    }
+
+    /// The only message.
+    #[track_caller]
+    fn message(&mut self) -> (u64, RequestId, M) {
+        let messages = self.messages();
+        let [message] = &messages[..] else {
+            panic!("{messages:?}");
+        };
+        message.clone()
+    }
+}
+
+/// The publisher has to wait because of data that is not for the subscriber, as its answer shows.
+/// It may go on then, or it is not needed any more.
+#[rstest]
+#[case::there_is_more(at(99, 0))]
+#[case::there_is_nothing(at(2, 0))]
+fn early_data_for_nobody_does_not_hold_up_its_publisher(#[case] end: AbsoluteLocation) {
+    let mut alone = Alone::new(1);
+    let filter = LocationFilter::AbsoluteStart(at(50, 0));
+    alone.says(0, RequestId::Peer(0), fetch("a/t", filter));
+    let (1, id, M::Fetch(_)) = alone.message() else {
+        panic!("no FETCH");
+    };
+    alone.sends(1, id, begin_fetch());
+    for item in long_objects(0..12, alone.now) {
+        alone.sends(1, id, item);
+    }
+    let flow = |state| Command::FlowControl {
+        request_id: id,
+        state,
+    };
+    assert_eq!(alone.commands(), [(1, flow(FlowControlState::Blocked))]);
+    assert!(alone.relay.buffered_bytes() > 50_000);
+    alone.says(1, id, M::FetchOk(FetchOk::new(end, false)));
+    assert_eq!(alone.relay.buffered_bytes(), 0);
+    let commands = alone.commands();
+    let of_publisher = commands.iter().filter(|(session, _)| *session == 1);
+    let of_publisher: Vec<_> = of_publisher.map(|(_, command)| command).collect();
+    let code = Some(ResetStreamErrorCode::CANCELLED);
+    let expected = match end.group {
+        99 => flow(FlowControlState::Unblocked),
+        _ => Command::Cancel {
+            request_id: id,
+            code,
+        },
+    };
+    assert_eq!(of_publisher, [&expected]);
+}
 
 /// What waits for the answer to an update has a limit of 64 KiB, whatever it is.
 #[rstest]

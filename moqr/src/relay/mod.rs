@@ -276,7 +276,7 @@ impl MoQRelay {
     pub fn buffered_bytes(&self) -> usize {
         let forwarders = self.tracks.values().flat_map(|track| &track.forwarder);
         let tracks: usize = forwarders.map(|forwarder| forwarder.buffered_bytes()).sum();
-        let fetches: usize = self.fetches.values().map(FetchState::queued_bytes).sum();
+        let fetches: usize = self.fetches.values().map(FetchState::buffered_bytes).sum();
         let held: usize = self.tracks.values().map(Track::held_bytes).sum();
         tracks + fetches + held
     }
