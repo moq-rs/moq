@@ -51,7 +51,7 @@ impl MoQSession {
         self.joining_fetches.push(stream_id);
         self.peer_streams
             .insert(stream_id, PeerStream::JoiningFetch(Box::new(joining)));
-        let timeout = self.settings.joining_fetch_timeout;
+        let timeout = self.context.settings().joining_fetch_timeout;
         self.arm(TimerId::JoiningFetch(stream_id), timeout);
         self.check_joining_fetches();
     }
@@ -161,7 +161,7 @@ impl MoQSession {
     /// It does not wait any more.
     pub(super) fn take_joining_fetch(&mut self, stream_id: StreamId) -> Option<Box<JoiningFetch>> {
         self.joining_fetches.retain(|waiting| *waiting != stream_id);
-        self.timers.cancel(TimerId::JoiningFetch(stream_id));
+        self.output.cancel(TimerId::JoiningFetch(stream_id));
         if !matches!(
             self.peer_streams.get(&stream_id),
             Some(PeerStream::JoiningFetch(_))

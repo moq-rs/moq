@@ -13,11 +13,11 @@ impl MoQSession {
         if self.goaway_sent {
             return Err(api_error("a second GOAWAY is not allowed"));
         }
-        if self.role == Role::Client && !goaway.new_session_uri.is_empty() {
+        if self.context.role() == Role::Client && !goaway.new_session_uri.is_empty() {
             return Err(api_error("a client cannot send the server to another URI"));
         }
         let timeout = goaway.timeout.filter(|timeout| !timeout.is_zero());
-        let request_id = goaway_request_id(self.version, self.peer_request_ids.next());
+        let request_id = goaway_request_id(self.context.version(), self.peer_request_ids.next());
         let frame = Frame::Goaway { goaway, request_id };
         let message = self.encode(StreamContext::None, frame)?;
         match self.control_stream {
@@ -36,11 +36,11 @@ impl MoQSession {
         if self.goaway_received {
             return self.violation("a second GOAWAY on the control stream");
         }
-        if self.role == Role::Server && !goaway.new_session_uri.is_empty() {
+        if self.context.role() == Role::Server && !goaway.new_session_uri.is_empty() {
             return self.violation("a client sent a GOAWAY with a URI");
         }
         // It tells us which of our requests are too late.
-        if request_id.is_some_and(|id| id % 2 != self.role.first_request_id()) {
+        if request_id.is_some_and(|id| id % 2 != self.context.role().first_request_id()) {
             return self.close_with(
                 SessionCloseErrorCode::INVALID_REQUEST_ID,
                 "the Request ID in GOAWAY is not one of ours",
@@ -79,7 +79,7 @@ impl MoQSession {
         if !request.is_ours && !request.accepted {
             return Err(api_error("the request needs an answer first"));
         }
-        if self.role == Role::Client && !goaway.new_session_uri.is_empty() {
+        if self.context.role() == Role::Client && !goaway.new_session_uri.is_empty() {
             return Err(api_error("a client cannot send the server to another URI"));
         }
         let timeout = goaway.timeout.filter(|timeout| !timeout.is_zero());
@@ -100,7 +100,7 @@ impl MoQSession {
 
     /// A hint. If the peer means it, it resets the stream later.
     pub(super) fn on_request_goaway(&mut self, request_id: RequestId, goaway: Goaway) {
-        let is_from_client = self.role == Role::Server;
+        let is_from_client = self.context.role() == Role::Server;
         let Some(request) = self.requests.get_mut(&request_id) else {
             return;
         };
@@ -136,12 +136,15 @@ impl MoQSession {
     /// some time. A GOAWAY always gets all of it: its stream does not end, so
     /// nobody tells us when it has arrived.
     pub(super) fn check_for_close_on_drain(&mut self) {
-        if !self.draining || self.closed || self.has_open_requests() {
+        if !self.draining || self.output.is_closed() || self.has_open_requests() {
             return;
         }
         if self.goaway_sent || !self.egress.is_idle() {
-            if !self.timers.is_armed(TimerId::DrainFlush) {
-                self.arm(TimerId::DrainFlush, self.settings.drain_flush_timeout);
+            if !self.output.is_armed(TimerId::DrainFlush) {
+                self.arm(
+                    TimerId::DrainFlush,
+                    self.context.settings().drain_flush_timeout,
+                );
             }
         } else {
             self.close_with(SessionCloseErrorCode::NO_ERROR, "");

@@ -115,7 +115,7 @@ impl MoQSession {
         codec: MoQControlCodec,
     ) -> Request {
         Request::new(
-            self.now,
+            self.context.now(),
             request,
             FullTrackName::new(namespace, ""),
             codec,
@@ -275,7 +275,7 @@ impl MoQSession {
     /// If the peer does not read what we have to say, the request ends (4.2.2).
     pub(super) fn queue_report(&mut self, request_id: RequestId, message: Bytes) {
         self.queue_on_request(request_id, message, false);
-        let limit = self.settings.max_namespace_bytes as u64;
+        let limit = self.context.settings().max_namespace_bytes as u64;
         let request = self.requests.get(&request_id);
         if request.is_some_and(|request| request.unwritten() > limit) {
             let code = ResetStreamErrorCode::TOO_FAR_BEHIND;

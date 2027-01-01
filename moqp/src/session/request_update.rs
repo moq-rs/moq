@@ -104,7 +104,7 @@ impl MoQSession {
         }
         check_our_tokens(&params.auth_tokens)?;
         check_new_group_request(request, params.new_group_request)?;
-        if params.fill.is_some() && fills_are_fetches(self.version) {
+        if params.fill.is_some() && fills_are_fetches(self.context.version()) {
             return Err(Error::NotSupported("a fill of a running subscription"));
         }
         let latest = request.sent_updates.back();
@@ -226,7 +226,7 @@ impl MoQSession {
         let Some(request) = self.requests.get_mut(&request_id) else {
             return;
         };
-        if has_max_request_updates(self.version)
+        if has_max_request_updates(self.context.version())
             && request.received_updates.len() >= self.max_request_updates
         {
             return self.close_with(

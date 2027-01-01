@@ -76,7 +76,7 @@ impl MoQSession {
     fn send_fetch(&mut self, request_id: RequestId, fetch: Fetch) -> Result<(), Error> {
         check_our_tokens(&fetch.params.auth_tokens)?;
         let request = Request::new(
-            self.now,
+            self.context.now(),
             FrameType::Fetch,
             fetch.full_track_name.clone(),
             MoQControlCodec::new(),
@@ -118,7 +118,7 @@ impl MoQSession {
             return;
         };
         request.accepted = true;
-        let latency = self.now.saturating_duration_since(request.since);
+        let latency = self.context.now().saturating_duration_since(request.since);
         self.stats(request_id, MoQStatsEvent::FetchSuccess);
         self.stats(request_id, MoQStatsEvent::FetchLatency(latency));
         if self.fill_of(request_id).is_none() {
@@ -253,12 +253,12 @@ impl MoQSession {
     /// The publisher has nothing more to say. A stream that was reset may never show whose it
     /// was, so we do not wait for ever.
     pub(super) fn wait_for_fetch_data(&mut self, request_id: RequestId) {
-        let now = self.now;
+        let now = self.context.now();
         if let Some(fetch) = self.fetch_state(request_id)
             && fetch.data == FetchData::NotBegun
         {
             fetch.waits_since = Some(now);
-            let timeout = self.settings.publish_done_stream_count_timeout;
+            let timeout = self.context.settings().publish_done_stream_count_timeout;
             self.arm(TimerId::FetchData(request_id), timeout);
         }
     }
@@ -310,7 +310,7 @@ impl MoQSession {
             absolute_range(filter),
         );
         let request = Request::new(
-            self.now,
+            self.context.now(),
             FrameType::Fetch,
             fetch.full_track_name.clone(),
             codec,

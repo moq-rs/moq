@@ -23,7 +23,7 @@ use crate::uni_stream_queue::{Lane, StreamRank, UniStreamQueue};
 use crate::{
     AbsoluteLocation, DataStreamId, Error, Event, FlowControlState, GroupOrder, MoQPublishError,
     MoQStatsEvent, RangeFilters, RankInRequest, RequestId, ResetStreamErrorCode, SendPriority,
-    StreamId, SubgroupIdFormat, SubscribeRange, Timed, TransportAction,
+    StreamId, SubgroupIdFormat, SubscribeRange, TransportAction,
 };
 
 /// Bytes of one stream that wait in the transport, until it reports `Written`.
@@ -465,11 +465,7 @@ impl MoQSession {
     }
 
     fn emit_flow(&mut self, stream: (RequestId, DataStreamId), state: FlowControlState) {
-        self.emit(Event::FlowControl {
-            request_id: stream.0,
-            data_stream_id: stream.1,
-            state,
-        });
+        self.output.emit_flow(&self.context, stream, state);
     }
 
     // --- Credit
@@ -603,7 +599,7 @@ impl MoQSession {
         data_stream_id: DataStreamId,
         additional: usize,
     ) -> Result<(), Error> {
-        let limits = self.settings.buffering_thresholds;
+        let limits = self.context.settings().buffering_thresholds;
         let Some(stream) = self.stream(request_id, data_stream_id) else {
             return Err(Error::UnknownId);
         };
@@ -627,7 +623,11 @@ impl MoQSession {
 
     /// Whether one more stream can wait for credit.
     pub(super) fn has_room_for(&self, header: usize) -> bool {
-        let limit = self.settings.buffering_thresholds.per_session_send;
+        let limit = self
+            .context
+            .settings()
+            .buffering_thresholds
+            .per_session_send;
         fits(self.unsent_bytes.total(), header, limit)
     }
 
@@ -653,7 +653,7 @@ impl MoQSession {
     /// As much as the transport can take. Also ends the stream, if the
     /// application has, and takes care of timeouts and flow control.
     pub(super) fn write_unsent(&mut self, request_id: RequestId, data_stream_id: DataStreamId) {
-        let limit = self.settings.buffering_thresholds.per_stream_send;
+        let limit = self.context.settings().buffering_thresholds.per_stream_send;
         let limit = high_water(limit).min(MAX_IN_TRANSPORT);
         loop {
             // Each object is checked before it goes to the transport.
@@ -721,7 +721,7 @@ impl MoQSession {
             handed: stream.handed,
             written: stream.written,
             timeouts: stream.timeouts,
-            complete_at: stream.complete_at.unwrap_or(self.now),
+            complete_at: stream.complete_at.unwrap_or(self.context.now()),
         };
         self.track_egress(stream_id, Some(sent));
         self.check_sent_deadline(stream_id, sent, subscriber);
@@ -776,7 +776,7 @@ impl MoQSession {
         self.waiting_streams
             .remove(lane, stream.rank, data_stream_id);
         self.leave_room(lane, stream.rank, data_stream_id);
-        self.timers
+        self.output
             .cancel(TimerId::DataStream(request_id, data_stream_id));
         Some(stream)
     }
@@ -849,14 +849,17 @@ impl MoQSession {
     /// The peer has acknowledged all of a stream.
     pub(super) fn on_finished(&mut self, stream_id: StreamId) {
         if let Some(sent) = self.on_write_complete(stream_id)
-            && self.settings.events.delivery
+            && self.context.settings().events.delivery
         {
             let event = Event::Delivered {
                 request_id: sent.request_id,
                 data_stream_id: sent.data_stream_id,
-                latency: self.now.saturating_duration_since(sent.complete_at),
+                latency: self
+                    .context
+                    .now()
+                    .saturating_duration_since(sent.complete_at),
             };
-            self.events.push_optional(Timed::new(self.now, event));
+            self.output.emit_optional(&self.context, event);
         }
     }
 
@@ -870,7 +873,7 @@ impl MoQSession {
 
     fn release_sent(&mut self, stream_id: StreamId, stream: Option<SentStream>) {
         if let Some(stream) = stream {
-            self.timers.cancel(TimerId::Delivery(stream_id));
+            self.output.cancel(TimerId::Delivery(stream_id));
             let written = accepted(stream.handed, &mut { stream.written }, u64::MAX);
             self.unsent_bytes.remove(stream.lane(), written);
             self.send_room
@@ -893,7 +896,7 @@ impl MoQSession {
     /// the stream has ended.
     fn check_deadline(&mut self, request_id: RequestId, data_stream_id: DataStreamId) -> bool {
         let subscriber = self.subscriber_timeouts(request_id);
-        let now = self.now;
+        let now = self.context.now();
         let Some(stream) = self.stream(request_id, data_stream_id) else {
             return true;
         };
@@ -907,7 +910,7 @@ impl MoQSession {
             return true;
         }
         let timer = TimerId::DataStream(request_id, data_stream_id);
-        self.timers.arm(timer, deadline);
+        self.output.arm_at(timer, deadline);
         false
     }
 
@@ -929,10 +932,10 @@ impl MoQSession {
     ) {
         let timeouts = sent.timeouts.effective(subscriber);
         let deadline = timeouts.subgroup_deadline(sent.complete_at);
-        if deadline.is_some_and(|deadline| deadline <= self.now) {
+        if deadline.is_some_and(|deadline| deadline <= self.context.now()) {
             self.on_delivery_timeout(stream_id);
         } else {
-            self.timers.arm(TimerId::Delivery(stream_id), deadline);
+            self.output.arm_at(TimerId::Delivery(stream_id), deadline);
         }
     }
 
@@ -968,7 +971,7 @@ impl MoQSession {
 
     /// After anything that changes how much waits.
     fn update_flow_control(&mut self, request_id: RequestId, data_stream_id: DataStreamId) {
-        let limit = self.settings.buffering_thresholds.per_stream_send;
+        let limit = self.context.settings().buffering_thresholds.per_stream_send;
         // First, because the stream itself may be what fills the session.
         self.update_level();
         let (level, granted) = (self.send_room.level, self.send_room.granted);
@@ -1042,7 +1045,11 @@ impl MoQSession {
 
     /// How much more the whole session may have.
     fn free(&self) -> usize {
-        let limit = self.settings.buffering_thresholds.per_session_send;
+        let limit = self
+            .context
+            .settings()
+            .buffering_thresholds
+            .per_session_send;
         limit.saturating_sub(self.unsent_bytes.total())
     }
 
@@ -1109,7 +1116,11 @@ impl MoQSession {
     }
 
     fn update_level(&mut self) {
-        let limit = self.settings.buffering_thresholds.per_session_send;
+        let limit = self
+            .context
+            .settings()
+            .buffering_thresholds
+            .per_session_send;
         let bytes = self.unsent_bytes.total();
         let before = self.send_room.level;
         let level = if bytes <= low_water(limit) {

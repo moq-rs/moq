@@ -132,7 +132,11 @@ impl MoQSession {
         if self.peer_setup_received {
             return self.violation("a second SETUP");
         }
-        match check_peer_setup(self.role.peer(), self.transport_type, setup) {
+        match check_peer_setup(
+            self.context.role().peer(),
+            self.context.transport_type(),
+            setup,
+        ) {
             Ok(setup) => {
                 self.peer_setup_received = true;
                 self.peer_max_request_updates = setup.max_request_updates.unwrap_or(0);
@@ -150,7 +154,7 @@ impl MoQSession {
 
     fn check_setup_complete(&mut self) {
         if self.is_setup_complete() {
-            self.timers.cancel(TimerId::Setup);
+            self.output.cancel(TimerId::Setup);
             self.release_early_streams();
         }
     }

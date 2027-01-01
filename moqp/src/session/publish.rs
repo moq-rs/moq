@@ -43,7 +43,7 @@ impl MoQSession {
         let track_alias = self.next_track_alias;
         let largest = publish.largest;
         let request = Request::new(
-            self.now,
+            self.context.now(),
             FrameType::Publish,
             publish.full_track_name.clone(),
             MoQControlCodec::new(),
@@ -67,7 +67,7 @@ impl MoQSession {
             return;
         };
         request.accepted = true;
-        let latency = self.now.saturating_duration_since(request.since);
+        let latency = self.context.now().saturating_duration_since(request.since);
         let Track::Publisher(publisher) = &request.track else {
             return;
         };
@@ -76,7 +76,7 @@ impl MoQSession {
         }
         let old_priority = request.settings.priority;
         apply_publish_ok(
-            self.version,
+            self.context.version(),
             &mut request.settings,
             &mut ok.params,
             publisher.largest,
@@ -97,7 +97,7 @@ impl MoQSession {
         request_id: RequestId,
         done: PublishDone,
     ) -> Result<(), Error> {
-        check_publish_done(self.version, done.status_code)?;
+        check_publish_done(self.context.version(), done.status_code)?;
         self.set_publish_done(request_id, done);
         Ok(())
     }
@@ -197,7 +197,7 @@ impl MoQSession {
         let settings = TrackSettings::from_publish(&publish.params, publish.largest);
         let settings = self.settings_for_peer_publish(settings, namespace, &publish.extensions);
         let request = Request::new(
-            self.now,
+            self.context.now(),
             FrameType::Publish,
             publish.full_track_name.clone(),
             codec,
@@ -213,7 +213,7 @@ impl MoQSession {
     /// A SUBSCRIBE of ours that has no answer yet does not count: it gives way
     /// when the application accepts the PUBLISH.
     fn is_duplicate_publish(&self, publish: &PublishRequest) -> bool {
-        allows_one_subscription_per_track(self.version)
+        allows_one_subscription_per_track(self.context.version())
             && self.requests.values().any(|request| {
                 let is_waiting = request.is_ours && !request.accepted;
                 request.is_subscription()
@@ -230,7 +230,7 @@ impl MoQSession {
         let filter = ok.params.filter;
         check_new_group_request(request, ok.params.new_group_request)?;
         let mut settings = request.settings.clone();
-        let (params, update) = split_publish_ok(self.version, &mut settings, ok.params)?;
+        let (params, update) = split_publish_ok(self.context.version(), &mut settings, ok.params)?;
         let full_track_name = request.full_track_name.clone();
         let frame = Frame::PublishOk(PublishOk {
             params,
@@ -271,7 +271,7 @@ impl MoQSession {
     /// Draft 18: our own SUBSCRIBE to the track has to end before we accept the
     /// PUBLISH (5.1). The peer refuses it anyway.
     fn give_way(&mut self, full_track_name: &FullTrackName) {
-        if !allows_one_subscription_per_track(self.version) {
+        if !allows_one_subscription_per_track(self.context.version()) {
             return;
         }
         let waiting = self.requests.iter().find(|(_, request)| {
@@ -297,7 +297,7 @@ impl MoQSession {
         stream_count: Option<u64>,
         publish_done: PublishDone,
     ) {
-        let (now, limits) = (self.now, self.settings);
+        let (now, limits) = (self.context.now(), *self.context.settings());
         let Some(request) = self.requests.get_mut(&request_id) else {
             return;
         };

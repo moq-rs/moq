@@ -39,7 +39,7 @@ impl MoQSession {
         let filter = subscribe.params.filter;
         let fill = self.plan_fill(&mut subscribe)?;
         let request = Request::new(
-            self.now,
+            self.context.now(),
             FrameType::Subscribe,
             subscribe.full_track_name.clone(),
             MoQControlCodec::new(),
@@ -67,7 +67,7 @@ impl MoQSession {
     /// At draft 18, whether there is a subscription to the track already with us
     /// in this role.
     pub(super) fn is_duplicate(&self, full_track_name: &FullTrackName, as_publisher: bool) -> bool {
-        allows_one_subscription_per_track(self.version)
+        allows_one_subscription_per_track(self.context.version())
             && self.requests.values().any(|request| {
                 request.is_subscription()
                     && request.is_publisher() == as_publisher
@@ -108,7 +108,7 @@ impl MoQSession {
             subscriber.set_properties(&properties);
             subscriber.largest = ok.largest;
         }
-        let latency = self.now.saturating_duration_since(request.since);
+        let latency = self.context.now().saturating_duration_since(request.since);
         self.stats(request_id, MoQStatsEvent::SubscribeSuccess);
         self.stats(request_id, MoQStatsEvent::SubscribeLatency(latency));
         self.emit(Event::Control {
@@ -151,7 +151,7 @@ impl MoQSession {
             }
         };
         let request = Request::new(
-            self.now,
+            self.context.now(),
             FrameType::Subscribe,
             subscribe.full_track_name.clone(),
             codec,
@@ -255,7 +255,7 @@ impl MoQSession {
         request_id: RequestId,
         error: RequestError,
     ) -> Result<(), Error> {
-        if self.role == Role::Client && has_uri(&error) {
+        if self.context.role() == Role::Client && has_uri(&error) {
             return Err(api_error("a client sends no URI in a REDIRECT"));
         }
         if self.updates.contains_key(&request_id) {

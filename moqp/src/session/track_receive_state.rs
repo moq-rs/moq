@@ -517,7 +517,7 @@ impl MoQSession {
 
     /// We ask for `filter`.
     pub(super) fn note_filter(&mut self, request_id: RequestId, filter: Option<LocationFilter>) {
-        let trims = filter.is_some_and(|filter| must_trim(self.version, filter));
+        let trims = filter.is_some_and(|filter| must_trim(self.context.version(), filter));
         if let Some(subscriber) = self.subscriber(request_id) {
             subscriber.trims |= trims;
         }
@@ -562,8 +562,8 @@ impl MoQSession {
         let full_track_name = request.full_track_name.clone();
         self.aliases.ended.retain(|(ended, _)| *ended != alias);
         // What has waited for longer is of a track that had the alias before.
-        let timeout = self.settings.unknown_alias_timeout;
-        let now = self.now;
+        let timeout = self.context.settings().unknown_alias_timeout;
+        let now = self.context.now();
         self.held_datagrams
             .retain(alias, |datagram| now < datagram.at + timeout);
         let live = self.aliases.live.entry(alias).or_insert(TrackAlias {
@@ -587,7 +587,7 @@ impl MoQSession {
         // The streams that were waiting for it belong to this request.
         for stream_id in self.held_streams.clone() {
             if self.is_stream_of(stream_id, alias) {
-                self.timers.cancel(TimerId::UnknownAlias(stream_id));
+                self.output.cancel(TimerId::UnknownAlias(stream_id));
                 self.count_stream(stream_id, request_id);
             }
         }
@@ -636,7 +636,7 @@ impl MoQSession {
             return; // Another subscription to the same track.
         }
         self.aliases.ended.retain(|(ended, _)| *ended != alias);
-        self.aliases.ended.push_back((alias, self.now));
+        self.aliases.ended.push_back((alias, self.context.now()));
         if self.aliases.ended.len() > MAX_ENDED_ALIASES {
             self.aliases.ended.pop_front();
         }
@@ -685,7 +685,8 @@ impl MoQSession {
         // Late data of a track that has ended is not worth waiting for. But the
         // publisher may use the alias again, for a SUBSCRIBE that is under way.
         let has_ended = self.aliases.ended.iter().any(|(ended, at)| {
-            let is_recent = self.now < *at + self.settings.unknown_alias_timeout;
+            let is_recent =
+                self.context.now() < *at + self.context.settings().unknown_alias_timeout;
             *ended == alias && is_recent
         });
         let is_unanswered = |request: &Request| {
@@ -800,7 +801,7 @@ impl MoQSession {
             self.count_stream(stream_id, request_id);
         }
         if destination == Destination::WaitForAlias {
-            let timeout = self.settings.unknown_alias_timeout;
+            let timeout = self.context.settings().unknown_alias_timeout;
             self.arm(TimerId::UnknownAlias(stream_id), timeout);
         }
         if !stream.is_held {
@@ -883,10 +884,10 @@ impl MoQSession {
         stream_id: StreamId,
         item: ObjectStreamItem,
     ) {
-        let now = self.now;
+        let now = self.context.now();
         match item {
             ObjectStreamItem::Object { header, length }
-                if length > 0 && object_starts_with_payload(self.version) =>
+                if length > 0 && object_starts_with_payload(self.context.version()) =>
             {
                 stream.object = Some((header, length));
             }
@@ -1036,7 +1037,7 @@ impl MoQSession {
     pub(super) fn stop_data_stream(&mut self, stream_id: StreamId, code: ResetStreamErrorCode) {
         self.held_streams.retain(|held| *held != stream_id);
         self.paused_streams.remove(&stream_id);
-        self.timers.cancel(TimerId::UnknownAlias(stream_id));
+        self.output.cancel(TimerId::UnknownAlias(stream_id));
         let Some(stream) = self.take_data_stream(stream_id) else {
             return;
         };
@@ -1113,7 +1114,7 @@ impl MoQSession {
             header,
             payload,
             last_in_group,
-            at: self.now,
+            at: self.context.now(),
         };
         match self.destination(alias) {
             Destination::Deliver => self.deliver_datagram(alias, datagram),
@@ -1134,7 +1135,7 @@ impl MoQSession {
 
     fn deliver_datagram(&mut self, alias: u64, datagram: HeldDatagram) {
         // Nobody can hold the sender back, so the rest gets lost.
-        let limits = self.settings.buffering_thresholds;
+        let limits = self.context.settings().buffering_thresholds;
         if self.received_bytes >= limits.per_session_receive {
             return self.drop_datagram(alias);
         }
@@ -1180,7 +1181,7 @@ impl MoQSession {
         });
         self.received_bytes += bytes;
         let queued = QueuedData {
-            data: Timed::new(self.now, TrackData::new(request_id, item)),
+            data: Timed::new(self.context.now(), TrackData::new(request_id, item)),
             stream_id,
             bytes,
         };
@@ -1194,7 +1195,11 @@ impl MoQSession {
 
     /// Reports when the session is full, and when it is half empty again.
     fn note_received(&mut self) {
-        let limit = self.settings.buffering_thresholds.per_session_receive;
+        let limit = self
+            .context
+            .settings()
+            .buffering_thresholds
+            .per_session_receive;
         let is_full = if self.receive_is_full {
             self.received_bytes > limit / 2
         } else {
@@ -1211,10 +1216,15 @@ impl MoQSession {
 
     pub(super) fn next_data(&mut self) -> Option<Timed<TrackData>> {
         let queued = self.data.pop_front()?;
-        let half = self.settings.buffering_thresholds.per_session_receive / 2;
+        let half = self
+            .context
+            .settings()
+            .buffering_thresholds
+            .per_session_receive
+            / 2;
         let was_over_half = self.received_bytes > half;
         self.on_data_taken(queued.stream_id, queued.bytes);
-        if !self.closed && !self.paused_streams.is_empty() {
+        if !self.output.is_closed() && !self.paused_streams.is_empty() {
             // There may be many of them, so only when it matters to all.
             if was_over_half && self.received_bytes <= half {
                 self.resume_data_streams();
@@ -1293,7 +1303,7 @@ impl MoQSession {
         let paused = self.paused_requests.remove(&request_id);
         for mut queued in paused.unwrap_or_default().queue {
             // Times never go back. When an object arrived is in the object.
-            queued.data.now = self.now;
+            queued.data.now = self.context.now();
             self.data.push_back(queued);
         }
     }
@@ -1339,7 +1349,7 @@ impl MoQSession {
     /// no deadlock.
     fn limit_data_stream(&mut self, stream_id: StreamId, stream: &mut DataStream) {
         self.check_unread(stream_id, stream);
-        let limits = self.settings.buffering_thresholds;
+        let limits = self.context.settings().buffering_thresholds;
         let is_full = stream.bytes > 0
             && (stream.bytes >= limits.per_stream_receive
                 || self.received_bytes >= limits.per_session_receive);
@@ -1372,7 +1382,7 @@ impl MoQSession {
             return;
         };
         self.check_unread(stream_id, &mut stream);
-        let limits = self.settings.buffering_thresholds;
+        let limits = self.context.settings().buffering_thresholds;
         let has_room = self.received_bytes <= limits.per_session_receive / 2
             && stream.bytes <= limits.per_stream_receive / 2;
         if (stream.bytes == 0 || has_room) && !self.is_paused_by_application(&stream) {
@@ -1395,7 +1405,7 @@ impl MoQSession {
             && stream.fetch().is_none()
             && (stream.is_held || self.is_paused_by_application(stream));
         if stream.unread_since.is_some() != is_unread {
-            let since = is_unread.then_some(self.now);
+            let since = is_unread.then_some(self.context.now());
             self.set_unread(stream_id, stream.unread_since, since);
             stream.unread_since = since;
         }
@@ -1414,27 +1424,28 @@ impl MoQSession {
     }
 
     fn arm_unread_streams(&mut self) {
-        if self.closed {
+        if self.output.is_closed() {
             return;
         }
-        let is_over = self.unread_streams.len() > self.settings.max_unread_streams;
+        let is_over = self.unread_streams.len() > self.context.settings().max_unread_streams;
         let oldest = self.unread_streams.first().filter(|_| is_over);
-        let at = oldest.map(|(since, _)| since.checked_add(self.settings.unread_stream_timeout));
+        let at = oldest
+            .map(|(since, _)| since.checked_add(self.context.settings().unread_stream_timeout));
         match at {
-            Some(at) => self.timers.arm(TimerId::UnreadStreams, at),
-            None => self.timers.cancel(TimerId::UnreadStreams),
+            Some(at) => self.output.arm_at(TimerId::UnreadStreams, at),
+            None => self.output.cancel(TimerId::UnreadStreams),
         }
     }
 
     /// There are too many, and some have waited for too long.
     pub(super) fn give_up_unread_streams(&mut self) {
-        let settings = self.settings;
+        let settings = *self.context.settings();
         let count = self
             .unread_streams
             .len()
             .saturating_sub(settings.max_unread_streams);
         let is_late = |since: Instant| {
-            self.now.saturating_duration_since(since) >= settings.unread_stream_timeout
+            self.context.now().saturating_duration_since(since) >= settings.unread_stream_timeout
         };
         let oldest = self.unread_streams.iter().take(count);
         let oldest = oldest.take_while(|(since, _)| is_late(*since));
@@ -1502,7 +1513,11 @@ impl MoQSession {
     /// request. If the session is full, and a good part of that is such data, the older half of it
     /// goes, for the request that has the most.
     fn limit_ended_streams(&mut self) {
-        let limit = self.settings.buffering_thresholds.per_session_receive;
+        let limit = self
+            .context
+            .settings()
+            .buffering_thresholds
+            .per_session_receive;
         while self.received_bytes >= limit {
             let ended = |paused: &PausedData| paused.ended_bytes;
             let bytes: usize = self.paused_requests.values().map(ended).sum();
@@ -1554,7 +1569,7 @@ impl MoQSession {
 
     /// Part of `remove_request`. Streams that nobody else wants are stopped.
     pub(super) fn stop_receiving(&mut self, request_id: RequestId, code: ResetStreamErrorCode) {
-        self.timers
+        self.output
             .cancel(TimerId::PublishDoneStreamCount(request_id));
         self.forget_expected_fetches(request_id);
         // Those of a FETCH and of fills belong to nobody else.

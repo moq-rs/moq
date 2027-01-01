@@ -313,7 +313,7 @@ impl MoQSession {
         data_stream_id: DataStreamId,
         header: SubgroupHeader,
     ) -> Result<(), Error> {
-        let version = self.version;
+        let version = self.context.version();
         let has_room = self.has_room_for(MAX_HEADER_BYTES);
         let request = self.requests.get_mut(&request_id).ok_or(Error::UnknownId)?;
         if !request.settings.forward {
@@ -369,7 +369,7 @@ impl MoQSession {
         request_id: RequestId,
         data_stream_id: DataStreamId,
     ) -> Result<(), Error> {
-        let version = self.version;
+        let version = self.context.version();
         let has_room = self.has_room_for(MAX_HEADER_BYTES);
         let request = self.requests.get_mut(&request_id).ok_or(Error::UnknownId)?;
         let wire_id = request.wire_id;
@@ -410,7 +410,7 @@ impl MoQSession {
         kind: EndOfRange,
         end: AbsoluteLocation,
     ) -> Result<(), Error> {
-        let now = self.now;
+        let now = self.context.now();
         let stream = self.send_stream(request_id, data_stream_id)?;
         if stream.missing_payload > 0 {
             return Err(api_error("the object before is not complete"));
@@ -481,7 +481,7 @@ impl MoQSession {
         }
         let header = &*header;
         let (passes, is_filtered) = self.check_range_filters(request_id, data_stream_id, header)?;
-        let version = self.version;
+        let version = self.context.version();
         let has_timeouts = has_timeouts_per_subgroup(version);
         let mut buf = BytesMut::new();
         let mut begin = None;
@@ -602,7 +602,7 @@ impl MoQSession {
         data_stream_id: DataStreamId,
         of_fetch: bool,
     ) -> Result<(), Error> {
-        let now = self.now;
+        let now = self.context.now();
         let stream = self.send_stream(request_id, data_stream_id)?;
         if stream.fetch.is_some() != of_fetch {
             return Err(api_error("this item ends the other kind of stream"));
@@ -765,7 +765,7 @@ impl MoQSession {
         let is_on_wire = request.stream_id.is_some();
         let timeouts = publisher.timeouts.effective(request.settings.timeouts());
         let deadline = timeouts.datagram_deadline(at);
-        let is_late = deadline.is_some_and(|deadline| deadline <= self.now);
+        let is_late = deadline.is_some_and(|deadline| deadline <= self.context.now());
         let mut buf = BytesMut::new();
         let alias = publisher.track_alias;
         write_datagram(&mut buf, alias, header, last_in_group, payload)?;

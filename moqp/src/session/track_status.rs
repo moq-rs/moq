@@ -12,7 +12,7 @@ use crate::{
 impl MoQSession {
     fn new_track_status(&self, track_status: &TrackStatus, codec: MoQControlCodec) -> Request {
         Request::new(
-            self.now,
+            self.context.now(),
             FrameType::TrackStatus,
             track_status.full_track_name.clone(),
             codec,

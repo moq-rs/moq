@@ -11,8 +11,8 @@ use crate::framer::{
     Datagram, Frame, FrameType, StreamContext, StreamHeader, parse_datagram, parse_frame,
 };
 use crate::{
-    AuthToken, Direction, Event, MoQStatsEvent, RequestError, RequestErrorCode, RequestId,
-    ResetStreamErrorCode, SessionCloseErrorCode, StreamId, Timed, TransportAction,
+    AuthToken, Direction, MoQStatsEvent, RequestError, RequestErrorCode, RequestId,
+    ResetStreamErrorCode, SessionCloseErrorCode, StreamId, TransportAction,
 };
 
 /// Streams that wait for the end of the setup. moxygen has the same number.
@@ -74,7 +74,7 @@ impl EarlyStreams {
 
 impl MoQSession {
     pub(super) fn on_new_uni_stream(&mut self, stream_id: StreamId) {
-        let codec = MoQObjectStreamCodec::new(self.version);
+        let codec = MoQObjectStreamCodec::new(self.context.version());
         self.peer_streams
             .entry(stream_id)
             .or_insert(PeerStream::Unknown(codec));
@@ -112,11 +112,11 @@ impl MoQSession {
                 Some(PeerStream::Control(codec) | PeerStream::Request(codec)) => codec.push(data),
                 Some(PeerStream::Unknown(codec)) => {
                     codec.push(data);
-                    self.last_data = self.now;
+                    self.last_data = self.context.now();
                 }
                 Some(PeerStream::Data(stream)) => {
                     stream.codec.push(data);
-                    self.last_data = self.now;
+                    self.last_data = self.context.now();
                 }
                 Some(PeerStream::JoiningFetch(_)) => {
                     return self.on_joining_fetch_data(stream_id, data, fin);
@@ -283,7 +283,7 @@ impl MoQSession {
                 Err(error) => return self.close_on(error),
             };
             self.emit_frame(Direction::Received, stream_id, &message);
-            match parse_frame(self.version, StreamContext::None, &raw) {
+            match parse_frame(self.context.version(), StreamContext::None, &raw) {
                 Ok(Frame::Setup(setup)) => self.on_setup(setup),
                 Ok(Frame::Goaway { goaway, request_id }) => self.on_goaway(goaway, request_id),
                 Ok(_) => self.violation("this message does not belong on the control stream"),
@@ -330,7 +330,7 @@ impl MoQSession {
             Err(error) => return self.close_on(error),
         };
         self.emit_frame(Direction::Received, stream_id, &message);
-        let frame = match parse_frame(self.version, StreamContext::None, &raw) {
+        let frame = match parse_frame(self.context.version(), StreamContext::None, &raw) {
             Ok(frame) => frame,
             Err(error) => return self.close_on(error),
         };
@@ -461,7 +461,7 @@ impl MoQSession {
 
     /// About a request that is open.
     pub(super) fn stats(&mut self, request_id: RequestId, event: MoQStatsEvent) {
-        if self.settings.events.stats
+        if self.context.settings().events.stats
             && let Some(request) = self.requests.get(&request_id)
         {
             let is_publisher = request.is_publisher();
@@ -473,7 +473,7 @@ impl MoQSession {
 
     /// Of a subscription that we served, and that may have ended.
     pub(super) fn stats_after_end(&mut self, request_id: RequestId, event: MoQStatsEvent) {
-        if self.settings.events.stats {
+        if self.context.settings().events.stats {
             self.emit_stats(request_id, true, event);
         }
     }
@@ -494,19 +494,20 @@ impl MoQSession {
             FrameType::Publish => (false, Stats::PublishError(code)),
             FrameType::PublishNamespace => (false, Stats::PublishNamespaceError(code)),
         };
-        if self.settings.events.stats {
+        if self.context.settings().events.stats {
             let is_ours = matches!(request_id, RequestId::Local(_));
             self.emit_stats(request_id, is_ours != by_subscriber, event);
         }
     }
 
     fn emit_stats(&mut self, request_id: RequestId, is_publisher: bool, event: MoQStatsEvent) {
-        let event = if is_publisher {
-            Event::PublisherStats { request_id, event }
+        if is_publisher {
+            self.output
+                .publisher_stats(&self.context, request_id, event);
         } else {
-            Event::SubscriberStats { request_id, event }
-        };
-        self.events.push_optional(Timed::new(self.now, event));
+            self.output
+                .subscriber_stats(&self.context, request_id, event);
+        }
     }
 
     /// Ends both halves without an answer.
@@ -540,7 +541,7 @@ impl MoQSession {
     /// Stops reading a stream that holds too much, or that makes all of them
     /// hold too much.
     fn limit_early_stream(&mut self, stream_id: StreamId) {
-        let limits = self.settings.buffering_thresholds;
+        let limits = self.context.settings().buffering_thresholds;
         let session_is_full = self.early_streams.bytes >= limits.per_session_receive;
         if let Some(early) = self.early_streams.get_mut(stream_id)
             && !early.paused

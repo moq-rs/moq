@@ -62,7 +62,7 @@ impl MoQSession {
         ok: PublishNamespaceOk,
     ) {
         if let Some(request) = self.requests.get(&request_id) {
-            let latency = self.now.saturating_duration_since(request.since);
+            let latency = self.context.now().saturating_duration_since(request.since);
             self.stats(request_id, MoQStatsEvent::PublishNamespaceLatency(latency));
         }
         let success = MoQStatsEvent::PublishNamespaceSuccess;

@@ -63,7 +63,7 @@ impl MoQSession {
         let Some(fill) = params.fill.take() else {
             return Ok(None);
         };
-        if !fills_are_fetches(self.version) {
+        if !fills_are_fetches(self.context.version()) {
             params.fill = Some(fill.clone());
             return Ok(Some(FillPlan::Parameter(fill)));
         }
@@ -145,7 +145,7 @@ impl MoQSession {
         // The session names the requests of the peer, and counts from the other end.
         let request_id = RequestId::Peer(u64::MAX - wire_id);
         let request = Request::new(
-            self.now,
+            self.context.now(),
             FrameType::Fetch,
             fetch.full_track_name.clone(),
             MoQControlCodec::new(),
@@ -233,7 +233,7 @@ impl MoQSession {
         self.fetch_fill(subscription, fetch, largest);
         if has_ended {
             // This one gets as much time as the first.
-            let wait = self.settings.publish_done_stream_count_timeout;
+            let wait = self.context.settings().publish_done_stream_count_timeout;
             self.arm(TimerId::PublishDoneStreamCount(subscription), wait);
         }
     }
@@ -389,7 +389,7 @@ impl MoQSession {
         data_stream_id: DataStreamId,
         update: Option<RequestId>,
     ) -> Result<(), Error> {
-        let version = self.version;
+        let version = self.context.version();
         let has_room = self.has_room_for(MAX_HEADER_BYTES);
         let request = self.requests.get_mut(&request_id).ok_or(Error::UnknownId)?;
         let Track::Publisher(publisher) = &mut request.track else {

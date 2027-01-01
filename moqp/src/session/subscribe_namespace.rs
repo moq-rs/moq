@@ -46,7 +46,7 @@ impl MoQSession {
     /// A namespace that is there already is no violation in the drafts, so the application gets
     /// it again.
     pub(super) fn on_namespace(&mut self, request_id: RequestId, namespace: Namespace) {
-        let limit = self.settings.max_namespace_bytes;
+        let limit = self.context.settings().max_namespace_bytes;
         let Some((prefix, namespaces)) = self.namespaces(request_id) else {
             return;
         };

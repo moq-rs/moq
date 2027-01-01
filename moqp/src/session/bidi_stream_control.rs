@@ -468,7 +468,7 @@ impl MoQSession {
     fn may_read(&self, request: &Request) -> bool {
         let has_room = || request.received_updates.len() < self.max_request_updates;
         (request.is_ours || request.accepted)
-            && (has_max_request_updates(self.version) || has_room())
+            && (has_max_request_updates(self.context.version()) || has_room())
     }
 
     pub(super) fn read_request_stream(&mut self, stream_id: StreamId, fin: bool) {
@@ -484,7 +484,10 @@ impl MoQSession {
             request.receive_ended |= std::mem::take(&mut fin);
             let ended = request.receive_ended;
             let pause = !may_read && request.codec.buffered() >= MAX_UNREAD_REQUEST_BYTES;
-            if ended && !request.is_ours && !may_read && fin_cancels(self.version, request.request)
+            if ended
+                && !request.is_ours
+                && !may_read
+                && fin_cancels(self.context.version(), request.request)
             {
                 return self.on_namespace_request_finished(request_id);
             }
@@ -514,7 +517,7 @@ impl MoQSession {
             let update = request.accepted;
             let context = Self::context(request, update);
             self.emit_frame(Direction::Received, stream_id, &message);
-            match parse_frame(self.version, context, &raw) {
+            match parse_frame(self.context.version(), context, &raw) {
                 Ok(frame) => self.on_request_frame(request_id, frame),
                 Err(error) => return self.close_on(error),
             }
@@ -574,7 +577,9 @@ impl MoQSession {
             Frame::RequestError(error) if names_a_track(request.request, &error) => {
                 self.violation("a REDIRECT of a namespace names a track");
             }
-            Frame::RequestError(error) if self.role == Role::Server && has_uri(&error) => {
+            Frame::RequestError(error)
+                if self.context.role() == Role::Server && has_uri(&error) =>
+            {
                 self.violation("a client sends no URI in a REDIRECT");
             }
             Frame::RequestError(error) if is_ours && !accepted => {
@@ -623,7 +628,7 @@ impl MoQSession {
                 return self.on_namespace_request_finished(request_id);
             }
             Track::Namespaces(_)
-                if !request.is_ours && fin_cancels(self.version, request.request) =>
+                if !request.is_ours && fin_cancels(self.context.version(), request.request) =>
             {
                 return self.on_namespace_request_finished(request_id);
             }
@@ -804,7 +809,7 @@ impl MoQSession {
     /// Forgets it and all that belongs to it. `code` is for data streams that
     /// are still open. The caller has told the application and the peer.
     pub(super) fn remove_request(&mut self, request_id: RequestId, code: ResetStreamErrorCode) {
-        self.timers.cancel(TimerId::Goaway(Some(request_id)));
+        self.output.cancel(TimerId::Goaway(Some(request_id)));
         self.fail_sent_updates(request_id);
         self.stop_receiving(request_id, code);
         self.drop_data_streams(request_id, code);
