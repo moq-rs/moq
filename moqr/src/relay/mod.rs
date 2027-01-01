@@ -165,6 +165,9 @@ pub struct RelayBacklog {
     /// payload.
     pub datagram_bytes: usize,
     /// How many items were refused by a session that had no room. They come again.
+    ///
+    /// There is at most one for each open stream. They are beyond
+    /// [`ForwarderSettings::max_bytes`], because the forwarder has given them out already.
     pub refused_items: usize,
     /// The bytes of the refused items.
     pub refused_bytes: usize,

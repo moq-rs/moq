@@ -124,6 +124,12 @@ impl Net {
             + backlog.fetch_bytes
     }
 
+    /// What waits for subscribers that are behind. This is what the forwarder limits. Beyond that,
+    /// each open stream may have an item that its session has refused: many on a slow computer.
+    fn subgroup_bytes(&self) -> usize {
+        self.relay.with(|relay| relay.backlog()).subgroup_bytes
+    }
+
     /// Everybody has gone, and then the relay keeps nothing but its cache.
     async fn finish(self) {
         self.server.close();
@@ -504,7 +510,7 @@ async fn a_slow_subscriber_does_not_delay_the_others(client: Kind, server: Kind)
                         _ => {}
                     }
                 }
-                let buffered = net.waiting_bytes();
+                let buffered = net.subgroup_bytes();
                 assert!(buffered <= MAX_BYTES, "{buffered}");
             }
             stream.end_of_subgroup().unwrap();
@@ -589,7 +595,7 @@ async fn a_stalled_subscriber_costs_the_others_nothing(client: Kind, server: Kin
                     assert_eq!(object.payload, vec![group as u8; SIZE]);
                     assert!(groups.insert(group), "group {group} came twice");
                     ahead.add_permits(1);
-                    most = most.max(net.waiting_bytes());
+                    most = most.max(net.subgroup_bytes());
                 }
             }
             (groups, most)
@@ -598,14 +604,13 @@ async fn a_stalled_subscriber_costs_the_others_nothing(client: Kind, server: Kin
         let time = start.elapsed();
         println!(
             "{} {client:?} to {server:?}: {} of {GROUPS} groups in {} ms, at most {most} bytes \
-             in the relay",
+             wait for the other",
             version.alpn(),
             groups.len(),
             time.as_millis(),
         );
         assert!(groups.into_iter().eq(0..GROUPS));
-        // An object of each of the others may be on its way in.
-        assert!(most <= max_bytes + 2 * SIZE, "{most}");
+        assert!(most <= max_bytes, "{most}");
 
         drop(unread);
         for session in [fast, stalled, publisher] {
