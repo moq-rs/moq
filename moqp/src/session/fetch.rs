@@ -7,9 +7,9 @@ use std::time::Instant;
 
 use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
 use super::fetch_stream::ExpectedFetch;
+use super::request_stream::RequestStream;
 use super::track_publisher::{FetchResponse, TrackPublisher};
 use super::{MoQSession, api_error};
-use crate::codec::MoQControlCodec;
 use crate::framer::{Frame, FrameType, StreamContext};
 use crate::timers::TimerId;
 use crate::{
@@ -79,7 +79,7 @@ impl MoQSession {
             self.context.now(),
             FrameType::Fetch,
             fetch.full_track_name.clone(),
-            MoQControlCodec::new(),
+            RequestStream::waiting(),
             TrackSettings::from_fetch(&fetch.params),
             Track::Fetch(FetchReceiveState::default()),
         );
@@ -242,7 +242,8 @@ impl MoQSession {
         };
         // Nobody waits for the answer to a FETCH that only stands in for a fill.
         let is_answered = request.accepted || fetch.fill_of.is_some();
-        let may_have_answers = !request.sent_updates.is_empty() && !request.receive_ended;
+        let may_have_answers =
+            !request.sent_updates.is_empty() && !request.stream.has_receive_ended();
         if is_answered && fetch.data == FetchData::Ended && !may_have_answers {
             self.finish_request_stream(request_id);
             self.remove_request(request_id, ResetStreamErrorCode::CANCELLED);
@@ -279,14 +280,7 @@ impl MoQSession {
 
     // --- The peer fetches
 
-    pub(super) fn on_fetch(
-        &mut self,
-        stream_id: StreamId,
-        wire_id: u64,
-        codec: MoQControlCodec,
-        fin: bool,
-        fetch: Fetch,
-    ) {
+    pub(super) fn on_fetch(&mut self, stream: RequestStream, wire_id: u64, fetch: Fetch) {
         if !self.check_peer_tokens(&fetch.params.auth_tokens) {
             return;
         }
@@ -303,7 +297,7 @@ impl MoQSession {
             });
         let range_filters = match checked {
             Ok(range_filters) => range_filters,
-            Err(error) => return self.reject_request(stream_id, FrameType::Fetch, error, fin),
+            Err(error) => return self.reject_request(stream, FrameType::Fetch, error),
         };
         let response = FetchResponse::new(
             fetch.params.group_order.unwrap_or_default(),
@@ -313,12 +307,12 @@ impl MoQSession {
             self.context.now(),
             FrameType::Fetch,
             fetch.full_track_name.clone(),
-            codec,
+            stream,
             TrackSettings::from_fetch(&fetch.params).with_range_filters(range_filters),
             Track::Publisher(TrackPublisher::for_fetch(response)),
         )
-        .on_stream(stream_id, wire_id, fin);
-        self.add_peer_request(stream_id, request, ControlMessage::Fetch(fetch));
+        .from_peer(wire_id);
+        self.add_peer_request(request, ControlMessage::Fetch(fetch));
     }
 
     pub(super) fn fetch_ok(&mut self, request_id: RequestId, mut ok: FetchOk) -> Result<(), Error> {

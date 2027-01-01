@@ -5,6 +5,7 @@ use bytes::Bytes;
 use super::MoQSession;
 use super::joining_fetch::JoiningFetch;
 use super::namespaces::check_requested_namespace;
+use super::request_stream::RequestStream;
 use super::track_receive_state::{DataHeader, DataStream};
 use crate::codec::{MoQControlCodec, MoQObjectStreamCodec, ObjectStreamItem};
 use crate::framer::{
@@ -27,7 +28,7 @@ pub(super) enum PeerStream {
     /// A subgroup, a FETCH or a fill.
     Data(Box<DataStream>),
     /// Its request has not arrived yet, or waits for the end of the setup.
-    Request(MoQControlCodec),
+    Request(RequestStream),
     /// It waits for the subscription that it names.
     JoiningFetch(Box<JoiningFetch>),
     /// Padding, or a request that has ended. What still arrives is thrown away,
@@ -84,9 +85,8 @@ impl MoQSession {
         if self.peer_streams.contains_key(&stream_id) {
             return;
         }
-        let codec = MoQControlCodec::new();
-        self.peer_streams
-            .insert(stream_id, PeerStream::Request(codec));
+        let request = PeerStream::Request(RequestStream::of_peer(stream_id));
+        self.peer_streams.insert(stream_id, request);
         if !self.control.is_setup_complete() && !self.keep_early_stream(stream_id, 0, false) {
             self.cancel_request(stream_id, ResetStreamErrorCode::EXCESSIVE_LOAD);
         }
@@ -96,7 +96,7 @@ impl MoQSession {
         let len = data.len();
         if let Some(&request_id) = self.request_streams.get(&stream_id) {
             if let Some(request) = self.requests.get_mut(&request_id) {
-                request.codec.push(data);
+                request.stream.push(data);
             }
             // An answer to us that is faster than the peer's SETUP.
             if !self.control.is_setup_complete()
@@ -109,7 +109,8 @@ impl MoQSession {
         } else {
             // A stream that we do not know has ended before.
             match self.peer_streams.get_mut(&stream_id) {
-                Some(PeerStream::Control(codec) | PeerStream::Request(codec)) => codec.push(data),
+                Some(PeerStream::Control(codec)) => codec.push(data),
+                Some(PeerStream::Request(stream)) => stream.push(data),
                 Some(PeerStream::Unknown(codec)) => {
                     codec.push(data);
                     self.last_data = self.context.now();
@@ -315,20 +316,22 @@ impl MoQSession {
     }
 
     fn read_request(&mut self, stream_id: StreamId, fin: bool) {
-        let Some(PeerStream::Request(mut codec)) = self.peer_streams.remove(&stream_id) else {
+        let Some(PeerStream::Request(mut stream)) = self.peer_streams.remove(&stream_id) else {
             return;
         };
-        let (raw, message) = match codec.poll_encoded_frame() {
-            Ok(Some(frame)) => frame,
+        if fin {
+            stream.on_receive_ended();
+        }
+        let raw = match stream.poll_frame(&self.context, &mut self.output) {
+            Ok(Some(raw)) => raw,
             Ok(None) if fin => return self.violation("a stream ends before its request"),
             Ok(None) => {
                 self.peer_streams
-                    .insert(stream_id, PeerStream::Request(codec));
+                    .insert(stream_id, PeerStream::Request(stream));
                 return;
             }
             Err(error) => return self.close_on(error),
         };
-        self.emit_frame(Direction::Received, stream_id, &message);
         let frame = match parse_frame(self.context.version(), StreamContext::None, &raw) {
             Ok(frame) => frame,
             Err(error) => return self.close_on(error),
@@ -341,19 +344,19 @@ impl MoQSession {
         }
         if self.control.is_draining() {
             let error = RequestError::new(RequestErrorCode::GOING_AWAY, "the session is ending");
-            return self.reject_request(stream_id, request, error, fin);
+            return self.reject_request(stream, request, error);
         }
         if let Some(namespace) = frame.track_namespace()
             && let Err(error) = check_requested_namespace(namespace)
         {
-            return self.reject_request(stream_id, request, error, fin);
+            return self.reject_request(stream, request, error);
         }
         match frame {
             Frame::Subscribe { subscribe, .. } => {
-                self.on_subscribe(stream_id, wire_id, codec, fin, subscribe);
+                self.on_subscribe(stream, wire_id, subscribe);
             }
             Frame::Fetch { fetch, .. } => {
-                self.on_fetch(stream_id, wire_id, codec, fin, fetch);
+                self.on_fetch(stream, wire_id, fetch);
             }
             Frame::JoiningFetch {
                 joining_request_id,
@@ -366,32 +369,30 @@ impl MoQSession {
                     joining_request_id,
                     start,
                     params,
-                    codec,
-                    fin,
-                    paused: false,
+                    stream,
                 };
                 self.on_joining_fetch(stream_id, joining);
             }
             Frame::TrackStatus { track_status, .. } => {
-                self.on_track_status(stream_id, wire_id, codec, fin, track_status);
+                self.on_track_status(stream, wire_id, track_status);
             }
             Frame::Publish {
                 track_alias,
                 publish,
                 ..
             } => {
-                self.on_publish(stream_id, wire_id, codec, fin, track_alias, publish);
+                self.on_publish(stream, wire_id, track_alias, publish);
             }
             Frame::PublishNamespace {
                 publish_namespace, ..
-            } => self.on_publish_namespace(stream_id, wire_id, codec, fin, publish_namespace),
+            } => self.on_publish_namespace(stream, wire_id, publish_namespace),
             Frame::SubscribeNamespace {
                 subscribe_namespace,
                 ..
-            } => self.on_subscribe_namespace(stream_id, wire_id, codec, fin, subscribe_namespace),
+            } => self.on_subscribe_namespace(stream, wire_id, subscribe_namespace),
             Frame::SubscribeTracks {
                 subscribe_tracks, ..
-            } => self.on_subscribe_tracks(stream_id, wire_id, codec, fin, subscribe_tracks),
+            } => self.on_subscribe_tracks(stream, wire_id, subscribe_tracks),
             _ => {} // `Frame::request` knows no others.
         }
     }
@@ -432,10 +433,9 @@ impl MoQSession {
     /// REQUEST_ERROR, then FIN. The application never sees the request.
     pub(super) fn reject_request(
         &mut self,
-        stream_id: StreamId,
+        mut stream: RequestStream,
         request: FrameType,
         error: RequestError,
-        fin: bool,
     ) {
         let request_id = self.next_peer_request();
         self.stats_rejected(request_id, request, error.error_code);
@@ -444,13 +444,18 @@ impl MoQSession {
             update: false,
         };
         match self.encode(context, Frame::RequestError(error)) {
-            Ok(message) => self.send_message(stream_id, message, true),
+            Ok(message) => {
+                let finished = stream.send(&self.context, &mut self.output, message, true);
+                self.track_finished(finished);
+            }
             // A code and a short text always fit.
             Err(_) => {
                 return self.close_with(SessionCloseErrorCode::INTERNAL_ERROR, "encoding failed");
             }
         }
-        if !fin {
+        if let Some(stream_id) = stream.stream_id()
+            && !stream.has_receive_ended()
+        {
             self.peer_streams.insert(stream_id, PeerStream::Discard);
         }
         self.check_for_close_on_drain();

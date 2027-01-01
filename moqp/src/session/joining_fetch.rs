@@ -5,15 +5,13 @@
 use bytes::Bytes;
 
 use super::MoQSession;
-use super::bidi_stream_control::{MAX_UNREAD_REQUEST_BYTES, Track};
+use super::bidi_stream_control::Track;
+use super::request_stream::RequestStream;
 use super::streams::PeerStream;
-use crate::codec::MoQControlCodec;
 use crate::compat18::{JoiningStart, joining_range};
 use crate::framer::FrameType;
 use crate::timers::TimerId;
-use crate::{
-    Fetch, FetchParameters, RequestError, RequestErrorCode, RequestId, StreamId, TransportAction,
-};
+use crate::{Fetch, FetchParameters, RequestError, RequestErrorCode, RequestId, StreamId};
 
 /// So many wait at once.
 pub(crate) const MAX_JOINING_FETCHES: usize = 16;
@@ -24,10 +22,7 @@ pub(super) struct JoiningFetch {
     pub(super) joining_request_id: u64,
     pub(super) start: JoiningStart,
     pub(super) params: FetchParameters,
-    pub(super) codec: MoQControlCodec,
-    pub(super) fin: bool,
-    /// We stopped reading it.
-    pub(super) paused: bool,
+    pub(super) stream: RequestStream,
 }
 
 /// The subscription that it names.
@@ -46,7 +41,7 @@ impl MoQSession {
         if self.joining_fetches.len() >= MAX_JOINING_FETCHES {
             let code = RequestErrorCode::EXCESSIVE_LOAD;
             let error = RequestError::new(code, "too many FETCHes wait for a subscription");
-            return self.reject_request(stream_id, FrameType::Fetch, error, joining.fin);
+            return self.reject_request(joining.stream, FrameType::Fetch, error);
         }
         self.joining_fetches.push(stream_id);
         self.peer_streams
@@ -61,15 +56,11 @@ impl MoQSession {
         let Some(PeerStream::JoiningFetch(joining)) = self.peer_streams.get_mut(&stream_id) else {
             return;
         };
-        joining.codec.push(data);
-        joining.fin |= fin;
-        if !joining.fin && !joining.paused && joining.codec.buffered() >= MAX_UNREAD_REQUEST_BYTES {
-            joining.paused = true;
-            self.act(TransportAction::SetReadable {
-                stream_id,
-                enabled: false,
-            });
+        joining.stream.push(data);
+        if fin {
+            joining.stream.on_receive_ended();
         }
+        joining.stream.limit(&self.context, &mut self.output, false);
     }
 
     fn find_joined(&self, joining_request_id: u64) -> Joined {
@@ -129,7 +120,7 @@ impl MoQSession {
                 "the subscription is paused"
             };
             let error = RequestError::new(RequestErrorCode::INVALID_RANGE, reason);
-            return self.reject_request(stream_id, FrameType::Fetch, error, joining.fin);
+            return self.reject_request(joining.stream, FrameType::Fetch, error);
         };
         let mut params = joining.params;
         params.filter = Some(range);
@@ -137,18 +128,12 @@ impl MoQSession {
             full_track_name,
             params,
         };
-        self.on_fetch(
-            stream_id,
-            joining.wire_id,
-            joining.codec,
-            joining.fin,
-            fetch,
-        );
+        self.on_fetch(joining.stream, joining.wire_id, fetch);
     }
 
     fn reject_joining_fetch(&mut self, stream_id: StreamId, error: RequestError) {
         if let Some(joining) = self.take_joining_fetch(stream_id) {
-            self.reject_request(stream_id, FrameType::Fetch, error, joining.fin);
+            self.reject_request(joining.stream, FrameType::Fetch, error);
         }
     }
 
@@ -168,15 +153,11 @@ impl MoQSession {
         ) {
             return None;
         }
-        let Some(PeerStream::JoiningFetch(joining)) = self.peer_streams.remove(&stream_id) else {
+        let Some(PeerStream::JoiningFetch(mut joining)) = self.peer_streams.remove(&stream_id)
+        else {
             return None;
         };
-        if joining.paused && !joining.fin {
-            self.act(TransportAction::SetReadable {
-                stream_id,
-                enabled: true,
-            });
-        }
+        joining.stream.limit(&self.context, &mut self.output, true);
         Some(joining)
     }
 }

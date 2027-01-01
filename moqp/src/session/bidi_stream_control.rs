@@ -7,27 +7,22 @@ use bytes::Bytes;
 
 use super::fetch::{FetchData, FetchReceiveState};
 use super::namespaces::{Namespaces, has_uri, names_a_track};
+use super::request_stream::RequestStream;
 use super::request_update::{ReceivedUpdate, SentUpdate};
 use super::track_publisher::TrackPublisher;
 use super::track_receive_state::{PausedData, SubscribeTrackReceiveState};
 use super::{MoQSession, api_error};
-use crate::codec::MoQControlCodec;
 use crate::compat18::{fin_cancels, has_max_request_updates};
 use crate::delivery_timer::DeliveryTimeouts;
 use crate::framer::{Frame, FrameType, StreamContext, parse_frame};
 use crate::timers::TimerId;
 use crate::{
-    AbsoluteLocation, AuthToken, ControlMessage, Direction, Error, Event, FetchParameters,
-    FullTrackName, GroupOrder, LocationFilter, PublishDone, PublishDoneStatusCode,
-    PublishOkParameters, PublishParameters, RangeFilters, RequestError, RequestErrorCode,
-    RequestId, RequestUpdateParameters, ResetStreamErrorCode, Role, SendPriority,
-    SessionCloseErrorCode, StreamId, SubscribeParameters, SubscribeRange, TrackNamespace,
-    TransportAction, to_subscribe_range,
+    AbsoluteLocation, AuthToken, ControlMessage, Error, Event, FetchParameters, FullTrackName,
+    GroupOrder, LocationFilter, PublishDone, PublishDoneStatusCode, PublishOkParameters,
+    PublishParameters, RangeFilters, RequestError, RequestErrorCode, RequestId,
+    RequestUpdateParameters, ResetStreamErrorCode, Role, SessionCloseErrorCode, StreamId,
+    SubscribeParameters, SubscribeRange, TrackNamespace, to_subscribe_range,
 };
-
-/// Bytes of messages that wait until we have answered what came before them.
-/// The largest message fits.
-pub(crate) const MAX_UNREAD_REQUEST_BYTES: usize = 128 << 10;
 
 /// 9.20.7.
 const DEFAULT_SUBSCRIBER_PRIORITY: u8 = 128;
@@ -42,21 +37,9 @@ pub(super) struct Request {
     pub(super) wire_id: u64,
     /// Of a request about namespaces: the namespace or the prefix, and no name.
     pub(super) full_track_name: FullTrackName,
-    /// `None`: it waits for credit, with `unsent`.
-    pub(super) stream_id: Option<StreamId>,
-    unsent: Vec<(Bytes, bool)>,
-    /// Bytes of our messages, and how many of them the transport has accepted.
-    handed: u64,
-    pub(super) written: u64,
-    pub(super) codec: MoQControlCodec,
+    pub(super) stream: RequestStream,
     /// The OK was sent or received.
     pub(super) accepted: bool,
-    /// Our half has ended, by FIN or by a reset.
-    pub(super) send_ended: bool,
-    /// The peer's half has.
-    pub(super) receive_ended: bool,
-    /// We stopped reading it.
-    paused: bool,
     pub(super) goaway_sent: bool,
     pub(super) goaway_received: bool,
     pub(super) sent_updates: VecDeque<SentUpdate>,
@@ -86,7 +69,7 @@ impl Request {
         now: Instant,
         request: FrameType,
         full_track_name: FullTrackName,
-        codec: MoQControlCodec,
+        stream: RequestStream,
         settings: TrackSettings,
         track: Track,
     ) -> Self {
@@ -95,15 +78,8 @@ impl Request {
             is_ours: false,
             wire_id: 0,
             full_track_name,
-            stream_id: None,
-            unsent: Vec::new(),
-            handed: 0,
-            written: 0,
-            codec,
+            stream,
             accepted: false,
-            send_ended: false,
-            receive_ended: false,
-            paused: false,
             goaway_sent: false,
             goaway_received: false,
             sent_updates: VecDeque::new(),
@@ -114,11 +90,9 @@ impl Request {
         }
     }
 
-    /// The peer opened this stream.
-    pub(super) fn on_stream(mut self, stream_id: StreamId, wire_id: u64, ended: bool) -> Self {
-        self.stream_id = Some(stream_id);
+    /// The peer has made it.
+    pub(super) fn from_peer(mut self, wire_id: u64) -> Self {
         self.wire_id = wire_id;
-        self.receive_ended = ended;
         self
     }
 
@@ -151,10 +125,6 @@ impl Request {
         let received = self.received_updates.iter().map(ReceivedUpdate::prefix);
         let current = &self.full_track_name.track_namespace;
         std::iter::once(current).chain(sent.chain(received).flatten())
-    }
-
-    pub(super) fn unwritten(&self) -> u64 {
-        self.handed.saturating_sub(self.written)
     }
 
     pub(super) fn is_subscription(&self) -> bool {
@@ -379,19 +349,12 @@ impl MoQSession {
             let Some(request) = self.requests.get_mut(&request_id) else {
                 continue;
             };
-            request.stream_id = Some(stream_id);
-            let unsent = std::mem::take(&mut request.unsent);
+            let finished = request
+                .stream
+                .open(&self.context, &mut self.output, stream_id);
             self.request_streams.insert(stream_id, request_id);
-            self.act(TransportAction::CreateBidiStream {
-                stream_id,
-                priority: SendPriority::Request,
-            });
-            let mut ended = false;
-            for (message, fin) in unsent {
-                ended |= fin;
-                self.send_message(stream_id, message, fin);
-            }
-            if ended {
+            self.track_finished(finished);
+            if finished.is_some() {
                 self.remove_request(request_id, ResetStreamErrorCode::CANCELLED);
             }
             // Data does not go before its request.
@@ -427,15 +390,10 @@ impl MoQSession {
         let Some(request) = self.requests.get_mut(&request_id) else {
             return;
         };
-        if request.send_ended {
-            return; // The peer has stopped listening, or PUBLISH_DONE was the end.
-        }
-        request.send_ended |= fin;
-        request.handed += message.len() as u64;
-        match request.stream_id {
-            Some(stream_id) => self.send_message(stream_id, message, fin),
-            None => request.unsent.push((message, fin)),
-        }
+        let finished = request
+            .stream
+            .send(&self.context, &mut self.output, message, fin);
+        self.track_finished(finished);
     }
 
     /// For messages of our own making, which always fit.
@@ -448,17 +406,9 @@ impl MoQSession {
 
     /// We have nothing more to say.
     pub(super) fn finish_request_stream(&mut self, request_id: RequestId) {
-        if let Some(request) = self.requests.get_mut(&request_id)
-            && !request.send_ended
-            && let Some(stream_id) = request.stream_id
-        {
-            request.send_ended = true;
-            self.act(TransportAction::WriteStreamData {
-                stream_id,
-                data: Bytes::new(),
-                fin: true,
-            });
-            self.track_egress(stream_id, None);
+        if let Some(request) = self.requests.get_mut(&request_id) {
+            let finished = request.stream.finish(&self.context, &mut self.output);
+            self.track_finished(finished);
         }
     }
 
@@ -482,9 +432,10 @@ impl MoQSession {
             let Some(request) = self.requests.get_mut(&request_id) else {
                 return;
             };
-            request.receive_ended |= std::mem::take(&mut fin);
-            let ended = request.receive_ended;
-            let pause = !may_read && request.codec.buffered() >= MAX_UNREAD_REQUEST_BYTES;
+            if std::mem::take(&mut fin) {
+                request.stream.on_receive_ended();
+            }
+            let ended = request.stream.has_receive_ended();
             if ended
                 && !request.is_ours
                 && !may_read
@@ -492,23 +443,16 @@ impl MoQSession {
             {
                 return self.on_namespace_request_finished(request_id);
             }
-            if request.paused != pause && (pause || may_read) && !ended {
-                request.paused = pause;
-                self.act(TransportAction::SetReadable {
-                    stream_id,
-                    enabled: !pause,
-                });
-            }
+            request
+                .stream
+                .limit(&self.context, &mut self.output, may_read);
             if !may_read {
                 return;
             }
-            let Some(request) = self.requests.get_mut(&request_id) else {
-                return;
-            };
-            let (raw, message) = match request.codec.poll_encoded_frame() {
-                Ok(Some(frame)) => frame,
+            let raw = match request.stream.poll_frame(&self.context, &mut self.output) {
+                Ok(Some(raw)) => raw,
                 Ok(None) if !ended => return,
-                Ok(None) if request.codec.buffered() > 0 => {
+                Ok(None) if request.stream.buffered() > 0 => {
                     return self.violation("a stream ends inside a message");
                 }
                 Ok(None) => return self.on_request_fin(request_id),
@@ -517,7 +461,6 @@ impl MoQSession {
             // A REQUEST_OK answers the request itself only once.
             let update = request.accepted;
             let context = Self::context(request, update);
-            self.emit_frame(Direction::Received, stream_id, &message);
             match parse_frame(self.context.version(), context, &raw) {
                 Ok(frame) => self.on_request_frame(request_id, frame),
                 Err(error) => return self.close_on(error),
@@ -649,7 +592,7 @@ impl MoQSession {
         let Some(request) = self.requests.get_mut(&request_id) else {
             return;
         };
-        request.receive_ended = true;
+        request.stream.on_receive_ended();
         // After PUBLISH_DONE, nothing is missing on this stream.
         if request.is_publisher() || !request.is_ending() {
             self.stats_ended(request_id, false);
@@ -670,9 +613,7 @@ impl MoQSession {
         let Some(request) = self.requests.get_mut(&request_id) else {
             return;
         };
-        if !std::mem::replace(&mut request.send_ended, true) {
-            self.act(TransportAction::ResetStream { stream_id, code });
-        }
+        request.stream.reset(&self.context, &mut self.output, code);
         if let Some(request) = self.requests.get(&request_id)
             && request.is_served_by_us()
         {
@@ -711,18 +652,12 @@ impl MoQSession {
 
     /// Ends both halves without a message, and forgets the request.
     pub(super) fn abandon_request(&mut self, request_id: RequestId, code: ResetStreamErrorCode) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get_mut(&request_id) else {
             return;
         };
-        if let Some(stream_id) = request.stream_id {
-            let (send_ended, receive_ended) = (request.send_ended, request.receive_ended);
-            if !send_ended {
-                self.act(TransportAction::ResetStream { stream_id, code });
-            }
-            if !receive_ended {
-                self.act(TransportAction::StopSending { stream_id, code });
-            }
-        }
+        request
+            .stream
+            .abandon(&self.context, &mut self.output, code);
         self.remove_request(request_id, code);
         self.check_for_close_on_drain();
     }
@@ -825,23 +760,14 @@ impl MoQSession {
         if paused.is_some_and(PausedData::is_empty) {
             self.paused_requests.remove(&request_id);
         }
-        match request.stream_id {
+        match request.stream.stream_id() {
             Some(stream_id) => {
                 self.request_streams.remove(&stream_id);
                 self.early_streams.remove(stream_id);
             }
             None => self.waiting_requests.retain(|id| *id != request_id),
         }
-        // Nobody reads the rest, but it must not block the connection.
-        if let Some(stream_id) = request.stream_id
-            && request.paused
-            && !request.receive_ended
-        {
-            self.act(TransportAction::SetReadable {
-                stream_id,
-                enabled: true,
-            });
-        }
+        request.stream.release(&self.context, &mut self.output);
         // A FETCH may have waited for it.
         self.check_joining_fetches();
     }

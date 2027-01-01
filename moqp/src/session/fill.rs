@@ -9,10 +9,11 @@ use bytes::BytesMut;
 use super::bidi_stream_control::{Request, Track, TrackSettings};
 use super::fetch::{FetchData, FetchReceiveState, to_reset_code};
 use super::fetch_stream::ExpectedFetch;
+use super::request_stream::RequestStream;
 use super::stream_publisher::{FetchStream, StreamPublisher};
 use super::track_publisher::MAX_HEADER_BYTES;
 use super::{MoQSession, api_error};
-use crate::codec::{MoQControlCodec, MoQObjectStreamWriter};
+use crate::codec::MoQObjectStreamWriter;
 use crate::compat18::{FetchType, JoiningStart, fill_to_18, fills_are_fetches};
 use crate::framer::{Frame, FrameType, StreamContext};
 use crate::timers::TimerId;
@@ -148,7 +149,7 @@ impl MoQSession {
             self.context.now(),
             FrameType::Fetch,
             fetch.full_track_name.clone(),
-            MoQControlCodec::new(),
+            RequestStream::waiting(),
             TrackSettings::from_fetch(&fetch.params),
             Track::Fetch(FetchReceiveState {
                 fill_of: Some(subscription),

@@ -762,7 +762,7 @@ impl MoQSession {
             self.on_object_sent(request_id, header);
             return Ok(());
         }
-        let is_on_wire = request.stream_id.is_some();
+        let is_on_wire = request.stream.stream_id().is_some();
         let timeouts = publisher.timeouts.effective(request.settings.timeouts());
         let deadline = timeouts.datagram_deadline(at);
         let is_late = deadline.is_some_and(|deadline| deadline <= self.context.now());

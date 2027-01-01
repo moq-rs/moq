@@ -3,10 +3,10 @@
 use super::MoQSession;
 use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
 use super::namespaces::check_published_namespace;
+use super::request_stream::RequestStream;
 use super::request_update::check_new_group_request;
 use super::track_publisher::TrackPublisher;
 use super::track_receive_state::SubscribeTrackReceiveState;
-use crate::codec::MoQControlCodec;
 use crate::compat18::{
     allows_one_subscription_per_track, apply_publish_ok, check_publish_done, split_publish_ok,
 };
@@ -15,7 +15,7 @@ use crate::timers::TimerId;
 use crate::track_properties::check_track;
 use crate::{
     ControlMessage, Error, Event, Extensions, FullTrackName, MoQStatsEvent, PublishDone, PublishOk,
-    PublishRequest, RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, StreamId,
+    PublishRequest, RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode,
     TrackProperties,
 };
 
@@ -46,7 +46,7 @@ impl MoQSession {
             self.context.now(),
             FrameType::Publish,
             publish.full_track_name.clone(),
-            MoQControlCodec::new(),
+            RequestStream::waiting(),
             TrackSettings::from_publish(&publish.params, largest).with_range_filters(range_filters),
             Track::Publisher(TrackPublisher::new(track_alias, largest, &properties)),
         );
@@ -118,14 +118,14 @@ impl MoQSession {
         let Some(request) = self.requests.get(&request_id) else {
             return;
         };
-        let is_on_wire = request.stream_id.is_some();
+        let is_on_wire = request.stream.stream_id().is_some();
         let Track::Publisher(publisher) = &request.track else {
             return;
         };
         let Some(publish_done) = &publisher.publish_done else {
             return;
         };
-        if !publisher.streams.is_empty() || request.send_ended {
+        if !publisher.streams.is_empty() || request.stream.has_send_ended() {
             return;
         }
         let frame = Frame::PublishDone {
@@ -158,10 +158,8 @@ impl MoQSession {
 
     pub(super) fn on_publish(
         &mut self,
-        stream_id: StreamId,
+        stream: RequestStream,
         wire_id: u64,
-        codec: MoQControlCodec,
-        fin: bool,
         track_alias: u64,
         publish: PublishRequest,
     ) {
@@ -187,7 +185,7 @@ impl MoQSession {
             Ok(properties) => properties,
             Err(error) => {
                 self.end_alias(track_alias);
-                return self.reject_request(stream_id, FrameType::Publish, error, fin);
+                return self.reject_request(stream, FrameType::Publish, error);
             }
         };
         let mut subscriber = SubscribeTrackReceiveState::default();
@@ -200,13 +198,13 @@ impl MoQSession {
             self.context.now(),
             FrameType::Publish,
             publish.full_track_name.clone(),
-            codec,
+            stream,
             settings,
             Track::Subscriber(subscriber),
         )
-        .on_stream(stream_id, wire_id, fin);
+        .from_peer(wire_id);
         let message = ControlMessage::Publish(publish);
-        let request_id = self.add_peer_request(stream_id, request, message);
+        let request_id = self.add_peer_request(request, message);
         self.add_alias(request_id, track_alias);
     }
 
@@ -256,7 +254,7 @@ impl MoQSession {
         }
         self.note_filter(request_id, filter);
         self.stats(request_id, MoQStatsEvent::PublishOk);
-        let send_ended = |request: &Request| request.send_ended;
+        let send_ended = |request: &Request| request.stream.has_send_ended();
         if let Some(update) = update
             && !self.requests.get(&request_id).is_some_and(send_ended)
         {

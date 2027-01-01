@@ -6,12 +6,12 @@ use std::collections::BTreeSet;
 use bytes::Bytes;
 
 use super::bidi_stream_control::{Request, Track, TrackSettings};
+use super::request_stream::RequestStream;
 use super::{MoQSession, api_error};
-use crate::codec::MoQControlCodec;
 use crate::framer::{Frame, FrameType, StreamContext, is_name_too_long};
 use crate::{
     ControlMessage, Error, Event, FullTrackName, MoQStatsEvent, RequestError, RequestErrorCode,
-    RequestId, ResetStreamErrorCode, StreamId, TrackNamespace,
+    RequestId, ResetStreamErrorCode, TrackNamespace,
 };
 
 /// What a namespace takes in memory, next to its fields.
@@ -112,13 +112,13 @@ impl MoQSession {
         request: FrameType,
         namespace: TrackNamespace,
         settings: TrackSettings,
-        codec: MoQControlCodec,
+        stream: RequestStream,
     ) -> Request {
         Request::new(
             self.context.now(),
             request,
             FullTrackName::new(namespace, ""),
-            codec,
+            stream,
             settings,
             Track::Namespaces(Namespaces::default()),
         )
@@ -134,8 +134,8 @@ impl MoQSession {
         frame: Frame,
     ) -> Result<(), Error> {
         let message = self.encode(StreamContext::None, frame)?;
-        let codec = MoQControlCodec::new();
-        let request = self.new_namespace_request(request, namespace, settings, codec);
+        let stream = RequestStream::waiting();
+        let request = self.new_namespace_request(request, namespace, settings, stream);
         self.add_our_request(request_id, request, message);
         Ok(())
     }
@@ -143,22 +143,21 @@ impl MoQSession {
     #[allow(clippy::too_many_arguments)] // What a request comes with.
     pub(super) fn add_namespace_request(
         &mut self,
-        stream_id: StreamId,
+        stream: RequestStream,
         wire_id: u64,
-        codec: MoQControlCodec,
-        fin: bool,
         request: FrameType,
         namespace: TrackNamespace,
         settings: TrackSettings,
         message: ControlMessage,
     ) {
+        let ended = stream.stream_id().filter(|_| stream.has_receive_ended());
         let request = self
-            .new_namespace_request(request, namespace, settings, codec)
-            .on_stream(stream_id, wire_id, fin);
-        self.add_peer_request(stream_id, request, message);
-        if fin {
+            .new_namespace_request(request, namespace, settings, stream)
+            .from_peer(wire_id);
+        self.add_peer_request(request, message);
+        if let Some(stream_id) = ended {
             // At draft 18, it may be cancelled already.
-            self.read_request_stream(stream_id, true);
+            self.read_request_stream(stream_id, false);
         }
     }
 
@@ -277,7 +276,7 @@ impl MoQSession {
         self.queue_on_request(request_id, message, false);
         let limit = self.context.settings().max_namespace_bytes as u64;
         let request = self.requests.get(&request_id);
-        if request.is_some_and(|request| request.unwritten() > limit) {
+        if request.is_some_and(|request| request.stream.unwritten() > limit) {
             let code = ResetStreamErrorCode::TOO_FAR_BEHIND;
             self.emit_cancel(request_id, code);
             self.abandon_request(request_id, code);

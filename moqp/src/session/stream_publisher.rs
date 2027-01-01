@@ -475,7 +475,7 @@ impl MoQSession {
     pub(super) fn wait_for_credit(&mut self, request_id: RequestId, data_stream_id: DataStreamId) {
         let (lane, subscriber) = self.lane_of(request_id, data_stream_id);
         let request = self.requests.get(&request_id);
-        if request.is_some_and(|request| request.stream_id.is_some())
+        if request.is_some_and(|request| request.stream.stream_id().is_some())
             && let Some(stream) = self.stream(request_id, data_stream_id)
             && stream.stream_id.is_none()
             && stream.not_begun.is_none()
@@ -838,7 +838,7 @@ impl MoQSession {
         } else if let Some(request_id) = self.request_streams.get(&stream_id)
             && let Some(request) = self.requests.get_mut(request_id)
         {
-            request.written = request.written.max(total);
+            request.stream.on_written(total);
         }
     }
 

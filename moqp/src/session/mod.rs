@@ -23,6 +23,7 @@ mod output;
 mod publish;
 mod publish_namespace;
 pub(crate) mod range_filters;
+pub(crate) mod request_stream;
 mod request_update;
 pub(crate) mod setup;
 mod stream_credit;
@@ -46,6 +47,7 @@ use self::context::Context;
 use self::control_streams::ControlStreams;
 use self::fetch_stream::ExpectedFetch;
 use self::output::Output;
+use self::request_stream::Finished;
 use self::stream_credit::StreamCredit;
 use self::stream_publisher::{SendRoom, UnsentBytes};
 use self::streams::{EarlyStreams, PeerStream};
@@ -479,6 +481,13 @@ impl MoQSession {
 
     // --- Output
 
+    /// A control or request stream has our FIN.
+    fn track_finished(&mut self, finished: Finished) {
+        if let Some(stream_id) = finished {
+            self.track_egress(stream_id, None);
+        }
+    }
+
     fn act(&mut self, action: TransportAction) {
         self.output.act(&self.context, action);
     }
@@ -500,15 +509,6 @@ impl MoQSession {
 
     fn encode(&self, context: StreamContext, frame: Frame) -> Result<Bytes, Error> {
         self.context.encode(context, frame)
-    }
-
-    /// Sends one control message, on the control stream or a request stream.
-    fn send_message(&mut self, stream_id: StreamId, message: Bytes, fin: bool) {
-        self.output
-            .send_message(&self.context, stream_id, message, fin);
-        if fin {
-            self.track_egress(stream_id, None);
-        }
     }
 
     fn arm(&mut self, id: TimerId, after: Duration) {

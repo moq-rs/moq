@@ -3,11 +3,11 @@
 
 use super::bidi_stream_control::{TrackSettings, check_our_tokens};
 use super::namespaces::join;
+use super::request_stream::RequestStream;
 use super::{MoQSession, api_error};
-use crate::codec::MoQControlCodec;
 use crate::framer::{Frame, FrameType};
 use crate::{
-    ControlMessage, Error, Event, MoQStatsEvent, PublishBlocked, RangeFilters, RequestId, StreamId,
+    ControlMessage, Error, Event, MoQStatsEvent, PublishBlocked, RangeFilters, RequestId,
     SubscribeTracks, SubscribeTracksOk, SubscribeTracksParameters,
 };
 
@@ -71,10 +71,8 @@ impl MoQSession {
 
     pub(super) fn on_subscribe_tracks(
         &mut self,
-        stream_id: StreamId,
+        stream: RequestStream,
         wire_id: u64,
-        codec: MoQControlCodec,
-        fin: bool,
         subscribe_tracks: SubscribeTracks,
     ) {
         let params = &subscribe_tracks.params;
@@ -91,13 +89,11 @@ impl MoQSession {
             });
         let range_filters = match checked {
             Ok(range_filters) => range_filters,
-            Err(error) => return self.reject_request(stream_id, KIND, error, fin),
+            Err(error) => return self.reject_request(stream, KIND, error),
         };
         let settings = settings_for_tracks(params, range_filters);
         let message = ControlMessage::SubscribeTracks(subscribe_tracks);
-        self.add_namespace_request(
-            stream_id, wire_id, codec, fin, KIND, prefix, settings, message,
-        );
+        self.add_namespace_request(stream, wire_id, KIND, prefix, settings, message);
     }
 
     pub(super) fn subscribe_tracks_ok(

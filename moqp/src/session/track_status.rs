@@ -1,21 +1,21 @@
 //! TRACK_STATUS (9.13): one question, one answer, and nothing more.
 
 use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
+use super::request_stream::RequestStream;
 use super::{MoQSession, api_error};
-use crate::codec::MoQControlCodec;
 use crate::framer::{Frame, FrameType, StreamContext};
 use crate::{
-    ControlMessage, Error, Event, MoQStatsEvent, RequestId, ResetStreamErrorCode, StreamId,
-    TrackProperties, TrackStatus, TrackStatusOk,
+    ControlMessage, Error, Event, MoQStatsEvent, RequestId, ResetStreamErrorCode, TrackProperties,
+    TrackStatus, TrackStatusOk,
 };
 
 impl MoQSession {
-    fn new_track_status(&self, track_status: &TrackStatus, codec: MoQControlCodec) -> Request {
+    fn new_track_status(&self, track_status: &TrackStatus, stream: RequestStream) -> Request {
         Request::new(
             self.context.now(),
             FrameType::TrackStatus,
             track_status.full_track_name.clone(),
-            codec,
+            stream,
             TrackSettings::without_data().with_properties(track_status.params.include_properties),
             Track::Status,
         )
@@ -28,7 +28,7 @@ impl MoQSession {
     ) -> Result<(), Error> {
         self.check_new_request(request_id)?;
         check_our_tokens(&track_status.params.auth_tokens)?;
-        let request = self.new_track_status(&track_status, MoQControlCodec::new());
+        let request = self.new_track_status(&track_status, RequestStream::waiting());
         let frame = Frame::TrackStatus {
             request_id: self.next_request_id,
             track_status,
@@ -40,21 +40,15 @@ impl MoQSession {
 
     pub(super) fn on_track_status(
         &mut self,
-        stream_id: StreamId,
+        stream: RequestStream,
         wire_id: u64,
-        codec: MoQControlCodec,
-        fin: bool,
         track_status: TrackStatus,
     ) {
         if self.check_peer_tokens(&track_status.params.auth_tokens) {
             let request = self
-                .new_track_status(&track_status, codec)
-                .on_stream(stream_id, wire_id, fin);
-            self.add_peer_request(
-                stream_id,
-                request,
-                ControlMessage::TrackStatus(track_status),
-            );
+                .new_track_status(&track_status, stream)
+                .from_peer(wire_id);
+            self.add_peer_request(request, ControlMessage::TrackStatus(track_status));
         }
     }
 

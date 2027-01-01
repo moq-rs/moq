@@ -2,15 +2,15 @@
 
 use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
 use super::namespaces::{has_uri, names_a_track};
+use super::request_stream::RequestStream;
 use super::track_publisher::TrackPublisher;
 use super::track_receive_state::SubscribeTrackReceiveState;
 use super::{MoQSession, api_error};
-use crate::codec::MoQControlCodec;
 use crate::compat18::allows_one_subscription_per_track;
 use crate::framer::{Frame, FrameType, StreamContext};
 use crate::{
     ControlMessage, Error, Event, Extensions, FullTrackName, MoQStatsEvent, RangeFilters,
-    RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, Role, StreamId, SubscribeOk,
+    RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, Role, SubscribeOk,
     SubscribeRequest, TrackProperties, to_subscribe_range,
 };
 
@@ -42,7 +42,7 @@ impl MoQSession {
             self.context.now(),
             FrameType::Subscribe,
             subscribe.full_track_name.clone(),
-            MoQControlCodec::new(),
+            RequestStream::waiting(),
             settings,
             Track::Subscriber(SubscribeTrackReceiveState::default()),
         );
@@ -123,10 +123,8 @@ impl MoQSession {
 
     pub(super) fn on_subscribe(
         &mut self,
-        stream_id: StreamId,
+        stream: RequestStream,
         wire_id: u64,
-        codec: MoQControlCodec,
-        fin: bool,
         subscribe: SubscribeRequest,
     ) {
         if !self.check_peer_tokens(&subscribe.params.auth_tokens) {
@@ -147,32 +145,33 @@ impl MoQSession {
         let range_filters = match checked {
             Ok(range_filters) => range_filters,
             Err(error) => {
-                return self.reject_request(stream_id, FrameType::Subscribe, error, fin);
+                return self.reject_request(stream, FrameType::Subscribe, error);
             }
         };
         let request = Request::new(
             self.context.now(),
             FrameType::Subscribe,
             subscribe.full_track_name.clone(),
-            codec,
+            stream,
             TrackSettings::from_subscribe(params, None)
                 .with_range_filters(range_filters)
                 .with_properties(params.include_properties),
             Track::Publisher(TrackPublisher::unanswered(params.fill.clone())),
         )
-        .on_stream(stream_id, wire_id, fin);
-        self.add_peer_request(stream_id, request, ControlMessage::Subscribe(subscribe));
+        .from_peer(wire_id);
+        self.add_peer_request(request, ControlMessage::Subscribe(subscribe));
     }
 
     pub(super) fn add_peer_request(
         &mut self,
-        stream_id: StreamId,
         request: Request,
         message: ControlMessage,
     ) -> RequestId {
         let request_id = self.next_peer_request();
+        if let Some(stream_id) = request.stream.stream_id() {
+            self.request_streams.insert(stream_id, request_id);
+        }
         self.requests.insert(request_id, request);
-        self.request_streams.insert(stream_id, request_id);
         self.emit(Event::Control {
             request_id,
             message,
@@ -233,7 +232,7 @@ impl MoQSession {
     pub(super) fn accept(&mut self, request_id: RequestId) {
         if let Some(request) = self.requests.get_mut(&request_id) {
             request.accepted = true;
-            if let Some(stream_id) = request.stream_id {
+            if let Some(stream_id) = request.stream.stream_id() {
                 self.read_request_stream(stream_id, false);
             }
         }

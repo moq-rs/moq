@@ -70,7 +70,7 @@ impl MoQSession {
         if request.goaway_sent {
             return Err(api_error("a second GOAWAY is not allowed"));
         }
-        if request.send_ended || request.is_publisher() && request.is_ending() {
+        if request.stream.has_send_ended() || request.is_publisher() && request.is_ending() {
             return Err(api_error("the request is ending already"));
         }
         if !request.is_ours && !request.accepted {

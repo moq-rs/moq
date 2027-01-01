@@ -94,7 +94,7 @@ impl MoQSession {
         if request.is_ending() {
             return Err(Error::UnknownId); // The last of it is on its way.
         }
-        if !request.accepted || request.send_ended {
+        if !request.accepted || request.stream.has_send_ended() {
             return Err(api_error("the request is not established"));
         }
         // The peer's SETUP is there: it has sent the OK, or the request.
@@ -325,7 +325,7 @@ impl MoQSession {
         }
         // At draft 18, more of them may have waited for this.
         if let Some(request) = self.requests.get(&request_id)
-            && let Some(stream_id) = request.stream_id
+            && let Some(stream_id) = request.stream.stream_id()
         {
             self.read_request_stream(stream_id, false);
         }

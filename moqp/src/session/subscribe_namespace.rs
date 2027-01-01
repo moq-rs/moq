@@ -2,12 +2,12 @@
 
 use super::bidi_stream_control::{Track, TrackSettings, check_our_tokens};
 use super::namespaces::{Namespaces, check_published_namespace, join};
+use super::request_stream::RequestStream;
 use super::{MoQSession, api_error};
-use crate::codec::MoQControlCodec;
 use crate::framer::{Frame, FrameType};
 use crate::{
     ControlMessage, Error, Event, MoQStatsEvent, Namespace, NamespaceDone, RequestId,
-    ResetStreamErrorCode, StreamId, SubscribeNamespace, SubscribeNamespaceOk, TrackNamespace,
+    ResetStreamErrorCode, SubscribeNamespace, SubscribeNamespaceOk, TrackNamespace,
 };
 
 const KIND: FrameType = FrameType::SubscribeNamespace;
@@ -93,10 +93,8 @@ impl MoQSession {
 
     pub(super) fn on_subscribe_namespace(
         &mut self,
-        stream_id: StreamId,
+        stream: RequestStream,
         wire_id: u64,
-        codec: MoQControlCodec,
-        fin: bool,
         subscribe_namespace: SubscribeNamespace,
     ) {
         if !self.check_peer_tokens(&subscribe_namespace.auth_tokens) {
@@ -104,11 +102,11 @@ impl MoQSession {
         }
         let prefix = subscribe_namespace.track_namespace_prefix.clone();
         if let Err(error) = self.check_peer_prefix(KIND, &prefix, None) {
-            return self.reject_request(stream_id, KIND, error, fin);
+            return self.reject_request(stream, KIND, error);
         }
         let message = ControlMessage::SubscribeNamespace(subscribe_namespace);
         let none = TrackSettings::without_data();
-        self.add_namespace_request(stream_id, wire_id, codec, fin, KIND, prefix, none, message);
+        self.add_namespace_request(stream, wire_id, KIND, prefix, none, message);
     }
 
     pub(super) fn subscribe_namespace_ok(
