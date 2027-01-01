@@ -149,8 +149,9 @@ enum Reader {
     Fetch(FetchId),
 }
 
+/// A session, with what the relay knows of it.
 #[derive(Debug, Default)]
-struct Session {
+struct Peer {
     requests: BTreeMap<RequestId, Request>,
     next_request: u64,
     /// It has sent GOAWAY, so it gets no new requests.
@@ -200,7 +201,7 @@ enum TimerId {
 pub struct MoQRelay {
     settings: RelaySettings,
     now: Instant,
-    sessions: BTreeMap<SessionId, Session>,
+    peers: BTreeMap<SessionId, Peer>,
     commands: VecDeque<SessionMessage<Command>>,
     /// Those that are not full, and have something to read.
     ready: BTreeSet<SessionId>,
@@ -244,7 +245,7 @@ impl MoQRelay {
     pub fn new(now: Instant, settings: RelaySettings) -> Self {
         Self {
             now,
-            sessions: BTreeMap::new(),
+            peers: BTreeMap::new(),
             commands: VecDeque::new(),
             ready: BTreeSet::new(),
             timers: Timers::default(),
@@ -295,7 +296,7 @@ impl MoQRelay {
     #[cfg(test)]
     pub(crate) fn leftovers(&self) -> Vec<(&'static str, usize)> {
         let mut leftovers = vec![
-            ("sessions", self.sessions.len()),
+            ("sessions", self.peers.len()),
             ("commands", self.commands.len()),
             ("ready sessions", self.ready.len()),
             ("timers", usize::from(self.timers.next().is_some())),
@@ -315,7 +316,7 @@ impl MoQRelay {
 
     /// Adds a session. This comes before anything else about it, and only once.
     pub fn add_session(&mut self, session_id: SessionId) {
-        self.sessions.entry(session_id).or_default();
+        self.peers.entry(session_id).or_default();
     }
 
     /// Removes a session that is gone. `Event::Closed` does the same.
@@ -323,16 +324,16 @@ impl MoQRelay {
     /// Its subscriptions end, and other publishers take over its tracks if there are any.
     pub fn remove_session(&mut self, session_id: SessionId) {
         // The rest must not choose it any more.
-        if let Some(session) = self.sessions.get_mut(&session_id) {
+        if let Some(session) = self.peers.get_mut(&session_id) {
             session.is_going_away = true;
         }
-        while let Some(session) = self.sessions.get(&session_id)
+        while let Some(session) = self.peers.get(&session_id)
             && let Some((request_id, _)) = session.requests.first_key_value()
         {
             let request_id = *request_id;
             self.on_request_gone(session_id, request_id);
         }
-        self.sessions.remove(&session_id);
+        self.peers.remove(&session_id);
         self.ready.remove(&session_id);
         self.commands.retain(|c| c.session_id != session_id);
     }
@@ -340,25 +341,25 @@ impl MoQRelay {
     /// Says that there may be room for more streams in a session, after it has refused to begin
     /// one.
     pub fn session_ready(&mut self, session_id: SessionId) {
-        if let Some(session) = self.sessions.get_mut(&session_id) {
+        if let Some(session) = self.peers.get_mut(&session_id) {
             session.is_full = false;
             self.ready.insert(session_id);
         }
     }
 
     fn request(&self, key: RequestKey) -> Option<&Request> {
-        self.sessions.get(&key.0)?.requests.get(&key.1)
+        self.peers.get(&key.0)?.requests.get(&key.1)
     }
 
     fn set_request(&mut self, key: RequestKey, request: Request) {
-        if let Some(session) = self.sessions.get_mut(&key.0) {
+        if let Some(session) = self.peers.get_mut(&key.0) {
             session.requests.insert(key.1, request);
         }
     }
 
     /// Nothing more goes there, and nothing that comes from there counts.
     fn remove_request(&mut self, key: RequestKey) -> Option<Request> {
-        let session = self.sessions.get_mut(&key.0)?;
+        let session = self.peers.get_mut(&key.0)?;
         session.refused.retain(|(id, _), _| *id != key.1);
         session.requests.remove(&key.1)
     }
@@ -383,7 +384,7 @@ impl MoQRelay {
         what: Request,
         message: ControlMessage,
     ) -> RequestId {
-        let session = self.sessions.entry(session_id).or_default();
+        let session = self.peers.entry(session_id).or_default();
         session.next_request += 1;
         let request_id = RequestId::Local(session.next_request);
         session.requests.insert(request_id, what);
@@ -393,12 +394,12 @@ impl MoQRelay {
 
     /// If it takes new requests.
     fn is_usable(&self, session_id: SessionId) -> bool {
-        let session = self.sessions.get(&session_id);
+        let session = self.peers.get(&session_id);
         session.is_some_and(|session| !session.is_going_away)
     }
 
     fn mark_ready(&mut self, session_id: SessionId, reader: Reader) {
-        if let Some(session) = self.sessions.get_mut(&session_id) {
+        if let Some(session) = self.peers.get_mut(&session_id) {
             session.ready.insert(reader);
             if !session.is_full {
                 self.ready.insert(session_id);
@@ -432,7 +433,7 @@ impl MoQRelay {
                 ..
             } => self.on_delivery_cancelled((session_id, request_id), data_stream_id),
             Event::Goaway(_) => {
-                if let Some(session) = self.sessions.get_mut(&session_id) {
+                if let Some(session) = self.peers.get_mut(&session_id) {
                     session.is_going_away = true;
                 }
             }
@@ -541,7 +542,7 @@ impl MoQRelay {
 
     fn on_flow_control(&mut self, key: RequestKey, stream: DataStreamId, state: FlowControlState) {
         if state == FlowControlState::Unblocked
-            && let Some(session) = self.sessions.get_mut(&key.0)
+            && let Some(session) = self.peers.get_mut(&key.0)
             && let Some((_, is_blocked)) = session.refused.get_mut(&(key.1, stream))
         {
             *is_blocked = false;
@@ -565,7 +566,7 @@ impl MoQRelay {
     }
 
     fn on_delivery_cancelled(&mut self, key: RequestKey, stream: DataStreamId) {
-        if let Some(session) = self.sessions.get_mut(&key.0) {
+        if let Some(session) = self.peers.get_mut(&key.0) {
             session.refused.remove(&(key.1, stream));
         }
         match self.reader(key, stream) {
@@ -621,7 +622,7 @@ impl MoQRelay {
     fn poll_data(&mut self) -> Option<SessionMessage<TrackData>> {
         loop {
             let session_id = *self.ready.first()?;
-            let session = self.sessions.get_mut(&session_id);
+            let session = self.peers.get_mut(&session_id);
             let Some(session) = session.filter(|session| !session.is_full) else {
                 self.ready.remove(&session_id);
                 continue;
@@ -645,7 +646,7 @@ impl MoQRelay {
             match data {
                 Some(data) => return Some(SessionMessage::new(session_id, data)),
                 None => {
-                    if let Some(session) = self.sessions.get_mut(&session_id) {
+                    if let Some(session) = self.peers.get_mut(&session_id) {
                         session.ready.remove(&reader);
                     }
                 }
@@ -746,7 +747,7 @@ impl MoQRelay {
         let too_far_behind = Error::MoQPublishError(MoQPublishError::TooFarBehind);
         if error == too_far_behind
             && let Some(stream) = stream
-            && let Some(session) = self.sessions.get_mut(&session_id)
+            && let Some(session) = self.peers.get_mut(&session_id)
         {
             let is_begin = matches!(
                 data.item,
@@ -809,7 +810,7 @@ impl MoQRelay {
     fn write_first(&mut self, key: RequestKey, item: TrackItem) {
         // Items without a stream need a name here, too.
         let stream = item.data_stream_id().unwrap_or(DataStreamId::new(u64::MAX));
-        if let Some(session) = self.sessions.get_mut(&key.0) {
+        if let Some(session) = self.peers.get_mut(&key.0) {
             session.refused.insert((key.1, stream), (item, false));
             self.ready.insert(key.0);
         }
@@ -848,7 +849,7 @@ impl MoQRelay {
     /// Asks the peers of all sessions to go. The sessions end when their requests have ended, or
     /// after the timeout.
     pub fn goaway(&mut self, goaway: &Goaway) {
-        for session_id in self.sessions.keys() {
+        for session_id in self.peers.keys() {
             let command = Command::Goaway(goaway.clone());
             self.commands
                 .push_back(SessionMessage::new(*session_id, command));
@@ -912,7 +913,7 @@ impl sansio::Protocol<Timed<SessionMessage<TrackData>>, (), Timed<SessionMessage
 
     fn close(&mut self, now: Instant) -> Result<(), Error> {
         self.advance(now);
-        for session_id in self.sessions.keys().copied().collect::<Vec<_>>() {
+        for session_id in self.peers.keys().copied().collect::<Vec<_>>() {
             self.remove_session(session_id);
         }
         Ok(())

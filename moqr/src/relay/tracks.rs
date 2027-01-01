@@ -612,7 +612,7 @@ impl MoQRelay {
         };
         for (id, subscriber) in &track.subscribers {
             let session_id = subscriber.key.0;
-            if let Some(session) = self.sessions.get_mut(&session_id) {
+            if let Some(session) = self.peers.get_mut(&session_id) {
                 session.ready.insert(Reader::Subscriber(track_id, *id));
                 if !session.is_full {
                     self.ready.insert(session_id);
