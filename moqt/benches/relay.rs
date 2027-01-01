@@ -16,6 +16,7 @@
 //! | `audio/T/S` | the same with 50 objects a second of 200 bytes |
 //! | `fetch/F` | `video/1/1`, and `F` sessions that FETCH 20 MB each from another publisher, again and again |
 //! | `same/F` | the same, but the session of the subscriber also has the FETCHes |
+//! | `tiny/F` | like `fetch/F`, but all FETCH the same 40,000 objects of one byte, which the cache has |
 //! | `stuck/F` | like `fetch/F`, but nobody reads what the FETCHes bring |
 
 #[allow(dead_code)]
@@ -53,9 +54,10 @@ use sockets::{Certificate, Kind};
 const WARM_UP: Duration = Duration::from_secs(1);
 const MEASURE: Duration = Duration::from_secs(3);
 const RELAY_THREADS: usize = 4;
-/// Of the track for the FETCHes.
-const OLD_OBJECTS: u64 = 1000;
-const OLD_OBJECT_BYTES: usize = 20_000;
+/// For the FETCHes: how many there are, and how long each of them is. The cache has no room for these.
+const LARGE: (u64, usize) = (1_000, 20_000);
+/// For these, it has.
+const TINY: (u64, usize) = (40_000, 1);
 
 // --- Times
 
@@ -140,6 +142,7 @@ struct Workload {
     interval: Duration,
     size: usize,
     fetches: usize,
+    old_objects: (u64, usize),
     /// Whether the session of the subscriber has the FETCHes, too.
     is_same_session: bool,
     is_stuck: bool,
@@ -235,12 +238,15 @@ async fn publish(
     Ok(())
 }
 
-async fn serve_fetch(request: IncomingRequest<Fetch>) -> Result<(), Error> {
-    let end = AbsoluteLocation::new(0, OLD_OBJECTS - 1);
+async fn serve_fetch(
+    request: IncomingRequest<Fetch>,
+    (objects, size): (u64, usize),
+) -> Result<(), Error> {
+    let end = AbsoluteLocation::new(0, objects - 1);
     let mut fetch = request.accept(FetchOk::new(end, true))?;
     let mut stream = fetch.begin_fetch().await?;
-    let payload = Bytes::from(vec![7; OLD_OBJECT_BYTES]);
-    for object in 0..OLD_OBJECTS {
+    let payload = Bytes::from(vec![7; size]);
+    for object in 0..objects {
         stream.object(header(0, object), payload.clone()).await?;
     }
     stream.end_of_fetch()
@@ -253,7 +259,7 @@ async fn serve(session: MoQTSession, workload: Workload, start: Instant) -> Resu
                 tokio::spawn(publish(request, workload, start));
             }
             Request::Fetch(request) => {
-                tokio::spawn(serve_fetch(request));
+                tokio::spawn(serve_fetch(request, workload.old_objects));
             }
             other => panic!("{other:?}"),
         }
@@ -271,7 +277,7 @@ async fn subscribe(
 ) -> Result<(), Error> {
     let request = SubscribeRequest::new(track_name("live", track.to_string()));
     let mut subscription = session.subscribe(request).await?;
-    // What is missing of an object, and when it was made.
+    // What is missing of an object, and its first bytes, which say when it was made.
     let mut open = HashMap::new();
     while let Some(item) = subscription.next().await? {
         match item {
@@ -280,20 +286,19 @@ async fn subscribe(
                 length,
                 ..
             } => {
-                open.insert(data_stream_id, (length, None));
+                open.insert(data_stream_id, (length, Vec::new()));
             }
             TrackItem::ObjectPayload {
                 data_stream_id,
                 payload,
             } => {
                 let (left, made) = open.get_mut(&data_stream_id).unwrap();
-                let made = *made.get_or_insert_with(|| {
-                    let first = payload[..8].try_into().expect("a piece has the whole time");
-                    Duration::from_nanos(u64::from_be_bytes(first))
-                });
+                let missing = 8 - made.len();
+                made.extend_from_slice(&payload[..missing.min(payload.len())]);
                 *left -= payload.len() as u64;
                 if *left == 0 {
-                    late.add(start.elapsed() - made);
+                    let made = u64::from_be_bytes(made[..].try_into().unwrap());
+                    late.add(start.elapsed() - Duration::from_nanos(made));
                 }
             }
             _ => {}
@@ -302,21 +307,26 @@ async fn subscribe(
     Ok(())
 }
 
-fn fetch(session: &MoQTSession, name: String) -> Result<FetchHandle, Error> {
+/// With this range, the relay does not have to ask how far the track goes.
+fn fetch(session: &MoQTSession, name: String, objects: u64) -> Result<FetchHandle, Error> {
     let mut fetch = Fetch::new(track_name("old", name));
-    fetch.params.filter = Some(LocationFilter::None);
+    fetch.params.filter = Some(LocationFilter::AbsoluteRange {
+        start: AbsoluteLocation::new(0, 0),
+        end: AbsoluteLocation::new(0, objects - 1),
+    });
     session.fetch(fetch)
 }
 
-/// One after another. Each FETCHer has a track of its own, which is too long for the cache.
+/// One after another.
 async fn keep_fetching(
     session: MoQTSession,
     number: usize,
+    objects: u64,
     is_stuck: bool,
     fetched: Arc<AtomicU64>,
 ) -> Result<(), Error> {
     loop {
-        let mut fetch = fetch(&session, number.to_string())?;
+        let mut fetch = fetch(&session, number.to_string(), objects)?;
         if is_stuck {
             std::future::pending::<()>().await;
         }
@@ -353,8 +363,9 @@ fn measure(name: &str, workload: Workload) {
                 if workload.is_same_session {
                     for number in 0..workload.fetches {
                         let (session, fetched) = (session.clone(), fetched.clone());
+                        let (objects, _) = workload.old_objects;
                         let is_stuck = workload.is_stuck;
-                        tokio::spawn(keep_fetching(session, number, is_stuck, fetched));
+                        tokio::spawn(keep_fetching(session, number, objects, is_stuck, fetched));
                     }
                 }
                 tokio::spawn(subscribe(session, track, start, net.late.clone()));
@@ -363,7 +374,14 @@ fn measure(name: &str, workload: Workload) {
         while !workload.is_same_session && number < workload.fetches {
             let session = net.connect().await;
             let fetched = fetched.clone();
-            tokio::spawn(keep_fetching(session, number, workload.is_stuck, fetched));
+            let track = if workload.old_objects == TINY {
+                0
+            } else {
+                number
+            };
+            let (objects, _) = workload.old_objects;
+            let is_stuck = workload.is_stuck;
+            tokio::spawn(keep_fetching(session, track, objects, is_stuck, fetched));
             number += 1;
         }
         tokio::time::sleep(WARM_UP).await;
@@ -403,6 +421,7 @@ fn main() {
         interval: Duration::from_secs(1) / per_second,
         size,
         fetches: 0,
+        old_objects: LARGE,
         is_same_session: false,
         is_stuck: false,
     };
@@ -418,11 +437,13 @@ fn main() {
     for (kind, is_same_session, is_stuck) in [
         ("fetch", false, false),
         ("same", true, false),
+        ("tiny", false, false),
         ("stuck", false, true),
     ] {
         for fetches in [1, 4, 16] {
             let workload = Workload {
                 fetches,
+                old_objects: if kind == "tiny" { TINY } else { LARGE },
                 is_same_session,
                 is_stuck,
                 ..media(1, 1, 30, 25_000)
