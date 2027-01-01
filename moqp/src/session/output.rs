@@ -193,7 +193,12 @@ impl Output {
 
     /// `is_last`: no data waits for the application. `Event::Closed` is the last thing that it
     /// sees.
-    pub(super) fn poll_event(&mut self, is_last: bool) -> Option<Timed<Event>> {
+    ///
+    /// With the request that it belongs to.
+    pub(super) fn poll_event(
+        &mut self,
+        is_last: bool,
+    ) -> Option<(Option<RequestId>, Timed<Event>)> {
         if let Some(event) = self.events.pop() {
             return Some(event);
         }
@@ -202,7 +207,7 @@ impl Output {
             && !std::mem::replace(is_polled, true)
         {
             let at = *at;
-            return self.closed().map(|closed| Timed::new(at, closed));
+            return self.closed().map(|closed| (None, Timed::new(at, closed)));
         }
         None
     }
@@ -233,6 +238,30 @@ impl Output {
     /// Returns the events that the application does not see.
     pub(super) fn discard(&mut self, request_id: RequestId) -> Vec<Timed<Event>> {
         self.events.discard(request_id)
+    }
+
+    /// `false`: there were none.
+    pub(super) fn drop_dead_updates(&mut self) -> bool {
+        self.events.drop_dead_updates()
+    }
+
+    /// So many events wait that the peer has to wait too.
+    pub(super) fn is_full_of_events(&self) -> bool {
+        self.events.is_full()
+    }
+
+    pub(super) fn has_events(&self, request_id: RequestId) -> bool {
+        self.events.has_events(request_id)
+    }
+
+    /// Whether a request of the peer waits that the application has not seen.
+    pub(super) fn has_new_requests(&self) -> bool {
+        self.events.has_openings()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_max_events(&mut self, max: usize) {
+        self.events.set_max_events(max);
     }
 
     pub(super) fn on_request_ended(&mut self, request_id: RequestId) {

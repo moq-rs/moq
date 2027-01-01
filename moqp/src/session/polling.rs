@@ -17,13 +17,17 @@ use crate::{Event, Ready, RequestId, Setup, Timed, TrackData};
 ///    [actions](Self::has_actions) for the transport.
 ///
 /// The output is the same, and so are the limits. A host picks one of the two ways and stays with
-/// it.
+/// it. Events and data of one request are two queues, as they are in order, so take the events
+/// first: a subscription may have been accepted and ended at once.
 impl MoQSession {
     /// What has something to take since the last time that it was empty or reported here.
     ///
     /// A request of the peer is only named here after it was taken with
     /// [`poll_request`](Self::poll_request).
     pub fn poll_ready(&mut self) -> Option<Ready> {
+        if self.output.drop_dead_updates() {
+            self.on_room_for_events(None);
+        }
         let ready = self.output.poll_ready();
         ready.or_else(|| self.receive.poll_ready().map(Ready::Data))
     }
@@ -35,8 +39,11 @@ impl MoQSession {
     pub fn poll_request(&mut self) -> Option<Timed<Event>> {
         loop {
             match self.output.poll_request()? {
-                Ok(event) => return Some(event),
-                Err(request_id) => self.discard(request_id),
+                Ok(event) => {
+                    self.on_event_taken(None, &event);
+                    return Some(event);
+                }
+                Err(request_id) => self.on_room_for_events(Some(request_id)),
             }
         }
     }
@@ -46,7 +53,9 @@ impl MoQSession {
     ///
     /// [`Event::Closed`] is not among them. For that, there is [`closed`](Self::closed).
     pub fn poll_session_event(&mut self) -> Option<Timed<Event>> {
-        self.output.poll_session_event()
+        let event = self.output.poll_session_event()?;
+        self.on_event_taken(None, &event);
+        Some(event)
     }
 
     /// The next event of a request, but for the request itself and for updates of it.
@@ -55,9 +64,9 @@ impl MoQSession {
     /// and has the ID of the update in it. So it keeps its place among the other events of the
     /// request.
     pub fn poll_request_event(&mut self, request_id: RequestId) -> Option<Timed<Event>> {
-        let event = self.output.poll_request_event(request_id);
-        self.note_polled(event.as_ref());
-        event
+        let event = self.output.poll_request_event(request_id)?;
+        self.on_event_taken(Some(request_id), &event);
+        Some(event)
     }
 
     /// The next REQUEST_UPDATE that the peer has sent for a request.
@@ -66,9 +75,14 @@ impl MoQSession {
     pub fn poll_request_update(&mut self, request_id: RequestId) -> Option<Timed<Event>> {
         loop {
             let event = self.output.poll_request_update(request_id)?;
-            if let Event::Control { request_id, .. } = event.message
-                && self.requests.updated_by(request_id).is_some()
-            {
+            let can_be_answered = match &event.message {
+                Event::Control { request_id, .. } => {
+                    self.requests.updated_by(*request_id).is_some()
+                }
+                _ => false,
+            };
+            self.on_event_taken(Some(request_id), &event);
+            if can_be_answered {
                 return Some(event);
             }
         }
@@ -85,8 +99,9 @@ impl MoQSession {
     /// This does not end the request. While it goes on, there can be more.
     pub fn discard(&mut self, request_id: RequestId) {
         for event in self.output.discard(request_id) {
-            self.note_polled(Some(&event));
+            self.note_cancelled(&event);
         }
+        self.on_room_for_events(Some(request_id));
         self.receive
             .discard_data(&self.context, &mut self.output, request_id);
     }
@@ -107,15 +122,71 @@ impl MoQSession {
         self.output.has_actions() || self.send.may_open()
     }
 
-    /// From now on, the application knows.
-    pub(super) fn note_polled(&mut self, event: Option<&Timed<Event>>) {
-        if let Some(Event::DeliveryCancelled {
+    /// `request_id`: the request that it belongs to.
+    pub(super) fn on_event_taken(&mut self, request_id: Option<RequestId>, event: &Timed<Event>) {
+        self.note_cancelled(event);
+        self.on_room_for_events(request_id);
+    }
+
+    /// From now on, the application knows that the stream has ended.
+    fn note_cancelled(&mut self, event: &Timed<Event>) {
+        if let Event::DeliveryCancelled {
             request_id,
             data_stream_id,
             ..
-        }) = event.map(|event| &event.message)
+        } = &event.message
         {
             self.send.on_cancel_polled((*request_id, *data_stream_id));
+        }
+    }
+
+    // --- The limit for events
+
+    /// While too many events wait, each request can only add one.
+    pub(super) fn must_wait_for_events(&self, request_id: RequestId) -> bool {
+        self.output.is_full_of_events() && self.output.has_events(request_id)
+    }
+
+    /// The same for new requests of the peer: only one of them waits for the application. If the
+    /// session is ending, they are refused, so there is no event.
+    pub(super) fn may_admit_request(&self) -> bool {
+        !self.output.is_full_of_events()
+            || !self.output.has_new_requests()
+            || self.control.is_draining()
+    }
+
+    /// Fewer events wait than before. `request_id`: one of this request is gone.
+    fn on_room_for_events(&mut self, request_id: Option<RequestId>) {
+        if self.output.is_closed() {
+            return;
+        }
+        if !self.output.is_full_of_events() {
+            for request_id in self.requests.take_held() {
+                self.read_held_request(request_id);
+            }
+        } else if let Some(request_id) = request_id
+            && self.requests.is_held(request_id)
+        {
+            self.read_held_request(request_id);
+        }
+        self.admit_requests();
+    }
+
+    fn read_held_request(&mut self, request_id: RequestId) {
+        self.requests.release(request_id);
+        let request = self.requests.get(request_id);
+        if let Some(stream_id) = request.and_then(|request| request.stream.stream_id()) {
+            self.read_request_stream(stream_id, false);
+        }
+    }
+
+    /// In the order in which they came.
+    pub(super) fn admit_requests(&mut self) {
+        while self.control.is_setup_complete()
+            && self.may_admit_request()
+            && let Some(early) = self.peer_streams.take_first_early()
+        {
+            self.read_early_stream(early);
         }
     }
 }

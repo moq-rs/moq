@@ -428,11 +428,13 @@ impl MoQSession {
     /// - until we have accepted it;
     /// - at draft 18, while too many updates have no answer yet;
     /// - while the peer does not read our answers. That is only for its own requests: if both
-    ///   sides stopped reading, nothing would go on. See `send_update_answers` for ours.
-    fn may_read(&self, request: &Request) -> bool {
+    ///   sides stopped reading, nothing would go on. See `send_update_answers` for ours;
+    /// - while an event of it waits for the application, and many others do too.
+    fn may_read(&self, request_id: RequestId, request: &Request) -> bool {
         let has_room = || self.requests.has_room_for_update(request);
         (request.is_ours || (request.accepted && !request.stream.is_behind()))
             && (has_max_request_updates(self.context.version()) || has_room())
+            && !self.must_wait_for_events(request_id)
     }
 
     pub(super) fn read_request_stream(&mut self, stream_id: StreamId, fin: bool) {
@@ -441,7 +443,10 @@ impl MoQSession {
         while let Some(request_id) = self.requests.by_stream(stream_id)
             && let Some(request) = self.requests.get(request_id)
         {
-            let may_read = self.may_read(request);
+            let may_read = self.may_read(request_id, request);
+            if !may_read && self.must_wait_for_events(request_id) {
+                self.requests.hold(request_id);
+            }
             let Some(request) = self.requests.get_mut(request_id) else {
                 return;
             };

@@ -299,6 +299,9 @@ struct Invariants {
     /// The application takes the events of a request apart from its data, so it may see the end of
     /// the data first.
     takes_apart: bool,
+    /// The application does things although it has not asked for events. So it may have ended what
+    /// they are about. These are the requests.
+    ended: Option<BTreeSet<RequestId>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,6 +331,9 @@ impl Invariants {
     fn end(&mut self, request_id: RequestId) {
         let kind = self.open.remove(&request_id);
         assert!(kind.is_some(), "{request_id:?} has ended before");
+        if let Some(ended) = &mut self.ended {
+            ended.insert(request_id);
+        }
         self.answered.remove(&request_id);
         self.data_ended.remove(&request_id);
         let of_request = |(id, _): &(RequestId, _)| *id == request_id;
@@ -394,7 +400,29 @@ impl Invariants {
         }
     }
 
+    /// The application cannot expect this, but it has not asked in time.
+    fn is_late(&self, event: &Event) -> bool {
+        let request_id = match event {
+            Event::Control {
+                message: ControlMessage::RequestUpdate(update),
+                ..
+            } => update.existing_request_id,
+            Event::Control { request_id, .. } | Event::Cancel { request_id, .. } => *request_id,
+            Event::DeliveryCancelled {
+                request_id,
+                data_stream_id,
+                ..
+            } => return !self.sending.contains(&(*request_id, *data_stream_id)),
+            _ => return false,
+        };
+        let ended = self.ended.as_ref();
+        ended.is_some_and(|ended| ended.contains(&request_id))
+    }
+
     fn on_event(&mut self, event: &Event) {
+        if self.ended.is_some() && self.is_late(event) {
+            return;
+        }
         match event {
             Event::Control {
                 request_id,
@@ -428,7 +456,9 @@ impl Invariants {
                     }
                     self.end(*request_id);
                 }
-                ControlMessage::Goaway(_) | ControlMessage::PublishStateNotify(_)
+                ControlMessage::SubscribeOk(_)
+                | ControlMessage::Goaway(_)
+                | ControlMessage::PublishStateNotify(_)
                     if self.takes_apart => {}
                 _ => assert!(self.open.contains_key(request_id), "{event:?}"),
             },
@@ -490,6 +520,9 @@ impl Invariants {
             TrackItem::PublishDone(_) => {
                 // Its streams go on until they end.
                 self.open.remove(&request_id);
+                if let Some(ended) = &mut self.ended {
+                    ended.insert(request_id);
+                }
             }
             _ => {}
         }
@@ -625,6 +658,8 @@ pub(super) struct Endpoint {
     pub(super) data: Vec<TrackData>,
     /// `false`: the application does not call `poll_read`.
     pub(super) reads: bool,
+    /// `false`: the application does not ask for events either.
+    takes_events: bool,
     invariants: Invariants,
     last_output: Instant,
     last_data: Instant,
@@ -718,6 +753,7 @@ impl Endpoint {
             bidi_credit: 0,
             data: Vec::new(),
             reads: true,
+            takes_events: true,
             invariants: Invariants::default(),
             last_output: now,
             last_data: now,
@@ -853,7 +889,10 @@ impl Endpoint {
             owners
                 .ready
                 .extend(std::iter::from_fn(|| self.session.poll_ready()));
-            let can_take = |ready: &&Ready| self.reads || !matches!(ready, Ready::Data(_));
+            let can_take = |ready: &&Ready| match ready {
+                Ready::Data(_) => self.reads,
+                _ => self.takes_events,
+            };
             let ready: Vec<_> = owners.ready.iter().filter(can_take).copied().collect();
             if ready.is_empty() {
                 break;
@@ -878,7 +917,7 @@ impl Endpoint {
             }
         }
         // Nobody was forgotten. What the others do not read does not hold back the end.
-        if self.reads && self.closed().is_none() {
+        if self.reads && self.takes_events && self.closed().is_none() {
             assert_eq!(self.session.poll_read(), None);
             let last = self.session.poll_event();
             assert_eq!(
@@ -892,6 +931,9 @@ impl Endpoint {
     }
 
     fn poll_event(&mut self, present: Instant) -> bool {
+        if !self.takes_events {
+            return false;
+        }
         let Some(event) = self.session.poll_event() else {
             return false;
         };
@@ -1424,6 +1466,20 @@ impl Pair {
 
     pub(super) fn take_data(&mut self, role: Role) -> Vec<TrackData> {
         std::mem::take(&mut self.end(role).data)
+    }
+
+    /// So many events wait for an application before the peer has to.
+    pub(super) fn limit_events(&mut self, max: usize) {
+        for end in &mut self.ends {
+            end.session.set_max_events(max);
+        }
+    }
+
+    pub(super) fn set_takes_events(&mut self, role: Role, takes_events: bool) {
+        let end = self.end(role);
+        end.takes_events = takes_events;
+        end.invariants.ended.get_or_insert_default();
+        self.collect(role);
     }
 
     /// The application reads again.

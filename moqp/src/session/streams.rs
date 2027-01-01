@@ -5,7 +5,7 @@ use bytes::Bytes;
 use super::MoQSession;
 use super::joining_fetch::JoiningFetch;
 use super::namespaces::check_requested_namespace;
-use super::peer_streams::PeerStream;
+use super::peer_streams::{EarlyStream, PeerStream};
 use super::receive_streams::DataHeader;
 use super::request_stream::RequestStream;
 use crate::codec::{MoQControlCodec, MoQObjectStreamCodec, ObjectStreamItem};
@@ -274,6 +274,12 @@ impl MoQSession {
     }
 
     fn read_request(&mut self, stream_id: StreamId, fin: bool) {
+        if !self.may_admit_request() {
+            let (context, output) = (&self.context, &mut self.output);
+            return self
+                .peer_streams
+                .hold_request(context, output, stream_id, fin);
+        }
         let Some(PeerStream::Request(mut stream)) = self.peer_streams.remove(stream_id) else {
             return;
         };
@@ -478,10 +484,15 @@ impl MoQSession {
             .add_early(context, output, stream_id, bytes, fin)
     }
 
+    /// The setup is complete.
     pub(super) fn release_early_streams(&mut self) {
         for early in self.peer_streams.take_early() {
-            let (stream_id, fin) = early.release(&self.context, &mut self.output);
-            self.read_stream(stream_id, fin);
+            self.read_early_stream(early);
         }
+    }
+
+    pub(super) fn read_early_stream(&mut self, early: EarlyStream) {
+        let (stream_id, fin) = early.release(&self.context, &mut self.output);
+        self.read_stream(stream_id, fin);
     }
 }

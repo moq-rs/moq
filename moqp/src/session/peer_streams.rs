@@ -1,7 +1,7 @@
 //! Streams that the peer has opened and that no other part of the session has yet: what they are
 //! for is not known, or has not been read.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::context::Context;
 use super::output::Output;
@@ -27,9 +27,13 @@ pub(super) enum PeerStream {
 #[derive(Debug, Default)]
 pub(super) struct PeerStreams {
     streams: HashMap<StreamId, PeerStream>,
-    /// Request and data streams that arrived before the setup was complete, in their order,
-    /// whoever has them.
-    early: Vec<EarlyStream>,
+    /// Streams that nobody reads yet, in their order, whoever has them. Before the setup is
+    /// complete, those are request and data streams. After it, they are new requests, if the
+    /// application is behind with its events.
+    early: BTreeMap<u64, EarlyStream>,
+    /// Their places there.
+    early_places: HashMap<StreamId, u64>,
+    next_place: u64,
     early_bytes: usize,
 }
 
@@ -72,9 +76,9 @@ impl PeerStreams {
         self.streams.values().any(is_request)
     }
 
-    // --- Streams that arrive before the setup is complete
+    // --- Streams that nobody reads yet
 
-    /// Nobody reads it until `take_early`. `false`: there are too many.
+    /// Before the setup is complete. `false`: there are too many.
     pub(super) fn add_early(
         &mut self,
         context: &Context,
@@ -86,18 +90,52 @@ impl PeerStreams {
         if self.early.len() >= MAX_EARLY_STREAMS {
             return false;
         }
-        self.early.push(EarlyStream {
+        self.push_early(context, output, stream_id, bytes, fin);
+        true
+    }
+
+    /// A new request that the application has no room for. The transport says how many there can
+    /// be.
+    pub(super) fn hold_request(
+        &mut self,
+        context: &Context,
+        output: &mut Output,
+        stream_id: StreamId,
+        fin: bool,
+    ) {
+        if let Some(PeerStream::Request(stream)) = self.streams.get(&stream_id) {
+            let bytes = stream.buffered();
+            self.push_early(context, output, stream_id, bytes, fin);
+        }
+    }
+
+    fn push_early(
+        &mut self,
+        context: &Context,
+        output: &mut Output,
+        stream_id: StreamId,
+        bytes: usize,
+        fin: bool,
+    ) {
+        let early = EarlyStream {
             stream_id,
             bytes: 0,
             fin: false,
             paused: false,
-        });
+        };
+        self.early.insert(self.next_place, early);
+        self.early_places.insert(stream_id, self.next_place);
+        self.next_place += 1;
         self.on_early_data(context, output, stream_id, bytes, fin);
-        true
     }
 
     pub(super) fn is_early(&self, stream_id: StreamId) -> bool {
-        self.early.iter().any(|early| early.stream_id == stream_id)
+        self.early_places.contains_key(&stream_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_early(&self) -> bool {
+        !self.early.is_empty()
     }
 
     /// Stops reading a stream that holds too much, or that makes all of them
@@ -110,8 +148,8 @@ impl PeerStreams {
         bytes: usize,
         fin: bool,
     ) -> bool {
-        let mut early = self.early.iter_mut();
-        let Some(early) = early.find(|early| early.stream_id == stream_id) else {
+        let place = self.early_places.get(&stream_id);
+        let Some(early) = place.and_then(|place| self.early.get_mut(place)) else {
             return false;
         };
         early.bytes += bytes;
@@ -130,22 +168,32 @@ impl PeerStreams {
 
     /// It has ended, whoever has it.
     pub(super) fn remove_early(&mut self, stream_id: StreamId) {
-        let find = |early: &EarlyStream| early.stream_id == stream_id;
-        if let Some(index) = self.early.iter().position(find) {
-            self.early_bytes -= self.early.remove(index).bytes;
+        if let Some(place) = self.early_places.remove(&stream_id)
+            && let Some(early) = self.early.remove(&place)
+        {
+            self.early_bytes -= early.bytes;
         }
+    }
+
+    /// The oldest of them can be read, after `EarlyStream::release`.
+    pub(super) fn take_first_early(&mut self) -> Option<EarlyStream> {
+        let (_, early) = self.early.pop_first()?;
+        self.early_places.remove(&early.stream_id);
+        self.early_bytes -= early.bytes;
+        Some(early)
     }
 
     /// The setup is complete, so all of them can be read, after `EarlyStream::release`.
     pub(super) fn take_early(&mut self) -> Vec<EarlyStream> {
-        self.early_bytes = 0;
-        std::mem::take(&mut self.early)
+        std::iter::from_fn(|| self.take_first_early()).collect()
     }
 
     #[cfg(test)]
     pub(super) fn check(&self) {
-        let bytes = self.early.iter().map(|early| early.bytes);
+        let bytes = self.early.values().map(|early| early.bytes);
         assert_eq!(self.early_bytes, bytes.sum());
+        let places = self.early.iter().map(|(place, it)| (it.stream_id, *place));
+        assert_eq!(self.early_places, places.collect());
     }
 }
 

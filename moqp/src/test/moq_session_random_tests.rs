@@ -55,6 +55,8 @@ pub(super) struct Random {
     pub(super) choices: Choices,
     /// The host is slow: a session hears of a timeout long after it was due.
     pub(super) late_timeouts: bool,
+    /// The applications do not always ask for events. Only a few may wait.
+    may_ignore_events: bool,
     /// For new names. Each is used once.
     next_id: u64,
     /// The group of each stream that we send, and its next object.
@@ -103,6 +105,7 @@ impl Random {
             pair,
             choices,
             late_timeouts: false,
+            may_ignore_events: false,
             next_id: 0,
             streams: BTreeMap::new(),
             fills: Default::default(),
@@ -556,6 +559,10 @@ impl Random {
             16 => {
                 let reads = self.choices.next(3) > 0;
                 self.pair.set_reads(role, reads);
+                if self.may_ignore_events {
+                    let takes_events = self.choices.next(3) > 0;
+                    self.pair.set_takes_events(role, takes_events);
+                }
             }
             17 => {
                 self.pair.lose_datagram(role);
@@ -720,11 +727,21 @@ fn random_applications(
         if round / 4 % 2 == 1 {
             random.take_by_request();
         }
+        if round / 8 % 2 == 1 {
+            random.may_ignore_events = true;
+            random.pair.limit_events(4);
+            for role in ROLES {
+                random.pair.set_takes_events(role, true);
+            }
+        }
         for _ in 0..1_000 {
             random.step();
         }
         for role in ROLES {
             random.pair.set_reads(role, true);
+            if random.may_ignore_events {
+                random.pair.set_takes_events(role, true);
+            }
         }
         random.pair.window = u64::MAX;
         random.pair.hold_acknowledgements = false;

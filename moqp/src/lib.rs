@@ -189,6 +189,7 @@ mod delivery_timer;
 mod egress_ack_tracker;
 mod error;
 mod event_queue;
+mod event_size;
 mod filters;
 mod framer;
 mod known_namespaces;

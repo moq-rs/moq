@@ -1,12 +1,19 @@
 //! The events that wait for the application, in order and by request.
 //!
-//! Those that it needs are always kept. Optional ones have a limit, so that an application that
-//! does not read them loses some, instead of all its memory.
+//! Those that it needs are always kept, so if there are too many, the session reads less from the
+//! peer. Optional ones have a limit of their own, and an application that does not take them loses
+//! some.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::event_size::event_bytes;
 use crate::{ControlMessage, Event, Ready, RequestId, Timed};
 
+/// So many events that the application needs may wait before the session reads less. At half of
+/// it, all is as before.
+pub(crate) const MAX_REQUIRED_EVENTS: usize = 1024;
+/// The same for what is in them.
+pub(crate) const MAX_REQUIRED_BYTES: usize = 1 << 20;
 /// Optional events that wait at most.
 pub(crate) const MAX_OPTIONAL_EVENTS: usize = 1024;
 /// Bytes of the messages in them at most.
@@ -20,12 +27,18 @@ type Numbered = (u64, Timed<Event>);
 ///
 /// Each event is here once. It can come out in its turn among all events, or among those of its
 /// request.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct EventQueue {
     /// Of the next event.
     number: u64,
-    /// Where each event is that the application needs.
-    order: BTreeMap<u64, Place>,
+    /// Where each event is that the application needs, and how much is in it.
+    order: BTreeMap<u64, (Place, usize)>,
+    /// In all of them.
+    bytes: usize,
+    /// There were too many, and it is still more than half as many.
+    is_full: bool,
+    /// Always the constant, but for tests.
+    max_events: usize,
     /// Requests of the peer that the application has not seen.
     openings: BTreeMap<u64, Timed<Event>>,
     /// Those of no request.
@@ -38,6 +51,26 @@ pub(crate) struct EventQueue {
     optional: VecDeque<Numbered>,
     optional_bytes: usize,
     lost: u64,
+}
+
+impl Default for EventQueue {
+    fn default() -> Self {
+        Self {
+            number: 0,
+            order: BTreeMap::new(),
+            bytes: 0,
+            is_full: false,
+            max_events: MAX_REQUIRED_EVENTS,
+            openings: BTreeMap::new(),
+            common: VecDeque::new(),
+            requests: BTreeMap::new(),
+            ready: BTreeSet::new(),
+            ended: BTreeSet::new(),
+            optional: VecDeque::new(),
+            optional_bytes: 0,
+            lost: 0,
+        }
+    }
 }
 
 /// Which queue has an event.
@@ -61,6 +94,13 @@ impl Place {
                 _ => Self::Signal(owner),
             },
             (_, Some(owner)) => Self::Signal(owner),
+        }
+    }
+
+    fn owner(self) -> Option<RequestId> {
+        match self {
+            Self::Common => None,
+            Self::Opening(owner) | Self::Signal(owner) | Self::Update(owner) => Some(owner),
         }
     }
 }
@@ -93,8 +133,11 @@ impl EventQueue {
     pub(crate) fn push(&mut self, event: Timed<Event>, owner: Option<RequestId>) {
         let place = Place::of(&event.message, owner);
         let numbered = (self.number, event);
-        self.order.insert(self.number, place);
+        let bytes = event_bytes(&numbered.1.message);
+        self.order.insert(self.number, (place, bytes));
         self.number += 1;
+        self.bytes += bytes;
+        self.is_full |= self.order.len() >= self.max_events || self.bytes >= MAX_REQUIRED_BYTES;
         match place {
             Place::Opening(request_id) => {
                 if self.openings.is_empty() {
@@ -127,7 +170,7 @@ impl EventQueue {
 
     pub(crate) fn push_optional(&mut self, event: Timed<Event>) {
         self.ready.insert(Ready::SessionEvent);
-        self.optional_bytes += bytes_of(&event.message);
+        self.optional_bytes += event_bytes(&event.message);
         self.optional.push_back((self.number, event));
         self.number += 1;
         while self.optional.len() > MAX_OPTIONAL_EVENTS || self.optional_bytes > MAX_OPTIONAL_BYTES
@@ -137,17 +180,40 @@ impl EventQueue {
         }
     }
 
+    // --- The limit
+
+    /// So much waits that the session should bring no more.
+    pub(crate) fn is_full(&self) -> bool {
+        self.is_full
+    }
+
+    /// Whether something of this request waits.
+    pub(crate) fn has_events(&self, request_id: RequestId) -> bool {
+        self.requests.contains_key(&request_id)
+    }
+
+    /// Whether a request of the peer waits that the application has not seen.
+    pub(crate) fn has_openings(&self) -> bool {
+        !self.openings.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_events(&mut self, max: usize) {
+        self.max_events = max;
+    }
+
     // --- In order
 
-    pub(crate) fn pop(&mut self) -> Option<Timed<Event>> {
+    /// With the request that it belongs to.
+    pub(crate) fn pop(&mut self) -> Option<(Option<RequestId>, Timed<Event>)> {
         let next = self.order.first_key_value();
-        let next = next.map(|(number, place)| (*number, *place));
+        let next = next.map(|(number, (place, _))| (*number, *place));
         let optional = self.optional.front().map(|(number, _)| *number);
         match next {
             Some((number, place)) if optional.is_none_or(|optional| number < optional) => {
-                self.pop_from(place)
+                self.pop_from(place).map(|event| (place.owner(), event))
             }
-            _ => self.next_optional(),
+            _ => self.next_optional().map(|event| (None, event)),
         }
     }
 
@@ -155,17 +221,23 @@ impl EventQueue {
 
     /// What has got its first event since it was asked for.
     pub(crate) fn pop_ready(&mut self) -> Option<Ready> {
+        self.ready.pop_first()
+    }
+
+    /// Throws away the updates that nobody can answer. `false`: there are none.
+    pub(crate) fn drop_dead_updates(&mut self) -> bool {
+        let has_any = !self.ended.is_empty();
         while let Some(request_id) = self.ended.pop_first() {
             while self.pop_from(Place::Update(request_id)).is_some() {}
         }
-        self.ready.pop_first()
+        has_any
     }
 
     /// The oldest request that the application has not seen. `Err`: it is over already, and nothing
     /// is left of it here.
     pub(crate) fn pop_opening(&mut self) -> Option<Result<Timed<Event>, RequestId>> {
         let number = self.openings.first_key_value().map(|(number, _)| *number)?;
-        let Some(&Place::Opening(request_id)) = self.order.get(&number) else {
+        let Some(&(Place::Opening(request_id), _)) = self.order.get(&number) else {
             return None;
         };
         let request = self.requests.get(&request_id);
@@ -222,7 +294,10 @@ impl EventQueue {
             Place::Signal(request_id) => self.requests.get_mut(&request_id)?.signals.pop_front()?,
             Place::Update(request_id) => self.requests.get_mut(&request_id)?.updates.pop_front()?,
         };
-        self.order.remove(&number);
+        let (_, bytes) = self.order.remove(&number)?;
+        self.bytes -= bytes;
+        self.is_full &=
+            self.order.len() > self.max_events / 2 || self.bytes > MAX_REQUIRED_BYTES / 2;
         self.forget_empty(place);
         Some(event)
     }
@@ -274,7 +349,7 @@ impl EventQueue {
 
     fn pop_optional(&mut self) -> Option<Timed<Event>> {
         let (_, event) = self.optional.pop_front()?;
-        self.optional_bytes -= bytes_of(&event.message);
+        self.optional_bytes -= event_bytes(&event.message);
         Some(event)
     }
 
@@ -312,7 +387,19 @@ impl EventQueue {
             let updates = request.updates.iter();
             order.extend(updates.map(|(number, _)| (*number, Place::Update(*request_id))));
         }
-        assert_eq!(self.order, order);
+        let places = self
+            .order
+            .iter()
+            .map(|(number, (place, _))| (*number, *place));
+        assert_eq!(places.collect::<BTreeMap<_, _>>(), order);
+        let bytes = self.order.values().map(|(_, bytes)| bytes);
+        assert_eq!(self.bytes, bytes.sum());
+        let (events, max) = (self.order.len(), self.max_events);
+        if self.is_full {
+            assert!(events > max / 2 || self.bytes > MAX_REQUIRED_BYTES / 2);
+        } else {
+            assert!(events < max && self.bytes < MAX_REQUIRED_BYTES);
+        }
         let is_waiting = |entry: &Ready| match entry {
             Ready::Request => !self.openings.is_empty(),
             Ready::SessionEvent => !self.common.is_empty() || !self.optional.is_empty(),
@@ -321,12 +408,5 @@ impl EventQueue {
             Ready::Data(_) => true,
         };
         assert!(self.ready.iter().all(is_waiting), "{:?}", self.ready);
-    }
-}
-
-fn bytes_of(event: &Event) -> usize {
-    match event {
-        Event::Frame { message, .. } => message.len(),
-        _ => 0,
     }
 }

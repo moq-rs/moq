@@ -1,7 +1,7 @@
 //! All requests of a session, from both sides, and the names that they have: for the application,
 //! on the wire, and by their streams.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use super::Role;
 use super::bidi_stream_control::{Request, Track};
@@ -23,6 +23,8 @@ pub(super) struct Requests {
     waiting: VecDeque<RequestId>,
     /// Of the peer. They wait for the subscription that they name.
     joining: Vec<(StreamId, JoiningFetch)>,
+    /// What came on their streams waits until the application has taken more events.
+    held: BTreeSet<RequestId>,
     /// Of ours, on the wire.
     next_wire_id: u64,
     peer_ids: PeerRequestIds,
@@ -51,6 +53,7 @@ impl Requests {
             updates: HashMap::new(),
             waiting: VecDeque::new(),
             joining: Vec::new(),
+            held: BTreeSet::new(),
             next_wire_id: role.first_request_id(),
             peer_ids: PeerRequestIds::new(role.peer().first_request_id()),
             next_peer_request: 0,
@@ -189,6 +192,7 @@ impl Requests {
     /// With the updates of the peer that had no answer.
     pub(super) fn remove(&mut self, request_id: RequestId) -> Option<Request> {
         let request = self.open.remove(&request_id)?;
+        self.held.remove(&request_id);
         for update in &request.received_updates {
             self.updates.remove(&update.request_id);
         }
@@ -199,6 +203,29 @@ impl Requests {
             None => self.waiting.retain(|id| *id != request_id),
         }
         Some(request)
+    }
+
+    // --- Those that the application holds back
+
+    pub(super) fn hold(&mut self, request_id: RequestId) {
+        self.held.insert(request_id);
+    }
+
+    pub(super) fn is_held(&self, request_id: RequestId) -> bool {
+        self.held.contains(&request_id)
+    }
+
+    pub(super) fn release(&mut self, request_id: RequestId) {
+        self.held.remove(&request_id);
+    }
+
+    pub(super) fn take_held(&mut self) -> BTreeSet<RequestId> {
+        std::mem::take(&mut self.held)
+    }
+
+    #[cfg(test)]
+    pub(super) fn held(&self) -> &BTreeSet<RequestId> {
+        &self.held
     }
 
     // --- What we do for them
@@ -304,6 +331,7 @@ impl Requests {
             ("request streams", self.by_stream.len()),
             ("waiting requests", self.waiting.len()),
             ("joining FETCHes", self.joining.len()),
+            ("held requests", self.held.len()),
         ]
     }
 }

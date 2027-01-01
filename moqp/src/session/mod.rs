@@ -399,6 +399,11 @@ impl MoQSession {
         self.context.set_max_unwritten_request_bytes(max);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_max_events(&mut self, max: usize) {
+        self.output.set_max_events(max);
+    }
+
     /// Adds up again what the session counts as it goes.
     #[cfg(test)]
     pub(crate) fn check_counters(&self) {
@@ -411,6 +416,13 @@ impl MoQSession {
             request.stream.check(&self.context);
         }
         self.peer_streams.check();
+        // Everything goes on that can.
+        if self.control.is_setup_complete() && !self.output.is_closed() {
+            assert!(!self.may_admit_request() || !self.peer_streams.has_early());
+            for request_id in self.requests.held() {
+                assert!(self.must_wait_for_events(*request_id), "{request_id:?}");
+            }
+        }
         // What `Event::Buffered` says.
         assert_eq!(self.output.buffered(), self.buffered_bytes());
     }
@@ -671,9 +683,9 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
 
     /// Control plane, to the application.
     fn poll_event(&mut self) -> Option<Timed<Event>> {
-        let event = self.output.poll_event(!self.receive.has_data());
-        self.note_polled(event.as_ref());
-        event
+        let (request_id, event) = self.output.poll_event(!self.receive.has_data())?;
+        self.on_event_taken(request_id, &event);
+        Some(event)
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
