@@ -1,35 +1,35 @@
 
 running 10 tests
-test quiche::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quiche to Quiche: 3000 of 3000 groups in 1275 ms, at most 16777184 bytes wait for the other
-moqt-22 Quiche to Quiche: 3000 of 3000 groups in 1245 ms, at most 16777216 bytes wait for the other
+test quiche::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quiche to Quiche: 3000 of 3000 groups in 1308 ms, at most 16777186 bytes wait for the other
+moqt-22 Quiche to Quiche: 3000 of 3000 groups in 1296 ms, at most 16777213 bytes wait for the other
 ok
-test quiche_client::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quiche to Quinn: 3000 of 3000 groups in 1144 ms, at most 16777194 bytes wait for the other
-moqt-22 Quiche to Quinn: 3000 of 3000 groups in 1158 ms, at most 16777170 bytes wait for the other
+test quiche_client::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quiche to Quinn: 3000 of 3000 groups in 1176 ms, at most 16777208 bytes wait for the other
+moqt-22 Quiche to Quinn: 3000 of 3000 groups in 1166 ms, at most 16777184 bytes wait for the other
 ok
-test quiche_server::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quinn to Quiche: 3000 of 3000 groups in 1176 ms, at most 16777184 bytes wait for the other
-moqt-22 Quinn to Quiche: 3000 of 3000 groups in 1151 ms, at most 16777183 bytes wait for the other
+test quiche_server::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quinn to Quiche: 3000 of 3000 groups in 1204 ms, at most 16777210 bytes wait for the other
+moqt-22 Quinn to Quiche: 3000 of 3000 groups in 1218 ms, at most 16777184 bytes wait for the other
 ok
-test quinn::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quinn to Quinn: 3000 of 3000 groups in 1086 ms, at most 16777211 bytes wait for the other
-moqt-22 Quinn to Quinn: 3000 of 3000 groups in 1049 ms, at most 16777153 bytes wait for the other
+test quinn::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quinn to Quinn: 3000 of 3000 groups in 1056 ms, at most 16777178 bytes wait for the other
+moqt-22 Quinn to Quinn: 3000 of 3000 groups in 1263 ms, at most 16777194 bytes wait for the other
 ok
-test web_quiche::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 QuicheWeb to QuicheWeb: 3000 of 3000 groups in 1245 ms, at most 16777187 bytes wait for the other
-moqt-22 QuicheWeb to QuicheWeb: 3000 of 3000 groups in 1233 ms, at most 16777205 bytes wait for the other
+test web_quiche::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 QuicheWeb to QuicheWeb: 3000 of 3000 groups in 1280 ms, at most 16777216 bytes wait for the other
+moqt-22 QuicheWeb to QuicheWeb: 3000 of 3000 groups in 1254 ms, at most 16777216 bytes wait for the other
 ok
-test web_quiche_client::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 QuicheWeb to QuinnWeb: 3000 of 3000 groups in 1148 ms, at most 16777166 bytes wait for the other
-moqt-22 QuicheWeb to QuinnWeb: 3000 of 3000 groups in 1187 ms, at most 16777214 bytes wait for the other
+test web_quiche_client::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 QuicheWeb to QuinnWeb: 3000 of 3000 groups in 1223 ms, at most 16777175 bytes wait for the other
+moqt-22 QuicheWeb to QuinnWeb: 3000 of 3000 groups in 1187 ms, at most 16777198 bytes wait for the other
 ok
-test web_quiche_server::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 QuinnWeb to QuicheWeb: 3000 of 3000 groups in 1183 ms, at most 16777201 bytes wait for the other
-moqt-22 QuinnWeb to QuicheWeb: 3000 of 3000 groups in 1156 ms, at most 16777214 bytes wait for the other
+test web_quiche_server::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 QuinnWeb to QuicheWeb: 3000 of 3000 groups in 1217 ms, at most 16777201 bytes wait for the other
+moqt-22 QuinnWeb to QuicheWeb: 3000 of 3000 groups in 1176 ms, at most 16777184 bytes wait for the other
 ok
-test web_quiche_with_a_native_client::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quiche to QuicheWeb: 3000 of 3000 groups in 1273 ms, at most 16777200 bytes wait for the other
-moqt-22 Quiche to QuicheWeb: 3000 of 3000 groups in 1283 ms, at most 16777151 bytes wait for the other
+test web_quiche_with_a_native_client::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quiche to QuicheWeb: 3000 of 3000 groups in 1284 ms, at most 16777198 bytes wait for the other
+moqt-22 Quiche to QuicheWeb: 3000 of 3000 groups in 1291 ms, at most 16777098 bytes wait for the other
 ok
-test web_quinn::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 QuinnWeb to QuinnWeb: 3000 of 3000 groups in 1125 ms, at most 16777188 bytes wait for the other
-moqt-22 QuinnWeb to QuinnWeb: 3000 of 3000 groups in 1086 ms, at most 16777204 bytes wait for the other
+test web_quinn::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 QuinnWeb to QuinnWeb: 3000 of 3000 groups in 1151 ms, at most 16777214 bytes wait for the other
+moqt-22 QuinnWeb to QuinnWeb: 3000 of 3000 groups in 1097 ms, at most 16777210 bytes wait for the other
 ok
-test web_quinn_with_a_native_client::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quinn to QuinnWeb: 3000 of 3000 groups in 1059 ms, at most 16777215 bytes wait for the other
-moqt-22 Quinn to QuinnWeb: 3000 of 3000 groups in 1083 ms, at most 16777140 bytes wait for the other
+test web_quinn_with_a_native_client::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quinn to QuinnWeb: 3000 of 3000 groups in 1151 ms, at most 16777191 bytes wait for the other
+moqt-22 Quinn to QuinnWeb: 3000 of 3000 groups in 1154 ms, at most 16777114 bytes wait for the other
 ok
 
-test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 120 filtered out; finished in 23.69s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 130 filtered out; finished in 24.49s
 
