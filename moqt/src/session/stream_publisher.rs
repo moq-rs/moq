@@ -32,11 +32,6 @@ impl ObjectWriter {
         (self.request_id, self.data_stream_id)
     }
 
-    async fn wait_for_room(&mut self) -> Result<(), Error> {
-        let key = self.key();
-        poll_fn(|cx| self.handle.with(|state| state.poll_stream(key, cx))).await
-    }
-
     pub(super) async fn object(
         &mut self,
         header: ObjectHeader,
@@ -72,37 +67,25 @@ impl ObjectWriter {
         self.write(item, payload).await
     }
 
-    /// `item` and the payload that belongs to it, together or not at all.
+    /// `item` and the payload that belongs to it, together or not at all. Like
+    /// [`object_payload`](Self::object_payload), this is ready in the poll that accepts them, so
+    /// a future that is dropped has written nothing.
     pub(super) async fn write(&mut self, item: TrackItem, payload: Bytes) -> Result<(), Error> {
         let key = self.key();
-        loop {
-            self.wait_for_room().await?;
-            // Nothing can come between the two, not even the end of the future.
-            let is_written = self.handle.with(|state| {
-                let is_written = state.write_header(key, item.clone())?;
-                if is_written && !payload.is_empty() {
-                    state.write_payload(key, payload.clone())?;
-                }
-                Ok::<_, Error>(is_written)
-            })?;
-            if is_written {
-                return self.wait_until_flushed().await;
-            }
-        }
+        poll_fn(|cx| {
+            self.handle
+                .with(|state| state.poll_write(key, &item, &payload, cx))
+        })
+        .await
     }
 
     pub(super) async fn object_payload(&mut self, payload: Bytes) -> Result<(), Error> {
         let key = self.key();
-        // One that is still there comes first.
-        self.wait_until_flushed().await?;
-        self.handle
-            .with(|state| state.write_payload(key, payload))?;
-        self.wait_until_flushed().await
-    }
-
-    async fn wait_until_flushed(&mut self) -> Result<(), Error> {
-        let key = self.key();
-        poll_fn(|cx| self.handle.with(|state| state.poll_flushed(key, cx))).await
+        poll_fn(|cx| {
+            self.handle
+                .with(|state| state.poll_payload(key, &payload, cx))
+        })
+        .await
     }
 
     /// If this is an error, the stream is reset.

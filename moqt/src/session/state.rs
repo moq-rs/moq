@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -213,8 +213,11 @@ pub(crate) struct Track {
 pub(crate) struct Writer {
     kind: StreamKind,
     is_unblocked: bool,
-    /// The payload of an object whose header has gone already.
+    /// Payload that we have accepted, but not the core. Its header has gone already. The next
+    /// write waits until this is gone too.
     pub(crate) pending: Option<Bytes>,
+    /// Of the object that was begun: what nobody has written yet.
+    missing_payload: u64,
     /// The end follows `pending`. The application knows this stream no more.
     fin: bool,
     cancelled: Option<ResetStreamErrorCode>,
@@ -1004,8 +1007,40 @@ impl State {
         })
     }
 
+    /// Writes `item` and the payload that belongs to it, together and in the poll that is ready.
+    /// Before that, nothing has changed.
+    pub(super) fn poll_write(
+        &mut self,
+        key: (RequestId, DataStreamId),
+        item: &TrackItem,
+        payload: &Bytes,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Error>> {
+        loop {
+            ready!(self.poll_stream(key, cx))?;
+            if self.write_header(key, item.clone())? {
+                if !payload.is_empty() {
+                    self.write_payload(key, payload.clone())?;
+                }
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+
+    /// The same for a piece of the object that was begun.
+    pub(super) fn poll_payload(
+        &mut self,
+        key: (RequestId, DataStreamId),
+        payload: &Bytes,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Error>> {
+        // One that is still there comes first.
+        ready!(self.poll_flushed(key, cx))?;
+        Poll::Ready(self.write_payload(key, payload.clone()))
+    }
+
     /// Ready when the stream takes an object.
-    pub(super) fn poll_stream(
+    fn poll_stream(
         &mut self,
         key: (RequestId, DataStreamId),
         cx: &mut Context<'_>,
@@ -1021,7 +1056,7 @@ impl State {
     }
 
     /// Ready when all payload has gone.
-    pub(super) fn poll_flushed(
+    fn poll_flushed(
         &mut self,
         key: (RequestId, DataStreamId),
         cx: &mut Context<'_>,
@@ -1036,13 +1071,22 @@ impl State {
     }
 
     /// `false`: there is no room now, and nothing has changed.
-    pub(super) fn write_header(
+    fn write_header(
         &mut self,
         key: (RequestId, DataStreamId),
         item: TrackItem,
     ) -> Result<bool, Error> {
+        let length = match &item {
+            TrackItem::BeginObject { length, .. } => *length,
+            _ => 0,
+        };
         match self.write(key.0, item) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                if let Some(writer) = self.writers.get_mut(&key) {
+                    writer.missing_payload = length;
+                }
+                Ok(true)
+            }
             // It has said that there is room again later. Otherwise nobody would wake us.
             Err(error)
                 if is_too_far_behind(&error)
@@ -1054,9 +1098,9 @@ impl State {
         }
     }
 
-    /// Takes it in any case. If there is no room now, it goes out later, also if nobody
-    /// waits for that.
-    pub(super) fn write_payload(
+    /// Takes it, unless the object is not that long. If there is no room now, it goes out later,
+    /// also if nobody waits for that.
+    fn write_payload(
         &mut self,
         key: (RequestId, DataStreamId),
         payload: Bytes,
@@ -1066,15 +1110,18 @@ impl State {
             data_stream_id: key.1,
             payload: payload.clone(),
         };
-        match self.write(key.0, item) {
-            Err(error) if is_too_far_behind(&error) => {
-                if let Some(writer) = self.writers.get_mut(&key) {
-                    writer.pending = Some(payload);
-                }
-                Ok(())
-            }
-            result => result,
+        let length = payload.len() as u64;
+        // The core looks at the length first, so this says that only the room is missing.
+        let pending = match self.write(key.0, item) {
+            Ok(()) => None,
+            Err(error) if is_too_far_behind(&error) => Some(payload),
+            Err(error) => return Err(error),
+        };
+        if let Some(writer) = self.writers.get_mut(&key) {
+            writer.pending = pending;
+            writer.missing_payload -= length;
         }
+        Ok(())
     }
 
     /// What `write_payload` has left. While the core is being sorted.
@@ -1108,7 +1155,13 @@ impl State {
     }
 
     pub(super) fn end_stream(&mut self, key: (RequestId, DataStreamId)) -> Result<(), Error> {
-        let kind = self.check_writer(key)?.kind;
+        let writer = self.check_writer(key)?;
+        let kind = writer.kind;
+        if writer.pending.is_some() && writer.missing_payload > 0 {
+            // The core would say so only when the payload has gone, and then nobody listens.
+            let error = MoQPublishError::ApiError("the last object is not complete");
+            return Err(Error::Api(error.into()));
+        }
         if let Some(writer) = self.writers.get_mut(&key)
             && writer.pending.is_some()
         {
@@ -1191,8 +1244,11 @@ impl State {
         }
         let answers = self.answers.values_mut();
         answers.for_each(|answer| wake(&mut answer.waker));
-        let writers = self.writers.values_mut();
-        writers.for_each(|writer| wake(&mut writer.waker));
+        self.writers.retain(|_, writer| {
+            writer.pending = None; // It cannot go out any more.
+            wake(&mut writer.waker);
+            !writer.fin
+        });
         self.shared.request_received.notify(usize::MAX);
         self.shared.event_received.notify(usize::MAX);
         self.shared.phase_changed.notify(usize::MAX);

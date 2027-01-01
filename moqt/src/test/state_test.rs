@@ -9,11 +9,11 @@ use std::task::Poll;
 use bytes::Bytes;
 use moqp::{
     BeginSubgroupOptions, Command, ControlMessage, DataStreamId, Event, FullTrackName, Goaway,
-    MoQPublishError, ObjectHeader, PublishRequest, RequestId, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, Role, SessionCloseErrorCode, StreamId,
-    SubgroupIdFormat, SubscribeNamespace, SubscribeNamespaceOk, SubscribeOk, SubscribeRequest,
-    Timed, TrackData, TrackItem, TrackNamespace, TransportAction, TransportInput, TransportType,
-    Version,
+    MoQPublishError, ObjectHeader, PublishDone, PublishDoneStatusCode, PublishRequest, RequestId,
+    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, Role, SessionCloseErrorCode,
+    StreamId, SubgroupIdFormat, SubscribeNamespace, SubscribeNamespaceOk, SubscribeOk,
+    SubscribeRequest, Timed, TrackData, TrackItem, TrackNamespace, TransportAction, TransportInput,
+    TransportType, Version,
 };
 use rstest::rstest;
 use sansio::Protocol;
@@ -233,6 +233,10 @@ fn header(group: u64, object: u64) -> ObjectHeader {
     header
 }
 
+fn ended() -> PublishDone {
+    PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "")
+}
+
 fn zeros(size: usize) -> Bytes {
     Bytes::from(vec![0; size])
 }
@@ -243,7 +247,10 @@ fn received(subscription: &mut SubscriptionHandle) -> (Vec<usize>, usize) {
     let mut open = BTreeMap::new();
     let (mut objects, mut ended) = (Vec::new(), 0);
     while let Poll::Ready(item) = wakes.poll(pin!(subscription.next())) {
-        match item.unwrap().unwrap() {
+        let Some(item) = item.unwrap() else {
+            break; // The track has ended.
+        };
+        match item {
             TrackItem::BeginObject {
                 data_stream_id,
                 length,
@@ -423,10 +430,34 @@ fn write_too_much(pair: &mut Pair, track: &mut TrackPublisher) -> StreamPublishe
     pair.is_stuck = true;
     // Nearly half of `per_stream_send`. Then even a short header is too much.
     now_or_never(stream.object(header(0, 0), zeros(32_762))).unwrap();
-    let wakes = Arc::new(Wakes::default());
-    let object = stream.object(header(0, 1), zeros(50_000));
-    assert!(wakes.poll(pin!(object)).is_pending());
+    // It is accepted nevertheless, and a writer keeps one payload.
+    now_or_never(stream.object(header(0, 1), zeros(50_000))).unwrap();
     pair.run();
+    assert_eq!(pending(pair), Some(50_000));
+    stream
+}
+
+/// How much the first writer of the server has accepted, but not the core.
+fn pending(pair: &Pair) -> Option<usize> {
+    pair.sides[SERVER].inner.with(|state| {
+        let writer = state.writers.values().next();
+        writer
+            .and_then(|writer| writer.pending.as_ref())
+            .map(Bytes::len)
+    })
+}
+
+/// A stream with the first 50,000 bytes of an object of 50,003. They are accepted, and there is
+/// no room for more.
+fn write_a_piece(pair: &mut Pair, track: &mut TrackPublisher) -> StreamPublisher {
+    let mut stream = now_or_never(begin(track, 0)).unwrap();
+    pair.run();
+    pair.is_stuck = true;
+    now_or_never(stream.object(header(0, 0), zeros(32_762))).unwrap();
+    let at = pair.sides[SERVER].inner.with(|state| state.now());
+    now_or_never(stream.begin_object(header(0, 1), 50_003, at)).unwrap();
+    now_or_never(stream.object_payload(zeros(50_000))).unwrap();
+    assert_eq!(pending(pair), Some(50_000));
     stream
 }
 
@@ -437,24 +468,70 @@ fn the_rest_of_an_object_follows_without_its_publisher(
     let (mut pair, client, server) = Pair::new(version, &Config::default());
     let (mut subscription, mut track) = subscribed(&mut pair, &client, &server);
     let stream = write_too_much(&mut pair, &mut track);
-    let pending = |state: &mut State| {
-        let writer = state.writers.values().next();
-        writer
-            .and_then(|writer| writer.pending.as_ref())
-            .map(Bytes::len)
-    };
-    assert_eq!(pair.sides[SERVER].inner.with(pending), Some(50_000));
     stream.end_of_subgroup().unwrap();
+    track.publish_done(ended()).unwrap();
     assert_eq!(pair.leftovers(SERVER)[2], 1);
     pair.is_stuck = false;
     pair.run();
     assert_eq!(received(&mut subscription), (vec![32_762, 50_000], 1));
-    assert_eq!(pair.leftovers(SERVER)[2], 0);
+    let end = now_or_never(subscription.next()).unwrap();
+    assert!(end.is_none(), "PUBLISH_DONE has come behind them");
+    drop(subscription);
+    pair.assert_empty();
 }
 
-/// The next piece waits for the one before, so that they keep their order.
+/// The next piece waits for the one before, so that they keep their order. Until then, it is not
+/// accepted.
 #[test]
 fn payload_waits_for_payload() {
+    let (mut pair, client, server) = Pair::new(Version::Draft22, &Config::default());
+    let (mut subscription, mut track) = subscribed(&mut pair, &client, &server);
+    let mut stream = write_a_piece(&mut pair, &mut track);
+    let end = Bytes::from_static(b"end");
+    drop(stream.object_payload(end.clone()));
+    let wakes = Arc::new(Wakes::default());
+    for _ in 0..2 {
+        let next = pin!(stream.object_payload(end.clone()));
+        assert!(wakes.poll(next).is_pending());
+    }
+    pair.is_stuck = false;
+    pair.run();
+    assert!(wakes.take() > 0);
+    assert_eq!(pending(&pair), None);
+    now_or_never(stream.object_payload(end)).unwrap();
+    stream.end_of_subgroup().unwrap();
+    pair.run();
+    assert_eq!(received(&mut subscription), (vec![32_762, 50_003], 1));
+}
+
+/// Also if what is there still waits. Otherwise the end would be refused later, and nobody would
+/// hear of it.
+#[rstest]
+fn the_end_of_an_object_that_is_not_complete(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) {
+    let (mut pair, client, server) = Pair::new(version, &Config::default());
+    let (mut subscription, mut track) = subscribed(&mut pair, &client, &server);
+    let stream = write_a_piece(&mut pair, &mut track);
+    assert!(matches!(stream.end_of_subgroup(), Err(Error::Api(_))));
+    assert_eq!(pair.leftovers(SERVER)[2], 0);
+    track.publish_done(ended()).unwrap();
+    pair.is_stuck = false;
+    pair.run();
+    let mut items = Vec::new();
+    while let Some(item) = now_or_never(subscription.next()).unwrap() {
+        items.push(item);
+    }
+    let [.., TrackItem::Reset { code, .. }, TrackItem::PublishDone(_)] = &items[..] else {
+        panic!("{items:?}");
+    };
+    assert_eq!(*code, CANCELLED);
+}
+
+/// More than the object has, while there is no room. A piece that is refused is not accepted, so
+/// the right one may follow.
+#[test]
+fn a_piece_that_is_too_long() {
     let (mut pair, client, server) = Pair::new(Version::Draft22, &Config::default());
     let (mut subscription, mut track) = subscribed(&mut pair, &client, &server);
     let mut stream = now_or_never(begin(&mut track, 0)).unwrap();
@@ -462,19 +539,76 @@ fn payload_waits_for_payload() {
     pair.is_stuck = true;
     now_or_never(stream.object(header(0, 0), zeros(32_762))).unwrap();
     let at = pair.sides[SERVER].inner.with(|state| state.now());
-    now_or_never(stream.begin_object(header(0, 1), 50_003, at)).unwrap();
-    let wakes = Arc::new(Wakes::default());
-    let pieces = [zeros(50_000), Bytes::from_static(b"end")];
-    for piece in pieces {
-        assert!(wakes.poll(pin!(stream.object_payload(piece))).is_pending());
-    }
+    now_or_never(stream.begin_object(header(0, 1), 50_000, at)).unwrap();
+    let too_long = now_or_never(stream.object_payload(zeros(50_001)));
+    assert!(matches!(too_long, Err(Error::Api(_))), "{too_long:?}");
+    assert_eq!(pending(&pair), None);
+    now_or_never(stream.object_payload(zeros(50_000))).unwrap();
+    assert_eq!(pending(&pair), Some(50_000));
+    stream.end_of_subgroup().unwrap();
     pair.is_stuck = false;
     pair.run();
-    // The second one was given up before it was taken.
-    now_or_never(stream.object_payload(Bytes::from_static(b"end"))).unwrap();
+    assert_eq!(received(&mut subscription), (vec![32_762, 50_000], 1));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// The subscriber cancels.
+    Peer,
+    Close,
+    DriverLost,
+}
+
+/// A piece is accepted, and the next one waits for it. Then neither will ever go out.
+#[rstest]
+fn a_stream_that_ends_with_an_accepted_piece(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[values(End::Peer, End::Close, End::DriverLost)] end: End,
+) {
+    let (mut pair, client, server) = Pair::new(version, &Config::default());
+    let (subscription, mut track) = subscribed(&mut pair, &client, &server);
+    let mut stream = write_a_piece(&mut pair, &mut track);
+    let wakes = Arc::new(Wakes::default());
+    {
+        let mut next = pin!(stream.object_payload(Bytes::from_static(b"end")));
+        assert!(wakes.poll(next.as_mut()).is_pending());
+        match end {
+            End::Peer => {
+                drop(subscription);
+                pair.run();
+            }
+            End::Close => pair.sides[SERVER].inner.with(State::close),
+            End::DriverLost => pair.lose_driver(SERVER),
+        }
+        assert!(wakes.take() > 0);
+        let result = wakes.poll(next);
+        let is_right = match &result {
+            Poll::Ready(Err(Error::DeliveryCancelled(_))) => end == End::Peer,
+            Poll::Ready(Err(Error::Closed { .. })) => end != End::Peer,
+            _ => false,
+        };
+        assert!(is_right, "{result:?}");
+    }
+    assert_eq!(pending(&pair), None);
+    let again = now_or_never(stream.object_payload(Bytes::from_static(b"end")));
+    assert!(again.is_err());
+    assert!(stream.end_of_subgroup().is_err());
+    assert_eq!(pair.leftovers(SERVER)[2], 0);
+}
+
+/// The same after the end of the stream: nobody has it any more.
+#[rstest]
+fn a_session_that_ends_before_the_last_payload(#[values(End::Close, End::DriverLost)] end: End) {
+    let (mut pair, client, server) = Pair::new(Version::Draft22, &Config::default());
+    let (_subscription, mut track) = subscribed(&mut pair, &client, &server);
+    let stream = write_too_much(&mut pair, &mut track);
     stream.end_of_subgroup().unwrap();
-    pair.run();
-    assert_eq!(received(&mut subscription), (vec![32_762, 50_003], 1));
+    assert_eq!(pair.leftovers(SERVER)[2], 1);
+    match end {
+        End::Close => pair.sides[SERVER].inner.with(State::close),
+        _ => pair.lose_driver(SERVER),
+    }
+    assert_eq!(pair.leftovers(SERVER)[2], 0);
 }
 
 #[rstest]
@@ -509,14 +643,8 @@ fn two_streams_that_wait_for_the_same_room() {
     // What the transport has got does not count, but it takes no more than 16 KiB.
     now_or_never(large.object(header(2, 0), zeros(49_990 + (16 << 10)))).unwrap();
     pair.run();
-    let wakes = Arc::new(Wakes::default());
-    let mut objects = [
-        Box::pin(first.object(header(0, 0), zeros(80_000))),
-        Box::pin(second.object(header(1, 0), zeros(80_000))),
-    ];
-    for object in &mut objects {
-        assert!(wakes.poll(object.as_mut()).is_pending());
-    }
+    now_or_never(first.object(header(0, 0), zeros(80_000))).unwrap();
+    now_or_never(second.object(header(1, 0), zeros(80_000))).unwrap();
     let pending = |state: &mut State| {
         let writers = state.writers.values();
         writers.filter(|writer| writer.pending.is_some()).count()
@@ -526,9 +654,7 @@ fn two_streams_that_wait_for_the_same_room() {
     assert_eq!(pair.sides[SERVER].inner.with(pending), 1);
     pair.is_stuck = false;
     pair.run();
-    for object in &mut objects {
-        assert!(matches!(wakes.poll(object.as_mut()), Poll::Ready(Ok(()))));
-    }
+    assert_eq!(pair.sides[SERVER].inner.with(pending), 0);
     let (sizes, _) = received(&mut subscription);
     assert_eq!(sizes.iter().filter(|size| **size == 80_000).count(), 2);
 }
