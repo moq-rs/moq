@@ -8,7 +8,7 @@ use moqp::{
 };
 
 use super::peers::{Reader, Request};
-use super::tracks::{Read, WaitingUpdate, wants_data};
+use super::tracks::{Read, Track, Waiting, WaitingUpdate, wants_data};
 use super::{MoQRelay, RequestKey, TimerId, TrackId};
 use crate::SubscriberId;
 
@@ -67,17 +67,14 @@ impl MoQRelay {
 
     /// Answers those whose turn it is.
     pub(super) fn serve_waiting(&mut self, track_id: TrackId) {
-        while let Some(track) = self.tracks.get_mut(track_id)
-            && let Some(waiting) = track.take_waiting()
-        {
-            let key = waiting.key;
+        let track = self.tracks.get_mut(track_id);
+        for Waiting { key, request } in track.map(Track::take_waiting).unwrap_or_default() {
             self.timers
                 .arm(TimerId::Rendezvous(track_id, key.0, key.1), None);
-            self.accept(track_id, key, &waiting.request);
+            self.accept(track_id, key, &request);
         }
-        while let Some(track) = self.tracks.get_mut(track_id)
-            && let Some(update) = track.take_waiting_update()
-        {
+        let track = self.tracks.get_mut(track_id);
+        for update in track.map(Track::take_waiting_updates).unwrap_or_default() {
             self.apply_update(track_id, &update);
         }
         if let Some(track) = self.tracks.get_mut(track_id) {

@@ -313,14 +313,14 @@ impl Track {
 
     /// Whose turn it is: the publisher has given its own answer, and sends if they want data.
     /// Otherwise, the Largest Object could be old.
-    pub(super) fn take_waiting(&mut self) -> Option<Waiting> {
-        if !self.upstream.as_ref()?.is_established {
-            return None;
+    pub(super) fn take_waiting(&mut self) -> Vec<Waiting> {
+        if !self.upstream.as_ref().is_some_and(|it| it.is_established) {
+            return Vec::new();
         }
         let is_live = self.is_live();
-        let mut waiting = self.waiting.iter();
-        let index = waiting.position(|w| is_live || !wants_data(&w.request))?;
-        Some(self.waiting.remove(index))
+        let waiting = &mut self.waiting;
+        let ready = waiting.extract_if(.., |w| is_live || !wants_data(&w.request));
+        ready.collect()
     }
 
     /// An update that has to wait because the publisher does not send yet. Otherwise it comes
@@ -337,8 +337,11 @@ impl Track {
         None
     }
 
-    pub(super) fn take_waiting_update(&mut self) -> Option<WaitingUpdate> {
-        (self.is_live() && !self.waiting_updates.is_empty()).then(|| self.waiting_updates.remove(0))
+    pub(super) fn take_waiting_updates(&mut self) -> Vec<WaitingUpdate> {
+        match self.is_live() {
+            true => std::mem::take(&mut self.waiting_updates),
+            false => Vec::new(),
+        }
     }
 
     pub(super) fn take_waiting_offers(&mut self) -> BTreeSet<RequestKey> {
