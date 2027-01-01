@@ -189,6 +189,7 @@ pub(super) struct Net {
     pub(super) now: Instant,
     /// It costs time, so only some tests keep one.
     pub(super) record: Option<Record>,
+    max_cached_bytes: usize,
     /// The program asks for data before commands, which is the wrong order.
     pub(super) asks_data_first: bool,
 }
@@ -200,11 +201,13 @@ impl Net {
 
     pub(super) fn with(settings: RelaySettings) -> Self {
         let now = Instant::now();
+        let max_cached_bytes = settings.cache.map_or(0, |cache| cache.max_cached_bytes);
         Self {
             relay: MoQRelay::new(now, settings),
             links: Vec::new(),
             now,
             record: None,
+            max_cached_bytes,
             asks_data_first: false,
         }
     }
@@ -346,6 +349,8 @@ impl Net {
             self.relay.flush(self.now, run);
             // Nobody may ever call it again.
             assert_eq!(self.relay.poll_action(), None);
+            let cached = self.relay.cache().map_or(0, |cache| cache.cached_bytes());
+            assert!(cached <= self.max_cached_bytes, "{cached}");
             // No item is forgotten, and none counts twice.
             assert_eq!(self.relay.buffered_bytes(), self.relay.counted_bytes());
             if !has_moved {

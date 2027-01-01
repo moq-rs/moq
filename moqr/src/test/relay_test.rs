@@ -1332,6 +1332,71 @@ fn a_fetch_waits_for_an_object_that_is_coming() {
     net.finish();
 }
 
+/// The cache has no room for the last two of these objects, so the publisher is asked for them. If
+/// a FETCH waited for them instead, it would get them only when the whole track has gone on.
+#[test]
+fn a_fetch_does_not_wait_for_an_object_that_is_not_cached() {
+    let mut cache = CacheSettings::default();
+    // Each object counts with 256 bytes before its first byte has come.
+    cache.max_cached_bytes = 1000;
+    let mut settings = RelaySettings::default();
+    settings.cache = Some(cache);
+    let mut net = Net::with(settings);
+    let (publisher, track, subscriber, live) = net.pair(Draft22, Draft22);
+    for group in 0..5 {
+        let stream = DataStreamId::new(group);
+        net.begin(publisher, track, stream, group);
+        let mut header = ObjectHeader::new(group, 0);
+        header.subgroup = Some(0);
+        let begin = TrackItem::BeginObject {
+            data_stream_id: stream,
+            header,
+            length: 2,
+            at: net.now,
+        };
+        net.write(publisher, track, begin);
+    }
+    for (group, is_cached) in [(0, true), (2, true), (3, false), (4, false)] {
+        let (start, end) = (at(group, 0), at(group, 0));
+        let filter = LocationFilter::AbsoluteRange { start, end };
+        net.request(subscriber, fetch("a/t", filter));
+        assert_eq!(net.is_quiet(publisher), is_cached, "{group}");
+        net.messages(publisher);
+    }
+    // Whoever reads the track gets all of them.
+    for group in 0..5 {
+        let payload = TrackItem::ObjectPayload {
+            data_stream_id: DataStreamId::new(group),
+            payload: "xy".into(),
+        };
+        net.write(publisher, track, payload);
+    }
+    let expected = (0..5).map(|group| format!("{group}: 0=xy"));
+    assert!(net.received(subscriber, live).into_iter().eq(expected));
+    net.finish();
+}
+
+/// A limit of zero is the same as no cache: every FETCH goes to the publisher.
+#[rstest]
+#[case::tracks(0, 1, 1)]
+#[case::groups(1, 0, 1)]
+#[case::bytes(1, 1, 0)]
+fn a_limit_of_zero_turns_the_cache_off(
+    #[case] max_cached_tracks: usize,
+    #[case] max_cached_groups_per_track: usize,
+    #[case] max_cached_bytes: usize,
+) {
+    let settings = RelaySettings {
+        cache: Some(CacheSettings {
+            max_cached_tracks,
+            max_cached_groups_per_track,
+            max_cached_bytes,
+        }),
+        ..RelaySettings::default()
+    };
+    assert!(MoQRelay::new(Instant::now(), settings).cache().is_none());
+}
+
 /// SUBSCRIBE with a fill: what is there already comes first, on its own stream (3.4). Draft 18
 /// has a joining FETCH for that.
 #[rstest]

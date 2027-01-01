@@ -137,9 +137,10 @@ impl World {
         }
         let mut settings = RelaySettings::default();
         let cache = CacheSettings {
-            max_cached_tracks: 1 + random.below(4) as usize,
+            max_cached_tracks: random.below(5) as usize,
             max_cached_groups_per_track: 1 + random.below(5) as usize,
-            max_cached_bytes: 500 + random.below(5000) as usize,
+            max_cached_bytes: [1024, 200, 5000][random.below(3) as usize]
+                + random.below(500) as usize,
         };
         settings.cache = (random.below(5) > 0).then_some(cache);
         settings.max_fetch_bytes = 200 + random.below(2000) as usize;

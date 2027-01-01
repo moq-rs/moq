@@ -201,7 +201,10 @@ impl MoQRelay {
             next_id: 0,
             tracks: Tracks::default(),
             namespaces: Namespaces::default(),
-            cache: settings.cache.map(MoQCache::new),
+            cache: settings
+                .cache
+                .filter(CacheSettings::is_on)
+                .map(MoQCache::new),
             fetches: Fetches::default(),
             settings,
         }

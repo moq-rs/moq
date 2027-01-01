@@ -540,6 +540,87 @@ fn it_keeps_to_its_bytes() {
     }
 }
 
+/// An object costs something before its first byte, and its properties may be longer than it is.
+#[rstest]
+#[case::short(0)]
+#[case::with_long_properties(300)]
+fn objects_that_have_only_begun_count(#[case] extra: usize) {
+    let settings = CacheSettings {
+        max_cached_bytes: 1024,
+        max_cached_groups_per_track: 100,
+        ..CacheSettings::default()
+    };
+    let mut test = Test::with(settings);
+    for n in 1..=6 {
+        let stream = DataStreamId::new(n);
+        test.begin(stream, n, false);
+        let mut header = header(n, 0);
+        let value = PropertyValue::Bytes(vec![1; extra].into());
+        header.extensions = encode_properties([(0x4001, value)]).unwrap();
+        test.write(begin_object(stream, &header, 32, test.now))
+            .unwrap();
+        assert!(test.cache.cached_bytes() <= 1024);
+        // Whoever has no room is not coming, so no FETCH may wait for it.
+        let in_cache = n <= if extra == 0 { 3 } else { 1 };
+        let one = range(at(n, 0), at(n, 0));
+        let expected = if in_cache {
+            "coming"
+        } else {
+            &format!("?{n}.0-{n}.0")
+        };
+        assert_eq!(test.read(one, ASCENDING), [expected]);
+    }
+    for n in 1..=6 {
+        test.write(payload(DataStreamId::new(n), &"x".repeat(32)))
+            .unwrap();
+        assert!(test.cache.cached_bytes() <= 1024);
+    }
+    assert!(test.has(1, 0) && !test.has(6, 0));
+}
+
+/// What a publisher only promises does not push out what is there.
+#[test]
+fn a_promise_takes_no_room() {
+    let settings = CacheSettings {
+        max_cached_bytes: 10_000,
+        ..CacheSettings::default()
+    };
+    let mut test = Test::with(settings);
+    test.begin(A, 0, false);
+    test.object(A, &header(0, 0), &"x".repeat(4000)).unwrap();
+    test.begin(B, 1, false);
+    test.write(begin_object(B, &header(1, 0), 5000, test.now))
+        .unwrap();
+    assert!(test.has(0, 0));
+}
+
+/// Even one object is too much.
+#[test]
+fn a_cache_may_be_too_small_for_anything() {
+    let settings = CacheSettings {
+        max_cached_bytes: 255,
+        ..CacheSettings::default()
+    };
+    let mut test = Test::with(settings);
+    test.begin(A, 0, false);
+    for (id, text) in ["", "x", "y"].into_iter().enumerate() {
+        test.object(A, &header(0, id as u64), text).unwrap();
+        assert_eq!(test.cache.cached_bytes(), 0);
+    }
+    let datagram = TrackItem::Datagram {
+        header: header(1, 0),
+        payload: Bytes::from_static(b"x"),
+        last_in_group: true,
+        at: test.now,
+    };
+    test.write(datagram).unwrap();
+    assert_eq!(test.cache.cached_bytes(), 0);
+    assert_eq!(
+        test.read(range(at(0, 0), at(0, 2)), ASCENDING),
+        ["?0.0-0.2"]
+    );
+}
+
 /// The whole track, what the subscription brings of it, and a small cache: every FETCH that asks
 /// the publisher for what is unknown gets exactly what there is.
 #[test]
