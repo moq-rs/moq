@@ -254,6 +254,10 @@ pub struct BufferingThresholds {
     ///
     /// A stream with nothing waiting may always read. So each open stream can add one piece of
     /// data to what the limits allow.
+    ///
+    /// Nobody can hold back a stream that has ended. If the session is full, and a quarter of the
+    /// limit or more is from ended streams of requests that are paused or full, the older half of it
+    /// is thrown away, for the request that has the most. Its application never sees those streams.
     pub per_session_receive: usize,
 }
 

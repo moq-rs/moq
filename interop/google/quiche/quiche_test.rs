@@ -259,8 +259,9 @@ async fn large_objects(
     .await
 }
 
-/// QUICHE publishes 1,200 streams while we read nothing, so our session stops a lot of them. QUICHE
-/// goes on until the end of its track, and we get what was not stopped.
+/// QUICHE publishes 1,200 streams while we read nothing, so our session stops a lot of them, and
+/// throws away the older half of what has ended. QUICHE goes on until the end of its track, and we
+/// get the rest, with the newest objects.
 #[rstest]
 #[tokio::test]
 #[ignore = "needs raw_moqt"]
@@ -292,7 +293,7 @@ async fn we_do_not_read(
         let received = Receiver::new(subscription).rest().await?;
         let objects = test_track(Mode::Spo, GROUPS, BIG);
         assert!((50..1100).contains(&received.len()), "{}", received.len());
-        assert_eq!(received[..5], objects[..5]);
+        assert_eq!(received.last(), objects.last());
         let mut rest = objects.iter();
         assert!(
             received

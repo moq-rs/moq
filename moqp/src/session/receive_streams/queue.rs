@@ -399,8 +399,8 @@ impl ReceiveStreams {
     }
 
     /// Nobody can hold back a stream that has ended, but the application may have paused its
-    /// request, or be slow with it. If the session is full, and a good part of that is such data, the older half of it
-    /// goes, for the request that has the most.
+    /// request, or be slow with it. If the session is full, and a good part of that is such data,
+    /// the older half of it goes, for the request that has the most.
     pub(super) fn limit_ended_streams(&mut self, context: &Context, output: &mut Output) {
         let limit = context.settings().buffering_thresholds.per_session_receive;
         while self.received_bytes >= limit {
