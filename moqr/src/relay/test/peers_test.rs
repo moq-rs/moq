@@ -152,7 +152,8 @@ fn commands_wait_for_their_turn() {
     for _ in 0..ITEMS_PER_TURN {
         assert_eq!(next(&mut peers), Some((one.0, "command")));
     }
-    for what in ["command", "news", "news"] {
+    // Data does not need the news, so these two alternate.
+    for what in ["command", "news", "read", "news", "read", "news"] {
         assert_eq!(next(&mut peers), Some((two.0, what)));
     }
     peers.set_news(key(two.0, 0), false);

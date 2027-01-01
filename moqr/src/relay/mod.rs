@@ -293,8 +293,9 @@ impl MoQRelay {
 
     /// Returns how many commands wait for [`flush`](Self::flush).
     ///
-    /// One event can lead to a command for every session: a PUBLISH goes to everybody with a
-    /// fitting SUBSCRIBE_TRACKS. So a host that does not call `flush` until it returns `false`
+    /// One event can lead to a command for every session, because a PUBLISH goes to everybody with a
+    /// fitting SUBSCRIBE_TRACKS. It can also lead to one for every track, when a new SUBSCRIBE_TRACKS
+    /// fits them all. So a host that does not call `flush` until it returns `false`
     /// should take no more events while there are many. Data leads to few commands.
     pub fn num_commands(&self) -> usize {
         self.peers.num_commands()
@@ -610,7 +611,8 @@ impl MoQRelay {
     }
 
     /// Returns what some session has to do next. Sessions take turns. Each of them gets its
-    /// commands first, so that a request has its answer before its data.
+    /// commands first, so that a request has its answer before its data. News about namespaces and data
+    /// alternate after that.
     ///
     /// If the session refuses it, that goes to [`action_failed`](Self::action_failed).
     pub fn poll_action(&mut self) -> Option<(SessionId, RelayAction)> {

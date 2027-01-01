@@ -23,7 +23,7 @@ const MAX_OUTPUTS: usize = 64;
 const MAX_ACTIONS: usize = 512;
 
 /// While so many commands wait in the relay, it takes no more events from the sessions. One event can
-/// lead to a command for every session.
+/// lead to a command for every session or every track.
 const MAX_COMMANDS: usize = 512;
 
 /// Its clones are the same relay.

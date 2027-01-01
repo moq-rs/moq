@@ -2777,6 +2777,41 @@ fn many_commands_do_not_pile_up() {
     assert_eq!(backlog.namespace_changes, 0);
 }
 
+/// It is the session with the objects itself that hears of very many namespaces. Each time there are
+/// others, so there is always something to hear.
+#[test]
+fn news_do_not_hold_up_objects_of_the_same_session() {
+    const NAMES: u64 = 500;
+    let mut alone = Alone::new(1);
+    let (subscription, now) = (RequestId::Peer(0), alone.now);
+    alone.says(0, subscription, M::Subscribe(subscribe("a/t")));
+    let (publisher, track, _) = alone.message();
+    alone.says(publisher, track, subscribe_ok(None));
+    let request = SubscribeNamespace::new(namespace("b"));
+    alone.says(0, RequestId::Peer(2), M::SubscribeNamespace(request));
+    let busy = alone.relay.add_session().0;
+    alone.messages();
+    for round in 0..10 {
+        for name in NAMES * round..NAMES * (round + 1) {
+            let request = PublishNamespace::new(namespace(&format!("b/{name}")));
+            alone.says(
+                busy,
+                RequestId::Peer(2 * name),
+                M::PublishNamespace(request),
+            );
+        }
+        assert!(alone.relay.backlog().namespace_changes >= NAMES as usize);
+        alone.sends(publisher, track, datagram(round, now));
+        let mut has_come = false;
+        // The other session may have a turn first, with its answers.
+        let _ = alone.relay.flush(now, 70, |_, action| {
+            has_come |= matches!(action.message, RelayAction::Data(_));
+            Ok(())
+        });
+        assert!(has_come, "round {round}");
+    }
+}
+
 /// A namespace that comes and goes before anybody has heard of it leaves nothing behind, however
 /// little the host does.
 #[test]

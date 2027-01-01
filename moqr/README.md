@@ -131,7 +131,7 @@ assert!(relay.poll_event().is_none(), "nobody has asked for anything");
 | `max_tracks_filter_ranges` | 4,096 | in the filters of all SUBSCRIBE_TRACKS together |
 
 `MoQRelay::backlog()` says how much of all this is in use: what waits for slow subscribers, what waits for an
-answer, what the cache has, and how many commands wait for `flush`. One event can lead to a command for every session.
+answer, what the cache has, and how many commands wait for `flush`. One event can lead to a command for every session or every track.
 So a program that takes new events before `flush` has returned `false` should take no more while `num_commands()` is
 large.
 
