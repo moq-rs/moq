@@ -14,7 +14,7 @@ use crate::transport::Connected;
 use crate::transport::web_transport::WebTransportError;
 use crate::transport::web_transport::http3::{
     self, CONTROL, FAREWELL, HANDSHAKE, Http3, NO_ERROR, REQUEST, SHORT_FAREWELL, Side, State,
-    close_capsule, code, request, to_http3,
+    UNREAD, close_capsule, code, request, to_http3,
 };
 use crate::transport::web_transport::messages::{self, PeerSettings, Request, Response};
 
@@ -651,6 +651,49 @@ fn the_end_is_a_capsule(#[values(1, 10_000)] size: usize) {
     carry(&mut client, &mut server, size);
     assert!(client.http3.is_over() && server.http3.is_over());
     assert_eq!(client.inputs(), []);
+}
+
+/// The session gets that as well. But a peer that goes on after the end cannot fill the memory.
+#[rstest]
+fn paused_streams_are_read_at_the_end(#[values(true, false)] goes_on: bool) {
+    let (mut client, mut server) = open(100);
+    let code = SessionCloseErrorCode::new(3);
+    server.feed(6, b"\x40\x54\x00a", 100);
+    server.feed(10, b"\x40\x54\x00b", 100);
+    let (first, second) = (StreamId::Peer(6), StreamId::Peer(10));
+    for (stream_id, enabled) in [(first, false), (second, false), (second, true)] {
+        server.write(TransportAction::SetReadable { stream_id, enabled });
+    }
+    server.news();
+    server.actions();
+    client.write(TransportAction::CloseSession {
+        code,
+        reason: String::new(),
+    });
+    one_way(&mut client, &mut server, 100);
+
+    assert!(server.http3.handle_quiet());
+    let stream_id = first;
+    let enabled = true;
+    let resume = TransportAction::SetReadable { stream_id, enabled };
+    assert_eq!(server.actions(), [resume]);
+    // The session has no room, but that does not matter any more.
+    let enabled = false;
+    server.write(TransportAction::SetReadable { stream_id, enabled });
+    assert_eq!((server.actions(), server.news()), (vec![], vec![]));
+
+    let code = Some(code);
+    let end = TransportInput::SessionEnd { code };
+    let rest = Bytes::from(vec![7; UNREAD]);
+    server.read(data_of(first, &rest, !goes_on));
+    assert_eq!(server.news(), [data_of(first, &rest, !goes_on)]);
+    if goes_on {
+        server.read(data_of(first, b"c", false));
+    } else {
+        assert!(server.http3.handle_quiet());
+    }
+    assert_eq!(server.news(), [end]);
+    assert!(!server.http3.handle_quiet());
 }
 
 /// Neither gives up before the other one has its capsule. The end of QUIC would overtake it.

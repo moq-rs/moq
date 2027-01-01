@@ -266,6 +266,9 @@ pub struct BufferingThresholds {
     /// Nobody can hold back a stream that has ended. If the session is full, and a quarter of the
     /// limit or more is from ended streams of requests that are paused or full, the older half of it
     /// is thrown away, for the request that has the most. Its application never sees those streams.
+    ///
+    /// When the peer has closed the session, nobody can hold it back any more. What the transport has
+    /// by then comes in as well, even above the limits. Without that, it would be lost.
     pub per_session_receive: usize,
 }
 

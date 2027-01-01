@@ -1,6 +1,6 @@
 //! HTTP/3 and WebTransport between a QUIC connection and one session, without I/O.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,9 @@ const MAX_EARLY: usize = 16;
 
 /// The reason for the end has at most so many bytes.
 const MAX_REASON: usize = 1024;
+
+/// So much unread data of one stream can QUIC have, with the windows that we give it.
+pub(crate) const UNREAD: usize = 1 << 20;
 
 /// Up to this size, the first data goes into one piece with the header of its stream.
 const SMALL: usize = 1024;
@@ -110,6 +113,11 @@ pub(crate) struct Http3 {
     pub(crate) unsent: HashMap<StreamId, bool>,
     /// Streams of the peer that came before the handshake was through.
     early: Vec<StreamId>,
+    /// Streams that the session has paused.
+    paused: BTreeSet<StreamId>,
+    /// The peer has ended the session, and we read the streams that were paused. So many bytes
+    /// may still come.
+    rest: Option<usize>,
     early_datagrams: usize,
 
     uni_credit: u64,
@@ -309,6 +317,8 @@ impl Http3 {
             others: HashMap::new(),
             unsent: HashMap::new(),
             early: Vec::new(),
+            paused: BTreeSet::new(),
+            rest: None,
             early_datagrams: 0,
             uni_credit: 0,
             bidi_credit: 0,
@@ -335,9 +345,22 @@ impl Http3 {
         let State::Ending(code) = self.state else {
             return false;
         };
+        if self.rest.is_none() && !self.paused.is_empty() {
+            // Nobody has to hold back the peer any more.
+            self.rest = Some(self.paused.len().saturating_mul(UNREAD));
+            for stream_id in std::mem::take(&mut self.paused) {
+                self.set_readable(stream_id, true);
+            }
+            return true;
+        }
+        self.end_session(code);
+        true
+    }
+
+    /// The session has everything now.
+    fn end_session(&mut self, code: Option<SessionCloseErrorCode>) {
         self.inputs.push_back(TransportInput::SessionEnd { code });
         self.agree();
-        true
     }
 
     // --- The end
@@ -564,6 +587,16 @@ impl Http3 {
     fn on_data(&mut self, stream_id: StreamId, data: Bytes, fin: bool) {
         // Also after its end: the other half of a stream may go on.
         let Some(other) = self.others.get_mut(&stream_id) else {
+            if let (State::Ending(code), Some(rest)) = (self.state, self.rest) {
+                // More than QUIC had: this is new.
+                let Some(rest) = rest.checked_sub(data.len()) else {
+                    return self.end_session(code);
+                };
+                self.rest = Some(rest);
+            }
+            if fin {
+                self.paused.remove(&stream_id);
+            }
             let input = TransportInput::StreamData {
                 stream_id,
                 data,
@@ -760,6 +793,7 @@ impl Http3 {
     fn on_reset(&mut self, stream_id: StreamId, code: ResetStreamErrorCode) {
         match self.others.get(&stream_id) {
             None => {
+                self.paused.remove(&stream_id);
                 let code = from_http3(code);
                 self.inputs
                     .push_back(TransportInput::ResetStream { stream_id, code });
@@ -938,7 +972,19 @@ impl Http3 {
                 let code = to_http3(code);
                 TransportAction::ResetStream { stream_id, code }
             }
+            TransportAction::SetReadable { stream_id, enabled } => {
+                if self.rest.is_some() {
+                    return;
+                }
+                if enabled {
+                    self.paused.remove(&stream_id);
+                } else {
+                    self.paused.insert(stream_id);
+                }
+                action
+            }
             TransportAction::StopSending { stream_id, code } => {
+                self.paused.remove(&stream_id);
                 let code = to_http3(code);
                 TransportAction::StopSending { stream_id, code }
             }
