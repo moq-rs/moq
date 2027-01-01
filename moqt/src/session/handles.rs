@@ -70,15 +70,6 @@ struct Track {
     reports: Reports,
 }
 
-/// Requests of ours begin here. Those below are free for `MoQTSession::with`.
-const FIRST_REQUEST_ID: u64 = 1 << 63;
-
-/// `false`: it was made in `MoQTSession::with`, so its events go to `next_event`. A handle
-/// that is gone needs none.
-fn has_handle(request_id: RequestId) -> bool {
-    !matches!(request_id, RequestId::Local(id) if id < FIRST_REQUEST_ID)
-}
-
 impl Track {
     fn waiting(&mut self) -> [&mut Option<Waker>; 2] {
         [&mut self.reader, &mut self.update_reader]
@@ -97,7 +88,7 @@ impl Handles {
     pub(super) fn new(max_items: usize) -> Self {
         Self {
             sessions: 1,
-            next_request_id: FIRST_REQUEST_ID,
+            next_request_id: 0,
             max_items,
             requests: VecDeque::new(),
             events: Events::default(),
@@ -184,7 +175,7 @@ impl Handles {
                 request_id,
                 data_stream_id,
                 state,
-            } if has_handle(request_id) => {
+            } => {
                 let key = (request_id, data_stream_id);
                 self.writers.on_flow_control(key, state, core);
             }
@@ -192,7 +183,7 @@ impl Handles {
                 request_id,
                 data_stream_id,
                 code,
-            } if has_handle(request_id) => {
+            } => {
                 self.cancel_writer((request_id, data_stream_id), code, core.wakes());
             }
             Event::Closed { .. } => self.finish(core.wakes()),
@@ -219,57 +210,36 @@ impl Handles {
                 core.wakes().request_received();
                 self.refuse_if_alone(core);
             }
-            ControlMessage::RequestUpdate(update) if has_handle(update.existing_request_id) => {
+            ControlMessage::RequestUpdate(update) => {
                 if let Some(track) = self.tracks.get_mut(&update.existing_request_id) {
                     track.updates.push_back((request_id, update));
                     core.wakes().wake(&mut track.update_reader);
                 }
             }
-            ControlMessage::RequestUpdate(_) => {
-                let event = Event::Control {
-                    request_id,
-                    message,
-                };
-                self.report(event, core.wakes())
+            ControlMessage::Namespace(namespace) => {
+                self.on_report(request_id, core.wakes(), |reports| {
+                    reports.on_namespace(&namespace.track_namespace_suffix);
+                });
             }
-            ControlMessage::Namespace(_)
-            | ControlMessage::NamespaceDone(_)
-            | ControlMessage::PublishBlocked(_)
-                if has_handle(request_id) =>
-            {
-                if let Some(track) = self.tracks.get_mut(&request_id) {
-                    match message {
-                        ControlMessage::Namespace(namespace) => {
-                            track
-                                .reports
-                                .on_namespace(&namespace.track_namespace_suffix);
-                        }
-                        ControlMessage::NamespaceDone(done) => {
-                            track
-                                .reports
-                                .on_namespace_done(&done.track_namespace_suffix);
-                        }
-                        ControlMessage::PublishBlocked(blocked) => {
-                            track.reports.on_publish_blocked(
-                                &blocked.track_namespace_suffix,
-                                blocked.track_name,
-                            )
-                        }
-                        _ => {}
-                    }
-                    core.wakes().wake(&mut track.reader);
-                }
+            ControlMessage::NamespaceDone(done) => {
+                self.on_report(request_id, core.wakes(), |reports| {
+                    reports.on_namespace_done(&done.track_namespace_suffix);
+                });
+            }
+            ControlMessage::PublishBlocked(blocked) => {
+                self.on_report(request_id, core.wakes(), |reports| {
+                    let suffix = &blocked.track_namespace_suffix;
+                    reports.on_publish_blocked(suffix, blocked.track_name);
+                });
             }
             // Not an answer. If the handle is gone, it does not matter.
             ControlMessage::Goaway(_) | ControlMessage::PublishStateNotify(_) => {
-                if !has_handle(request_id) || self.tracks.contains_key(&request_id) {
-                    {
-                        let event = Event::Control {
-                            request_id,
-                            message,
-                        };
-                        self.report(event, core.wakes())
+                if self.tracks.contains_key(&request_id) {
+                    let event = Event::Control {
+                        request_id,
+                        message,
                     };
+                    self.report(event, core.wakes());
                 }
             }
             message => {
@@ -284,16 +254,22 @@ impl Handles {
                         answer.message = Some(message);
                         core.wakes().wake(&mut answer.waker);
                     }
-                    None if has_handle(request_id) => {}
-                    None => {
-                        let event = Event::Control {
-                            request_id,
-                            message,
-                        };
-                        self.report(event, core.wakes())
-                    }
+                    None => {} // Nobody has waited for it since the handle is gone.
                 }
             }
+        }
+    }
+
+    /// For a request about namespaces.
+    fn on_report(
+        &mut self,
+        request_id: RequestId,
+        wakes: &mut Wakes,
+        add: impl FnOnce(&mut Reports),
+    ) {
+        if let Some(track) = self.tracks.get_mut(&request_id) {
+            add(&mut track.reports);
+            wakes.wake(&mut track.reader);
         }
     }
 
@@ -320,18 +296,15 @@ impl Handles {
             self.remove_track(request_id, core.wakes()); // Nobody has seen it.
             return;
         }
-        match self.tracks.get_mut(&request_id) {
-            Some(track) => {
-                track.cancelled = Some(code.unwrap_or(ResetStreamErrorCode::CANCELLED));
-                track.is_finished = code.is_none();
-                track.updates.clear(); // The core has forgotten them.
-                for waker in track.waiting() {
-                    core.wakes().wake(waker);
-                }
-                self.writers.wake_beginner(request_id, core.wakes());
+        // Otherwise the handle is gone.
+        if let Some(track) = self.tracks.get_mut(&request_id) {
+            track.cancelled = Some(code.unwrap_or(ResetStreamErrorCode::CANCELLED));
+            track.is_finished = code.is_none();
+            track.updates.clear(); // The core has forgotten them.
+            for waker in track.waiting() {
+                core.wakes().wake(waker);
             }
-            None if has_handle(request_id) => {}
-            None => self.report(Event::Cancel { request_id, code }, core.wakes()),
+            self.writers.wake_beginner(request_id, core.wakes());
         }
     }
 
@@ -340,7 +313,7 @@ impl Handles {
             request_id, item, ..
         } = data;
         let Some(track) = self.tracks.get_mut(&request_id) else {
-            log::warn!("{request_id:?} has no handle that takes its data: it is cancelled");
+            // The handle is gone, so nobody wants it any more.
             let code = Some(ResetStreamErrorCode::CANCELLED);
             return core.command_quietly(Command::Cancel { request_id, code });
         };
