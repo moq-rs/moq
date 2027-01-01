@@ -14,6 +14,7 @@ use moqp::{
 use rstest::rstest;
 
 use super::Random;
+use super::allocator::Meter;
 use crate::cache::{CacheStep, Verdict};
 use crate::location_ranges::{END, FetchCursor, end_of_group, range};
 use crate::{CacheSettings, MoQCache};
@@ -592,6 +593,30 @@ fn a_promise_takes_no_room() {
     test.write(begin_object(B, &header(1, 0), 5000, test.now))
         .unwrap();
     assert!(test.has(0, 0));
+}
+
+/// A publisher decides in which pieces an object comes. However small they are, the limit has to
+/// mean something.
+#[rstest]
+fn pieces_of_an_object_take_little_more_than_its_payload(#[values(1, 10, 100, 1200)] piece: usize) {
+    const LENGTH: usize = 1 << 20;
+    let mut test = Test::new();
+    test.begin(A, 0, false);
+    test.write(begin_object(A, &header(0, 0), LENGTH, test.now))
+        .unwrap();
+    let meter = Meter::new();
+    let text = "x".repeat(piece);
+    for _ in 1..LENGTH.div_ceil(piece) {
+        test.write(payload(A, &text)).unwrap();
+    }
+    let (live, peak) = (meter.live(), meter.peak());
+    assert!(live <= 2 * LENGTH + 2000, "{live} bytes");
+    assert!(peak <= 3 * LENGTH + 2000, "{peak} bytes");
+    // Nothing is left over in the end. The rest is for the group.
+    let rest = LENGTH - piece * (LENGTH.div_ceil(piece) - 1);
+    test.write(payload(A, &"x".repeat(rest))).unwrap();
+    assert!(test.has(0, 0));
+    assert!(meter.live() <= LENGTH + 5000, "{} bytes", meter.live());
 }
 
 /// Even one object is too much.
