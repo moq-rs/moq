@@ -746,6 +746,41 @@ fn nobody_waits_when_the_driver_is_gone() {
     assert!(now_or_never(server.next_request()).is_err());
 }
 
+/// The same for a relay. What was there before can still be read.
+#[test]
+fn a_relay_does_not_wait_when_the_driver_is_gone() {
+    let (pair, client, relay) = raw_pair(Version::Draft22, &Config::default());
+    let wakes = Arc::new(Wakes::default());
+    {
+        let mut next = pin!(relay.next());
+        assert!(wakes.poll(next.as_mut()).is_pending());
+        pair.lose_driver(SERVER);
+        assert!(wakes.take() > 0);
+        let output = wakes.poll(next);
+        assert!(
+            matches!(
+                output,
+                Poll::Ready(Err(Error::Closed { by_peer: false, .. }))
+            ),
+            "{output:?}"
+        );
+        assert!(relay.is_closed());
+    }
+    drop((client, relay));
+
+    let (mut pair, client, relay) = raw_pair(Version::Draft22, &Config::default());
+    let mut subscribe = pin!(client.subscribe(wants("a")));
+    assert!(wakes.poll(subscribe.as_mut()).is_pending());
+    pair.run();
+    pair.lose_driver(SERVER);
+    let output = now_or_never(relay.next()).unwrap();
+    assert!(
+        matches!(output, Some(SessionOutput::Event(Event::Control { .. }))),
+        "{output:?}"
+    );
+    assert!(now_or_never(relay.next()).is_err());
+}
+
 /// `close` is over when the peer knows, not when the session has ended.
 #[test]
 fn close_waits_for_the_driver() {

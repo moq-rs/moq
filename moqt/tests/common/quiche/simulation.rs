@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use moqt::mode::Mode;
 use moqt::proto::Version;
 use moqt::transport::quic::quiche::QuicheTransport;
 use moqt::transport::quic::quiche::quiche::Config as TransportConfig;
@@ -186,6 +187,12 @@ impl Simulation {
     }
 
     pub fn connect(&self) -> impl Future<Output = Result<MoQTSession, Error>> + Send + '_ {
+        self.connect_as()
+    }
+
+    pub fn connect_as<M: Mode>(
+        &self,
+    ) -> impl Future<Output = Result<MoQTSession<M>, Error>> + Send + '_ {
         let config = self.options.client.clone();
         let (runtime, addr) = (self.dyn_runtime(), self.server_address);
         MoQTSession::connect(runtime, &self.client, addr, self.options.uri, config)
@@ -195,6 +202,12 @@ impl Simulation {
     pub fn accept(
         &self,
     ) -> impl Future<Output = Option<Result<MoQTSession, Error>>> + Send + 'static + use<> {
+        self.accept_as()
+    }
+
+    pub fn accept_as<M: Mode>(
+        &self,
+    ) -> impl Future<Output = Option<Result<MoQTSession<M>, Error>>> + Send + 'static + use<M> {
         let (server, runtime) = (self.server.clone(), self.dyn_runtime());
         let config = self.options.server.clone();
         async move {
@@ -216,13 +229,17 @@ impl Simulation {
 
     /// The client and the server.
     pub fn sessions(&self) -> (MoQTSession, MoQTSession) {
+        self.sessions_as()
+    }
+
+    pub fn sessions_as<C: Mode, S: Mode>(&self) -> (MoQTSession<C>, MoQTSession<S>) {
         let both = self.runtime.block_on(async {
             let accepted = Arc::new(Slot::default());
-            let (accept, same) = (self.accept(), accepted.clone());
+            let (accept, same) = (self.accept_as(), accepted.clone());
             self.runtime.spawn(Box::pin(async move {
                 same.set(accept.await);
             }));
-            (self.connect().await, accepted.get().await)
+            (self.connect_as().await, accepted.get().await)
         });
         (both.0.unwrap(), both.1.unwrap().unwrap())
     }

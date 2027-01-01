@@ -14,7 +14,7 @@ mod stock;
 
 use std::collections::BTreeSet;
 use std::future::poll_fn;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -32,6 +32,7 @@ use moqt::{
     SubscriptionHandle, TokioRuntime, TrackPublisher, Transport, mode,
 };
 use tokio::sync::Semaphore;
+use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 
 use Version::{Draft18, Draft22};
@@ -61,6 +62,8 @@ struct Net {
     certificate: Certificate,
     server: Arc<dyn Transport>,
     client: Kind,
+    /// One for each session, in the order of their connections.
+    tasks: Arc<Mutex<Vec<AbortHandle>>>,
 }
 
 impl Net {
@@ -73,14 +76,16 @@ impl Net {
         let server = certificate.server(server, runtime());
         let relay = Relay::new(runtime(), settings);
         let (transport, everybody) = (server.clone(), relay.clone());
+        let tasks = Arc::new(Mutex::new(Vec::new()));
+        let running = tasks.clone();
         tokio::spawn(async move {
             while let Some(connection) = poll_fn(|cx| transport.poll_accept(cx)).await {
                 let (relay, config) = (everybody.clone(), config.clone());
-                tokio::spawn(async move {
-                    let session =
-                        MoQTSession::<mode::Relay>::accept(runtime(), connection, config).await?;
+                let task = tokio::spawn(async move {
+                    let session = MoQTSession::accept(runtime(), connection, config).await?;
                     relay.run(session).await
                 });
+                running.lock().unwrap().push(task.abort_handle());
             }
         });
         Self {
@@ -88,6 +93,7 @@ impl Net {
             certificate,
             server,
             client,
+            tasks,
         }
     }
 
@@ -142,6 +148,7 @@ on_all_transports! {
     a_stalled_subscriber_costs_the_others_nothing,
     a_subscriber_waits_for_its_publisher,
     a_publisher_that_goes_away,
+    a_session_whose_task_is_aborted,
     everybody_hears_a_goaway,
     a_client_that_is_turned_away,
 }
@@ -671,6 +678,48 @@ async fn a_publisher_that_goes_away(client: Kind, server: Kind) {
             }
             session.close().await;
         }
+        net.finish().await;
+    })
+    .await;
+}
+
+/// Whoever runs the relay throws away the task of a publisher. The relay forgets the session at
+/// once, and the session refuses what comes to it.
+async fn a_session_whose_task_is_aborted(client: Kind, server: Kind) {
+    with_versions(async |version| {
+        let net = Net::new(client, server);
+        let subscriber = net.connect(Draft22).await;
+        for round in 0..2 {
+            let publisher = net.connect(version).await;
+            let stock = Arc::new(Stock::default());
+            tokio::spawn(stock.clone().serve(runtime(), publisher.clone()));
+            let _namespace = publish_live(&publisher).await;
+            let request = SubscribeRequest::new(full_track_name("a"));
+            let mut subscription = subscriber.subscribe(request.clone()).await.unwrap();
+            if round == 1 {
+                // The relay is as good as before.
+                stock.push(0, 0, "hello");
+                stock.finish();
+                let received = collect(&mut subscription).await.unwrap();
+                assert_eq!(received.objects, stock.objects());
+                publisher.close().await;
+                continue;
+            }
+            net.tasks.lock().unwrap()[1].abort();
+            let end = timeout(SECOND, collect(&mut subscription)).await;
+            assert!(end.expect("nobody says so").unwrap().objects.is_empty());
+            for (session, expected) in [
+                (&subscriber, RequestErrorCode::DOES_NOT_EXIST),
+                (&publisher, RequestErrorCode::GOING_AWAY),
+            ] {
+                match session.subscribe(request.clone()).await {
+                    Err(Error::Request(error)) => assert_eq!(error.error_code, expected),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        // It does not wait for the one that is gone.
+        timeout(SECOND, net.relay.close()).await.unwrap();
         net.finish().await;
     })
     .await;
