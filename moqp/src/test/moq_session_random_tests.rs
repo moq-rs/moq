@@ -834,6 +834,7 @@ fn timeouts_of_any_length(
         let mut random = Random::with(version, seed, |settings| {
             let timeouts = [
                 &mut settings.drain_flush_timeout,
+                &mut settings.request_timeout,
                 &mut settings.unknown_alias_timeout,
                 &mut settings.unread_stream_timeout,
                 &mut settings.publish_done_stream_count_timeout,

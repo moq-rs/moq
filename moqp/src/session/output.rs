@@ -322,6 +322,11 @@ impl Output {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn timers(&self) -> impl Iterator<Item = TimerId> {
+        self.timers.armed()
+    }
+
     pub(super) fn cancel(&mut self, id: TimerId) {
         self.timers.cancel(id);
     }

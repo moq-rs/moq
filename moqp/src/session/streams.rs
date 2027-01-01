@@ -12,6 +12,7 @@ use crate::codec::{MoQControlCodec, MoQObjectStreamCodec, ObjectStreamItem};
 use crate::framer::{
     Datagram, Frame, FrameType, StreamContext, StreamHeader, parse_datagram, parse_frame,
 };
+use crate::timers::TimerId;
 use crate::{
     AuthToken, Direction, MoQStatsEvent, RequestError, RequestErrorCode, RequestId,
     ResetStreamErrorCode, SessionCloseErrorCode, StreamId, TransportAction,
@@ -41,8 +42,18 @@ impl MoQSession {
         }
         let request = PeerStream::Request(RequestStream::of_peer(stream_id));
         self.peer_streams.insert(stream_id, request);
-        if !self.control.is_setup_complete() && !self.add_early_stream(stream_id, 0, false) {
+        if self.control.is_setup_complete() {
+            self.expect_request(stream_id);
+        } else if !self.add_early_stream(stream_id, 0, false) {
             self.cancel_request(stream_id, ResetStreamErrorCode::EXCESSIVE_LOAD);
+        }
+    }
+
+    /// We read the stream, and its request is not complete. The time goes on if it runs already.
+    fn expect_request(&mut self, stream_id: StreamId) {
+        let id = TimerId::Request(stream_id);
+        if !self.output.is_armed(id) {
+            self.arm(id, self.context.settings().request_timeout);
         }
     }
 
@@ -112,6 +123,7 @@ impl MoQSession {
         match self.peer_streams.get(stream_id) {
             Some(PeerStream::Control(_)) => self.violation("the control stream was reset"),
             Some(PeerStream::Request(_)) => {
+                self.output.cancel(TimerId::Request(stream_id));
                 self.peer_streams.remove(stream_id);
                 self.on_unanswered_reset(stream_id);
             }
@@ -276,6 +288,7 @@ impl MoQSession {
 
     fn read_request(&mut self, stream_id: StreamId, fin: bool) {
         if !self.may_admit_request() {
+            self.output.cancel(TimerId::Request(stream_id));
             let (context, output) = (&self.context, &mut self.output);
             return self
                 .peer_streams
@@ -293,10 +306,11 @@ impl MoQSession {
             Ok(None) => {
                 self.peer_streams
                     .insert(stream_id, PeerStream::Request(stream));
-                return;
+                return self.expect_request(stream_id);
             }
             Err(error) => return self.close_on(error),
         };
+        self.output.cancel(TimerId::Request(stream_id));
         // The application may take its time with this one before anybody reads the next message.
         stream.compact();
         let frame = match parse_frame(self.context.version(), StreamContext::None, &raw) {
@@ -469,7 +483,8 @@ impl MoQSession {
     }
 
     /// Ends both halves without an answer.
-    fn cancel_request(&mut self, stream_id: StreamId, code: ResetStreamErrorCode) {
+    pub(super) fn cancel_request(&mut self, stream_id: StreamId, code: ResetStreamErrorCode) {
+        self.output.cancel(TimerId::Request(stream_id));
         self.peer_streams.remove_early(stream_id);
         self.take_joining_fetch(stream_id);
         self.peer_streams.remove(stream_id);

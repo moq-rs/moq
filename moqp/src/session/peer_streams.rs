@@ -76,6 +76,14 @@ impl PeerStreams {
         self.streams.values().any(is_request)
     }
 
+    /// Those that we read. Only a host that is wrong says that the peer has opened one of ours.
+    #[cfg(test)]
+    pub(super) fn expected_requests(&self) -> impl Iterator<Item = StreamId> {
+        let streams = self.streams.keys().copied();
+        let streams = streams.filter(|stream_id| matches!(stream_id, StreamId::Peer(_)));
+        streams.filter(|stream_id| self.is_request(*stream_id) && !self.is_early(*stream_id))
+    }
+
     // --- Streams that nobody reads yet
 
     /// Before the setup is complete. `false`: there are too many.

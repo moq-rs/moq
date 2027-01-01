@@ -13,6 +13,8 @@ pub(crate) enum TimerId {
     Setup,
     /// `None`: the GOAWAY was for the whole session.
     Goaway(Option<RequestId>),
+    /// The peer has opened a stream for a request, and the request is not complete.
+    Request(StreamId),
     /// Nobody has told us which track this data stream belongs to.
     UnknownAlias(StreamId),
     /// Too many data streams wait for an application that does not read.
@@ -60,6 +62,11 @@ impl Timers {
 
     pub(crate) fn is_armed(&self, id: TimerId) -> bool {
         self.armed.contains_key(&id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn armed(&self) -> impl Iterator<Item = TimerId> {
+        self.armed.keys().copied()
     }
 
     pub(crate) fn next(&self) -> Option<Instant> {

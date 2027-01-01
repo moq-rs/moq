@@ -172,6 +172,13 @@ pub struct MoQSettings {
     /// How long a draining session waits, after its last request, for the peer to receive
     /// everything. The default is 2 seconds.
     pub drain_flush_timeout: Duration,
+    /// How long the peer may take to send a request, once it has opened the stream for it. The default
+    /// is 30 seconds. After that, the stream is reset, and the session goes on.
+    ///
+    /// Otherwise a peer could keep all streams for requests open without ever asking for anything. The
+    /// time does not run while the session does not read the stream: before the setup is complete, and
+    /// while the application is behind with its events.
+    pub request_timeout: Duration,
     /// How long data waits for the message that says which track it belongs to. The default is 2
     /// seconds.
     pub unknown_alias_timeout: Duration,
@@ -215,6 +222,7 @@ impl Default for MoQSettings {
             events: EventSettings::default(),
             setup_timeout: Duration::from_secs(5),
             drain_flush_timeout: Duration::from_secs(2),
+            request_timeout: Duration::from_secs(30),
             unknown_alias_timeout: Duration::from_secs(2),
             max_unread_streams: 256,
             unread_stream_timeout: Duration::from_secs(2),
@@ -469,8 +477,20 @@ impl MoQSession {
         }
         let reads_requests = self.control.is_setup_complete() && !self.output.is_closed();
         self.peer_streams.check(&self.context, !reads_requests);
-        // Everything goes on that can.
+        // Everything goes on that can, or ends in time.
         if reads_requests {
+            let has_end = self
+                .context
+                .now()
+                .checked_add(self.context.settings().request_timeout);
+            let unread = self.peer_streams.expected_requests();
+            let unread: std::collections::BTreeSet<_> =
+                unread.filter(|_| has_end.is_some()).collect();
+            let timers = self.output.timers().filter_map(|id| match id {
+                TimerId::Request(stream_id @ StreamId::Peer(_)) => Some(stream_id),
+                _ => None,
+            });
+            assert_eq!(timers.collect::<std::collections::BTreeSet<_>>(), unread);
             assert!(!self.may_admit_request() || !self.peer_streams.has_early());
             for request_id in self.requests.held() {
                 assert!(self.must_wait_for_events(*request_id), "{request_id:?}");
@@ -751,6 +771,9 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
                 ),
                 TimerId::Goaway(None) => self.on_goaway_timeout(),
                 TimerId::Goaway(Some(id)) => self.on_request_goaway_timeout(id),
+                TimerId::Request(stream_id) => {
+                    self.cancel_request(stream_id, ResetStreamErrorCode::CANCELLED);
+                }
                 TimerId::UnknownAlias(stream_id) => {
                     let code = ResetStreamErrorCode::CANCELLED;
                     let (context, output) = (&self.context, &mut self.output);
