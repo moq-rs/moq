@@ -78,13 +78,16 @@ impl MoQRelaySession {
         let handle = &self.session.handle;
         let event_received = &handle.signals.event_received;
         handle
-            .wait(event_received, |state| state.poll_output())
+            .wait(event_received, |state| {
+                let (raw, core) = state.raw();
+                raw.poll_output(core)
+            })
             .await
     }
 
     /// Returns what comes next if it is there already.
     pub fn try_next(&self) -> Option<SessionOutput> {
-        self.session.handle.with(|state| state.take_output())
+        self.session.handle.raw(|raw, core| raw.take_output(core))
     }
 
     /// Takes requests, answers and the rest of the control plane. The IDs of new requests are up to
@@ -106,7 +109,10 @@ impl MoQRelaySession {
     /// come again then: when the stream is unblocked, as [`Event::FlowControl`] says, or after
     /// [`SessionOutput::HasRoom`] if it was to begin a stream.
     pub fn handle_write(&self, data: TrackData) -> Result<(), moqp::Error> {
-        let result = self.session.handle.with(|state| state.write_raw(data));
+        let result = self
+            .session
+            .handle
+            .raw(|raw, core| raw.write(core, data.request_id, data.item));
         result.map_err(to_core_error)
     }
 

@@ -20,7 +20,8 @@ use rstest::rstest;
 use sansio::Protocol;
 
 use super::mock_test::{MockRuntime, Wakes, now_or_never};
-use crate::session::state::{Handle, MoQSessionRef, State};
+use crate::session::handles::Handles;
+use crate::session::state::{Handle, MoQSessionRef, SessionState};
 use crate::session::{
     Config, IncomingRequest, MoQRelaySession, MoQSession, NamespaceEvent, NamespacePublishHandle,
     Request, SessionOutput, StreamPublisher, SubscribeNamespaceHandle, SubscriptionHandle,
@@ -122,7 +123,7 @@ impl Pair {
     }
 
     fn carry(&mut self, side: usize) -> bool {
-        let actions = self.sides[side].inner.with(State::take_actions);
+        let actions = self.sides[side].inner.with(SessionState::take_actions);
         let has_actions = !actions.is_empty();
         for action in actions {
             let input = match action.message {
@@ -171,11 +172,8 @@ impl Pair {
 
     /// Of answers, tracks and streams that we write.
     fn leftovers(&self, side: usize) -> [usize; 3] {
-        let count = |state: &mut State| {
-            let (answers, tracks) = (state.answers.len(), state.tracks.len());
-            [answers, tracks, state.writers.len()]
-        };
-        self.sides[side].inner.with(count)
+        let inner = &self.sides[side].inner;
+        inner.handles(|handles, _| handles.leftovers())
     }
 
     #[track_caller]
@@ -186,7 +184,7 @@ impl Pair {
 
     /// The task is gone, but has not closed the session.
     fn lose_driver(&self, side: usize) {
-        self.sides[side].inner.with(State::set_told);
+        self.sides[side].inner.with(SessionState::set_told);
     }
 }
 
@@ -406,11 +404,8 @@ fn a_full_subscription_goes_on_when_half_of_it_is_gone() {
     }
     let request_id = subscription.request_id();
     let look = |pair: &Pair| {
-        let state = &pair.sides[CLIENT].inner;
-        state.with(|state| {
-            let track = &state.tracks[&request_id];
-            (track.is_blocked, track.bytes)
-        })
+        let inner = &pair.sides[CLIENT].inner;
+        inner.handles(|handles, _| handles.buffered(request_id))
     };
     let (is_blocked, full) = look(&pair);
     assert!(is_blocked && (1000..1400).contains(&full), "{full}");
@@ -440,12 +435,8 @@ fn write_too_much(pair: &mut Pair, track: &mut TrackPublisher) -> StreamPublishe
 
 /// How much the first writer of the server has accepted, but not the core.
 fn pending(pair: &Pair) -> Option<usize> {
-    pair.sides[SERVER].inner.with(|state| {
-        let writer = state.writers.values().next();
-        writer
-            .and_then(|writer| writer.pending.as_ref())
-            .map(Bytes::len)
-    })
+    let inner = &pair.sides[SERVER].inner;
+    inner.handles(|handles, _| handles.pending().first().copied())
 }
 
 /// A stream with the first 50,000 bytes of an object of 50,003. They are accepted, and there is
@@ -578,7 +569,7 @@ fn a_stream_that_ends_with_an_accepted_piece(
                 drop(subscription);
                 pair.run();
             }
-            End::Close => pair.sides[SERVER].inner.with(State::close),
+            End::Close => pair.sides[SERVER].inner.with(SessionState::close),
             End::DriverLost => pair.lose_driver(SERVER),
         }
         assert!(wakes.take() > 0);
@@ -606,7 +597,7 @@ fn a_session_that_ends_before_the_last_payload(#[values(End::Close, End::DriverL
     stream.end_of_subgroup().unwrap();
     assert_eq!(pair.leftovers(SERVER)[2], 1);
     match end {
-        End::Close => pair.sides[SERVER].inner.with(State::close),
+        End::Close => pair.sides[SERVER].inner.with(SessionState::close),
         _ => pair.lose_driver(SERVER),
     }
     assert_eq!(pair.leftovers(SERVER)[2], 0);
@@ -646,16 +637,13 @@ fn two_streams_that_wait_for_the_same_room() {
     pair.run();
     now_or_never(first.object(header(0, 0), zeros(80_000))).unwrap();
     now_or_never(second.object(header(1, 0), zeros(80_000))).unwrap();
-    let pending = |state: &mut State| {
-        let writers = state.writers.values();
-        writers.filter(|writer| writer.pending.is_some()).count()
-    };
-    assert_eq!(pair.sides[SERVER].inner.with(pending), 2);
+    let pending = |handles: &mut Handles, _: &mut _| handles.pending().len();
+    assert_eq!(pair.sides[SERVER].inner.handles(pending), 2);
     large.reset(CANCELLED).unwrap();
-    assert_eq!(pair.sides[SERVER].inner.with(pending), 1);
+    assert_eq!(pair.sides[SERVER].inner.handles(pending), 1);
     pair.is_stuck = false;
     pair.run();
-    assert_eq!(pair.sides[SERVER].inner.with(pending), 0);
+    assert_eq!(pair.sides[SERVER].inner.handles(pending), 0);
     let (sizes, _) = received(&mut subscription);
     assert_eq!(sizes.iter().filter(|size| **size == 80_000).count(), 2);
 }
@@ -868,7 +856,7 @@ fn a_prefix_that_changes(
 /// The server is one.
 fn raw_pair(version: Version, config: &Config) -> (Pair, MoQSession, MoQRelaySession) {
     let (pair, client, session) = Pair::new(version, config);
-    pair.sides[SERVER].inner.with(State::set_raw);
+    pair.sides[SERVER].inner.with(SessionState::set_raw);
     (pair, client, MoQRelaySession { session })
 }
 
@@ -1015,7 +1003,7 @@ fn a_relay_that_does_not_read_holds_up_the_peer() {
     let mut is_paused = false;
     for id in 0..20 {
         now_or_never(stream.object(header(0, id), zeros(1000))).unwrap();
-        for action in pair.sides[CLIENT].inner.with(State::take_actions) {
+        for action in pair.sides[CLIENT].inner.with(SessionState::take_actions) {
             if let TransportAction::WriteStreamData {
                 stream_id,
                 data,
@@ -1035,7 +1023,7 @@ fn a_relay_that_does_not_read_holds_up_the_peer() {
                 pair.input(SERVER, input);
             }
         }
-        for action in pair.sides[SERVER].inner.with(State::take_actions) {
+        for action in pair.sides[SERVER].inner.with(SessionState::take_actions) {
             is_paused |= matches!(
                 action.message,
                 TransportAction::SetReadable { enabled: false, .. }
@@ -1054,7 +1042,7 @@ fn a_relay_that_does_not_read_holds_up_the_peer() {
         }
     }
     assert_eq!(size, 20_000);
-    let actions = pair.sides[SERVER].inner.with(State::take_actions);
+    let actions = pair.sides[SERVER].inner.with(SessionState::take_actions);
     let is_readable = |action: &Timed<_>| {
         matches!(
             action.message,

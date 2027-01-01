@@ -69,7 +69,9 @@ impl FetchHandle {
     fn poll_answer(&mut self, cx: &mut Context<'_>) -> Poll<&Result<FetchOk, Error>> {
         if self.answer.is_none() {
             let request_id = self.request_id;
-            let answer = self.handle.with(|state| state.poll_answer(request_id, cx));
+            let answer = self
+                .handle
+                .handles(|handles, core| handles.poll_answer(core, request_id, cx));
             self.answer = match answer {
                 Poll::Ready(Ok(ControlMessage::FetchOk(ok))) => Some(Ok(ok)),
                 Poll::Ready(Err(error)) => Some(Err(error)),
@@ -128,7 +130,9 @@ impl FetchHandle {
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<TrackItem>, Error>> {
         let request_id = self.request_id;
         // What has come before a refusal is still good.
-        let item = self.handle.with(|state| state.poll_item(request_id, cx));
+        let item = self
+            .handle
+            .handles(|handles, core| handles.poll_item(core, request_id, cx));
         match (item, self.poll_answer(cx)) {
             (Poll::Pending, Poll::Ready(Err(error))) => Poll::Ready(Err(error.clone())),
             (item, _) => item,
@@ -150,7 +154,8 @@ impl FetchHandle {
     /// [`SubscriptionHandle::goaway`](super::SubscriptionHandle::goaway) does for a subscription.
     pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
         let request_id = self.request_id;
-        self.handle.with(|state| state.goaway(request_id, goaway))
+        self.handle
+            .handles(|handles, core| handles.goaway(core, request_id, goaway))
     }
 
     /// Cancels the FETCH with a code for the publisher. Dropping the handle does the same with
@@ -166,7 +171,7 @@ impl FetchHandle {
             code: Some(code),
         };
         self.handle
-            .with(|state| state.drop_track(request_id, Some(command)));
+            .handles(|handles, core| handles.drop_track(core, request_id, Some(command)));
     }
 }
 

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use moqp::{Role, SessionCloseErrorCode, Timed, TransportAction, TransportInput};
 
 use crate::session::Config;
-use crate::session::state::{MoQSessionRef, State};
+use crate::session::state::{MoQSessionRef, SessionState};
 use crate::transport::{Connected, Connection};
 use crate::{AsyncTimer, Error};
 
@@ -216,7 +216,7 @@ impl MoQDriver {
     }
 
     /// Returns whether the time of something has come.
-    fn drive_timer(&mut self, state: &mut State, cx: &mut Context<'_>) -> bool {
+    fn drive_timer(&mut self, state: &mut SessionState, cx: &mut Context<'_>) -> bool {
         let runtime = &*self.inner.runtime;
         // The clock says what is due, not the timer: the one of `tokio` may still sleep
         // when a task has done much.

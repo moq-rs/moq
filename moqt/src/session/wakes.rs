@@ -21,9 +21,9 @@ pub(super) struct Wakes {
     wakers: Vec<Waker>,
     /// Only to be dropped: another waker is in their place.
     retired: Vec<Waker>,
-    pub(super) request_received: bool,
-    pub(super) event_received: bool,
-    pub(super) phase_changed: bool,
+    request_received: bool,
+    event_received: bool,
+    phase_changed: bool,
 }
 
 impl Wakes {
@@ -44,6 +44,20 @@ impl Wakes {
     /// Nobody waits there any more.
     pub(super) fn retire(&mut self, waker: Option<Waker>) {
         self.retired.extend(waker);
+    }
+
+    // --- See `Signals`
+
+    pub(super) fn request_received(&mut self) {
+        self.request_received = true;
+    }
+
+    pub(super) fn event_received(&mut self) {
+        self.event_received = true;
+    }
+
+    pub(super) fn phase_changed(&mut self) {
+        self.phase_changed = true;
     }
 
     /// Without the lock.

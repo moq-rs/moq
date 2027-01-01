@@ -74,7 +74,7 @@ impl ObjectWriter {
         let key = self.key();
         poll_fn(|cx| {
             self.handle
-                .with(|state| state.poll_write(key, &item, &payload, cx))
+                .handles(|handles, core| handles.poll_write(core, key, &item, &payload, cx))
         })
         .await
     }
@@ -83,7 +83,7 @@ impl ObjectWriter {
         let key = self.key();
         poll_fn(|cx| {
             self.handle
-                .with(|state| state.poll_payload(key, &payload, cx))
+                .handles(|handles, core| handles.poll_payload(core, key, &payload, cx))
         })
         .await
     }
@@ -91,7 +91,8 @@ impl ObjectWriter {
     /// If this is an error, the stream is reset.
     pub(super) fn end(mut self) -> Result<(), Error> {
         let key = self.key();
-        self.handle.with(|state| state.end_stream(key))?;
+        self.handle
+            .handles(|handles, core| handles.end_stream(core, key))?;
         self.has_ended = true;
         Ok(())
     }
@@ -103,7 +104,8 @@ impl ObjectWriter {
     fn reset_with(&mut self, code: ResetStreamErrorCode) -> Result<(), Error> {
         self.has_ended = true;
         let key = self.key();
-        self.handle.with(|state| state.reset_stream(key, code))
+        self.handle
+            .handles(|handles, core| handles.reset_stream(core, key, code))
     }
 }
 
@@ -191,7 +193,9 @@ impl StreamPublisher {
     /// written. Its delivery timeout counts from now on.
     pub fn subgroup_complete(&mut self) -> Result<(), Error> {
         let key = self.writer.key();
-        self.writer.handle.with(|state| state.write_complete(key))
+        self.writer
+            .handle
+            .handles(|handles, core| handles.write_complete(core, key))
     }
 
     /// Ends the stream in good order. This does not wait: what was written goes out first.

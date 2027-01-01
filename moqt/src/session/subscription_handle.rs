@@ -98,7 +98,11 @@ impl SubscriptionHandle {
     /// object comes exactly once.
     pub async fn next(&mut self) -> Result<Option<TrackItem>, Error> {
         let request_id = self.request_id;
-        poll_fn(|cx| self.handle.with(|state| state.poll_item(request_id, cx))).await
+        poll_fn(|cx| {
+            self.handle
+                .handles(|handles, core| handles.poll_item(core, request_id, cx))
+        })
+        .await
     }
 
     /// Waits for the next whole object, or for what else happens in the track. Returns `None` after
@@ -144,7 +148,8 @@ impl SubscriptionHandle {
     /// [`GOING_AWAY`](ResetStreamErrorCode::GOING_AWAY).
     pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
         let request_id = self.request_id;
-        self.handle.with(|state| state.goaway(request_id, goaway))
+        self.handle
+            .handles(|handles, core| handles.goaway(core, request_id, goaway))
     }
 
     /// Cancels the subscription with a code for the publisher. Dropping the handle does the same
@@ -160,7 +165,7 @@ impl SubscriptionHandle {
             code: Some(code),
         };
         self.handle
-            .with(|state| state.drop_track(request_id, Some(command)));
+            .handles(|handles, core| handles.drop_track(core, request_id, Some(command)));
     }
 }
 
@@ -174,14 +179,16 @@ pub(super) async fn answer(
     handle: &Handle,
     request_id: RequestId,
 ) -> Result<ControlMessage, Error> {
-    poll_fn(|cx| handle.with(|state| state.poll_answer(request_id, cx))).await
+    poll_fn(|cx| handle.handles(|handles, core| handles.poll_answer(core, request_id, cx))).await
 }
 
 pub(super) async fn next_update(
     handle: &Handle,
     request_id: RequestId,
 ) -> Result<Option<IncomingRequest<RequestUpdate>>, Error> {
-    let next = poll_fn(|cx| handle.with(|state| state.poll_update(request_id, cx))).await?;
+    let next =
+        poll_fn(|cx| handle.handles(|handles, core| handles.poll_update(core, request_id, cx)))
+            .await?;
     Ok(next.map(|(update_id, update)| IncomingRequest::update(handle, update_id, update)))
 }
 
@@ -193,11 +200,12 @@ pub(super) async fn request_update(
     struct Waiting<'a>(&'a Handle, RequestId);
     impl Drop for Waiting<'_> {
         fn drop(&mut self) {
-            self.0.with(|state| state.abandon_answer(self.1));
+            self.0
+                .handles(|handles, core| handles.abandon_answer(core, self.1));
         }
     }
     let message = ControlMessage::RequestUpdate(RequestUpdate::new(request_id, params));
-    let update_id = handle.with(|state| state.request(message))?;
+    let update_id = handle.handles(|handles, core| handles.request(core, message))?;
     let _waiting = Waiting(handle, update_id);
     match answer(handle, update_id).await? {
         ControlMessage::RequestUpdateOk(ok) => Ok(ok),

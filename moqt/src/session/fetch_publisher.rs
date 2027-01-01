@@ -79,7 +79,7 @@ impl FetchPublisher {
             message,
         };
         self.handle
-            .with(|state| state.answer(request_id, command))?;
+            .handles(|handles, core| handles.answer(core, request_id, command))?;
         self.is_answered = true;
         Ok(())
     }
@@ -107,7 +107,8 @@ impl FetchPublisher {
     /// [`TrackPublisher::goaway`](super::TrackPublisher::goaway) does for a track.
     pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
         let request_id = self.request_id;
-        self.handle.with(|state| state.goaway(request_id, goaway))
+        self.handle
+            .handles(|handles, core| handles.goaway(core, request_id, goaway))
     }
 }
 
@@ -128,7 +129,7 @@ impl Drop for FetchPublisher {
             None
         };
         self.handle
-            .with(|state| state.drop_track(request_id, command));
+            .handles(|handles, core| handles.drop_track(core, request_id, command));
     }
 }
 

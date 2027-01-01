@@ -3,11 +3,14 @@
 //! Each method calls the core directly, under a lock, and wakes the driver. The driver wakes
 //! whoever waits for what has come.
 
+mod core_session;
 mod events;
 mod fetch_handle;
 mod fetch_publisher;
+pub(crate) mod handles;
 mod namespace_request;
 mod publish_namespace_handle;
+mod raw;
 mod relay_session;
 mod reports;
 mod request;
@@ -18,6 +21,7 @@ mod subscribe_tracks_handle;
 mod subscription_handle;
 mod track_publisher;
 mod wakes;
+mod writers;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -29,7 +33,7 @@ use moqp::{
     SubscribeRequest, SubscribeTracks, TrackStatus, TrackStatusOk, TransportType, Version,
 };
 
-use self::state::{Handle, MoQSessionRef, State};
+use self::state::{Handle, MoQSessionRef};
 use crate::Runtime;
 use crate::driver::MoQDriver;
 use crate::transport::{Connection, Transport};
@@ -195,7 +199,7 @@ const _: () = {
 
 impl Clone for MoQSession {
     fn clone(&self) -> Self {
-        self.handle.with(|state| state.sessions += 1);
+        self.handle.handles(|handles, _| handles.add_session());
         Self {
             handle: self.handle.clone(),
             setup: self.setup.clone(),
@@ -329,7 +333,9 @@ impl MoQSession {
     /// [`Error::Request`] if the publisher refuses.
     pub async fn subscribe(&self, request: SubscribeRequest) -> Result<SubscriptionHandle, Error> {
         let message = ControlMessage::Subscribe(request);
-        let request_id = self.handle.with(|state| state.request(message))?;
+        let request_id = self
+            .handle
+            .handles(|handles, core| handles.request(core, message))?;
         let mut subscription = SubscriptionHandle::new(self.handle.clone(), request_id);
         subscription.wait_for_ok().await?;
         Ok(subscription)
@@ -342,7 +348,9 @@ impl MoQSession {
     /// [`Error::Request`] if the subscriber refuses.
     pub async fn publish(&self, request: PublishRequest) -> Result<TrackPublisher, Error> {
         let message = ControlMessage::Publish(request);
-        let request_id = self.handle.with(|state| state.request(message))?;
+        let request_id = self
+            .handle
+            .handles(|handles, core| handles.request(core, message))?;
         let mut publisher = TrackPublisher::new(self.handle.clone(), request_id);
         publisher.wait_for_ok().await?;
         Ok(publisher)
@@ -358,7 +366,9 @@ impl MoQSession {
     /// [`subscribe`](Self::subscribe) instead. That leaves no gap between the past and the present.
     pub fn fetch(&self, fetch: Fetch) -> Result<FetchHandle, Error> {
         let message = ControlMessage::Fetch(fetch);
-        let request_id = self.handle.with(|state| state.request(message))?;
+        let request_id = self
+            .handle
+            .handles(|handles, core| handles.request(core, message))?;
         Ok(FetchHandle::new(self.handle.clone(), request_id))
     }
 
@@ -375,11 +385,13 @@ impl MoQSession {
                 let code = Some(ResetStreamErrorCode::CANCELLED);
                 let cancel = Command::Cancel { request_id, code };
                 self.0
-                    .with(|state| state.drop_track(request_id, Some(cancel)));
+                    .handles(|handles, core| handles.drop_track(core, request_id, Some(cancel)));
             }
         }
         let message = ControlMessage::TrackStatus(track_status);
-        let request_id = self.handle.with(|state| state.request(message))?;
+        let request_id = self
+            .handle
+            .handles(|handles, core| handles.request(core, message))?;
         let _waiting = Waiting(&self.handle, request_id);
         match subscription_handle::answer(&self.handle, request_id).await? {
             ControlMessage::TrackStatusOk(ok) => Ok(ok),
@@ -397,7 +409,9 @@ impl MoQSession {
         publish_namespace: PublishNamespace,
     ) -> Result<PublishNamespaceHandle, Error> {
         let message = ControlMessage::PublishNamespace(publish_namespace);
-        let request_id = self.handle.with(|state| state.request(message))?;
+        let request_id = self
+            .handle
+            .handles(|handles, core| handles.request(core, message))?;
         let mut namespace = PublishNamespaceHandle::new(self.handle.clone(), request_id);
         namespace.wait_for_ok().await?;
         Ok(namespace)
@@ -416,7 +430,9 @@ impl MoQSession {
         subscribe_namespace: SubscribeNamespace,
     ) -> Result<SubscribeNamespaceHandle, Error> {
         let message = ControlMessage::SubscribeNamespace(subscribe_namespace);
-        let request_id = self.handle.with(|state| state.request(message))?;
+        let request_id = self
+            .handle
+            .handles(|handles, core| handles.request(core, message))?;
         let mut subscription = SubscribeNamespaceHandle::new(self.handle.clone(), request_id);
         subscription.wait_for_ok().await?;
         Ok(subscription)
@@ -437,7 +453,9 @@ impl MoQSession {
         subscribe_tracks: SubscribeTracks,
     ) -> Result<SubscribeTracksHandle, Error> {
         let message = ControlMessage::SubscribeTracks(subscribe_tracks);
-        let request_id = self.handle.with(|state| state.request(message))?;
+        let request_id = self
+            .handle
+            .handles(|handles, core| handles.request(core, message))?;
         let mut subscription = SubscribeTracksHandle::new(self.handle.clone(), request_id);
         subscription.wait_for_ok().await?;
         Ok(subscription)
@@ -452,7 +470,10 @@ impl MoQSession {
         loop {
             let next = self
                 .handle
-                .wait(&self.handle.signals.request_received, State::poll_request)
+                .wait(&self.handle.signals.request_received, |state| {
+                    let (handles, core) = state.handles();
+                    handles.poll_request(core)
+                })
                 .await?;
             let Some((request_id, message)) = next else {
                 return Ok(None);
@@ -481,7 +502,10 @@ impl MoQSession {
     /// and [`Event::Lost`] counts them.
     pub async fn next_event(&self) -> Result<Option<Event>, Error> {
         self.handle
-            .wait(&self.handle.signals.event_received, State::poll_event)
+            .wait(&self.handle.signals.event_received, |state| {
+                let (handles, core) = state.handles();
+                handles.poll_event(core)
+            })
             .await
     }
 

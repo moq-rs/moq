@@ -10,7 +10,8 @@ use moqp::{
     SubscribeRequest, SubscribeTracks, SubscribeTracksOk, TrackStatus, TrackStatusOk,
 };
 
-use super::state::{Handle, refusal};
+use super::handles::refusal;
+use super::state::Handle;
 use super::{
     FetchPublisher, NamespacePublishHandle, PublishedNamespace, SubscriptionHandle, TrackPublisher,
     TracksPublishHandle,
@@ -76,7 +77,7 @@ impl Request {
                     request_id,
                     message: ControlMessage::RequestError(error),
                 };
-                handle.with(|state| state.drop_track(request_id, Some(command)));
+                handle.handles(|handles, core| handles.drop_track(core, request_id, Some(command)));
                 return None;
             }
         })
@@ -149,7 +150,7 @@ impl<R: RequestMessage + Debug> IncomingRequest<R> {
     /// Nothing follows the answer.
     fn forget(&self) {
         self.handle
-            .with(|state| state.drop_track(self.request_id, None));
+            .handles(|handles, core| handles.drop_track(core, self.request_id, None));
     }
 
     fn accept_with(&mut self, ok: R::Ok) -> Result<(), Error> {
@@ -160,7 +161,7 @@ impl<R: RequestMessage + Debug> IncomingRequest<R> {
     fn answer(&mut self, command: Command) -> Result<(), Error> {
         let request_id = self.request_id;
         self.handle
-            .with(|state| state.answer(request_id, command))?;
+            .handles(|handles, core| handles.answer(core, request_id, command))?;
         self.refusal = None; // Otherwise the answer was wrong, and the peer still waits.
         Ok(())
     }
@@ -278,7 +279,7 @@ impl<R: RequestMessage + Debug> Drop for IncomingRequest<R> {
                 message: ControlMessage::RequestError(error),
             };
             self.handle
-                .with(|state| state.drop_track(request_id, Some(command)));
+                .handles(|handles, core| handles.drop_track(core, request_id, Some(command)));
         }
     }
 }

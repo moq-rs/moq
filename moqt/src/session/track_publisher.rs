@@ -161,15 +161,15 @@ impl TrackPublisher {
         payload: Bytes,
         last_in_group: bool,
     ) -> Result<(), Error> {
-        self.handle.with(|state| {
-            let at = state.now();
+        self.handle.handles(|handles, core| {
+            let at = core.now();
             let item = TrackItem::Datagram {
                 header,
                 payload,
                 last_in_group,
                 at,
             };
-            state.publish(self.request_id, item)
+            handles.publish(core, self.request_id, item)
         })
     }
 
@@ -204,7 +204,8 @@ impl TrackPublisher {
             request_id,
             message,
         };
-        self.handle.with(|state| state.command(command))
+        self.handle
+            .handles(|handles, core| handles.command(core, command))
     }
 
     /// Asks the subscriber to subscribe again from somewhere else, and to end this subscription.
@@ -213,14 +214,16 @@ impl TrackPublisher {
     /// [`GOING_AWAY`](ResetStreamErrorCode::GOING_AWAY).
     pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
         let request_id = self.request_id;
-        self.handle.with(|state| state.goaway(request_id, goaway))
+        self.handle
+            .handles(|handles, core| handles.goaway(core, request_id, goaway))
     }
 
     /// Ends the track. The subscriber learns of it when all streams of the track have ended.
     pub fn publish_done(mut self, done: PublishDone) -> Result<(), Error> {
         let request_id = self.request_id;
         let item = TrackItem::PublishDone(done);
-        self.handle.with(|state| state.publish(request_id, item))?;
+        self.handle
+            .handles(|handles, core| handles.publish(core, request_id, item))?;
         self.is_done = true;
         Ok(())
     }
@@ -232,7 +235,9 @@ pub(super) async fn begin_stream(
     request_id: RequestId,
     item: impl Fn(DataStreamId) -> TrackItem,
 ) -> Result<ObjectWriter, Error> {
-    let begin = poll_fn(|cx| handle.with(|state| state.poll_begin_stream(request_id, &item, cx)));
+    let begin = poll_fn(|cx| {
+        handle.handles(|handles, core| handles.poll_begin_stream(core, request_id, &item, cx))
+    });
     let data_stream_id = begin.await?;
     Ok(ObjectWriter::new(
         handle.clone(),
@@ -244,18 +249,18 @@ pub(super) async fn begin_stream(
 impl Drop for TrackPublisher {
     fn drop(&mut self) {
         let request_id = self.request_id;
-        self.handle.with(|state| {
+        self.handle.handles(|handles, core| {
             if self.is_done {
-                state.drop_track(request_id, None);
+                handles.drop_track(core, request_id, None);
             } else if self.is_accepted {
                 let code = PublishDoneStatusCode::INTERNAL_ERROR;
                 let done = PublishDone::new(code, "the publisher has stopped");
                 // An error: the subscriber was faster.
-                let _ = state.publish(request_id, TrackItem::PublishDone(done));
-                state.drop_track(request_id, None);
+                let _ = handles.publish(core, request_id, TrackItem::PublishDone(done));
+                handles.drop_track(core, request_id, None);
             } else {
                 let code = Some(ResetStreamErrorCode::CANCELLED);
-                state.drop_track(request_id, Some(Command::Cancel { request_id, code }));
+                handles.drop_track(core, request_id, Some(Command::Cancel { request_id, code }));
             }
         });
     }
