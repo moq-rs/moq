@@ -11,7 +11,6 @@ use moqp::{
     TrackData, TrackItem, TrackStatus, TrackStatusOk,
 };
 
-use super::fetches::bytes_of;
 use super::namespaces::TracksSubscriber;
 use super::{
     MoQRelay, Reader, Request, RequestKey, SessionId, StatusFor, TimerId, TrackId, cancelled,
@@ -1014,7 +1013,7 @@ impl MoQRelay {
             return false;
         }
         upstream.held.push(item.clone());
-        upstream.held_bytes += bytes_of(item);
+        upstream.held_bytes += item.buffered_size();
         if upstream.held_bytes > MAX_HELD_BYTES {
             // Then without the answer. What we know of the track may be old.
             upstream.update = upstream.update.map(|(id, _)| (id, false));

@@ -17,8 +17,6 @@ use crate::SubscriberId;
 use crate::cache::{CacheStep, unknown_from};
 use crate::location_ranges::{END, FetchCursor, end_of_group, last_in, range};
 
-/// What an item takes at least, so that empty ones count as well.
-const ITEM_BYTES: usize = 64;
 /// Cached payloads go out in pieces of this size, so that no stream takes too much at once.
 const PIECE_BYTES: usize = 16 << 10;
 
@@ -103,13 +101,13 @@ impl FetchState {
     }
 
     fn push(&mut self, item: TrackItem) {
-        self.queued += bytes_of(&item);
+        self.queued += item.buffered_size();
         self.queue.push_back(item);
     }
 
     fn pop(&mut self) -> Option<TrackItem> {
         let item = self.queue.pop_front()?;
-        self.queued -= bytes_of(&item);
+        self.queued -= item.buffered_size();
         Some(item)
     }
 
@@ -137,15 +135,6 @@ impl FetchState {
         let upstream = self.upstream.as_ref();
         upstream.is_some_and(|upstream| upstream.missing > 0 && !upstream.is_skipping)
     }
-}
-
-pub(super) fn bytes_of(item: &TrackItem) -> usize {
-    ITEM_BYTES
-        + match item {
-            TrackItem::BeginObject { header, .. } => header.extensions.len(),
-            TrackItem::ObjectPayload { payload, .. } => payload.len(),
-            _ => 0,
-        }
 }
 
 /// Whether it selects the same, whatever is published.
@@ -699,7 +688,7 @@ impl MoQRelay {
             return;
         };
         let Some(part) = &mut upstream.cursor else {
-            state.queued += bytes_of(&item);
+            state.queued += item.buffered_size();
             upstream.early.push(item);
             return self.hold_upstream(id, max);
         };

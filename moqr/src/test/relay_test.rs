@@ -1,8 +1,9 @@
 //! The relay, with sessions at both drafts. Many scenarios are those of moxygen's `MoQRelayTest`.
 
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use moqp::ControlMessage as M;
 use moqp::Version::{Draft18, Draft22};
 use moqp::*;
@@ -1467,6 +1468,45 @@ fn a_slow_subscriber_does_not_hold_up_the_others(#[values(Draft18, Draft22)] ver
     net.finish();
 }
 
+/// One object of 5,000 bytes in each group.
+fn long_objects(groups: std::ops::Range<u64>, at: Instant) -> VecDeque<TrackItem> {
+    let text = Bytes::from("x".repeat(5_000));
+    let objects = groups.flat_map(|group| {
+        let begin = TrackItem::BeginObject {
+            data_stream_id: S,
+            header: ObjectHeader::new(group, 0),
+            length: 5_000,
+            at,
+        };
+        let payload = TrackItem::ObjectPayload {
+            data_stream_id: S,
+            payload: text.clone(),
+        };
+        [begin, payload]
+    });
+    objects.collect()
+}
+
+impl Net {
+    /// `true`: all is written. Otherwise, the publisher has to wait.
+    #[track_caller]
+    fn write_what_fits(
+        &mut self,
+        link: usize,
+        request_id: RequestId,
+        items: &mut VecDeque<TrackItem>,
+    ) -> bool {
+        while let Some(item) = items.front() {
+            match self.try_write(link, request_id, item.clone()) {
+                Ok(()) => drop(items.pop_front()),
+                Err(Error::MoQPublishError(MoQPublishError::TooFarBehind)) => return false,
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+        true
+    }
+}
+
 /// The publisher of a FETCH has to wait, and nothing is lost.
 #[rstest]
 fn a_slow_fetch_holds_up_its_publisher(#[values(Draft18, Draft22)] version: Version) {
@@ -1482,35 +1522,12 @@ fn a_slow_fetch_holds_up_its_publisher(#[values(Draft18, Draft22)] version: Vers
     let (id, _) = net.incoming_fetch(publisher);
     net.send(publisher, id, M::FetchOk(FetchOk::new(at(99, 0), false)));
     net.write(publisher, id, begin_fetch());
-    let text = "x".repeat(5_000);
-    let items = (0..100).flat_map(|group| {
-        let begin = TrackItem::BeginObject {
-            data_stream_id: S,
-            header: ObjectHeader::new(group, 0),
-            length: 5_000,
-            at: net.now,
-        };
-        let payload = TrackItem::ObjectPayload {
-            data_stream_id: S,
-            payload: text.clone().into(),
-        };
-        [begin, payload]
-    });
-    let mut items: VecDeque<_> = items.collect();
-    // `true`: all is written.
-    let mut write = |net: &mut Net| {
-        while let Some(item) = items.front() {
-            if net.try_write(publisher, id, item.clone()).is_err() {
-                return false;
-            }
-            items.pop_front();
-        }
-        true
-    };
-    assert!(!write(&mut net), "nothing holds it up");
+    let mut items = long_objects(0..100, net.now);
+    let is_done = net.write_what_fits(publisher, id, &mut items);
+    assert!(!is_done, "nothing holds it up");
     assert!(net.relay.buffered_bytes() < 70_000);
     net.stall(subscriber, false);
-    while !write(&mut net) {}
+    while !net.write_what_fits(publisher, id, &mut items) {}
     net.write(publisher, id, end_of_fetch());
     let data = net.links[subscriber].data.iter();
     let sizes = data.filter_map(|data| match &data.item {
@@ -1522,6 +1539,74 @@ fn a_slow_fetch_holds_up_its_publisher(#[values(Draft18, Draft22)] version: Vers
     assert!(received[0].ends_with(" end"));
     let objects = received[0].split(' ').filter(|text| text.contains(".0="));
     assert_eq!(objects.count(), 100);
+    net.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Data that comes before the answer to its request. Each request has a stream of its own, and so
+// has its data, so this can happen at any time.
+
+/// What waits for the answer to an update has a limit of 64 KiB, whatever it is.
+#[rstest]
+#[case::datagrams(&[false])]
+#[case::objects(&[true])]
+#[case::both(&[false, true, true])]
+fn held_data_keeps_to_its_limit(
+    #[values(Draft18, Draft22)] version: Version,
+    #[case] has_stream: &[bool],
+) {
+    const SIZE: usize = 1_000;
+    let mut settings = RelaySettings::default();
+    settings.forwarder.max_datagrams = 10_000;
+    let mut net = Net::with(settings);
+    let (publisher, track, subscriber, one) = net.pair(version, version);
+    net.update(subscriber, one, forward(false));
+    net.message(subscriber);
+    net.incoming_update(publisher);
+    net.update(subscriber, one, forward(true));
+    let (resume, M::RequestUpdate(_)) = net.message(publisher) else {
+        panic!("no update");
+    };
+    net.delay_answers(publisher, true);
+    let ok = M::RequestUpdateOk(RequestUpdateOk::default());
+    net.send(publisher, resume, ok);
+    let text = "x".repeat(SIZE);
+    let received = |net: &Net| {
+        let items = net.links[subscriber].data.iter().map(|data| &data.item);
+        let sizes = items.map(|item| match item {
+            TrackItem::Datagram { payload, .. } | TrackItem::ObjectPayload { payload, .. } => {
+                payload.len()
+            }
+            _ => 0,
+        });
+        sizes.sum::<usize>()
+    };
+    let mut most = 0;
+    for (group, has_stream) in (0..300).zip(has_stream.iter().cycle()) {
+        if *has_stream {
+            net.group(publisher, track, group, &[&text]);
+        } else {
+            let datagram = TrackItem::Datagram {
+                header: ObjectHeader::new(group, 0),
+                payload: text.clone().into(),
+                last_in_group: false,
+                at: net.now,
+            };
+            net.write(publisher, track, datagram);
+        }
+        let held = (group as usize + 1) * SIZE - received(&net);
+        let counted = net.relay.buffered_bytes();
+        assert!(held <= counted && counted <= 64 << 10, "{held} {counted}");
+        most = most.max(held);
+    }
+    assert!(most > 32 << 10, "only {most}");
+    assert_eq!(
+        received(&net),
+        300 * SIZE,
+        "it has gone on without the answer"
+    );
+    net.delay_answers(publisher, false);
+    assert_eq!(net.relay.buffered_bytes(), 0);
     net.finish();
 }
 
