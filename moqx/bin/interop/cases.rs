@@ -39,6 +39,9 @@ pub(super) enum Case {
     CmsfLateJoinIdleCatalog,
     TsCarriageIntegrity,
     TsLateSubscriber,
+    TsClockStep,
+    TsMultiProgram,
+    TsPublisherRestart,
 }
 
 impl Case {
@@ -46,7 +49,11 @@ impl Case {
         match self {
             Self::PublishSubscribeMedia => Profile::Player,
             Self::CmsfLiveJoin | Self::CmsfLateJoinIdleCatalog => Profile::Cmsf,
-            Self::TsCarriageIntegrity | Self::TsLateSubscriber => Profile::Ts,
+            Self::TsCarriageIntegrity
+            | Self::TsLateSubscriber
+            | Self::TsClockStep
+            | Self::TsMultiProgram => Profile::Ts,
+            Self::TsPublisherRestart => Profile::Restart,
             _ => Profile::Control,
         }
     }
@@ -65,7 +72,11 @@ impl Case {
             Self::DataSubgroupBasic => 30000,
             Self::CmsfLiveJoin | Self::PublishSubscribeMedia => 35000,
             Self::CmsfLateJoinIdleCatalog => 115000,
-            Self::TsCarriageIntegrity | Self::TsLateSubscriber => 45000,
+            Self::TsPublisherRestart => 55000,
+            Self::TsCarriageIntegrity
+            | Self::TsLateSubscriber
+            | Self::TsClockStep
+            | Self::TsMultiProgram => 45000,
             Self::AnnounceOnly | Self::PublishNamespaceDone => 7000, // Allow SETUP before the two-second request deadline.
         })
     }

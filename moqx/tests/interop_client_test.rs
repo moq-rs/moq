@@ -59,7 +59,16 @@ fn media_discovery_is_scoped_to_the_image() {
             "cmsf",
             &["cmsf-live-join", "cmsf-late-join-idle-catalog"][..],
         ),
-        ("ts", &["ts-carriage-integrity", "ts-late-subscriber"]),
+        (
+            "ts",
+            &[
+                "ts-carriage-integrity",
+                "ts-late-subscriber",
+                "ts-clock-step",
+                "ts-multi-program",
+            ],
+        ),
+        ("restart", &["ts-publisher-restart"]),
         ("player", &["publish-subscribe-media"]),
     ] {
         let output = client()
