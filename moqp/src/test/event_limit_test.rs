@@ -222,35 +222,115 @@ fn ends_of_new_requests(
     #[values(false, true)] is_reset: bool,
 ) {
     for kind in REQUESTS {
-        // All is full as long as one event waits.
-        let mut server = server(version, 1);
-        server.set_takes_events(false);
-        server.bidi(stream(0), &subscribe(version, 0), false);
-        let (data, ok) = request_and_ok(version, kind, 2);
-        server.bidi(stream(1), &data, !is_reset);
-        if is_reset {
-            let (stream_id, code) = (stream(1), CANCELLED);
-            server.input(TransportInput::ResetStream { stream_id, code });
-        }
-        assert_eq!(waiting(&server), 1);
-        server.set_takes_events(true);
-        let events = &server.end.events;
-        if is_reset {
-            assert_eq!(events.len(), 1, "{kind:?}: {events:?}");
+        let run = |is_behind: bool| {
+            // All is full as long as one event waits.
+            let mut server = server(version, 1);
+            server.set_takes_events(!is_behind);
+            server.bidi(stream(0), &subscribe(version, 0), false);
+            let (data, _) = request_and_ok(version, kind, 2);
+            server.bidi(stream(1), &data, !is_reset);
+            if is_reset {
+                let (stream_id, code) = (stream(1), CANCELLED);
+                server.input(TransportInput::ResetStream { stream_id, code });
+            }
+            assert_eq!(waiting(&server), usize::from(is_behind));
+            server.set_takes_events(true);
             server.assert_open();
-            continue;
+            server.end
+        };
+        let (expected, end) = (run(false), run(true));
+        if is_reset {
+            assert_eq!(end.events.len(), 1, "{kind:?}: {:?}", end.events);
+        } else {
+            assert_eq!(end.events, expected.events, "{kind:?}");
         }
-        // The FIN can mean that the peer does not want it any more.
-        let is_over = events.contains(&Event::Cancel {
-            request_id: Peer(1),
-            code: None,
-        });
-        assert!(events.len() == 2 + usize::from(is_over), "{events:?}");
-        if !is_over {
-            server.control(Peer(1), ok).unwrap();
-        }
-        server.assert_open();
+        assert_eq!(end.open(), expected.open(), "{kind:?}");
     }
+}
+
+/// Four events of the first request wait, and that is all that there may be. The application takes
+/// the output by hand.
+fn full_server(version: Version) -> Solo {
+    let kind = FrameType::Subscribe;
+    let mut server = server(version, 4);
+    for index in 0..2 {
+        server.bidi(stream(index), &subscribe(version, index), false);
+        server.control(Peer(index), subscribe_ok()).unwrap();
+    }
+    server.end.events.clear();
+    while server.end.session.poll_ready().is_some() {}
+    server.set_takes_events(false);
+    let many = updates(version, kind, 100, 10, &Default::default());
+    server.data(stream(0), &many, false);
+    assert_eq!(waiting(&server), 4);
+    server
+}
+
+/// Not with each event that the application takes, but when half of them are gone.
+#[rstest]
+fn there_is_room_again_at_half(#[values(Draft18, Draft22)] version: Version) {
+    let mut server = full_server(version);
+    let mut left = Vec::new();
+    while server.end.session.poll_request_update(Peer(0)).is_some() {
+        left.push(waiting(&server));
+    }
+    assert_eq!(left, [3, 4, 3, 4, 3, 4, 3, 2, 1, 0]);
+}
+
+/// One new request can always wait, and one event of each request that is open.
+#[rstest]
+fn there_is_always_room_for_one(#[values(Draft18, Draft22)] version: Version) {
+    let kind = FrameType::Subscribe;
+    let mut server = full_server(version);
+    server.data(stream(1), &goaway(version, kind), false);
+    assert_eq!(waiting(&server), 5);
+    server.data(stream(1), &small_update(version, kind, 200), false);
+    for index in 2..4 {
+        server.bidi(stream(index), &subscribe(version, index), false);
+        assert_eq!(waiting(&server), 6);
+    }
+    let session = &mut server.end.session;
+    assert!(session.poll_request_event(Peer(1)).is_some());
+    assert_eq!(session.waiting_events(), 6, "then the update is read");
+    assert!(session.poll_request_update(Peer(1)).is_some());
+    assert_eq!(session.waiting_events(), 5);
+    assert!(session.poll_request().is_some());
+    assert_eq!(session.waiting_events(), 5, "then comes the next request");
+    assert!(session.poll_request().is_some());
+    assert!(session.poll_request().is_none());
+    session.check_counters();
+}
+
+/// What nobody takes any more leaves room as well.
+#[rstest]
+#[case::discarded(false)]
+#[case::dead(true)]
+fn room_of_a_request_that_is_gone(
+    #[values(Draft18, Draft22)] version: Version,
+    #[case] has_ended: bool,
+) {
+    let mut server = full_server(version);
+    for index in 2..4 {
+        server.bidi(stream(index), &subscribe(version, index), false);
+    }
+    assert_eq!(waiting(&server), 5);
+    if has_ended {
+        let (stream_id, code) = (stream(0), CANCELLED);
+        server.input(TransportInput::ResetStream { stream_id, code });
+        // Nobody can answer the updates, so they go when somebody asks what there is.
+        let ready = server.end.session.poll_ready();
+        assert_eq!(ready, Some(Ready::Request));
+        assert_eq!(waiting(&server), 3, "both requests, and the cancellation");
+    } else {
+        let cancel = Command::Cancel {
+            request_id: Peer(0),
+            code: Some(CANCELLED),
+        };
+        server.command(cancel).unwrap();
+        server.end.session.discard(Peer(0));
+        assert_eq!(waiting(&server), 2);
+    }
+    server.end.session.check_counters();
 }
 
 /// No event comes of them, so they need no room.
