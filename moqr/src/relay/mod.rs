@@ -41,17 +41,9 @@ use namespaces::Namespaces;
 use peers::{Next, Peers, Reader, Request, begins_stream};
 use tracks::Tracks;
 
-/// One of the sessions of a relay. The program that has the sessions gives them their IDs.
+/// One of the sessions of a relay, which gives out these IDs. None is ever used again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[non_exhaustive]
-pub struct SessionId(pub u64);
-
-impl SessionId {
-    /// Creates an ID.
-    pub const fn new(id: u64) -> Self {
-        Self(id)
-    }
-}
+pub struct SessionId(pub(crate) u64);
 
 /// A message with its session: what the session has to say, or what it is told.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,9 +243,9 @@ impl MoQRelay {
 
     // --- Sessions
 
-    /// Adds a session. This comes before anything else about it, and only once.
-    pub fn add_session(&mut self, session_id: SessionId) {
-        self.peers.add(session_id);
+    /// Adds a session, and returns its ID. This comes before anything else about it.
+    pub fn add_session(&mut self) -> SessionId {
+        self.peers.add()
     }
 
     /// Removes a session that is gone. `Event::Closed` does the same.

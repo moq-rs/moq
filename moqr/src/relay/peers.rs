@@ -74,14 +74,18 @@ struct Peer {
 #[derive(Debug, Default)]
 pub(super) struct Peers {
     peers: BTreeMap<SessionId, Peer>,
+    next_session: u64,
     commands: VecDeque<SessionMessage<Command>>,
     /// Those that are not full, and have something to read.
     ready: BTreeSet<SessionId>,
 }
 
 impl Peers {
-    pub(super) fn add(&mut self, session_id: SessionId) {
-        self.peers.entry(session_id).or_default();
+    pub(super) fn add(&mut self) -> SessionId {
+        let session_id = SessionId(self.next_session);
+        self.next_session += 1;
+        self.peers.insert(session_id, Peer::default());
+        session_id
     }
 
     /// The requests have to be gone already.

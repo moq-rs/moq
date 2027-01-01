@@ -1860,9 +1860,9 @@ impl Alone {
         let relay = MoQRelay::new(now, settings);
         let done = Vec::new();
         let mut alone = Self { relay, now, done };
-        alone.relay.add_session(SessionId(0));
+        alone.relay.add_session();
         for session in 1..=publishers {
-            alone.relay.add_session(SessionId(session));
+            assert_eq!(alone.relay.add_session(), SessionId(session));
             let request = PublishNamespace::new(namespace("a"));
             alone.says(session, RequestId::Peer(0), M::PublishNamespace(request));
         }

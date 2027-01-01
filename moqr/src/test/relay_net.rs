@@ -242,7 +242,7 @@ impl Net {
             is_known: true,
         });
         let link = self.links.len() - 1;
-        self.relay.add_session(SessionId::new(link as u64));
+        assert_eq!(self.relay.add_session(), SessionId(link as u64));
         self.run();
         let events = std::mem::take(&mut self.links[link].events);
         assert!(matches!(&events[..], [Event::Setup(_)]), "{events:?}");
@@ -255,7 +255,7 @@ impl Net {
             assert!(round < 10_000, "it does not come to rest");
             let mut has_moved = false;
             for (index, link) in self.links.iter_mut().enumerate() {
-                let session_id = SessionId::new(index as u64);
+                let session_id = SessionId(index as u64);
                 has_moved |= transfer(
                     &mut link.client,
                     &mut link.server,

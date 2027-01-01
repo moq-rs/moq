@@ -97,7 +97,7 @@ cargo run -p moqx --bin moq_relay_server -- --cert cert.pem --key key.pem
 ```rust
 use std::time::{Duration, Instant};
 
-use moqr::{CacheSettings, MoQRelay, RelaySettings, SessionId};
+use moqr::{CacheSettings, MoQRelay, RelaySettings};
 use moqp::TrackNamespace;
 use sansio::Protocol;
 
@@ -111,7 +111,7 @@ settings.allowed_namespace_prefix = TrackNamespace::new(["live"]);
 settings.max_rendezvous_timeout = Duration::from_secs(10);
 
 let mut relay = MoQRelay::new(Instant::now(), settings);
-relay.add_session(SessionId::new(1));
+let session_id = relay.add_session();
 assert!(relay.poll_event().is_none(), "nobody has asked for anything");
 ```
 

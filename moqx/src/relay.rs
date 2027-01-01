@@ -31,7 +31,6 @@ struct Shared {
 struct Inner {
     relay: MoQRelay,
     sessions: HashMap<SessionId, Arc<MoQTSession<mode::Relay>>>,
-    next_id: u64,
     /// When the task for the timeouts looks again.
     wakes_at: Option<Instant>,
 }
@@ -60,7 +59,6 @@ impl Relay {
         let inner = Inner {
             relay: MoQRelay::new(runtime.now(), settings),
             sessions: HashMap::new(),
-            next_id: 0,
             wakes_at: None,
         };
         let changed = Arc::new(Notify::new());
@@ -78,10 +76,8 @@ impl Relay {
     pub async fn run(&self, session: MoQTSession<mode::Relay>) -> Result<(), Error> {
         let session = Arc::new(session);
         let id = self.0.with(|inner, _| {
-            let id = SessionId::new(inner.next_id);
-            inner.next_id += 1;
+            let id = inner.relay.add_session();
             inner.sessions.insert(id, session.clone());
-            inner.relay.add_session(id);
             id
         });
         let _guest = Guest(&self.0, id);

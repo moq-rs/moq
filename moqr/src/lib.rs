@@ -14,12 +14,12 @@
 //!
 //! # How to drive the relay
 //!
-//! The program has the sessions, and gives each of them a [`SessionId`]. The relay takes what the
+//! The program has the sessions, and the relay gives each of them a [`SessionId`]. It takes what the
 //! sessions have to say, and tells them what to do next:
 //!
 //! | When | Call |
 //! | --- | --- |
-//! | a session begins | [`add_session`](MoQRelay::add_session) |
+//! | a session begins | [`add_session`](MoQRelay::add_session), which returns its ID |
 //! | a session has an event | [`handle_event`](sansio::Protocol::handle_event) |
 //! | a session has data of a track | [`handle_read`](sansio::Protocol::handle_read) |
 //! | a session has room for more streams | [`session_ready`](MoQRelay::session_ready) |
@@ -42,15 +42,14 @@
 //!     Command, ControlMessage, Event, FullTrackName, PublishNamespace, RequestId,
 //!     SubscribeRequest, Timed, TrackNamespace,
 //! };
-//! use moqr::{MoQRelay, RelayAction, RelaySettings, SessionId, SessionMessage};
+//! use moqr::{MoQRelay, RelayAction, RelaySettings, SessionMessage};
 //! use sansio::Protocol;
 //!
 //! fn main() -> Result<(), moqp::Error> {
 //!     let now = Instant::now();
 //!     let mut relay = MoQRelay::new(now, RelaySettings::default());
-//!     let (publisher, subscriber) = (SessionId::new(1), SessionId::new(2));
-//!     relay.add_session(publisher);
-//!     relay.add_session(subscriber);
+//!     let publisher = relay.add_session();
+//!     let subscriber = relay.add_session();
 //!
 //!     // What the two sessions have received.
 //!     let live = TrackNamespace::new(["live"]);
