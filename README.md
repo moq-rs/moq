@@ -6,6 +6,7 @@
  <a href="https://github.com/moq-rs/moq/actions">
   <img src="https://github.com/moq-rs/moq/workflows/cargo/badge.svg" alt="Build status">
  </a>
+ <a href="https://github.com/moq-rs/moq/actions/workflows/interop.yml"><img src="https://github.com/moq-rs/moq/actions/workflows/interop.yml/badge.svg?branch=master" alt="interop"></a>
  <a href="https://codecov.io/gh/moq-rs/moq">
   <img src="https://codecov.io/gh/moq-rs/moq/graph/badge.svg?token=C8PHISLUZF" alt="Code coverage">
  </a>
