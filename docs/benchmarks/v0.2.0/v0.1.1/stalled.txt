@@ -1,0 +1,35 @@
+
+running 10 tests
+test quiche::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quiche to Quiche: 3000 of 3000 groups in 1197 ms, at most 16777024 bytes in the relay
+moqt-22 Quiche to Quiche: 3000 of 3000 groups in 1184 ms, at most 16777199 bytes in the relay
+ok
+test quiche_client::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quiche to Quinn: 3000 of 3000 groups in 1039 ms, at most 16777198 bytes in the relay
+moqt-22 Quiche to Quinn: 3000 of 3000 groups in 1036 ms, at most 16777209 bytes in the relay
+ok
+test quiche_server::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quinn to Quiche: 3000 of 3000 groups in 1153 ms, at most 16777216 bytes in the relay
+moqt-22 Quinn to Quiche: 3000 of 3000 groups in 1159 ms, at most 16777164 bytes in the relay
+ok
+test quinn::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quinn to Quinn: 3000 of 3000 groups in 1018 ms, at most 16777207 bytes in the relay
+moqt-22 Quinn to Quinn: 3000 of 3000 groups in 996 ms, at most 16777207 bytes in the relay
+ok
+test web_quiche::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 QuicheWeb to QuicheWeb: 3000 of 3000 groups in 1183 ms, at most 16777133 bytes in the relay
+moqt-22 QuicheWeb to QuicheWeb: 3000 of 3000 groups in 1320 ms, at most 16777216 bytes in the relay
+ok
+test web_quiche_client::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 QuicheWeb to QuinnWeb: 3000 of 3000 groups in 1020 ms, at most 16777047 bytes in the relay
+moqt-22 QuicheWeb to QuinnWeb: 3000 of 3000 groups in 1049 ms, at most 16777175 bytes in the relay
+ok
+test web_quiche_server::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 QuinnWeb to QuicheWeb: 3000 of 3000 groups in 1089 ms, at most 16777216 bytes in the relay
+moqt-22 QuinnWeb to QuicheWeb: 3000 of 3000 groups in 1108 ms, at most 16777216 bytes in the relay
+ok
+test web_quiche_with_a_native_client::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quiche to QuicheWeb: 3000 of 3000 groups in 1180 ms, at most 16777187 bytes in the relay
+moqt-22 Quiche to QuicheWeb: 3000 of 3000 groups in 1176 ms, at most 16777187 bytes in the relay
+ok
+test web_quinn::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 QuinnWeb to QuinnWeb: 3000 of 3000 groups in 980 ms, at most 16777150 bytes in the relay
+moqt-22 QuinnWeb to QuinnWeb: 3000 of 3000 groups in 994 ms, at most 16776958 bytes in the relay
+ok
+test web_quinn_with_a_native_client::a_stalled_subscriber_costs_the_others_nothing ... moqt-18 Quinn to QuinnWeb: 3000 of 3000 groups in 996 ms, at most 16776964 bytes in the relay
+moqt-22 Quinn to QuinnWeb: 3000 of 3000 groups in 1171 ms, at most 16777153 bytes in the relay
+ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 100 filtered out; finished in 22.41s
+
