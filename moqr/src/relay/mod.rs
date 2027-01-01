@@ -92,6 +92,9 @@ pub struct RelaySettings {
     /// The prefix of all namespaces that may be published here. The default is empty, which allows
     /// everything.
     pub allowed_namespace_prefix: TrackNamespace,
+    /// Who has a track that two sessions want to publish. The default is
+    /// [`LastWins`](PublisherPolicy::LastWins).
+    pub publisher_policy: PublisherPolicy,
     /// How long a SUBSCRIBE may wait for its publisher. The default is 30 seconds.
     ///
     /// One that asks for a longer time waits only so long (section 9.20.12).
@@ -113,11 +116,37 @@ impl Default for RelaySettings {
             cache: Some(CacheSettings::default()),
             forwarder: ForwarderSettings::default(),
             allowed_namespace_prefix: TrackNamespace::default(),
+            publisher_policy: PublisherPolicy::default(),
             max_rendezvous_timeout: Duration::from_secs(30),
             max_fetch_bytes: 256 << 10,
             max_tracks_filter_ranges: 4_096,
         }
     }
+}
+
+/// Who has a track when a PUBLISH comes and another session publishes the same track already
+/// (section 7.3).
+///
+/// This is only about PUBLISH. Any number of sessions may publish a namespace, and the relay asks
+/// the newest of those with the longest one. So this alone does not decide who may publish what:
+/// see [the program's part](crate#who-may-do-what).
+///
+/// A session can always replace a PUBLISH of its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PublisherPolicy {
+    /// The new one. The old one is cancelled, and the subscribers go on without a break.
+    ///
+    /// A publisher that has lost its connection can return at once. But anybody who knows the name
+    /// of a track can take it over.
+    #[default]
+    LastWins,
+    /// The old one, as long as it is there. The new one gets a REQUEST_ERROR with the code
+    /// [`UNINTERESTED`](moqp::RequestErrorCode::UNINTERESTED), and may try again later.
+    ///
+    /// The price: a publisher that has lost its connection without a word can only return when its
+    /// old session has timed out. In `moqt`, that takes 30 seconds by default.
+    FirstWins,
 }
 
 /// What a [`MoQRelay`] has in its memory, and why. What waits in the sessions is not in there.
@@ -136,6 +165,9 @@ pub struct RelayBacklog {
     /// payload.
     pub datagram_bytes: usize,
     /// How many items were refused by a session that had no room. They come again.
+    ///
+    /// There is at most one for each open stream. They are beyond
+    /// [`ForwarderSettings::max_bytes`], because the forwarder has given them out already.
     pub refused_items: usize,
     /// The bytes of the refused items.
     pub refused_bytes: usize,

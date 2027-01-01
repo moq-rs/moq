@@ -554,6 +554,12 @@ impl Track {
         self.upstream.as_ref().map(|upstream| upstream.key)
     }
 
+    /// Whose track it is: the publisher has said that it has it.
+    pub(super) fn publisher(&self) -> Option<SessionId> {
+        let upstream = self.upstream.as_ref()?;
+        upstream.is_established.then_some(upstream.key.0)
+    }
+
     /// Who wants the track, or the first of them. A publisher is never asked for a track that it
     /// wants itself.
     pub(super) fn first_reader(&self) -> Option<SessionId> {

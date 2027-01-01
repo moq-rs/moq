@@ -124,6 +124,7 @@ assert!(relay.poll_event().is_none(), "nobody has asked for anything");
 | `forwarder.max_bytes` | 16 MiB | of one track, for subscribers that are behind |
 | `forwarder.max_datagrams` | 64 | for one subscriber |
 | `allowed_namespace_prefix` | everything | others may not be published here |
+| `publisher_policy` | `LastWins` | who has a track that two sessions publish. With `FirstWins`, nobody can take it away, but a publisher that has lost its connection can only return when its old session has timed out |
 | `max_rendezvous_timeout` | 30 s | how long a subscriber may wait for its publisher |
 | `max_fetch_bytes` | 256 KiB | of one FETCH. If there is more, the publisher waits |
 | `max_tracks_filter_ranges` | 4,096 | in the filters of all SUBSCRIBE_TRACKS together |
@@ -131,8 +132,10 @@ assert!(relay.poll_event().is_none(), "nobody has asked for anything");
 `MoQRelay::backlog()` says how much of all this is in use: what waits for slow subscribers, what waits for an
 answer, and what the cache has.
 
-The relay does not decide who may do what, apart from `allowed_namespace_prefix`. A program can look at each
-request before the relay gets it, and answer it itself.
+The relay does not decide who may do what, apart from `allowed_namespace_prefix` and `publisher_policy`. A program
+can look at each request before the relay gets it, and answer it itself. The
+[documentation](https://docs.rs/moqr) has an example, and `Relay::with_authorization` in
+[`relay.rs`](https://github.com/moq-rs/moq/tree/master/moqx/src/relay.rs) does the same for real sessions.
 
 ## Range filters
 

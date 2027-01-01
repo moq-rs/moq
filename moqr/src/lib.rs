@@ -87,6 +87,41 @@
 //! sessions](https://github.com/moq-rs/moq/tree/master/moqx/src/relay.rs), with one
 //! task for each of them.
 //!
+//! # Who may do what
+//!
+//! The relay itself has two rules: [`allowed_namespace_prefix`](RelaySettings::allowed_namespace_prefix)
+//! for what may be published here, and [`publisher_policy`](RelaySettings::publisher_policy) for who
+//! has a track that two sessions publish.
+//!
+//! Everything else is up to the program, which sees each request before the relay does. If a request
+//! is not allowed, the program answers it itself and does not pass it on. Its peer may still cancel
+//! it. The relay ignores that, as it does not know the request.
+//!
+//! ```
+//! use moqp::{AuthToken, Command, ControlMessage, Event, RequestError, RequestErrorCode};
+//!
+//! /// To publish needs a token. Returns the answer if the relay must not get this event. It goes
+//! /// to `handle_event` of the session.
+//! fn refuse(event: &Event, is_valid: impl Fn(&AuthToken) -> bool) -> Option<Command> {
+//!     let Event::Control { request_id, message } = event else {
+//!         return None;
+//!     };
+//!     let tokens = match message {
+//!         ControlMessage::Publish(request) => &request.params.auth_tokens,
+//!         ControlMessage::PublishNamespace(request) => &request.auth_tokens,
+//!         _ => return None,
+//!     };
+//!     if tokens.iter().any(is_valid) {
+//!         return None;
+//!     }
+//!     let error = RequestError::new(RequestErrorCode::UNAUTHORIZED, "no valid token");
+//!     Some(Command::Control { request_id: *request_id, message: error.into() })
+//! }
+//! ```
+//!
+//! [`ControlMessage::is_request`](moqp::ControlMessage::is_request) tells requests from everything
+//! else.
+//!
 //! # What to rely on
 //!
 //! - **Many subscribers cost the publisher nothing.** For each track there is one subscription to
@@ -95,9 +130,8 @@
 //!   streams.
 //! - **All memory has a limit**, in [`RelaySettings`], [`CacheSettings`] and [`ForwarderSettings`].
 //! - **A publisher can be replaced.** If it goes away, another one of the same track takes over.
-//! - **Who may do what is up to the program.** It can look at each request before the relay gets
-//!   it, and answer it itself. The relay only knows
-//!   [`allowed_namespace_prefix`](RelaySettings::allowed_namespace_prefix).
+//! - **No track is taken away**, with [`PublisherPolicy::FirstWins`]. By default, a new publisher
+//!   replaces the old one.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(rust_2018_idioms)]
@@ -116,7 +150,9 @@ mod test;
 mod timers;
 
 pub use cache::{CacheSettings, CachedObject, MoQCache};
-pub use relay::{MoQRelay, RelayAction, RelayBacklog, RelaySettings, SessionId, SessionMessage};
+pub use relay::{
+    MoQRelay, PublisherPolicy, RelayAction, RelayBacklog, RelaySettings, SessionId, SessionMessage,
+};
 pub use subscription_forwarder::{
     ForwarderAt, ForwarderBacklog, ForwarderEvent, ForwarderSettings, MoQSubscriptionForwarder,
     SubscriberId,

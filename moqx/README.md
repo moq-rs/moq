@@ -107,6 +107,7 @@ cargo run -p moqx --bin moq_text_client -- --connect-url moqt://localhost:9668/m
 | `--endpoint` | `/moq-relay` | the path that clients have to ask for. With `/`, a URI needs no path |
 | `--max-connections` | 1024 | how many clients may be connected at the same time |
 | `--allowed-ns` | everything | only namespaces that begin with these fields: `a/b/c` |
+| `--publisher-policy` | `last-wins` | who has a track that two clients publish with PUBLISH. With `first-wins`, nobody can take it away, but a client that has lost its connection may have to wait 30 seconds before it can publish the track again |
 | `--enable-cache` | `true` | |
 | `--max-cached-tracks` | 100 | 0: no cache |
 | `--max-cached-groups-per-track` | 3 | 0: no cache |

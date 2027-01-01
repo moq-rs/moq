@@ -12,7 +12,8 @@ use sansio::Protocol;
 
 use super::relay_net::{Net, waiting_bytes};
 use crate::{
-    CacheSettings, MoQRelay, RelayAction, RelayBacklog, RelaySettings, SessionId, SessionMessage,
+    CacheSettings, MoQRelay, PublisherPolicy, RelayAction, RelayBacklog, RelaySettings, SessionId,
+    SessionMessage,
 };
 
 const TRACK_ENDED: PublishDoneStatusCode = PublishDoneStatusCode::TRACK_ENDED;
@@ -943,6 +944,92 @@ fn a_new_publisher_takes_the_place_of_the_old_one(#[values(Draft18, Draft22)] ve
     net.group(new, again, 2, &["e"]);
     assert_eq!(net.received(subscriber, one).len(), 4);
     net.finish();
+}
+
+/// With `FirstWins`, nobody can take a track away from its publisher. The second one may try again
+/// when the first one has gone.
+#[rstest]
+fn the_first_publisher_keeps_its_track(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(true, false)] is_wanted: bool,
+) {
+    let mut net = Net::with(first_wins());
+    let old = net.connect(version);
+    let track = net.published(old, "a/t");
+    let subscriber = net.connect(version);
+    let subscription = is_wanted.then(|| {
+        let one = net.request(subscriber, M::Subscribe(subscribe("a/t")));
+        net.answer_updates(old);
+        net.subscribe_ok(subscriber, one);
+        one
+    });
+    let new = net.connect(version);
+    net.request(new, M::Publish(PublishRequest::new(name("a/t"))));
+    assert_eq!(net.error(new), RequestErrorCode::UNINTERESTED);
+    assert!(!net.is_cancelled(old, track) && net.is_quiet(old));
+    // Other tracks are free.
+    net.published(new, "a/u");
+
+    if let Some(one) = subscription {
+        net.group(old, track, 0, &["a"]);
+        assert_eq!(net.received(subscriber, one), ["0: 0=a end"]);
+    }
+    net.disconnect(old);
+    net.published(new, "a/t");
+    net.finish();
+}
+
+/// It is the same publisher, which may have lost its state. Draft 18 has only one subscription to
+/// a track in a session, so there the session refuses the second one.
+#[rstest]
+#[case::first(first_wins())]
+#[case::last(RelaySettings::default())]
+fn a_publisher_may_replace_itself(#[case] settings: RelaySettings) {
+    let mut net = Net::with(settings);
+    let publisher = net.connect(Draft22);
+    let old = net.published(publisher, "a/t");
+    let new = net.published(publisher, "a/t");
+    assert!(net.is_cancelled(publisher, old));
+    let subscriber = net.connect(Draft22);
+    let one = net.request(subscriber, M::Subscribe(subscribe("a/t")));
+    net.answer_updates(publisher);
+    net.subscribe_ok(subscriber, one);
+    net.group(publisher, new, 0, &["a"]);
+    assert_eq!(net.received(subscriber, one), ["0: 0=a end"]);
+    net.finish();
+}
+
+/// A publisher that the relay has asked is as good as one that has come by itself. But before its
+/// answer, nobody has the track.
+#[rstest]
+fn a_publisher_that_was_asked_keeps_its_track_too(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(true, false)] has_answered: bool,
+) {
+    let mut net = Net::with(first_wins());
+    let first = net.publisher(version, "a");
+    let subscriber = net.connect(version);
+    net.request(subscriber, M::Subscribe(subscribe("a/t")));
+    let (track, _) = net.incoming_subscribe(first);
+    if has_answered {
+        net.send(first, track, subscribe_ok(None));
+    }
+    let second = net.connect(version);
+    if has_answered {
+        net.request(second, M::Publish(PublishRequest::new(name("a/t"))));
+        assert_eq!(net.error(second), RequestErrorCode::UNINTERESTED);
+    } else {
+        net.published(second, "a/t");
+    }
+    assert_eq!(net.is_cancelled(first, track), !has_answered);
+    net.finish();
+}
+
+fn first_wins() -> RelaySettings {
+    RelaySettings {
+        publisher_policy: PublisherPolicy::FirstWins,
+        ..RelaySettings::default()
+    }
 }
 
 #[test]

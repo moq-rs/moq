@@ -149,15 +149,26 @@ impl Drop for Relay {
 
 #[test]
 fn both_drafts_on_both_transports() {
+    every_case_passes("last-wins");
+}
+
+/// `relay.moq.rs` runs in this way, and the runner tests it.
+#[test]
+fn no_case_needs_to_replace_a_publisher() {
+    every_case_passes("first-wins");
+}
+
+fn every_case_passes(policy: &str) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let id = std::process::id();
-    let cert = dir.join(format!("interop-{id}.pem"));
-    let key = dir.join(format!("interop-{id}.key"));
+    let cert = dir.join(format!("interop-{id}-{policy}.pem"));
+    let key = dir.join(format!("interop-{id}-{policy}.key"));
     let made = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
     std::fs::write(&cert, made.cert.pem()).unwrap();
     std::fs::write(&key, made.signing_key.serialize_pem()).unwrap();
     let mut relay = Relay(
         app(env!("CARGO_BIN_EXE_moq_relay_server"))
+            .args(["--publisher-policy", policy])
             .args(["--listen", "127.0.0.1:0", "--endpoint", "/", "--cert"])
             .arg(&cert)
             .arg("--key")

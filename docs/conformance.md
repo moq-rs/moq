@@ -361,5 +361,6 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 12. **Filters towards the publisher.** The relay asks for all objects, and filters on the way to the subscriber. So its cache has no holes,
     and one subscription serves everybody. It does not save traffic between the relay and the publisher.
 13. **Several publishers.** The relay subscribes to the one with the longest namespace, and among equals to the last. If that one refuses
-    or goes away, the next one is asked. moxygen does the same. Two publishers that both send with PUBLISH are not joined either: the
-    last one has the track.
+    or goes away, the next one is asked. moxygen does the same. Two publishers that both send with PUBLISH are not joined either:
+    the last one has the track, or the first one with `PublisherPolicy::FirstWins`, which refuses the others as 7.3 allows. So with
+    `FirstWins`, only publishers of a namespace are left that the relay accepts and does not join.
