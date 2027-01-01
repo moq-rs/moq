@@ -244,15 +244,15 @@ async fn publish(
     Ok(())
 }
 
-async fn serve_fetch(
-    request: IncomingRequest<Fetch>,
-    (objects, size): (u64, usize),
-) -> Result<(), Error> {
-    let end = AbsoluteLocation::new(0, objects - 1);
+/// All of it, or only what the cache of the relay does not have.
+async fn serve_fetch(request: IncomingRequest<Fetch>, size: usize) -> Result<(), Error> {
+    let Some(LocationFilter::AbsoluteRange { start, end }) = request.params.filter else {
+        panic!("not the range of the subscriber: {request:?}");
+    };
     let mut fetch = request.accept(FetchOk::new(end, true))?;
     let mut stream = fetch.begin_fetch().await?;
     let payload = Bytes::from(vec![7; size]);
-    for object in 0..objects {
+    for object in start.object..=end.object {
         stream.object(header(0, object), payload.clone()).await?;
     }
     stream.end_of_fetch()
@@ -265,7 +265,7 @@ async fn serve(session: MoQTSession, workload: Workload, start: Instant) -> Resu
                 tokio::spawn(publish(request, workload, start));
             }
             Request::Fetch(request) => {
-                tokio::spawn(serve_fetch(request, workload.old_objects));
+                tokio::spawn(serve_fetch(request, workload.old_objects.1));
             }
             // The relay asks how far the track goes, if it does not know.
             Request::TrackStatus(request) => {
@@ -342,7 +342,17 @@ async fn keep_fetching(
         if is_stuck {
             std::future::pending::<()>().await;
         }
-        while let Some(item) = fetch.next().await.expect("no FETCH fails") {
+        loop {
+            let item = match fetch.next().await {
+                Ok(Some(item)) => item,
+                Ok(None) => break,
+                Err(Error::Request(error)) => {
+                    // Without FETCHes, the numbers mean nothing.
+                    eprintln!("a FETCH has failed: {error:?}");
+                    std::process::exit(1);
+                }
+                Err(error) => return Err(error), // The measurement is over.
+            };
             if let TrackItem::ObjectPayload { payload, .. } = item {
                 fetched.fetch_add(payload.len() as u64, Ordering::Relaxed);
             }
@@ -365,7 +375,11 @@ async fn keep_naming(
         let requests: Vec<_> = requests.collect();
         let mut handles = Vec::new();
         for request in requests {
-            handles.push(request.await.unwrap()?);
+            // It is cancelled when the measurement is over.
+            let Ok(handle) = request.await else {
+                return Ok(());
+            };
+            handles.push(handle?);
         }
         named.fetch_add(handles.len() as u64, Ordering::Relaxed);
     }
