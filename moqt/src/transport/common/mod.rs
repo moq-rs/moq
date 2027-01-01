@@ -2,4 +2,4 @@
 
 pub(super) mod guests;
 pub(super) mod send_queue;
-pub(super) mod streams;
+pub(crate) mod streams;

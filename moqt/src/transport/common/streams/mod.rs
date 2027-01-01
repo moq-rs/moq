@@ -28,6 +28,13 @@ use signals::{Signal, Signals, Wait};
 /// another stream.
 const CHUNK: usize = 4 << 10;
 
+/// Smaller pieces than this are joined with their neighbors.
+///
+/// `quinn` keeps a list of all pieces that the peer has not acknowledged, and goes through it from
+/// the beginning for each piece that it sends. A FETCH of tiny objects had 50,000 of them, and the
+/// connection was locked for 0.1 s at a time.
+pub(crate) const SMALL: usize = 1 << 10;
+
 /// Data that the library gets beyond its window. There has to be some, or it would think that
 /// we have nothing to send. When it is used up, writing goes on after so much is free
 /// again: many small writes are slow.
@@ -39,6 +46,20 @@ const CHECK: Duration = Duration::from_millis(100);
 
 /// A library does not say when it has sent the end of a connection. So we look this often.
 const LOOK: Duration = Duration::from_millis(1);
+
+/// Copies only what is small: of two neighbors in the result, at least one is not.
+pub(crate) fn join(pieces: Vec<Bytes>) -> Vec<Bytes> {
+    let are_small = |a: &Bytes, b: &Bytes| a.len() < SMALL && b.len() < SMALL;
+    if !pieces.windows(2).any(|pair| are_small(&pair[0], &pair[1])) {
+        return pieces;
+    }
+    let groups = pieces.chunk_by(are_small);
+    let joined = groups.map(|group| match group {
+        [piece] => piece.clone(),
+        _ => group.concat().into(),
+    });
+    joined.collect()
+}
 
 type BothHalves<L> = (<L as Library>::Send, <L as Library>::Receive);
 
@@ -625,6 +646,7 @@ impl<L: Library> Streams<L> {
                 break;
             }
         }
+        let mut chunks = join(chunks);
         let mut cx = Context::from_waker(&send.waker);
         let written = match send.stream.poll_write(&mut cx, &mut chunks) {
             Poll::Ready(Ok(written)) => written,

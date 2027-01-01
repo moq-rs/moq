@@ -1,0 +1,19 @@
+microseconds: median, 99th percentile, longest
+workload       objects                     late |                   driver |                    relay | names/s | Gbit/s of FETCH
+names/1             90    1604    8965     9583 |       4      43      498 |      91     701     1097 |   10581 |  0.000
+names/4             85   38086  182116   196080 |       4      52    17782 |     548    1379     2793 |   16640 |  0.000
+names/16            89   39062  168292   186710 |       4      53      261 |     548    1383     2338 |   17408 |  0.000
+microseconds: median, 99th percentile, longest
+workload       objects                     late |                   driver |                    relay | names/s | Gbit/s of FETCH
+names/1             90    1593    8419    10249 |       4      44      611 |      79     690     1151 |   10411 |  0.000
+
+thread 'tokio-rt-worker' (57992293) panicked at moqt/benches/relay.rs:368:40:
+called `Result::unwrap()` on an `Err` value: JoinError::Cancelled(Id(42126))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+names/4             88   41461  144574   172661 |       4      52     6778 |     529    1336     2089 |   17077 |  0.000
+names/16            90   34037  119398   145538 |       4      54     1311 |     550    1358     1854 |   17387 |  0.000
+microseconds: median, 99th percentile, longest
+workload       objects                     late |                   driver |                    relay | names/s | Gbit/s of FETCH
+names/1             90    1583    7831    10962 |       4      43      766 |      81     685     1126 |   10677 |  0.000
+names/4             90   37365  143558   173581 |       4      52     4602 |     521    1319     2328 |   17653 |  0.000
+names/16            90   33854   94934   117347 |       4      55      291 |     526    1335     2086 |   17707 |  0.000

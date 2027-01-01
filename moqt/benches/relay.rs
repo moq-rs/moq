@@ -18,6 +18,7 @@
 //! | `same/F` | the same, but the session of the subscriber also has the FETCHes |
 //! | `tiny/F` | like `fetch/F`, but all FETCH the same 40,000 objects of one byte, which the cache has |
 //! | `stuck/F` | like `fetch/F`, but nobody reads what the FETCHes bring |
+//! | `names/P` | `video/1/1`, and `P` sessions that publish namespaces and end them again, as fast as they can, with 32 sessions that hear of each |
 
 #[allow(dead_code)]
 #[path = "../../moqx/src/relay.rs"]
@@ -40,8 +41,8 @@ use bytes::Bytes;
 use moqr::RelaySettings;
 use moqt::proto::{
     AbsoluteLocation, BeginSubgroupOptions, Fetch, FetchOk, FullTrackName, LocationFilter,
-    ObjectHeader, PublishNamespace, SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackItem,
-    TrackNamespace, TrackStatusOk, Version,
+    ObjectHeader, PublishNamespace, SubgroupIdFormat, SubscribeNamespace, SubscribeOk,
+    SubscribeRequest, TrackItem, TrackNamespace, TrackStatusOk, Version,
 };
 use moqt::transport::quic::quinn::quinn;
 use moqt::{
@@ -58,6 +59,9 @@ const RELAY_THREADS: usize = 4;
 const LARGE: (u64, usize) = (1_000, 20_000);
 /// For these, it has.
 const TINY: (u64, usize) = (40_000, 1);
+/// How many sessions hear of the namespaces, and how many of those are published together.
+const WATCHERS: usize = 32;
+const NAMESPACES: usize = 32;
 
 // --- Times
 
@@ -146,6 +150,8 @@ struct Workload {
     /// Whether the session of the subscriber has the FETCHes, too.
     is_same_session: bool,
     is_stuck: bool,
+    /// Sessions that only publish namespaces.
+    busy: usize,
 }
 
 struct Net {
@@ -238,15 +244,15 @@ async fn publish(
     Ok(())
 }
 
-async fn serve_fetch(
-    request: IncomingRequest<Fetch>,
-    (objects, size): (u64, usize),
-) -> Result<(), Error> {
-    let end = AbsoluteLocation::new(0, objects - 1);
+/// All of it, or only what the cache of the relay does not have.
+async fn serve_fetch(request: IncomingRequest<Fetch>, size: usize) -> Result<(), Error> {
+    let Some(LocationFilter::AbsoluteRange { start, end }) = request.params.filter else {
+        panic!("not the range of the subscriber: {request:?}");
+    };
     let mut fetch = request.accept(FetchOk::new(end, true))?;
     let mut stream = fetch.begin_fetch().await?;
     let payload = Bytes::from(vec![7; size]);
-    for object in 0..objects {
+    for object in start.object..=end.object {
         stream.object(header(0, object), payload.clone()).await?;
     }
     stream.end_of_fetch()
@@ -259,7 +265,7 @@ async fn serve(session: MoQTSession, workload: Workload, start: Instant) -> Resu
                 tokio::spawn(publish(request, workload, start));
             }
             Request::Fetch(request) => {
-                tokio::spawn(serve_fetch(request, workload.old_objects));
+                tokio::spawn(serve_fetch(request, workload.old_objects.1));
             }
             // The relay asks how far the track goes, if it does not know.
             Request::TrackStatus(request) => {
@@ -336,12 +342,54 @@ async fn keep_fetching(
         if is_stuck {
             std::future::pending::<()>().await;
         }
-        while let Some(item) = fetch.next().await.expect("no FETCH fails") {
+        loop {
+            let item = match fetch.next().await {
+                Ok(Some(item)) => item,
+                Ok(None) => break,
+                Err(Error::Request(error)) => {
+                    // Without FETCHes, the numbers mean nothing.
+                    eprintln!("a FETCH has failed: {error:?}");
+                    std::process::exit(1);
+                }
+                Err(error) => return Err(error), // The measurement is over.
+            };
             if let TrackItem::ObjectPayload { payload, .. } = item {
                 fetched.fetch_add(payload.len() as u64, Ordering::Relaxed);
             }
         }
     }
+}
+
+/// Publishes namespaces, and ends them when all are accepted, again and again.
+async fn keep_naming(
+    session: MoQTSession,
+    number: usize,
+    named: Arc<AtomicU64>,
+) -> Result<(), Error> {
+    loop {
+        let requests = (0..NAMESPACES).map(|name| {
+            let name = TrackNamespace::new(["busy".to_owned(), format!("{number}/{name}")]);
+            let (session, request) = (session.clone(), PublishNamespace::new(name));
+            tokio::spawn(async move { session.publish_namespace(request).await })
+        });
+        let requests: Vec<_> = requests.collect();
+        let mut handles = Vec::new();
+        for request in requests {
+            // It is cancelled when the measurement is over.
+            let Ok(handle) = request.await else {
+                return Ok(());
+            };
+            handles.push(handle?);
+        }
+        named.fetch_add(handles.len() as u64, Ordering::Relaxed);
+    }
+}
+
+async fn watch(session: MoQTSession) -> Result<(), Error> {
+    let request = SubscribeNamespace::new(TrackNamespace::new(["busy"]));
+    let mut namespaces = session.subscribe_namespace(request).await?;
+    while namespaces.next().await?.is_some() {}
+    Ok(())
 }
 
 fn measure(name: &str, workload: Workload) {
@@ -390,17 +438,26 @@ fn measure(name: &str, workload: Workload) {
             tokio::spawn(keep_fetching(session, track, objects, is_stuck, fetched));
             number += 1;
         }
+        let named = Arc::new(AtomicU64::new(0));
+        for _ in 0..if workload.busy > 0 { WATCHERS } else { 0 } {
+            tokio::spawn(watch(net.connect().await));
+        }
+        for number in 0..workload.busy {
+            tokio::spawn(keep_naming(net.connect().await, number, named.clone()));
+        }
         tokio::time::sleep(WARM_UP).await;
         for times in [&net.late, &net.driver, &net.relay] {
             times.clear();
         }
         fetched.store(0, Ordering::Relaxed);
+        named.store(0, Ordering::Relaxed);
         tokio::time::sleep(MEASURE).await;
         let objects = net.late.0.lock().unwrap().len();
         let seconds = MEASURE.as_secs_f64();
         let fetched = fetched.load(Ordering::Relaxed) as f64 * 8.0 / seconds / 1e9;
+        let named = named.load(Ordering::Relaxed) as f64 / seconds;
         println!(
-            "{name:14} {objects:7} {} | {} | {} | {fetched:6.3}",
+            "{name:14} {objects:7} {} | {} | {} | {named:7.0} | {fetched:6.3}",
             net.late.report(),
             net.driver.report(),
             net.relay.report(),
@@ -430,6 +487,7 @@ fn main() {
         old_objects: LARGE,
         is_same_session: false,
         is_stuck: false,
+        busy: 0,
     };
     let mut workloads = Vec::new();
     for (tracks, subscribers) in [(1, 1), (1, 10), (1, 50), (10, 1), (50, 1)] {
@@ -457,9 +515,16 @@ fn main() {
             workloads.push((format!("{kind}/{fetches}"), workload));
         }
     }
+    for busy in [1, 4, 16] {
+        let workload = Workload {
+            busy,
+            ..media(1, 1, 30, 25_000)
+        };
+        workloads.push((format!("names/{busy}"), workload));
+    }
     println!("microseconds: median, 99th percentile, longest");
     println!(
-        "{:14} {:>7} {:>24} | {:>24} | {:>24} | Gbit/s of FETCH",
+        "{:14} {:>7} {:>24} | {:>24} | {:>24} | names/s | Gbit/s of FETCH",
         "workload", "objects", "late", "driver", "relay"
     );
     for _ in 0..runs {

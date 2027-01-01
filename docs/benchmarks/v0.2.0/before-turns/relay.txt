@@ -1,0 +1,45 @@
+microseconds: median, 99th percentile, longest
+workload       objects                     late |                   driver |                    relay | names/s | Gbit/s of FETCH
+fetch/1             90    4823   24716    25778 |       2    2346    17694 |       1      52      188 |       0 |  0.493
+fetch/4             89   14448   37490    67958 |       2     122     1810 |       2      28      144 |       0 |  0.387
+fetch/16            90   17778   41093    42069 |       2      44      644 |       2      28      119 |       0 |  0.304
+microseconds: median, 99th percentile, longest
+workload       objects                     late |                   driver |                    relay | names/s | Gbit/s of FETCH
+same/1              90    4716   25258    26277 |       3    2519    26222 |       1      57      525 |       0 |  0.503
+same/4              89   10118   35284    41001 |       2    8342    49802 |       1     123      285 |       0 |  0.506
+same/16             90   24828   77372    81955 |       2   19636    91515 |       1     359      765 |       0 |  0.487
+microseconds: median, 99th percentile, longest
+workload       objects                     late |                   driver |                    relay | names/s | Gbit/s of FETCH
+tiny/1              90     443    5617     6598 |       4  122525   139136 |       5    7683     8107 |       0 |  0.001
+tiny/4              20 1352759 2362687  2438005 |       5    2842   721349 |       3    8696    10049 |       0 |  0.002
+tiny/16             77  949832 1489845  1512809 |       4     153   266738 |      30      71    10878 |       0 |  0.002
+microseconds: median, 99th percentile, longest
+workload       objects                     late |                   driver |                    relay | names/s | Gbit/s of FETCH
+fetch/1             91    3372   31227    37895 |       3    2541    19075 |       1      59      232 |       0 |  0.509
+fetch/4             91   13820   37957    39444 |       2     116     3216 |       2      26       95 |       0 |  0.390
+fetch/16            91   17169   43043    49813 |       2      42      445 |       2      27       98 |       0 |  0.305
+microseconds: median, 99th percentile, longest
+workload       objects                     late |                   driver |                    relay | names/s | Gbit/s of FETCH
+same/1              90    4470   22975    23072 |       3    2867    29133 |       1      62      267 |       0 |  0.490
+same/4              90    9133   31571    54228 |       2    9423    37054 |       2     131      258 |       0 |  0.494
+same/16             91   26095   93511   118982 |       3   31415   111079 |      23     458      925 |       0 |  0.487
+microseconds: median, 99th percentile, longest
+workload       objects                     late |                   driver |                    relay | names/s | Gbit/s of FETCH
+tiny/1              90     398    5742     8287 |       3  131934   140906 |       4    7817     7935 |       0 |  0.001
+tiny/4              54 1835679 2070405  2103931 |       3    2710   447429 |       2    8232     9337 |       0 |  0.002
+tiny/16             43 1424917 1610428  1610737 |       4     158   427796 |      30      57     9902 |       0 |  0.002
+microseconds: median, 99th percentile, longest
+workload       objects                     late |                   driver |                    relay | names/s | Gbit/s of FETCH
+fetch/1             90    3353   21811    24857 |       3    2718    15482 |       1      55      218 |       0 |  0.503
+fetch/4             90   13897   35751    38416 |       2     115     2352 |       2      27      103 |       0 |  0.397
+fetch/16            91   17874   43765    45032 |       2      44      506 |       2      27      113 |       0 |  0.299
+microseconds: median, 99th percentile, longest
+workload       objects                     late |                   driver |                    relay | names/s | Gbit/s of FETCH
+same/1              90    4560   25679    32745 |       3    2499    27711 |       1      60      211 |       0 |  0.488
+same/4              90    7324   32592    43497 |       2    9004    51456 |       2     137      345 |       0 |  0.500
+same/16             92   34995  114834   141198 |       2   19671   139072 |       1     352      876 |       0 |  0.414
+microseconds: median, 99th percentile, longest
+workload       objects                     late |                   driver |                    relay | names/s | Gbit/s of FETCH
+tiny/1              91     400    3195     3402 |       4  139184   141627 |       4    7695     7825 |       0 |  0.001
+tiny/4              24 2393726 2659154  2672730 |       4    2587   932796 |       2    8201    10379 |       0 |  0.002
+tiny/16             37 1265004 1897232  1957160 |       4     164    47735 |      30      64    11342 |       0 |  0.001

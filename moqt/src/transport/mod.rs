@@ -30,7 +30,7 @@
     not(any(feature = "transport-quinn", feature = "web-transport-quinn")),
     allow(dead_code, unused_imports)
 )]
-mod common;
+pub(crate) mod common;
 #[cfg(any(
     feature = "transport-quiche",
     feature = "transport-quinn",

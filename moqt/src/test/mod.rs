@@ -18,5 +18,10 @@ mod mode_doctest;
 mod receiver_test;
 #[cfg(test)]
 mod state_test;
+#[cfg(all(
+    test,
+    any(feature = "transport-quinn", feature = "web-transport-quinn")
+))]
+mod streams_test;
 #[cfg(test)]
 mod wake_test;

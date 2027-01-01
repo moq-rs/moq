@@ -4,6 +4,7 @@
 Spread is the largest distance of a run from the median, in percent of the median. "Of plain
 quinn" divides each run by `without-moqt` of the same run, with as many clients and bytes."""
 
+import os
 import re
 import statistics
 import sys
@@ -58,3 +59,15 @@ stalled = read("stalled.txt", r"(\S+ \S+ to \S+): (\d+) of 3000 groups in (\d+) 
 for name, runs in sorted(stalled.items()):
     groups, time, most = zip(*runs)
     print(f"| {name} | {min(groups):.0f} | {median(time, 0)} | {max(most):.0f} |")
+
+if os.path.exists(f"{folder}/relay.txt"):
+    table("Relay", "Workload", "Runs", "Late p50, ms", "p99", "Driver p99, ms", "Longest",
+          "Relay p99, ms", "Namespaces/s", "Gbit/s of FETCH")
+    times = r"\s+(\d+)\s+(\d+)\s+(\d+) \|"
+    relay = read("relay.txt", rf"(\S+/\d+)\s+\d+{times}{times}{times}\s+(\d+) \|\s+([\d.]+)")
+    for name, runs in relay.items():
+        late, late99, _, _, driver99, driver, _, relay99, _, names, fetched = zip(*runs)
+        ms = [f"{statistics.median(it) / 1000:.1f}" for it in (late, late99, driver99)]
+        print(f"| {name} | {len(runs)} | {' | '.join(ms)} | {max(driver) / 1000:.1f} "
+              f"| {statistics.median(relay99) / 1000:.1f} | {statistics.median(names):.0f} "
+              f"| {statistics.median(fetched):.3f} |")
