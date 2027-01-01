@@ -338,7 +338,7 @@ impl ReceiveStreams {
         // What has waited for longer is of a track that had the alias before.
         let timeout = context.settings().unknown_alias_timeout;
         self.held_datagrams
-            .retain(alias, |datagram| context.now() < datagram.at + timeout);
+            .retain(alias, |datagram| context.is_within(timeout, datagram.at));
         let sharing = self.aliases.add(alias, full_track_name, request_id);
         if sharing.len() > 1 {
             for request_id in sharing {
@@ -400,7 +400,7 @@ impl ReceiveStreams {
         // publisher may use the alias again, for a SUBSCRIBE that is under way.
         let timeout = context.settings().unknown_alias_timeout;
         let ended_at = self.aliases.ended_at(alias);
-        let has_ended = ended_at.is_some_and(|at| context.now() < at + timeout);
+        let has_ended = ended_at.is_some_and(|at| context.is_within(timeout, at));
         let is_unanswered =
             |track: &ReceivedTrack| track.selection.state == TrackState::Subscribing;
         if has_ended && !self.tracks.values().any(is_unanswered) {

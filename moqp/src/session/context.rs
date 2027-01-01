@@ -1,6 +1,6 @@
 //! What all parts of a session have to know: the time, and what was agreed at its start.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 
@@ -43,6 +43,11 @@ impl Context {
 
     pub(super) fn now(&self) -> Instant {
         self.now
+    }
+
+    /// Whether less than `timeout` has passed since then. However long that is, the clock can tell.
+    pub(super) fn is_within(&self, timeout: Duration, since: Instant) -> bool {
+        self.now.saturating_duration_since(since) < timeout
     }
 
     pub(super) fn version(&self) -> Version {

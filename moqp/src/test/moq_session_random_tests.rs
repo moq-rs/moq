@@ -63,6 +63,10 @@ pub(super) struct Random {
 
 impl Random {
     pub(super) fn new(version: Version, seed: u64) -> Self {
+        Self::with(version, seed, |_| {})
+    }
+
+    fn with(version: Version, seed: u64, change: impl FnOnce(&mut MoQSettings)) -> Self {
         let mut settings = MoQSettings::default();
         settings.setup_timeout = Duration::from_secs(10_000);
         if seed % 8 < 4 {
@@ -76,6 +80,7 @@ impl Random {
         thresholds.per_session_receive = PER_SESSION;
         thresholds.per_stream_send = PER_STREAM;
         thresholds.per_session_send = PER_SESSION;
+        change(&mut settings);
         let mut choices = Choices::random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut credit = || [choices.next(4) as u64, choices.next(4) as u64];
         let options = Options {
@@ -773,4 +778,48 @@ fn random_applications(
     assert_eq!(notifications > rounds / 20, version == Draft22);
     assert!(all.iter().all(|count| *count > rounds / 20), "{all:?}");
     assert!(objects > 7 * rounds, "{objects}");
+}
+
+/// Nobody waits at all, or for ever. Neither is too much for the clock.
+#[rstest]
+fn timeouts_of_any_length(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(Duration::ZERO, Duration::MAX)] timeout: Duration,
+) {
+    for seed in 1..=100 {
+        let mut random = Random::with(version, seed, |settings| {
+            let timeouts = [
+                &mut settings.drain_flush_timeout,
+                &mut settings.unknown_alias_timeout,
+                &mut settings.unread_stream_timeout,
+                &mut settings.publish_done_stream_count_timeout,
+                &mut settings.max_publish_done_timeout,
+                &mut settings.joining_fetch_timeout,
+            ];
+            for each in timeouts {
+                *each = timeout;
+            }
+            if timeout > settings.setup_timeout {
+                settings.setup_timeout = timeout; // At zero, there would be no session.
+            }
+        });
+        for _ in 0..1_000 {
+            random.step();
+        }
+        for end in &random.pair.ends {
+            assert_eq!(end.closed(), None);
+        }
+        for role in ROLES {
+            random.pair.set_reads(role, true);
+        }
+        let close = Command::Close {
+            code: SessionCloseErrorCode::NO_ERROR,
+            reason: String::new(),
+        };
+        random.pair.command(Client, close).unwrap();
+        random.pair.run(&mut random.choices);
+        for end in &random.pair.ends {
+            assert_eq!(end.session.leftovers(), []);
+        }
+    }
 }

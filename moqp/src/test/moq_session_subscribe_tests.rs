@@ -871,3 +871,27 @@ fn a_peer_that_resets_early_streams(#[values(Draft18, Draft22)] version: Version
     assert_eq!(solo.end.events.last(), Some(&cancelled));
     solo.assert_open();
 }
+
+/// Data that was on its way when the subscription ended: nobody waits for its alias, however long
+/// that could take.
+#[rstest]
+fn late_data_with_the_longest_timeout(#[values(Draft18, Draft22)] version: Version) {
+    let mut settings = MoQSettings::default();
+    settings.unknown_alias_timeout = Duration::MAX;
+    let quic = TransportType::Quic;
+    let mut solo = Solo::with(version, Client, quic, Setup::default(), settings).unwrap();
+    solo.uni(CONTROL, &setup(version, Setup::default()), false);
+    solo.give_credit();
+    solo.take_actions();
+    solo.control(Local(0), subscribe_to("a")).unwrap();
+    let stream_id = created(&solo.actions);
+    solo.data(stream_id, &answer(version, ok_frame(7)), false);
+    let cancel = Command::Cancel {
+        request_id: Local(0),
+        code: Some(CANCELLED),
+    };
+    solo.command(cancel).unwrap();
+    solo.uni(StreamId::Peer(100), &subgroup(), false);
+    assert!(solo.actions.contains(&stop(100)), "{:?}", solo.actions);
+    solo.assert_open();
+}
