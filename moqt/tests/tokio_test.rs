@@ -15,6 +15,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use moqt::mode::Endpoint;
 use moqt::proto::{
     AbsoluteLocation, BeginSubgroupOptions, Fetch, FullTrackName, LocationFilter, ObjectHeader,
     PublishDone, PublishDoneStatusCode, SessionCloseErrorCode, SubgroupIdFormat, SubscribeOk,
@@ -22,7 +23,7 @@ use moqt::proto::{
 };
 use moqt::udp::{EcnCodepoint, RecvMeta, Transmit};
 use moqt::{
-    Config, Error, IncomingRequest, MoQSession, Request, Runtime, TokioRuntime, TrackPublisher,
+    Config, Error, IncomingRequest, MoQTSession, Request, Runtime, TokioRuntime, TrackPublisher,
     Transport,
 };
 use tokio::net::UdpSocket;
@@ -56,7 +57,7 @@ async fn serve(transport: Arc<dyn Transport>, tracks: Vec<Track>) {
     while let Some(connection) = poll_fn(|cx| transport.poll_accept(cx)).await {
         let tracks = tracks.clone();
         tokio::spawn(async move {
-            let session = MoQSession::accept(runtime(), connection, Config::default()).await?;
+            let session = MoQTSession::accept(runtime(), connection, Config::default()).await?;
             while let Some(request) = session.next_request().await? {
                 if let Request::Subscribe(request) = request {
                     tokio::spawn(serve_track(request, tracks.clone()));
@@ -105,7 +106,7 @@ async fn begin(track: &mut TrackPublisher, group: u64) -> Result<moqt::StreamPub
 }
 
 /// How long after the first object of the track could be made each object has arrived.
-async fn subscribe(session: MoQSession, track: Track) -> Result<Vec<Duration>, Error> {
+async fn subscribe(session: MoQTSession, track: Track) -> Result<Vec<Duration>, Error> {
     let start = Instant::now();
     let mut request = SubscribeRequest::new(full_track_name(track.name));
     request.params.priority = Some(track.priority);
@@ -132,9 +133,9 @@ async fn subscribe(session: MoQSession, track: Track) -> Result<Vec<Duration>, E
 }
 
 /// `client` has to live as long as the session needs new connections: not at all.
-async fn connect(client: &dyn Transport, remote: SocketAddr) -> Result<MoQSession, Error> {
+async fn connect(client: &dyn Transport, remote: SocketAddr) -> Result<MoQTSession, Error> {
     let uri = format!("moqt://{remote}");
-    MoQSession::connect(runtime(), client, remote, &uri, Config::default()).await
+    MoQTSession::connect(runtime(), client, remote, &uri, Config::default()).await
 }
 
 on_all_transports! {
@@ -240,7 +241,7 @@ async fn serve_stock(server: Arc<dyn Transport>, stock: Arc<Stock>) {
         while let Some(connection) = poll_fn(|cx| server.poll_accept(cx)).await {
             let stock = stock.clone();
             tokio::spawn(async move {
-                let session = MoQSession::accept(runtime(), connection, Config::default()).await?;
+                let session = MoQTSession::accept(runtime(), connection, Config::default()).await?;
                 stock.serve(runtime(), session).await
             });
         }
@@ -488,10 +489,16 @@ async fn both_sides_hear_how_it_begins_and_ends(client: Kind, server: Kind) {
     for version in [Version::Draft18, Version::Draft22] {
         for client_closes in [true, false] {
             let client = certificate.client(client, runtime(), version);
-            let connect = MoQSession::connect(runtime(), &*client, addr, &uri, Config::default());
+            let connect = MoQTSession::<Endpoint>::connect(
+                runtime(),
+                &*client,
+                addr,
+                &uri,
+                Config::default(),
+            );
             let accept = async {
                 let connection = poll_fn(|cx| server.poll_accept(cx)).await.unwrap();
-                MoQSession::accept(runtime(), connection, Config::default()).await
+                MoQTSession::accept(runtime(), connection, Config::default()).await
             };
             let test = async {
                 let (client, server) = tokio::try_join!(connect, accept).unwrap();
@@ -550,7 +557,7 @@ async fn a_server_without_the_version(client: Kind, server: Kind) {
     let addr = server.local_addr().unwrap();
     let accept = async {
         let connection = poll_fn(|cx| server.poll_accept(cx)).await.unwrap();
-        MoQSession::accept(runtime(), connection, Config::default()).await
+        MoQTSession::<Endpoint>::accept(runtime(), connection, Config::default()).await
     };
     let both = async { tokio::join!(connect(&*client, addr), accept) };
     let (client, server) = timeout(LIMIT, both).await.expect("too slow");
@@ -567,7 +574,8 @@ async fn the_name_of_a_host(client: Kind, server: Kind) {
     let client = certificate.client(client, runtime(), Version::Draft22);
     let addr = server.local_addr().unwrap();
     let uri = format!("moqt://localhost:{}", addr.port());
-    let session = MoQSession::connect(runtime(), &*client, addr, &uri, Config::default());
+    let session =
+        MoQTSession::<Endpoint>::connect(runtime(), &*client, addr, &uri, Config::default());
     let session = timeout(LIMIT, session).await.expect("too slow").unwrap();
     session.close().await;
 }
@@ -581,7 +589,8 @@ async fn a_certificate_of_another_host(client: Kind, server: Kind) {
             let mut sessions = Vec::new();
             while let Some(connection) = poll_fn(|cx| acceptor.poll_accept(cx)).await {
                 // An error: the client has not trusted us.
-                let session = MoQSession::accept(runtime(), connection, Config::default()).await;
+                let session =
+                    MoQTSession::<Endpoint>::accept(runtime(), connection, Config::default()).await;
                 sessions.extend(session);
             }
         });
@@ -589,7 +598,13 @@ async fn a_certificate_of_another_host(client: Kind, server: Kind) {
         let addr = server.local_addr().unwrap();
         for (host, is_right) in [(host, false), (is_for, true)] {
             let uri = format!("moqt://{host}:{}", addr.port());
-            let session = MoQSession::connect(runtime(), &*client, addr, &uri, Config::default());
+            let session = MoQTSession::<Endpoint>::connect(
+                runtime(),
+                &*client,
+                addr,
+                &uri,
+                Config::default(),
+            );
             let session = timeout(LIMIT, session).await.expect("too slow");
             println!("{host} with one for {is_for}: {session:?}");
             assert_eq!(session.is_ok(), is_right);

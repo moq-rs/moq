@@ -10,7 +10,7 @@
 //! - [`MoQCache`], which keeps the objects of the relay.
 //!
 //! Nothing here has sockets or tasks, or reads a clock. The sessions come from [`moqp`], or from
-//! [`moqt`](https://docs.rs/moqt) as `MoQRelaySession`.
+//! [`moqt`](https://docs.rs/moqt) as `MoQTSession<Relay>`.
 //!
 //! # How to drive the relay
 //!

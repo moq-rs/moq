@@ -45,12 +45,20 @@ impl NamespaceRequest {
 
     pub(super) async fn next_report(&self) -> Result<Option<Report>, Error> {
         let request_id = self.request_id;
-        poll_fn(|cx| self.handle.with(|state| state.poll_report(request_id, cx))).await
+        poll_fn(|cx| {
+            self.handle
+                .handles(|handles, core| handles.poll_report(core, request_id, cx))
+        })
+        .await
     }
 
     pub(super) async fn closed(&self) -> Result<Option<ResetStreamErrorCode>, Error> {
         let request_id = self.request_id;
-        poll_fn(|cx| self.handle.with(|state| state.poll_ended(request_id, cx))).await
+        poll_fn(|cx| {
+            self.handle
+                .handles(|handles, core| handles.poll_ended(core, request_id, cx))
+        })
+        .await
     }
 
     pub(super) fn report(
@@ -60,7 +68,7 @@ impl NamespaceRequest {
     ) -> Result<(), Error> {
         let request_id = self.request_id;
         self.handle
-            .with(|state| state.report_name(request_id, namespace, message))
+            .handles(|handles, core| handles.report_name(core, request_id, namespace, message))
     }
 
     pub(super) async fn request_update(
@@ -78,7 +86,8 @@ impl NamespaceRequest {
 
     pub(super) fn goaway(&self, goaway: Goaway) -> Result<(), Error> {
         let request_id = self.request_id;
-        self.handle.with(|state| state.goaway(request_id, goaway))
+        self.handle
+            .handles(|handles, core| handles.goaway(core, request_id, goaway))
     }
 
     /// It is no error if the peer was faster.
@@ -86,7 +95,8 @@ impl NamespaceRequest {
         let request_id = self.request_id;
         let code = None;
         let finish = Command::Cancel { request_id, code };
-        self.handle.with(|state| state.answer(request_id, finish))
+        self.handle
+            .handles(|handles, core| handles.answer(core, request_id, finish))
     }
 
     pub(super) fn cancel(mut self, code: ResetStreamErrorCode) {
@@ -100,6 +110,6 @@ impl Drop for NamespaceRequest {
         let code = Some(self.dropped);
         let command = Command::Cancel { request_id, code };
         self.handle
-            .with(|state| state.drop_track(request_id, Some(command)));
+            .handles(|handles, core| handles.drop_track(core, request_id, Some(command)));
     }
 }

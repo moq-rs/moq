@@ -19,8 +19,7 @@ use moqt::proto::{
     Version,
 };
 use moqt::{
-    Config, Error, MoQRelaySession, MoQSession, Request, Runtime, SmolRuntime, Transport,
-    default_runtime,
+    Config, Error, MoQTSession, Request, Runtime, SmolRuntime, Transport, default_runtime, mode,
 };
 use rstest::rstest;
 
@@ -36,7 +35,7 @@ fn runtime() -> Arc<dyn Runtime> {
 /// Answers one subscription with one object.
 async fn publish(server: Arc<dyn Transport>) -> Result<(), Error> {
     let connection = poll_fn(|cx| server.poll_accept(cx)).await.unwrap();
-    let session = MoQSession::accept(runtime(), connection, Config::default()).await?;
+    let session = MoQTSession::accept(runtime(), connection, Config::default()).await?;
     let Some(Request::Subscribe(request)) = session.next_request().await? else {
         panic!("no subscription");
     };
@@ -101,7 +100,7 @@ fn session(kind: Kind, version: Version) {
     smol::block_on(async {
         let publish = smol::spawn(publish(server));
         let config = Config::default();
-        let session = MoQSession::connect(runtime, &*client, address, &uri, config).await;
+        let session = MoQTSession::connect(runtime, &*client, address, &uri, config).await;
         let session = session.unwrap();
         assert_eq!(session.version(), version);
         let track = FullTrackName::new(TrackNamespace::new(["live"]), "one");
@@ -132,14 +131,15 @@ fn a_relay_on_smol(#[values(Version::Draft18, Version::Draft22)] version: Versio
     let connect = async |version| {
         let client = certificate.client(Kind::Quinn, runtime(), version);
         let config = Config::default();
-        let session = MoQSession::connect(runtime(), &*client, address, &uri, config).await;
+        let session = MoQTSession::connect(runtime(), &*client, address, &uri, config).await;
         session.unwrap()
     };
     smol::block_on(async {
         smol::spawn(async move {
             while let Some(connection) = poll_fn(|cx| server.poll_accept(cx)).await {
                 let relay = relay.clone();
-                let session = MoQRelaySession::accept(runtime(), connection, Config::default());
+                let session =
+                    MoQTSession::<mode::Relay>::accept(runtime(), connection, Config::default());
                 smol::spawn(async move { relay.run(session.await?).await }).detach();
             }
         })

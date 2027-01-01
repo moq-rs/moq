@@ -22,7 +22,7 @@ pub enum NamespaceEvent {
 }
 
 /// The namespaces below a prefix, from
-/// [`MoQSession::subscribe_namespace`](super::MoQSession::subscribe_namespace).
+/// [`MoQTSession::subscribe_namespace`](super::MoQTSession::subscribe_namespace).
 ///
 /// Dropping it cancels the request.
 ///
@@ -30,9 +30,9 @@ pub enum NamespaceEvent {
 ///
 /// ```no_run
 /// use moqt::proto::{SubscribeNamespace, TrackNamespace};
-/// use moqt::{Error, MoQSession, NamespaceEvent};
+/// use moqt::{Error, MoQTSession, NamespaceEvent};
 ///
-/// async fn rooms(session: &MoQSession) -> Result<(), Error> {
+/// async fn rooms(session: &MoQTSession) -> Result<(), Error> {
 ///     let prefix = TrackNamespace::new(["meeting"]);
 ///     let request = SubscribeNamespace::new(prefix);
 ///     let mut namespaces = session.subscribe_namespace(request).await?;
@@ -75,7 +75,7 @@ impl SubscribeNamespaceHandle {
     }
 
     /// Returns the ID that this request has in the events of
-    /// [`MoQSession::next_event`](super::MoQSession::next_event).
+    /// [`MoQTSession::next_event`](super::MoQTSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request.request_id
     }
@@ -145,7 +145,7 @@ impl NamespacePublishHandle {
     }
 
     /// Returns the ID that this request has in the events of
-    /// [`MoQSession::next_event`](super::MoQSession::next_event).
+    /// [`MoQTSession::next_event`](super::MoQTSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request.request_id
     }

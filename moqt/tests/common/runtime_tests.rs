@@ -3,7 +3,6 @@
 
 use std::future::poll_fn;
 use std::io;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,7 +13,7 @@ use moqt::proto::{
     BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, SubgroupIdFormat,
     SubscribeOk, SubscribeRequest, TrackItem, Version,
 };
-use moqt::{Config, Error, MoQSession, Request, Runtime, SubscriptionHandle, Transport};
+use moqt::{Config, Error, MoQTSession, Request, Runtime, SubscriptionHandle, Transport};
 use rstest::rstest;
 
 use super::handle_tests::join;
@@ -33,7 +32,7 @@ const fn ms(ms: u64) -> Duration {
 }
 
 /// Answers each subscription with one large object.
-pub async fn publish(session: MoQSession) {
+pub async fn publish(session: MoQTSession) {
     while let Ok(Some(request)) = session.next_request().await {
         let Request::Subscribe(request) = request else {
             panic!("{request:?}");
@@ -67,7 +66,7 @@ async fn receive(mut subscription: SubscriptionHandle) {
 }
 
 /// The simulation, and the session of the client. The one of the server publishes.
-fn start(options: &Options) -> (Simulation, MoQSession) {
+fn start(options: &Options) -> (Simulation, MoQTSession) {
     let simulation = Simulation::new(options);
     let (client, server) = simulation.sessions();
     simulation.runtime.spawn(Box::pin(publish(server)));
@@ -160,20 +159,6 @@ fn nobody_waits_for_a_task_that_is_gone() {
         assert!(simulation.connect().await.is_err());
     });
     drop((client, server));
-    simulation.finish();
-}
-
-#[test]
-fn a_panic_of_the_application_does_not_end_the_session() {
-    let (simulation, client) = start(&Options::new(Version::Draft22));
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        client.with(|_, _| panic!("a mistake of the application"))
-    }));
-    assert!(result.is_err());
-    simulation.runtime.block_on(async {
-        receive(client.subscribe(wants_one()).await.unwrap()).await;
-    });
-    drop(client);
     simulation.finish();
 }
 
@@ -356,7 +341,7 @@ fn several_tasks_accept() {
         runtime.spawn(Box::pin(async move {
             while let Some(connection) = server.accept().await {
                 accepted.fetch_add(1, Ordering::Relaxed);
-                let session = MoQSession::accept(same.clone(), connection, Config::default());
+                let session = MoQTSession::accept(same.clone(), connection, Config::default());
                 publish(session.await.unwrap()).await;
             }
         }));

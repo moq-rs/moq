@@ -302,7 +302,7 @@ fn silent_relay_reports_a_failed_setup_with_its_initial_connection_id() {
 async fn a_missing_reply_and_a_stalled_shutdown_both_fail() {
     use moqt::proto::{PublishNamespace, PublishNamespaceOk, TrackNamespace, Version};
     use moqt::transport::quic::quinn::{QuinnTransport, rustls, server_config, transport_config};
-    use moqt::{Config, MoQSession, Request, Transport, default_runtime};
+    use moqt::{Config, MoQTSession, Request, Transport, default_runtime};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::time::timeout;
@@ -339,7 +339,7 @@ async fn a_missing_reply_and_a_stalled_shutdown_both_fail() {
             .unwrap();
         let (session, request) = timeout(limit, async {
             let connection = transport.accept().await.unwrap();
-            let session = MoQSession::accept(runtime.clone(), connection, Config::default())
+            let session = MoQTSession::accept(runtime.clone(), connection, Config::default())
                 .await
                 .unwrap();
             let Some(Request::PublishNamespace(request)) = session.next_request().await.unwrap()

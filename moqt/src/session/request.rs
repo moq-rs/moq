@@ -10,14 +10,15 @@ use moqp::{
     SubscribeRequest, SubscribeTracks, SubscribeTracksOk, TrackStatus, TrackStatusOk,
 };
 
-use super::state::{Handle, refusal};
+use super::handles::refusal;
+use super::state::Handle;
 use super::{
     FetchPublisher, NamespacePublishHandle, PublishedNamespace, SubscriptionHandle, TrackPublisher,
     TracksPublishHandle,
 };
 use crate::Error;
 
-/// A request of the peer, from [`MoQSession::next_request`](super::MoQSession::next_request).
+/// A request of the peer, from [`MoQTSession::next_request`](super::MoQTSession::next_request).
 ///
 /// Each variant has an [`IncomingRequest`], with a method `accept` that returns the right handle.
 /// Dropping it refuses the request.
@@ -76,7 +77,7 @@ impl Request {
                     request_id,
                     message: ControlMessage::RequestError(error),
                 };
-                handle.with(|state| state.drop_track(request_id, Some(command)));
+                handle.handles(|handles, core| handles.drop_track(core, request_id, Some(command)));
                 return None;
             }
         })
@@ -133,7 +134,7 @@ impl<R: RequestMessage + Debug> IncomingRequest<R> {
     }
 
     /// Returns the ID that this request has in the events of
-    /// [`MoQSession::next_event`](super::MoQSession::next_event).
+    /// [`MoQTSession::next_event`](super::MoQTSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }
@@ -149,7 +150,7 @@ impl<R: RequestMessage + Debug> IncomingRequest<R> {
     /// Nothing follows the answer.
     fn forget(&self) {
         self.handle
-            .with(|state| state.drop_track(self.request_id, None));
+            .handles(|handles, core| handles.drop_track(core, self.request_id, None));
     }
 
     fn accept_with(&mut self, ok: R::Ok) -> Result<(), Error> {
@@ -160,7 +161,7 @@ impl<R: RequestMessage + Debug> IncomingRequest<R> {
     fn answer(&mut self, command: Command) -> Result<(), Error> {
         let request_id = self.request_id;
         self.handle
-            .with(|state| state.answer(request_id, command))?;
+            .handles(|handles, core| handles.answer(core, request_id, command))?;
         self.refusal = None; // Otherwise the answer was wrong, and the peer still waits.
         Ok(())
     }
@@ -247,7 +248,7 @@ impl IncomingRequest<SubscribeNamespace> {
 impl IncomingRequest<SubscribeTracks> {
     /// Accepts the request.
     ///
-    /// After this, offer each track with [`MoQSession::publish`](super::MoQSession::publish), as the parameters
+    /// After this, offer each track with [`MoQTSession::publish`](super::MoQTSession::publish), as the parameters
     /// of the request say: they have the order of the groups, and whether the objects have to wait.
     pub fn accept(mut self, ok: SubscribeTracksOk) -> Result<TracksPublishHandle, Error> {
         self.accept_with(ok)?;
@@ -278,7 +279,7 @@ impl<R: RequestMessage + Debug> Drop for IncomingRequest<R> {
                 message: ControlMessage::RequestError(error),
             };
             self.handle
-                .with(|state| state.drop_track(request_id, Some(command)));
+                .handles(|handles, core| handles.drop_track(core, request_id, Some(command)));
         }
     }
 }

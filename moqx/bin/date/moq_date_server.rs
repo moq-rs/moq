@@ -22,7 +22,7 @@ use moqt::proto::{
 };
 use moqt::transport::quic::quinn::{QuinnTransport, server_config, transport_config};
 use moqt::{
-    Config, Connection, Error, IncomingRequest, MoQSession, Request, StreamPublisher,
+    Config, Connection, Error, IncomingRequest, MoQTSession, Request, StreamPublisher,
     TrackPublisher, Transport,
 };
 use moqx::util;
@@ -246,7 +246,7 @@ async fn serve_session(
     mode: Mode,
     mut stop: watch::Receiver<()>,
 ) -> Result<()> {
-    let session = MoQSession::accept(util::runtime()?, connection, Config::default()).await?;
+    let session = MoQTSession::accept(util::runtime()?, connection, Config::default()).await?;
     log::info!("a client with {:?}", session.version());
     loop {
         let request = tokio::select! {
@@ -360,7 +360,7 @@ mod tests {
 
         let accept = async {
             let connection = server.accept().await.unwrap();
-            let session = MoQSession::accept(runtime.clone(), connection, Config::default());
+            let session = MoQTSession::accept(runtime.clone(), connection, Config::default());
             let session = session.await.unwrap();
             let Some(Request::Subscribe(request)) = session.next_request().await.unwrap() else {
                 panic!("not the subscription");
@@ -369,7 +369,7 @@ mod tests {
         };
         let subscribe = async {
             let (runtime, config) = (runtime.clone(), Config::default());
-            let session = MoQSession::connect(runtime, &client, address, &uri, config).await;
+            let session = MoQTSession::connect(runtime, &client, address, &uri, config).await;
             let request = SubscribeRequest::new(track_name("test"));
             session.unwrap().subscribe(request).await.unwrap()
         };

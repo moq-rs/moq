@@ -10,18 +10,16 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use moqt::proto::{
-    BeginSubgroupOptions, Command, ControlMessage, Event, Goaway, ObjectHeader, PublishDone,
-    PublishDoneStatusCode, PublishOk, PublishRequest, ReceivedItem, RequestError, RequestErrorCode,
-    RequestId, RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode,
-    SessionCloseErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRequest, Timed, TrackItem,
-    TrackStatus, Version,
+    BeginSubgroupOptions, Event, Goaway, ObjectHeader, PublishDone, PublishDoneStatusCode,
+    PublishOk, PublishRequest, ReceivedItem, RequestError, RequestErrorCode, RequestUpdateOk,
+    RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode, SubgroupIdFormat,
+    SubscribeOk, SubscribeRequest, TrackItem, TrackStatus, Version,
 };
 use moqt::{
-    Error, IncomingRequest, MoQSession, Request, Runtime, StreamPublisher, SubscriptionHandle,
+    Error, IncomingRequest, MoQTSession, Request, Runtime, StreamPublisher, SubscriptionHandle,
     TrackPublisher,
 };
 use rstest::rstest;
-use sansio::Protocol;
 
 use Version::{Draft18, Draft22};
 
@@ -49,7 +47,7 @@ fn ended() -> PublishDone {
     PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "")
 }
 
-async fn next_subscribe(session: &MoQSession) -> IncomingRequest<SubscribeRequest> {
+async fn next_subscribe(session: &MoQTSession) -> IncomingRequest<SubscribeRequest> {
     match session.next_request().await.unwrap() {
         Some(Request::Subscribe(request)) => request,
         other => panic!("{other:?}"),
@@ -65,8 +63,8 @@ pub async fn begin(track: &mut TrackPublisher, group: u64) -> Result<StreamPubli
 
 /// Both sides of a subscription.
 pub async fn subscribed(
-    client: &MoQSession,
-    server: &MoQSession,
+    client: &MoQTSession,
+    server: &MoQTSession,
     name: &'static str,
 ) -> (SubscriptionHandle, TrackPublisher) {
     let accept = async {
@@ -181,7 +179,7 @@ fn closing_wakes_all_waiters(#[values(Draft18, Draft22)] version: Version) {
     simulation.finish();
 }
 
-/// Without a `MoQSession`, nobody can fetch a request. What is open goes on.
+/// Without a `MoQTSession`, nobody can fetch a request. What is open goes on.
 #[rstest]
 fn nobody_takes_requests_any_more(#[values(Draft18, Draft22)] version: Version) {
     let simulation = Simulation::new(&Options::new(version));
@@ -891,53 +889,6 @@ fn a_client_that_does_not_go(#[values(Draft18, Draft22)] version: Version) {
     simulation.finish();
 }
 
-/// What has no method yet goes through the core. Its events come from `next_event`.
-#[rstest]
-fn a_request_past_the_handles(#[values(Draft18, Draft22)] version: Version) {
-    let simulation = Simulation::new(&Options::new(version));
-    let (client, server) = simulation.sessions();
-    let runtime = &simulation.runtime;
-    runtime.block_on(async {
-        let request_id = RequestId::Local(0);
-        let command = Command::Control {
-            request_id,
-            message: ControlMessage::Subscribe(wants("a")),
-        };
-        let result = client.with(|core, now| core.handle_event(Timed::new(now, command)));
-        result.unwrap().unwrap();
-        // The handles have IDs of their own.
-        let (mut subscription, mut track) = {
-            let request = next_subscribe(&server).await;
-            assert_eq!(request.full_track_name, full_track_name("a"));
-            drop(request);
-            let other = client.subscribe(wants("b"));
-            let accept = async {
-                let request = next_subscribe(&server).await;
-                request.accept(SubscribeOk::default()).unwrap()
-            };
-            let (subscription, track) = join(other, accept).await;
-            (subscription.unwrap(), track)
-        };
-        let event = client.next_event().await.unwrap().unwrap();
-        let Event::Control {
-            request_id: id,
-            message: ControlMessage::RequestError(_),
-        } = event
-        else {
-            panic!("{event:?}");
-        };
-        assert_eq!(id, request_id);
-        let payload = Bytes::from_static(b"b");
-        track
-            .datagram(ObjectHeader::new(0, 0), payload, true)
-            .unwrap();
-        let item = subscription.next().await.unwrap();
-        assert!(matches!(item, Some(TrackItem::Datagram { .. })));
-    });
-    drop((client, server));
-    simulation.finish();
-}
-
 /// Datagrams do not wait for streams. So the end of the track comes after the last one, if
 /// the network keeps the order.
 #[rstest]
@@ -964,38 +915,6 @@ fn the_end_of_a_track_of_datagrams(#[values(Draft18, Draft22)] version: Version)
             let item = subscription.next().await.unwrap();
             assert_eq!(item, Some(TrackItem::PublishDone(ended())));
         }
-    });
-    drop((client, server));
-    simulation.finish();
-}
-
-/// Its data has nowhere to go, so the subscription ends.
-#[rstest]
-fn data_that_nobody_can_take(#[values(Draft18, Draft22)] version: Version) {
-    let simulation = Simulation::new(&Options::new(version));
-    let (client, server) = simulation.sessions();
-    simulation.runtime.block_on(async {
-        let command = Command::Control {
-            request_id: RequestId::Local(0),
-            message: ControlMessage::Subscribe(wants("a")),
-        };
-        let result = client.with(|core, now| core.handle_event(Timed::new(now, command)));
-        result.unwrap().unwrap();
-        let request = next_subscribe(&server).await;
-        let mut track = request.accept(SubscribeOk::default()).unwrap();
-        let event = client.next_event().await.unwrap();
-        assert!(matches!(
-            event,
-            Some(Event::Control {
-                message: ControlMessage::SubscribeOk(_),
-                ..
-            })
-        ));
-        let payload = Bytes::from_static(b"b");
-        track
-            .datagram(ObjectHeader::new(0, 0), payload, true)
-            .unwrap();
-        assert!(track.next_update().await.unwrap().is_none());
     });
     drop((client, server));
     simulation.finish();

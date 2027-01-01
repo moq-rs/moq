@@ -10,7 +10,7 @@ use moqt::proto::{
     SubscribeTracks, SubscribeTracksOk, TrackItem, TrackNamespace, Version,
 };
 use moqt::{
-    Error, MoQSession, NamespaceEvent, NamespacePublishHandle, PublishNamespaceHandle,
+    Error, MoQTSession, NamespaceEvent, NamespacePublishHandle, PublishNamespaceHandle,
     PublishedNamespace, Request, Runtime, SubscribeNamespaceHandle, SubscribeTracksHandle,
     TracksPublishHandle,
 };
@@ -46,13 +46,13 @@ fn new_prefix(text: &str) -> RequestUpdateParameters {
     params
 }
 
-async fn next_request(session: &MoQSession) -> Request {
+async fn next_request(session: &MoQTSession) -> Request {
     session.next_request().await.unwrap().unwrap()
 }
 
 async fn published(
-    client: &MoQSession,
-    server: &MoQSession,
+    client: &MoQTSession,
+    server: &MoQTSession,
     text: &str,
 ) -> (PublishNamespaceHandle, PublishedNamespace) {
     let accept = async {
@@ -70,8 +70,8 @@ async fn published(
 }
 
 async fn namespaces(
-    client: &MoQSession,
-    server: &MoQSession,
+    client: &MoQTSession,
+    server: &MoQTSession,
     prefix: &str,
 ) -> (SubscribeNamespaceHandle, NamespacePublishHandle) {
     let accept = async {
@@ -89,8 +89,8 @@ async fn namespaces(
 }
 
 async fn tracks(
-    client: &MoQSession,
-    server: &MoQSession,
+    client: &MoQTSession,
+    server: &MoQTSession,
     request: SubscribeTracks,
 ) -> (SubscribeTracksHandle, TracksPublishHandle) {
     let accept = async {

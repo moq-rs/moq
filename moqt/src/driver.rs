@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use moqp::{Role, SessionCloseErrorCode, Timed, TransportAction, TransportInput};
 
 use crate::session::Config;
-use crate::session::state::{MoQSessionRef, State};
+use crate::session::state::{MoQTSessionRef, SessionState};
 use crate::transport::{Connected, Connection};
 use crate::{AsyncTimer, Error};
 
@@ -23,7 +23,7 @@ const LINGER: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub(crate) struct MoQDriver {
-    inner: Arc<MoQSessionRef>,
+    inner: Arc<MoQTSessionRef>,
     connection: Box<dyn Connection>,
     /// Made when it is needed first.
     timer: Option<Pin<Box<dyn AsyncTimer>>>,
@@ -51,7 +51,7 @@ enum Round {
 
 impl MoQDriver {
     pub(crate) fn new(
-        inner: Arc<MoQSessionRef>,
+        inner: Arc<MoQTSessionRef>,
         connection: Box<dyn Connection>,
         role: Role,
         config: Config,
@@ -107,7 +107,7 @@ impl MoQDriver {
 
     fn connect(&mut self, cx: &mut Context<'_>) -> Round {
         let is_abandoned = self.inner.with(|state| {
-            state.set_driver(cx.waker());
+            state.set_driver(cx);
             state.is_abandoned()
         });
         if is_abandoned {
@@ -198,7 +198,7 @@ impl MoQDriver {
             has_worked |= self.drive_timer(state, cx);
             let actions = state.take_actions();
             if !has_worked && actions.is_empty() {
-                state.set_driver(cx.waker());
+                state.set_driver(cx);
             }
             (actions, state.has_ended())
         });
@@ -216,7 +216,7 @@ impl MoQDriver {
     }
 
     /// Returns whether the time of something has come.
-    fn drive_timer(&mut self, state: &mut State, cx: &mut Context<'_>) -> bool {
+    fn drive_timer(&mut self, state: &mut SessionState, cx: &mut Context<'_>) -> bool {
         let runtime = &*self.inner.runtime;
         // The clock says what is due, not the timer: the one of `tokio` may still sleep
         // when a task has done much.

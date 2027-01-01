@@ -10,7 +10,7 @@ use moqt::proto::{
     RangeFilterType, RequestUpdateOk, RequestUpdateParameters, SubgroupIdFormat, SubscribeOk,
     SubscribeRequest, SubscribeTracks, SubscribeTracksOk, TrackItem, Version, encode_properties,
 };
-use moqt::{Config, Error, MoQSession, Request, TrackPublisher};
+use moqt::{Config, Error, MoQTSession, Request, TrackPublisher};
 use rstest::rstest;
 
 use Version::{Draft18, Draft22};
@@ -57,7 +57,7 @@ fn end(track: TrackPublisher) {
     track.publish_done(done).unwrap();
 }
 
-async fn accept_subscribe(session: &MoQSession) -> TrackPublisher {
+async fn accept_subscribe(session: &MoQTSession) -> TrackPublisher {
     match session.next_request().await.unwrap() {
         Some(Request::Subscribe(request)) => request.accept(SubscribeOk::default()).unwrap(),
         other => panic!("{other:?}"),

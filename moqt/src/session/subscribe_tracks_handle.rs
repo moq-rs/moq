@@ -12,20 +12,20 @@ use super::state::Handle;
 use crate::Error;
 
 /// A request for every track below a prefix, from
-/// [`MoQSession::subscribe_tracks`](super::MoQSession::subscribe_tracks).
+/// [`MoQTSession::subscribe_tracks`](super::MoQTSession::subscribe_tracks).
 ///
 /// Dropping it cancels the request. The tracks that have come go on.
 ///
 /// The tracks are requests of their own, and come out of
-/// [`MoQSession::next_request`](super::MoQSession::next_request).
+/// [`MoQTSession::next_request`](super::MoQTSession::next_request).
 ///
 /// # Examples
 ///
 /// ```no_run
 /// use moqt::proto::{PublishOk, SubscribeTracks, TrackNamespace};
-/// use moqt::{Error, MoQSession, Request};
+/// use moqt::{Error, MoQTSession, Request};
 ///
-/// async fn everything(session: &MoQSession) -> Result<(), Error> {
+/// async fn everything(session: &MoQTSession) -> Result<(), Error> {
 ///     let request = SubscribeTracks::new(TrackNamespace::new(["meeting"]));
 ///     let _tracks = session.subscribe_tracks(request).await?;
 ///     while let Some(request) = session.next_request().await? {
@@ -68,7 +68,7 @@ impl SubscribeTracksHandle {
     }
 
     /// Returns the ID that this request has in the events of
-    /// [`MoQSession::next_event`](super::MoQSession::next_event).
+    /// [`MoQTSession::next_event`](super::MoQTSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request.request_id
     }
@@ -76,7 +76,7 @@ impl SubscribeTracksHandle {
     /// Waits for the next track that the publisher will not offer, although it matches. Returns
     /// `None` when the publisher offers no more tracks.
     ///
-    /// [`MoQSession::subscribe`](super::MoQSession::subscribe) may still get such a track. Nobody
+    /// [`MoQTSession::subscribe`](super::MoQTSession::subscribe) may still get such a track. Nobody
     /// has to call this: if too many of them wait, the oldest ones are thrown away.
     pub async fn next_blocked(&mut self) -> Result<Option<FullTrackName>, Error> {
         loop {
@@ -114,7 +114,7 @@ impl SubscribeTracksHandle {
 
 /// A peer that wants to have every track below a prefix.
 ///
-/// Offer each of them with [`MoQSession::publish`](super::MoQSession::publish). End this with
+/// Offer each of them with [`MoQTSession::publish`](super::MoQTSession::publish). End this with
 /// [`finish`](Self::finish): dropping it tells the peer that something has failed. In both cases,
 /// the tracks go on.
 ///
@@ -132,7 +132,7 @@ impl TracksPublishHandle {
     }
 
     /// Returns the ID that this request has in the events of
-    /// [`MoQSession::next_event`](super::MoQSession::next_event).
+    /// [`MoQTSession::next_event`](super::MoQTSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request.request_id
     }

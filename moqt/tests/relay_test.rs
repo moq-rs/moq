@@ -1,4 +1,4 @@
-//! `MoQRelaySession` under a real relay, on `tokio`, with real sockets and the real clock. The
+//! `MoQTSession<Relay>` under a real relay, on `tokio`, with real sockets and the real clock. The
 //! clients are sessions as any application has them.
 
 // One range is not the numbers in it.
@@ -14,7 +14,7 @@ mod stock;
 
 use std::collections::BTreeSet;
 use std::future::poll_fn;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -28,10 +28,11 @@ use moqt::proto::{
     encode_properties,
 };
 use moqt::{
-    Config, Error, MoQRelaySession, MoQSession, NamespaceEvent, PublishNamespaceHandle, Request,
-    Runtime, SubscriptionHandle, TokioRuntime, TrackPublisher, Transport,
+    Config, Error, MoQTSession, NamespaceEvent, PublishNamespaceHandle, Request, Runtime,
+    SubscriptionHandle, TokioRuntime, TrackPublisher, Transport, mode,
 };
 use tokio::sync::Semaphore;
+use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 
 use Version::{Draft18, Draft22};
@@ -61,6 +62,8 @@ struct Net {
     certificate: Certificate,
     server: Arc<dyn Transport>,
     client: Kind,
+    /// One for each session, in the order of their connections.
+    tasks: Arc<Mutex<Vec<AbortHandle>>>,
 }
 
 impl Net {
@@ -73,13 +76,16 @@ impl Net {
         let server = certificate.server(server, runtime());
         let relay = Relay::new(runtime(), settings);
         let (transport, everybody) = (server.clone(), relay.clone());
+        let tasks = Arc::new(Mutex::new(Vec::new()));
+        let running = tasks.clone();
         tokio::spawn(async move {
             while let Some(connection) = poll_fn(|cx| transport.poll_accept(cx)).await {
                 let (relay, config) = (everybody.clone(), config.clone());
-                tokio::spawn(async move {
-                    let session = MoQRelaySession::accept(runtime(), connection, config).await?;
+                let task = tokio::spawn(async move {
+                    let session = MoQTSession::accept(runtime(), connection, config).await?;
                     relay.run(session).await
                 });
+                running.lock().unwrap().push(task.abort_handle());
             }
         });
         Self {
@@ -87,18 +93,19 @@ impl Net {
             certificate,
             server,
             client,
+            tasks,
         }
     }
 
-    async fn connect(&self, version: Version) -> MoQSession {
+    async fn connect(&self, version: Version) -> MoQTSession {
         self.connect_with(version, Config::default()).await
     }
 
-    async fn connect_with(&self, version: Version, config: Config) -> MoQSession {
+    async fn connect_with(&self, version: Version, config: Config) -> MoQTSession {
         let client = self.certificate.client(self.client, runtime(), version);
         let addr = self.server.local_addr().unwrap();
         let uri = format!("moqt://{addr}");
-        let session = MoQSession::connect(runtime(), &*client, addr, &uri, config).await;
+        let session = MoQTSession::connect(runtime(), &*client, addr, &uri, config).await;
         let session = session.unwrap();
         assert_eq!(session.version(), version);
         session
@@ -114,7 +121,7 @@ impl Net {
     }
 }
 
-async fn publish_live(session: &MoQSession) -> PublishNamespaceHandle {
+async fn publish_live(session: &MoQTSession) -> PublishNamespaceHandle {
     let request = PublishNamespace::new(live());
     session.publish_namespace(request).await.unwrap()
 }
@@ -141,6 +148,7 @@ on_all_transports! {
     a_stalled_subscriber_costs_the_others_nothing,
     a_subscriber_waits_for_its_publisher,
     a_publisher_that_goes_away,
+    a_session_whose_task_is_aborted,
     everybody_hears_a_goaway,
     a_client_that_is_turned_away,
 }
@@ -199,7 +207,7 @@ async fn late_subscribers_miss_nothing(client: Kind, server: Kind) {
     .await;
 }
 
-async fn fetch(session: &MoQSession, filter: LocationFilter) -> Collector {
+async fn fetch(session: &MoQTSession, filter: LocationFilter) -> Collector {
     let mut fetch = Fetch::new(full_track_name("a"));
     fetch.params.filter = Some(filter);
     let mut fetch = session.fetch(fetch).unwrap();
@@ -249,7 +257,7 @@ async fn old_objects_come_from_the_cache_or_the_publisher(client: Kind, server: 
     .await;
 }
 
-async fn next_publish(session: &MoQSession) -> SubscriptionHandle {
+async fn next_publish(session: &MoQTSession) -> SubscriptionHandle {
     match session.next_request().await.unwrap().unwrap() {
         Request::Publish(request) => {
             assert_eq!(request.full_track_name, full_track_name("a"));
@@ -675,6 +683,48 @@ async fn a_publisher_that_goes_away(client: Kind, server: Kind) {
     .await;
 }
 
+/// Whoever runs the relay throws away the task of a publisher. The relay forgets the session at
+/// once, and the session refuses what comes to it.
+async fn a_session_whose_task_is_aborted(client: Kind, server: Kind) {
+    with_versions(async |version| {
+        let net = Net::new(client, server);
+        let subscriber = net.connect(Draft22).await;
+        for round in 0..2 {
+            let publisher = net.connect(version).await;
+            let stock = Arc::new(Stock::default());
+            tokio::spawn(stock.clone().serve(runtime(), publisher.clone()));
+            let _namespace = publish_live(&publisher).await;
+            let request = SubscribeRequest::new(full_track_name("a"));
+            let mut subscription = subscriber.subscribe(request.clone()).await.unwrap();
+            if round == 1 {
+                // The relay is as good as before.
+                stock.push(0, 0, "hello");
+                stock.finish();
+                let received = collect(&mut subscription).await.unwrap();
+                assert_eq!(received.objects, stock.objects());
+                publisher.close().await;
+                continue;
+            }
+            net.tasks.lock().unwrap()[1].abort();
+            let end = timeout(SECOND, collect(&mut subscription)).await;
+            assert!(end.expect("nobody says so").unwrap().objects.is_empty());
+            for (session, expected) in [
+                (&subscriber, RequestErrorCode::DOES_NOT_EXIST),
+                (&publisher, RequestErrorCode::GOING_AWAY),
+            ] {
+                match session.subscribe(request.clone()).await {
+                    Err(Error::Request(error)) => assert_eq!(error.error_code, expected),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        // It does not wait for the one that is gone.
+        timeout(SECOND, net.relay.close()).await.unwrap();
+        net.finish().await;
+    })
+    .await;
+}
+
 async fn everybody_hears_a_goaway(client: Kind, server: Kind) {
     let test = async {
         let net = Net::new(client, server);
@@ -711,7 +761,8 @@ async fn a_client_that_is_turned_away(client: Kind, server: Kind) {
             let turn_away = async {
                 let connection = poll_fn(|cx| server.poll_accept(cx)).await.unwrap();
                 let config = Config::default();
-                let session = MoQRelaySession::accept(runtime(), connection, config).await;
+                let session =
+                    MoQTSession::<mode::Relay>::accept(runtime(), connection, config).await;
                 let session = session.unwrap();
                 sleep(Duration::from_millis(100)).await;
                 let code = SessionCloseErrorCode::INVALID_PATH;
@@ -720,7 +771,7 @@ async fn a_client_that_is_turned_away(client: Kind, server: Kind) {
             let ask = async {
                 let uri = format!("moqt://{addr}");
                 let config = Config::default();
-                let session = MoQSession::connect(runtime(), &*client, addr, &uri, config).await;
+                let session = MoQTSession::connect(runtime(), &*client, addr, &uri, config).await;
                 let request = SubscribeNamespace::new(live());
                 session.unwrap().subscribe_namespace(request).await
             };

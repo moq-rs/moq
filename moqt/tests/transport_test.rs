@@ -21,17 +21,16 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use moqt::proto::{
-    BeginSubgroupOptions, Command, ControlMessage, FullTrackName, ObjectHeader, PublishDone,
-    PublishDoneStatusCode, RequestId, ResetStreamErrorCode, SessionCloseErrorCode, StreamId,
-    SubgroupIdFormat, SubscribeOk, SubscribeRequest, Timed, TrackItem, TrackNamespace,
-    TransportAction, TransportInput, TransportType, Version,
+    BeginSubgroupOptions, Fetch, FullTrackName, ObjectHeader, PublishDone, PublishDoneStatusCode,
+    ResetStreamErrorCode, SessionCloseErrorCode, StreamId, SubgroupIdFormat, SubscribeOk,
+    SubscribeRequest, Timed, TrackItem, TrackNamespace, TransportAction, TransportInput,
+    TransportType, Version,
 };
 use moqt::{
-    Config, Connected, Connection, Error, MoQSession, MoQUri, Request, Runtime, Transport,
+    Config, Connected, Connection, Error, MoQTSession, MoQUri, Request, Runtime, Transport,
     TransportError,
 };
 use rstest::rstest;
-use sansio::Protocol;
 
 use runtime::{Slot, TestRuntime, timeout};
 
@@ -474,7 +473,7 @@ fn track() -> FullTrackName {
 /// Until the client closes the session.
 async fn serve(runtime: Arc<dyn Runtime>, transport: Arc<dyn Transport>) -> Result<(), Error> {
     let connection = transport.accept().await.unwrap();
-    let session = MoQSession::accept(runtime, connection, Config::default()).await?;
+    let session = MoQTSession::accept(runtime, connection, Config::default()).await?;
     while let Some(request) = session.next_request().await? {
         let Request::Subscribe(request) = request else {
             panic!("{request:?}");
@@ -496,7 +495,7 @@ async fn serve(runtime: Arc<dyn Runtime>, transport: Arc<dyn Transport>) -> Resu
     Ok(())
 }
 
-async fn receive(session: &MoQSession) -> Result<(), Error> {
+async fn receive(session: &MoQTSession) -> Result<(), Error> {
     let mut subscription = session.subscribe(SubscribeRequest::new(track())).await?;
     let (mut received, mut is_reset, mut done) = (0, false, None);
     while let Some(item) = subscription.next().await? {
@@ -521,9 +520,9 @@ async fn receive(session: &MoQSession) -> Result<(), Error> {
 async fn connect(
     runtime: Arc<dyn Runtime>,
     transport: &TestTransport,
-) -> Result<MoQSession, Error> {
+) -> Result<MoQTSession, Error> {
     let addr = ([192, 0, 2, 1], 443).into();
-    MoQSession::connect(runtime, transport, addr, URI, Config::default()).await
+    MoQTSession::connect(runtime, transport, addr, URI, Config::default()).await
 }
 
 /// Runs a whole session. Returns what the client and the server say.
@@ -609,7 +608,7 @@ fn a_session_on_web_transport_has_no_path() {
     runtime.finish();
 }
 
-fn sessions(runtime: &TestRuntime) -> (Arc<TestTransport>, MoQSession, MoQSession) {
+fn sessions(runtime: &TestRuntime) -> (Arc<TestTransport>, MoQTSession, MoQTSession) {
     let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
     let transport = TestTransport::new(
         runtime,
@@ -620,7 +619,7 @@ fn sessions(runtime: &TestRuntime) -> (Arc<TestTransport>, MoQSession, MoQSessio
     let inner = shared.clone();
     runtime.spawn(Box::pin(async move {
         let connection = same.accept().await.unwrap();
-        result.set(MoQSession::accept(inner, connection, Config::default()).await);
+        result.set(MoQTSession::accept(inner, connection, Config::default()).await);
     }));
     let client = connect(shared, &transport);
     let client = runtime.block_on(client).unwrap();
@@ -636,19 +635,18 @@ fn a_command_in_the_middle_of_a_round_is_not_forgotten() {
     let (transport, client, server) = sessions(&runtime);
     runtime.run_for(ms(1000));
     let session = client.clone();
+    let asked = Arc::new(Slot::default());
+    let same = asked.clone();
     *transport.meanwhile.0.lock().unwrap() = Some(Box::new(move || {
-        let command = Command::Control {
-            request_id: RequestId::Local(0),
-            message: ControlMessage::Subscribe(SubscribeRequest::new(track())),
-        };
-        let result = session.with(|core, now| core.handle_event(Timed::new(now, command)));
-        result.unwrap().unwrap();
+        // It does not wait for the answer.
+        same.set(session.fetch(Fetch::new(track())).unwrap());
     }));
     runtime.block_on(async {
         // This wakes the driver.
-        let _ = client.with(|_, _| ());
+        drop(client.clone());
         let request = timeout(&runtime, ms(100), server.next_request()).await;
         assert!(request.expect("it is forgotten").unwrap().is_some());
+        drop(asked.get().await);
     });
     drop((transport, client, server));
     runtime.finish();

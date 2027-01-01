@@ -63,7 +63,7 @@ impl FetchPublisher {
     }
 
     /// Returns the ID that this request has in the events of
-    /// [`MoQSession::next_event`](super::MoQSession::next_event).
+    /// [`MoQTSession::next_event`](super::MoQTSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }
@@ -79,7 +79,7 @@ impl FetchPublisher {
             message,
         };
         self.handle
-            .with(|state| state.answer(request_id, command))?;
+            .handles(|handles, core| handles.answer(core, request_id, command))?;
         self.is_answered = true;
         Ok(())
     }
@@ -107,7 +107,8 @@ impl FetchPublisher {
     /// [`TrackPublisher::goaway`](super::TrackPublisher::goaway) does for a track.
     pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
         let request_id = self.request_id;
-        self.handle.with(|state| state.goaway(request_id, goaway))
+        self.handle
+            .handles(|handles, core| handles.goaway(core, request_id, goaway))
     }
 }
 
@@ -128,7 +129,7 @@ impl Drop for FetchPublisher {
             None
         };
         self.handle
-            .with(|state| state.drop_track(request_id, command));
+            .handles(|handles, core| handles.drop_track(core, request_id, command));
     }
 }
 
@@ -153,7 +154,7 @@ impl FetchStreamPublisher {
     }
 
     /// Returns the ID that this stream has in the events of
-    /// [`MoQSession::next_event`](super::MoQSession::next_event).
+    /// [`MoQTSession::next_event`](super::MoQTSession::next_event).
     pub fn data_stream_id(&self) -> DataStreamId {
         self.writer.data_stream_id
     }

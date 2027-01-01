@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use moqr::{CacheSettings, MoQRelay, RelaySettings};
 use moqt::proto::{Goaway, Version};
-use moqt::{Config, MoQRelaySession, MoQSession, Transport};
+use moqt::{Config, MoQTSession, Transport, mode};
 use tokio::task::AbortHandle;
 
 use super::relay::Relay;
@@ -49,11 +49,11 @@ impl RelayServer {
     }
 
     /// A session of ours as its client.
-    pub async fn connect(&self) -> Result<MoQSession> {
+    pub async fn connect(&self) -> Result<MoQTSession> {
         self.connect_with(&self.versions).await
     }
 
-    pub async fn connect_with(&self, versions: &[Version]) -> Result<MoQSession> {
+    pub async fn connect_with(&self, versions: &[Version]) -> Result<MoQTSession> {
         connect(self.port()?, "/moq-relay", &self.certificate, versions).await
     }
 
@@ -88,7 +88,8 @@ async fn accept_all(relay: Relay, transport: Arc<dyn Transport>) -> Result<()> {
         let relay = relay.clone();
         tokio::spawn(async move {
             let runtime = sessions::runtime()?;
-            let session = MoQRelaySession::accept(runtime, connection, Config::default()).await?;
+            let session =
+                MoQTSession::<mode::Relay>::accept(runtime, connection, Config::default()).await?;
             let result = relay.run(session).await;
             log::info!("a session of the relay has ended: {result:?}");
             anyhow::Ok(())

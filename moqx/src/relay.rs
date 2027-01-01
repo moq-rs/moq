@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use moqr::{MoQRelay, RelayAction, RelaySettings, SessionId, SessionMessage};
 use moqt::proto::{Goaway, Timed};
-use moqt::{Error, MoQRelaySession, Runtime, SessionOutput};
+use moqt::{Error, MoQTSession, Runtime, SessionOutput, mode};
 use sansio::Protocol;
 use tokio::sync::Notify;
 
@@ -30,7 +30,7 @@ struct Shared {
 #[derive(Debug)]
 struct Inner {
     relay: MoQRelay,
-    sessions: HashMap<SessionId, Arc<MoQRelaySession>>,
+    sessions: HashMap<SessionId, Arc<MoQTSession<mode::Relay>>>,
     next_id: u64,
     /// When the task for the timeouts looks again.
     wakes_at: Option<Instant>,
@@ -75,7 +75,7 @@ impl Relay {
     }
 
     /// Until the session ends. Each session needs a task of its own.
-    pub async fn run(&self, session: MoQRelaySession) -> Result<(), Error> {
+    pub async fn run(&self, session: MoQTSession<mode::Relay>) -> Result<(), Error> {
         let session = Arc::new(session);
         let id = self.0.with(|inner, _| {
             let id = SessionId::new(inner.next_id);

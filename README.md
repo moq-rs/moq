@@ -79,7 +79,7 @@ moqt = "0.1.1"
 To subscribe to a track, and to print the size of each object:
 
 ```rust
-let session = MoQSession::connect(runtime, &transport, addr, uri, Config::default()).await?;
+let session = MoQTSession::connect(runtime, &transport, addr, uri, Config::default()).await?;
 
 let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
 let mut subscription = session.subscribe(SubscribeRequest::new(track)).await?;

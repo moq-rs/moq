@@ -2,40 +2,46 @@
 //! transport. So it sees what the state keeps, and says when there is room.
 
 use std::collections::BTreeMap;
-use std::pin::pin;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::task::Poll;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
 
 use bytes::Bytes;
 use moqp::{
     BeginSubgroupOptions, Command, ControlMessage, DataStreamId, Event, FullTrackName, Goaway,
-    MoQPublishError, ObjectHeader, PublishDone, PublishDoneStatusCode, PublishRequest, RequestId,
-    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, Role, SessionCloseErrorCode,
-    StreamId, SubgroupIdFormat, SubscribeNamespace, SubscribeNamespaceOk, SubscribeOk,
-    SubscribeRequest, Timed, TrackData, TrackItem, TrackNamespace, TransportAction, TransportInput,
-    TransportType, Version,
+    MoQPublishError, ObjectHeader, PublishDone, PublishDoneStatusCode, PublishRequest,
+    RequestErrorCode, RequestId, RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode,
+    Role, SessionCloseErrorCode, StreamId, SubgroupIdFormat, SubscribeNamespace,
+    SubscribeNamespaceOk, SubscribeOk, SubscribeRequest, Timed, TrackData, TrackItem,
+    TrackNamespace, TransportAction, TransportInput, TransportType, Version,
 };
 use rstest::rstest;
-use sansio::Protocol;
 
 use super::mock_test::{MockRuntime, Wakes, now_or_never};
-use crate::session::state::{Handle, MoQSessionRef, State};
+use crate::mode::{self, Mode};
+use crate::session::handles::Handles;
+use crate::session::state::{FrontEnd, Handle, MoQTSessionRef, SessionState};
 use crate::session::{
-    Config, IncomingRequest, MoQRelaySession, MoQSession, NamespaceEvent, NamespacePublishHandle,
-    Request, SessionOutput, StreamPublisher, SubscribeNamespaceHandle, SubscriptionHandle,
-    TrackPublisher,
+    Config, IncomingRequest, MoQTSession, NamespaceEvent, NamespacePublishHandle, Request,
+    SessionOutput, StreamPublisher, SubscribeNamespaceHandle, SubscriptionHandle, TrackPublisher,
 };
 use crate::{Error, Runtime};
 
 const CLIENT: usize = 0;
 const SERVER: usize = 1;
+/// The type of the message, in front of it.
+const REQUEST_ERROR: u8 = 0x05;
 const CANCELLED: ResetStreamErrorCode = ResetStreamErrorCode::CANCELLED;
 
 struct Side {
-    inner: Arc<MoQSessionRef>,
+    inner: Arc<MoQTSessionRef>,
     /// By stream: how much the transport has got, and whether that was all.
     written: BTreeMap<StreamId, (u64, bool)>,
     closed: Option<SessionCloseErrorCode>,
+    /// The requests of the peer that this side has answered with a REQUEST_ERROR, in order.
+    refusals: Vec<StreamId>,
 }
 
 struct Pair {
@@ -54,19 +60,32 @@ fn other(stream_id: StreamId) -> StreamId {
 }
 
 impl Pair {
-    fn new(version: Version, config: &Config) -> (Self, MoQSession, MoQSession) {
+    fn new(version: Version, config: &Config) -> (Self, MoQTSession, MoQTSession) {
+        Self::with_modes(version, config)
+    }
+
+    /// Those of the client and of the server.
+    fn with_modes<C: Mode, S: Mode>(
+        version: Version,
+        config: &Config,
+    ) -> (Self, MoQTSession<C>, MoQTSession<S>) {
         let runtime = MockRuntime::new();
-        let sides = [Role::Client, Role::Server].map(|role| {
+        let sides = [(Role::Client, C::IS_RAW), (Role::Server, S::IS_RAW)].map(|(role, is_raw)| {
             let quic = TransportType::Quic;
             let core = config.begin(runtime.now(), version, role, quic).unwrap();
-            let max_items = config.subscription_receive;
-            let inner = Arc::new(MoQSessionRef::new(runtime.clone(), max_items));
+            let front = if is_raw {
+                FrontEnd::raw()
+            } else {
+                FrontEnd::handles(config.subscription_receive)
+            };
+            let inner = Arc::new(MoQTSessionRef::new(runtime.clone(), front));
             let handle = Handle::new(inner.clone());
             inner.with(|state| state.begin(core, None));
             let side = Side {
                 inner,
                 written: BTreeMap::new(),
                 closed: None,
+                refusals: Vec::new(),
             };
             (side, handle)
         });
@@ -81,16 +100,13 @@ impl Pair {
             pair.input(side, TransportInput::BidiStreamCredit { additional });
         }
         pair.run();
-        let [client, server] = [client_handle, server_handle].map(|handle| {
+        let begun = |handle: Handle| {
             let begun = std::future::poll_fn(|_| handle.with(|state| state.poll_begun()));
             let (setup, version) = now_or_never(begun).unwrap();
-            MoQSession {
-                handle,
-                setup,
-                version,
-            }
-        });
-        (pair, client, server)
+            (handle, setup, version)
+        };
+        let client = MoQTSession::new(begun(client_handle));
+        (pair, client, MoQTSession::new(begun(server_handle)))
     }
 
     fn input(&self, side: usize, input: TransportInput) {
@@ -121,7 +137,7 @@ impl Pair {
     }
 
     fn carry(&mut self, side: usize) -> bool {
-        let actions = self.sides[side].inner.with(State::take_actions);
+        let actions = self.sides[side].inner.with(SessionState::take_actions);
         let has_actions = !actions.is_empty();
         for action in actions {
             let input = match action.message {
@@ -141,6 +157,10 @@ impl Pair {
                     let written = self.sides[side].written.entry(stream_id).or_default();
                     written.0 += data.len() as u64;
                     written.1 |= fin;
+                    let is_request = matches!(stream_id, StreamId::Peer(_));
+                    if is_request && data.first() == Some(&REQUEST_ERROR) {
+                        self.sides[side].refusals.push(stream_id);
+                    }
                     let stream_id = other(stream_id);
                     TransportInput::StreamData {
                         stream_id,
@@ -170,11 +190,8 @@ impl Pair {
 
     /// Of answers, tracks and streams that we write.
     fn leftovers(&self, side: usize) -> [usize; 3] {
-        let count = |state: &mut State| {
-            let (answers, tracks) = (state.answers.len(), state.tracks.len());
-            [answers, tracks, state.writers.len()]
-        };
-        self.sides[side].inner.with(count)
+        let inner = &self.sides[side].inner;
+        inner.handles(|handles, _| handles.leftovers())
     }
 
     #[track_caller]
@@ -185,7 +202,7 @@ impl Pair {
 
     /// The task is gone, but has not closed the session.
     fn lose_driver(&self, side: usize) {
-        self.sides[side].inner.with(State::set_told);
+        self.sides[side].inner.with(SessionState::set_told);
     }
 }
 
@@ -193,7 +210,7 @@ fn wants(name: &'static str) -> SubscribeRequest {
     SubscribeRequest::new(FullTrackName::new(TrackNamespace::new(["test"]), name))
 }
 
-fn next_subscribe(session: &MoQSession) -> IncomingRequest<SubscribeRequest> {
+fn next_subscribe(session: &MoQTSession) -> IncomingRequest<SubscribeRequest> {
     match now_or_never(session.next_request()).unwrap().unwrap() {
         Request::Subscribe(request) => request,
         request => panic!("{request:?}"),
@@ -203,8 +220,8 @@ fn next_subscribe(session: &MoQSession) -> IncomingRequest<SubscribeRequest> {
 /// The server publishes.
 fn subscribed(
     pair: &mut Pair,
-    client: &MoQSession,
-    server: &MoQSession,
+    client: &MoQTSession,
+    server: &MoQTSession,
 ) -> (SubscriptionHandle, TrackPublisher) {
     let wakes = Arc::new(Wakes::default());
     let mut subscribe = pin!(client.subscribe(wants("a")));
@@ -293,11 +310,29 @@ fn the_last_handle_closes_the_session_at_once(
     drop((server, track));
 }
 
+/// Only a mistake of ours can panic there. It should not take the others down.
+#[test]
+fn a_panic_under_the_lock_does_not_end_the_session() {
+    let (mut pair, client, server) = Pair::new(Version::Draft22, &Config::default());
+    let inner = pair.sides[CLIENT].inner.clone();
+    let result = catch_unwind(AssertUnwindSafe(|| inner.with(|_| panic!("a mistake"))));
+    assert!(result.is_err());
+    let (mut subscription, mut track) = subscribed(&mut pair, &client, &server);
+    let mut stream = now_or_never(begin(&mut track, 0)).unwrap();
+    pair.run();
+    now_or_never(stream.object(header(0, 0), zeros(10))).unwrap();
+    pair.run();
+    assert_eq!(received(&mut subscription).0, [10]);
+}
+
 /// All handles were dropped while the handshake was going on.
 #[test]
 fn a_session_that_nobody_wants_closes_at_once() {
     let runtime = MockRuntime::new();
-    let inner = Arc::new(MoQSessionRef::new(runtime.clone(), 1000));
+    let inner = Arc::new(MoQTSessionRef::new(
+        runtime.clone(),
+        FrontEnd::handles(1000),
+    ));
     drop(Handle::new(inner.clone()));
     let config = Config::default();
     let (version, quic) = (Version::Draft22, TransportType::Quic);
@@ -405,11 +440,8 @@ fn a_full_subscription_goes_on_when_half_of_it_is_gone() {
     }
     let request_id = subscription.request_id();
     let look = |pair: &Pair| {
-        let state = &pair.sides[CLIENT].inner;
-        state.with(|state| {
-            let track = &state.tracks[&request_id];
-            (track.is_blocked, track.bytes)
-        })
+        let inner = &pair.sides[CLIENT].inner;
+        inner.handles(|handles, _| handles.buffered(request_id))
     };
     let (is_blocked, full) = look(&pair);
     assert!(is_blocked && (1000..1400).contains(&full), "{full}");
@@ -439,12 +471,8 @@ fn write_too_much(pair: &mut Pair, track: &mut TrackPublisher) -> StreamPublishe
 
 /// How much the first writer of the server has accepted, but not the core.
 fn pending(pair: &Pair) -> Option<usize> {
-    pair.sides[SERVER].inner.with(|state| {
-        let writer = state.writers.values().next();
-        writer
-            .and_then(|writer| writer.pending.as_ref())
-            .map(Bytes::len)
-    })
+    let inner = &pair.sides[SERVER].inner;
+    inner.handles(|handles, _| handles.pending().first().copied())
 }
 
 /// A stream with the first 50,000 bytes of an object of 50,003. They are accepted, and there is
@@ -577,7 +605,7 @@ fn a_stream_that_ends_with_an_accepted_piece(
                 drop(subscription);
                 pair.run();
             }
-            End::Close => pair.sides[SERVER].inner.with(State::close),
+            End::Close => pair.sides[SERVER].inner.with(SessionState::close),
             End::DriverLost => pair.lose_driver(SERVER),
         }
         assert!(wakes.take() > 0);
@@ -605,7 +633,7 @@ fn a_session_that_ends_before_the_last_payload(#[values(End::Close, End::DriverL
     stream.end_of_subgroup().unwrap();
     assert_eq!(pair.leftovers(SERVER)[2], 1);
     match end {
-        End::Close => pair.sides[SERVER].inner.with(State::close),
+        End::Close => pair.sides[SERVER].inner.with(SessionState::close),
         _ => pair.lose_driver(SERVER),
     }
     assert_eq!(pair.leftovers(SERVER)[2], 0);
@@ -645,16 +673,13 @@ fn two_streams_that_wait_for_the_same_room() {
     pair.run();
     now_or_never(first.object(header(0, 0), zeros(80_000))).unwrap();
     now_or_never(second.object(header(1, 0), zeros(80_000))).unwrap();
-    let pending = |state: &mut State| {
-        let writers = state.writers.values();
-        writers.filter(|writer| writer.pending.is_some()).count()
-    };
-    assert_eq!(pair.sides[SERVER].inner.with(pending), 2);
+    let pending = |handles: &mut Handles, _: &mut _| handles.pending().len();
+    assert_eq!(pair.sides[SERVER].inner.handles(pending), 2);
     large.reset(CANCELLED).unwrap();
-    assert_eq!(pair.sides[SERVER].inner.with(pending), 1);
+    assert_eq!(pair.sides[SERVER].inner.handles(pending), 1);
     pair.is_stuck = false;
     pair.run();
-    assert_eq!(pair.sides[SERVER].inner.with(pending), 0);
+    assert_eq!(pair.sides[SERVER].inner.handles(pending), 0);
     let (sizes, _) = received(&mut subscription);
     assert_eq!(sizes.iter().filter(|size| **size == 80_000).count(), 2);
 }
@@ -721,6 +746,41 @@ fn nobody_waits_when_the_driver_is_gone() {
     assert!(now_or_never(server.next_request()).is_err());
 }
 
+/// The same for a relay. What was there before can still be read.
+#[test]
+fn a_relay_does_not_wait_when_the_driver_is_gone() {
+    let (pair, client, relay) = raw_pair(Version::Draft22, &Config::default());
+    let wakes = Arc::new(Wakes::default());
+    {
+        let mut next = pin!(relay.next());
+        assert!(wakes.poll(next.as_mut()).is_pending());
+        pair.lose_driver(SERVER);
+        assert!(wakes.take() > 0);
+        let output = wakes.poll(next);
+        assert!(
+            matches!(
+                output,
+                Poll::Ready(Err(Error::Closed { by_peer: false, .. }))
+            ),
+            "{output:?}"
+        );
+        assert!(relay.is_closed());
+    }
+    drop((client, relay));
+
+    let (mut pair, client, relay) = raw_pair(Version::Draft22, &Config::default());
+    let mut subscribe = pin!(client.subscribe(wants("a")));
+    assert!(wakes.poll(subscribe.as_mut()).is_pending());
+    pair.run();
+    pair.lose_driver(SERVER);
+    let output = now_or_never(relay.next()).unwrap();
+    assert!(
+        matches!(output, Some(SessionOutput::Event(Event::Control { .. }))),
+        "{output:?}"
+    );
+    assert!(now_or_never(relay.next()).is_err());
+}
+
 /// `close` is over when the peer knows, not when the session has ended.
 #[test]
 fn close_waits_for_the_driver() {
@@ -765,8 +825,8 @@ fn name(fields: &[&'static str]) -> TrackNamespace {
 /// The client has asked for the namespaces with the prefix `a`.
 fn namespaces(
     pair: &mut Pair,
-    client: &MoQSession,
-    server: &MoQSession,
+    client: &MoQTSession,
+    server: &MoQTSession,
 ) -> (SubscribeNamespaceHandle, NamespacePublishHandle) {
     let wakes = Arc::new(Wakes::default());
     let mut subscribe = pin!(client.subscribe_namespace(SubscribeNamespace::new(name(&["a"]))));
@@ -862,13 +922,11 @@ fn a_prefix_that_changes(
     pair.assert_empty();
 }
 
-// --- `MoQRelaySession`
+// --- `MoQTSession<Relay>`
 
 /// The server is one.
-fn raw_pair(version: Version, config: &Config) -> (Pair, MoQSession, MoQRelaySession) {
-    let (pair, client, session) = Pair::new(version, config);
-    pair.sides[SERVER].inner.with(State::set_raw);
-    (pair, client, MoQRelaySession { session })
+fn raw_pair(version: Version, config: &Config) -> (Pair, MoQTSession, MoQTSession<mode::Relay>) {
+    Pair::with_modes(version, config)
 }
 
 fn control(request_id: RequestId, message: ControlMessage) -> Command {
@@ -935,7 +993,7 @@ fn a_relay_gets_everything_as_it_comes(
         assert!(matches!(output, SessionOutput::Event(_)), "{output:?}");
     }
     // The end is no output, and it stays.
-    client.with(|core, now| core.close(now)).unwrap().unwrap();
+    let _ = Arc::new(Wakes::default()).poll(pin!(client.close()));
     pair.run();
     assert_eq!(now_or_never(relay.next()).unwrap(), None);
     assert_eq!(now_or_never(relay.next()).unwrap(), None);
@@ -1014,7 +1072,7 @@ fn a_relay_that_does_not_read_holds_up_the_peer() {
     let mut is_paused = false;
     for id in 0..20 {
         now_or_never(stream.object(header(0, id), zeros(1000))).unwrap();
-        for action in pair.sides[CLIENT].inner.with(State::take_actions) {
+        for action in pair.sides[CLIENT].inner.with(SessionState::take_actions) {
             if let TransportAction::WriteStreamData {
                 stream_id,
                 data,
@@ -1034,7 +1092,7 @@ fn a_relay_that_does_not_read_holds_up_the_peer() {
                 pair.input(SERVER, input);
             }
         }
-        for action in pair.sides[SERVER].inner.with(State::take_actions) {
+        for action in pair.sides[SERVER].inner.with(SessionState::take_actions) {
             is_paused |= matches!(
                 action.message,
                 TransportAction::SetReadable { enabled: false, .. }
@@ -1053,7 +1111,7 @@ fn a_relay_that_does_not_read_holds_up_the_peer() {
         }
     }
     assert_eq!(size, 20_000);
-    let actions = pair.sides[SERVER].inner.with(State::take_actions);
+    let actions = pair.sides[SERVER].inner.with(SessionState::take_actions);
     let is_readable = |action: &Timed<_>| {
         matches!(
             action.message,
@@ -1145,4 +1203,205 @@ fn a_relay_session_that_is_dropped(#[values(Version::Draft18, Version::Draft22)]
     }
     let closed = Some(SessionCloseErrorCode::NO_ERROR);
     assert_eq!(pair.sides[SERVER].closed, closed);
+}
+
+/// The reader had one output, and the rest was still in the core. Each request gets one answer,
+/// in the order of the requests, and what the peer has cancelled gets none.
+#[rstest]
+fn a_relay_session_that_is_dropped_refuses_in_order(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[values(None, Some(0), Some(1))] cancelled: Option<usize>,
+) {
+    let (mut pair, client, relay) = raw_pair(version, &Config::default());
+    let wakes = Arc::new(Wakes::default());
+    let mut publish = pin!(client.publish(PublishRequest::new(wants("p").full_track_name)));
+    assert!(wakes.poll(publish.as_mut()).is_pending());
+    let mut subscribes = ["a", "b"].map(|name| Some(Box::pin(client.subscribe(wants(name)))));
+    for subscribe in subscribes.iter_mut().flatten() {
+        assert!(wakes.poll(subscribe.as_mut()).is_pending());
+    }
+    pair.run();
+    // The PUBLISH was there first. Now `a` is the next output, and `b` is in the core.
+    assert!(matches!(
+        relay.try_next(),
+        Some(SessionOutput::Event(Event::Control {
+            message: ControlMessage::Publish(_),
+            ..
+        }))
+    ));
+    if let Some(cancelled) = cancelled {
+        subscribes[cancelled] = None;
+        pair.run();
+    }
+    drop(relay);
+    pair.run();
+
+    // Whoever has read a request had to answer it. So the PUBLISH ends with the session.
+    let mut refused = 0;
+    for subscribe in subscribes.iter_mut().flatten() {
+        let Poll::Ready(Err(Error::Request(error))) = wakes.poll(subscribe.as_mut()) else {
+            panic!("no answer");
+        };
+        assert_eq!(error.error_code, RequestErrorCode::NOT_SUPPORTED);
+        refused += 1;
+    }
+    let refusals = &pair.sides[SERVER].refusals;
+    assert_eq!(refusals.len(), refused, "{refusals:?}");
+    assert!(refusals.is_sorted(), "{refusals:?}");
+    assert!(pair.sides[SERVER].inner.with(|state| state.is_abandoned()));
+}
+
+/// A request that comes after the drop is not for this relay any more: its peer should go.
+#[rstest]
+fn a_request_after_the_drop(#[values(Version::Draft18, Version::Draft22)] version: Version) {
+    let (mut pair, client, relay) = raw_pair(version, &Config::default());
+    let wakes = Arc::new(Wakes::default());
+    // It keeps the session open.
+    let mut publish = pin!(client.publish(PublishRequest::new(wants("p").full_track_name)));
+    assert!(wakes.poll(publish.as_mut()).is_pending());
+    pair.run();
+    assert!(relay.try_next().is_some());
+    drop(relay);
+    pair.run();
+    let mut subscribe = pin!(client.subscribe(wants("a")));
+    assert!(wakes.poll(subscribe.as_mut()).is_pending());
+    pair.run();
+    let Poll::Ready(Err(Error::Request(error))) = wakes.poll(subscribe.as_mut()) else {
+        panic!("no answer");
+    };
+    assert_eq!(error.error_code, RequestErrorCode::GOING_AWAY);
+    assert_eq!(pair.sides[SERVER].closed, None);
+}
+
+/// Nobody reads the data any more, so its track is cancelled. With nothing else open, the session
+/// closes at once.
+#[rstest]
+fn a_relay_session_that_is_dropped_with_data(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) {
+    let (mut pair, client, relay) = raw_pair(version, &Config::default());
+    let wakes = Arc::new(Wakes::default());
+    let mut publish = pin!(client.publish(PublishRequest::new(wants("a").full_track_name)));
+    assert!(wakes.poll(publish.as_mut()).is_pending());
+    pair.run();
+    let Some(SessionOutput::Event(Event::Control { request_id, .. })) = relay.try_next() else {
+        panic!("there is a request");
+    };
+    let ok = ControlMessage::PublishOk(Default::default());
+    relay.handle_event(control(request_id, ok)).unwrap();
+    pair.run();
+    let Poll::Ready(Ok(mut track)) = wakes.poll(publish.as_mut()) else {
+        panic!("it was accepted");
+    };
+    let mut stream = now_or_never(begin(&mut track, 0)).unwrap();
+    pair.run();
+    now_or_never(stream.object(header(0, 0), zeros(1000))).unwrap();
+    now_or_never(stream.object(header(0, 1), zeros(1000))).unwrap();
+    pair.run();
+    drop(relay);
+    pair.run();
+    assert!(now_or_never(track.next_update()).unwrap().is_none());
+    let error = now_or_never(stream.object(header(0, 2), zeros(1))).unwrap_err();
+    assert!(
+        matches!(error, Error::DeliveryCancelled(_) | Error::Closed { .. }),
+        "{error:?}"
+    );
+    let closed = Some(SessionCloseErrorCode::NO_ERROR);
+    assert_eq!(pair.sides[SERVER].closed, closed);
+}
+
+// --- Whom the session wakes
+
+/// The waker of a task that looks at the session, as the code of a runtime may.
+struct Careful {
+    inner: Arc<MoQTSessionRef>,
+    was_locked: Arc<AtomicBool>,
+}
+
+impl Careful {
+    fn check(&self) {
+        self.was_locked
+            .fetch_or(self.inner.is_locked(), Ordering::Relaxed);
+    }
+}
+
+impl Wake for Careful {
+    fn wake(self: Arc<Self>) {
+        self.check();
+    }
+}
+
+/// The last trace of a task is often its waker, so its future is dropped with it.
+impl Drop for Careful {
+    fn drop(&mut self) {
+        self.check();
+    }
+}
+
+/// What happens to those who wait.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Turn {
+    /// What they wait for comes.
+    Comes,
+    /// Another task takes their place.
+    Replaced,
+    /// Their futures are gone, and then the handles go.
+    Dropped,
+    /// The session ends.
+    Ends,
+}
+
+/// Wakers run code of the runtime, both when they are woken and when they are dropped. If that
+/// uses the session, the session must not be locked.
+#[rstest]
+fn nobody_is_woken_under_the_lock(
+    #[values(Turn::Comes, Turn::Replaced, Turn::Dropped, Turn::Ends)] turn: Turn,
+) {
+    let (mut pair, client, server) = Pair::new(Version::Draft22, &Config::default());
+    let (mut subscription, mut track) = subscribed(&mut pair, &client, &server);
+    let mut stream = write_too_much(&mut pair, &mut track);
+    let _ = received(&mut subscription);
+
+    let was_locked = Arc::new(AtomicBool::new(false));
+    let careful = |side: usize| {
+        let inner = pair.sides[side].inner.clone();
+        let was_locked = was_locked.clone();
+        Waker::from(Arc::new(Careful { inner, was_locked }))
+    };
+    fn wait<F: Future>(future: Pin<&mut F>, waker: Waker) {
+        assert!(future.poll(&mut Context::from_waker(&waker)).is_pending());
+    }
+    {
+        let mut answer = pin!(client.subscribe(wants("b")));
+        let mut item = pin!(subscription.next());
+        let mut update = pin!(track.next_update());
+        let mut write = pin!(stream.object(header(0, 2), zeros(1)));
+        let mut event = pin!(client.next_event());
+        for _ in 0..if turn == Turn::Replaced { 2 } else { 1 } {
+            wait(answer.as_mut(), careful(CLIENT));
+            wait(item.as_mut(), careful(CLIENT));
+            wait(event.as_mut(), careful(CLIENT));
+            wait(update.as_mut(), careful(SERVER));
+            wait(write.as_mut(), careful(SERVER));
+            for side in [CLIENT, SERVER] {
+                let waker = careful(side);
+                let inner = &pair.sides[side].inner;
+                inner.with(|state| state.set_driver(&Context::from_waker(&waker)));
+            }
+        }
+        match turn {
+            Turn::Comes => {
+                pair.is_stuck = false;
+                pair.run();
+            }
+            Turn::Ends => {
+                pair.lose_driver(CLIENT);
+                pair.lose_driver(SERVER);
+            }
+            Turn::Replaced | Turn::Dropped => {}
+        }
+    }
+    drop((stream, track, subscription));
+    drop((client, server));
+    assert!(!was_locked.load(Ordering::Relaxed));
 }

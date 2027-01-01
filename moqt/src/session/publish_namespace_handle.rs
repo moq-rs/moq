@@ -11,7 +11,7 @@ use super::state::Handle;
 use crate::Error;
 
 /// A namespace that we have told the peer about, from
-/// [`MoQSession::publish_namespace`](super::MoQSession::publish_namespace).
+/// [`MoQTSession::publish_namespace`](super::MoQTSession::publish_namespace).
 ///
 /// Dropping it withdraws the namespace.
 ///
@@ -19,9 +19,9 @@ use crate::Error;
 ///
 /// ```no_run
 /// use moqt::proto::{PublishNamespace, TrackNamespace};
-/// use moqt::{Error, MoQSession};
+/// use moqt::{Error, MoQTSession};
 ///
-/// async fn announce(session: &MoQSession) -> Result<(), Error> {
+/// async fn announce(session: &MoQTSession) -> Result<(), Error> {
 ///     let namespace = PublishNamespace::new(TrackNamespace::new(["clock"]));
 ///     let mut namespace = session.publish_namespace(namespace).await?;
 ///     // Subscribers now come as requests, until the peer does not want the namespace any more.
@@ -58,7 +58,7 @@ impl PublishNamespaceHandle {
     }
 
     /// Returns the ID that this request has in the events of
-    /// [`MoQSession::next_event`](super::MoQSession::next_event).
+    /// [`MoQTSession::next_event`](super::MoQTSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request.request_id
     }
@@ -108,7 +108,7 @@ impl PublishedNamespace {
     }
 
     /// Returns the ID that this request has in the events of
-    /// [`MoQSession::next_event`](super::MoQSession::next_event).
+    /// [`MoQTSession::next_event`](super::MoQTSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request.request_id
     }

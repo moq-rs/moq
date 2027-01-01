@@ -7,7 +7,7 @@ use moqt::proto::{
     KnownNamespaces, PublishNamespaceOk, RequestError, RequestErrorCode, SubscribeNamespaceOk,
     TrackNamespace,
 };
-use moqt::{MoQSession, NamespacePublishHandle, PublishedNamespace, Request};
+use moqt::{MoQTSession, NamespacePublishHandle, PublishedNamespace, Request};
 use tokio::sync::watch;
 
 /// A small relay for namespaces, and for nothing else. It tells whoever asks which ones its
@@ -21,7 +21,7 @@ pub struct Namespaces {
 
 impl Namespaces {
     /// Until the session ends.
-    pub async fn serve(&self, session: MoQSession) -> Result<()> {
+    pub async fn serve(&self, session: MoQTSession) -> Result<()> {
         while let Some(request) = session.next_request().await? {
             match request {
                 Request::PublishNamespace(request) => {
