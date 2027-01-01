@@ -97,7 +97,7 @@ impl MoQSession {
         update: Option<RequestId>,
         largest: Option<AbsoluteLocation>,
     ) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let filter = request.settings.filter;
@@ -120,7 +120,7 @@ impl MoQSession {
             FetchKind::Fill { .. } if !expected.is_fill_fetch() => {
                 self.count_stream(stream_id, expected.receiver)
             }
-            _ => match self.fetch_state(expected.owner) {
+            _ => match self.requests.fetch(expected.owner) {
                 Some(fetch) if fetch.data == FetchData::NotBegun => {
                     fetch.data = FetchData::Open(stream_id);
                     true
@@ -132,7 +132,7 @@ impl MoQSession {
             return false;
         }
         if expected.is_fill_fetch()
-            && let Some(subscriber) = self.subscriber(expected.receiver)
+            && let Some(subscriber) = self.requests.subscriber(expected.receiver)
         {
             // PUBLISH_DONE of draft 18 does not count it.
             subscriber.open_streams.insert(stream_id);
@@ -143,7 +143,7 @@ impl MoQSession {
         stream.is_held = expected.kind != FetchKind::Fetch
             && !self
                 .requests
-                .get(&expected.receiver)
+                .get(expected.receiver)
                 .is_some_and(is_accepted);
         if !stream.is_held {
             self.begin_fetch_receiver(stream_id, stream, expected);
@@ -157,7 +157,7 @@ impl MoQSession {
         stream: &mut DataStream,
         expected: ExpectedFetch,
     ) {
-        let Some(request) = self.requests.get(&expected.receiver) else {
+        let Some(request) = self.requests.get(expected.receiver) else {
             return;
         };
         let mut group_order = expected.group_order;
@@ -287,7 +287,7 @@ impl MoQSession {
 
     /// The last item is on its way to the application.
     pub(super) fn on_fetch_stream_ended(&mut self, stream_id: StreamId, expected: ExpectedFetch) {
-        if let Some(subscriber) = self.subscriber(expected.receiver) {
+        if let Some(subscriber) = self.requests.subscriber(expected.receiver) {
             subscriber.open_streams.remove(&stream_id);
         }
         match expected.kind {

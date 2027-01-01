@@ -443,12 +443,12 @@ impl MoQSession {
         request_id: RequestId,
         data_stream_id: DataStreamId,
     ) -> Option<&mut StreamPublisher> {
-        let publisher = self.publisher(request_id)?;
+        let publisher = self.requests.publisher(request_id)?;
         publisher.streams.get_mut(&data_stream_id)
     }
 
     fn subscriber_priority(&self, request_id: RequestId) -> u8 {
-        let request = self.requests.get(&request_id);
+        let request = self.requests.get(request_id);
         request.map_or(u8::MAX, |request| request.settings.priority)
     }
 
@@ -474,7 +474,7 @@ impl MoQSession {
     /// could not do anything with them before.
     pub(super) fn wait_for_credit(&mut self, request_id: RequestId, data_stream_id: DataStreamId) {
         let (lane, subscriber) = self.lane_of(request_id, data_stream_id);
-        let request = self.requests.get(&request_id);
+        let request = self.requests.get(request_id);
         if request.is_some_and(|request| request.stream.stream_id().is_some())
             && let Some(stream) = self.stream(request_id, data_stream_id)
             && stream.stream_id.is_none()
@@ -560,7 +560,7 @@ impl MoQSession {
         let Some(stream_id) = self.credit.open_uni() else {
             return;
         };
-        let Some(publisher) = self.publisher(request_id) else {
+        let Some(publisher) = self.requests.publisher(request_id) else {
             return;
         };
         let Some(stream) = publisher.streams.get_mut(&data_stream_id) else {
@@ -771,7 +771,7 @@ impl MoQSession {
         request_id: RequestId,
         data_stream_id: DataStreamId,
     ) -> Option<StreamPublisher> {
-        let publisher = self.publisher(request_id)?;
+        let publisher = self.requests.publisher(request_id)?;
         let stream = publisher.streams.remove(&data_stream_id)?;
         let lane = stream.lane(request_id, data_stream_id);
         self.unsent_bytes.remove(lane, stream.buffered());
@@ -788,19 +788,19 @@ impl MoQSession {
     pub(super) fn check_unsent_bytes(&self) {
         let mut lanes: BTreeMap<Lane, usize> = BTreeMap::new();
         let mut busy: BTreeMap<Lane, usize> = BTreeMap::new();
-        for (request_id, request) in &self.requests {
+        for (request_id, request) in self.requests.iter() {
             let Track::Publisher(publisher) = &request.track else {
                 continue;
             };
             for (data_stream_id, stream) in &publisher.streams {
                 let unsent = stream.unsent.iter().map(|unsent| unsent.data.len());
                 assert_eq!(stream.unsent_bytes, unsent.sum());
-                let lane = stream.lane(*request_id, *data_stream_id);
+                let lane = stream.lane(request_id, *data_stream_id);
                 *lanes.entry(lane).or_default() += stream.buffered();
                 *busy.entry(lane).or_default() += usize::from(stream.is_busy);
                 let names = stream.stream_id.map(|id| self.data_streams.get(&id));
                 let names = names.map(|names| *names.unwrap());
-                assert!(names.is_none_or(|it| it == (*request_id, *data_stream_id)));
+                assert!(names.is_none_or(|it| it == (request_id, *data_stream_id)));
             }
         }
         for (_, sent) in self.egress.data_streams() {
@@ -835,7 +835,7 @@ impl MoQSession {
             self.unsent_bytes.remove(lane, written);
             self.send_room.check_later(lane);
             self.update_room();
-        } else if let Some(request_id) = self.request_streams.get(&stream_id)
+        } else if let Some(request_id) = self.requests.by_stream(stream_id)
             && let Some(request) = self.requests.get_mut(request_id)
         {
             request.stream.on_written(total);
@@ -889,7 +889,7 @@ impl MoQSession {
     // --- Timeouts
 
     fn subscriber_timeouts(&self, request_id: RequestId) -> DeliveryTimeouts {
-        let request = self.requests.get(&request_id);
+        let request = self.requests.get(request_id);
         request.map_or_else(DeliveryTimeouts::default, |request| {
             request.settings.timeouts()
         })
@@ -1227,7 +1227,7 @@ impl MoQSession {
         force: bool,
     ) {
         let (lane, subscriber) = self.lane_of(request_id, data_stream_id);
-        let Some(request) = self.requests.get_mut(&request_id) else {
+        let Some(request) = self.requests.get_mut(request_id) else {
             return;
         };
         let Track::Publisher(publisher) = &mut request.track else {

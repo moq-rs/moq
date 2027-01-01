@@ -22,7 +22,7 @@ impl MoQSession {
         let namespace = publish_namespace.track_namespace.clone();
         check_published_namespace(&namespace)?;
         let frame = Frame::PublishNamespace {
-            request_id: self.next_request_id,
+            request_id: self.requests.next_wire_id(),
             publish_namespace,
         };
         let none = TrackSettings::without_data();
@@ -57,7 +57,7 @@ impl MoQSession {
         request_id: RequestId,
         ok: PublishNamespaceOk,
     ) {
-        if let Some(request) = self.requests.get(&request_id) {
+        if let Some(request) = self.requests.get(request_id) {
             let latency = self.context.now().saturating_duration_since(request.since);
             self.stats(request_id, MoQStatsEvent::PublishNamespaceLatency(latency));
         }

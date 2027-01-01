@@ -25,6 +25,7 @@ mod publish_namespace;
 pub(crate) mod range_filters;
 pub(crate) mod request_stream;
 mod request_update;
+mod requests;
 pub(crate) mod setup;
 mod stream_credit;
 pub(crate) mod stream_publisher;
@@ -48,6 +49,7 @@ use self::control_streams::ControlStreams;
 use self::fetch_stream::ExpectedFetch;
 use self::output::Output;
 use self::request_stream::Finished;
+use self::requests::Requests;
 use self::stream_credit::StreamCredit;
 use self::stream_publisher::{SendRoom, UnsentBytes};
 use self::streams::{EarlyStreams, PeerStream};
@@ -55,7 +57,6 @@ use self::track_receive_state::{HeldDatagrams, PausedData, QueuedData, TrackAlia
 use crate::egress_ack_tracker::EgressAckTracker;
 use crate::error::ParseError;
 use crate::framer::{Frame, StreamContext};
-use crate::peer_request_ids::PeerRequestIds;
 use crate::timers::TimerId;
 use crate::uni_stream_queue::UniStreamQueue;
 use crate::{
@@ -271,27 +272,7 @@ pub struct MoQSession {
     early_streams: EarlyStreams,
     egress: EgressAckTracker,
 
-    /// On the wire.
-    next_request_id: u64,
-    peer_request_ids: PeerRequestIds,
-    /// The name of the next incoming request, for the application.
-    next_peer_request: u64,
-
-    requests: BTreeMap<RequestId, Request>,
-    /// Updates that wait for an answer, and their requests.
-    updates: HashMap<RequestId, RequestId>,
-    request_streams: HashMap<StreamId, RequestId>,
-    /// Of the peer. They wait for a subscription.
-    joining_fetches: Vec<StreamId>,
-    /// Requests of ours that wait for credit.
-    waiting_requests: VecDeque<RequestId>,
-    /// On each request.
-    max_request_updates: usize,
-    /// 0: no limit.
-    peer_max_request_updates: u64,
-    /// In the filters of each request. 0: there may be none.
-    max_filter_ranges: usize,
-    peer_max_filter_ranges: u64,
+    requests: Requests,
 
     // Data that we send.
     next_track_alias: u64,
@@ -360,8 +341,7 @@ impl MoQSession {
         settings: MoQSettings,
     ) -> Result<Self, Error> {
         let setup = setup::check_our_setup(role, transport_type, setup)?;
-        let max_request_updates = setup.max_request_updates.unwrap_or(u64::MAX);
-        let max_filter_ranges = setup.max_filter_ranges.unwrap_or(0);
+        let requests = Requests::new(role, &setup);
         let context = Context::new(now, version, role, transport_type, settings);
         let setup = context.encode(StreamContext::None, Frame::Setup(setup))?;
         let mut session = Self {
@@ -373,18 +353,7 @@ impl MoQSession {
             peer_streams: HashMap::new(),
             early_streams: EarlyStreams::default(),
             egress: EgressAckTracker::default(),
-            next_request_id: role.first_request_id(),
-            peer_request_ids: PeerRequestIds::new(role.peer().first_request_id()),
-            next_peer_request: 0,
-            requests: BTreeMap::new(),
-            updates: HashMap::new(),
-            request_streams: HashMap::new(),
-            joining_fetches: Vec::new(),
-            waiting_requests: VecDeque::new(),
-            max_request_updates: usize::try_from(max_request_updates).unwrap_or(usize::MAX),
-            peer_max_request_updates: 0,
-            max_filter_ranges: usize::try_from(max_filter_ranges).unwrap_or(usize::MAX),
-            peer_max_filter_ranges: 0,
+            requests,
             next_track_alias: 0,
             data_streams: HashMap::new(),
             waiting_streams: UniStreamQueue::default(),
@@ -438,10 +407,6 @@ impl MoQSession {
     #[cfg(test)]
     pub(crate) fn leftovers(&self) -> Vec<(&'static str, usize)> {
         let mut leftovers = vec![
-            ("requests", self.requests.len()),
-            ("updates", self.updates.len()),
-            ("request streams", self.request_streams.len()),
-            ("waiting requests", self.waiting_requests.len()),
             ("data streams", self.data_streams.len()),
             ("waiting streams", self.waiting_streams.len()),
             ("streams that wait for room", self.send_room.waiting.len()),
@@ -451,12 +416,12 @@ impl MoQSession {
             ("aliases", self.aliases.len()),
             ("held streams", self.held_streams.len()),
             ("expected FETCHes", self.expected_fetches.len()),
-            ("joining FETCHes", self.joining_fetches.len()),
             ("received bytes", self.received_bytes),
             ("paused streams", self.paused_streams.len()),
             ("unread streams", self.unread_streams.len()),
             ("paused requests", self.paused_requests.len()),
         ];
+        leftovers.extend(self.requests.leftovers());
         leftovers.retain(|(_, count)| *count > 0);
         leftovers
     }
@@ -560,13 +525,12 @@ impl MoQSession {
     /// Nothing comes after this but the events and the data that wait already.
     fn end(&mut self, code: SessionCloseErrorCode, by_peer: bool) {
         self.output.end();
-        let request_ids: Vec<_> = self.requests.keys().copied().collect();
-        for request_id in request_ids {
+        for request_id in self.requests.ids() {
             let code = ResetStreamErrorCode::SESSION_CLOSED;
             self.on_request_failed(request_id, code, "the session has ended");
         }
         self.resume_all_requests();
-        self.joining_fetches.clear();
+        self.requests.end();
         self.drop_held_streams();
         self.peer_streams.clear();
         self.early_streams = EarlyStreams::default();
@@ -617,7 +581,7 @@ impl MoQSession {
     }
 
     fn check_open(&self, request_id: RequestId) -> Result<(), Error> {
-        if self.requests.contains_key(&request_id) || self.updates.contains_key(&request_id) {
+        if self.requests.is_in_use(request_id) {
             Ok(())
         } else {
             Err(Error::UnknownId)

@@ -29,8 +29,6 @@ pub(super) enum PeerStream {
     Data(Box<DataStream>),
     /// Its request has not arrived yet, or waits for the end of the setup.
     Request(RequestStream),
-    /// It waits for the subscription that it names.
-    JoiningFetch(Box<JoiningFetch>),
     /// Padding, or a request that has ended. What still arrives is thrown away,
     /// but read, so that it does not use up the flow control.
     Discard,
@@ -94,8 +92,8 @@ impl MoQSession {
 
     pub(super) fn on_stream_data(&mut self, stream_id: StreamId, data: Bytes, fin: bool) {
         let len = data.len();
-        if let Some(&request_id) = self.request_streams.get(&stream_id) {
-            if let Some(request) = self.requests.get_mut(&request_id) {
+        if let Some(request_id) = self.requests.by_stream(stream_id) {
+            if let Some(request) = self.requests.get_mut(request_id) {
                 request.stream.push(data);
             }
             // An answer to us that is faster than the peer's SETUP.
@@ -106,6 +104,8 @@ impl MoQSession {
                 let code = ResetStreamErrorCode::EXCESSIVE_LOAD;
                 return self.on_request_failed(request_id, code, "too many early streams");
             }
+        } else if self.requests.joining(stream_id).is_some() {
+            return self.on_joining_fetch_data(stream_id, data, fin);
         } else {
             // A stream that we do not know has ended before.
             match self.peer_streams.get_mut(&stream_id) {
@@ -118,9 +118,6 @@ impl MoQSession {
                 Some(PeerStream::Data(stream)) => {
                     stream.codec.push(data);
                     self.last_data = self.context.now();
-                }
-                Some(PeerStream::JoiningFetch(_)) => {
-                    return self.on_joining_fetch_data(stream_id, data, fin);
                 }
                 Some(PeerStream::Discard) | None => {}
             }
@@ -136,7 +133,7 @@ impl MoQSession {
     }
 
     fn read_stream(&mut self, stream_id: StreamId, fin: bool) {
-        if self.request_streams.contains_key(&stream_id) {
+        if self.requests.by_stream(stream_id).is_some() {
             return self.read_request_stream(stream_id, fin);
         }
         match self.peer_streams.get(&stream_id) {
@@ -147,26 +144,24 @@ impl MoQSession {
             Some(PeerStream::Discard) if fin => {
                 self.peer_streams.remove(&stream_id);
             }
-            Some(PeerStream::Discard | PeerStream::JoiningFetch(_)) | None => {}
+            Some(PeerStream::Discard) | None => {}
         }
     }
 
     pub(super) fn on_reset_stream(&mut self, stream_id: StreamId, code: ResetStreamErrorCode) {
         self.early_streams.remove(stream_id);
-        if let Some(&request_id) = self.request_streams.get(&stream_id) {
+        if let Some(request_id) = self.requests.by_stream(stream_id) {
             return self.on_request_reset(request_id, code);
+        }
+        if self.take_joining_fetch(stream_id).is_some() {
+            return self.on_unanswered_reset(stream_id);
         }
         match self.peer_streams.get(&stream_id) {
             Some(PeerStream::Control(_)) => self.violation("the control stream was reset"),
             Some(PeerStream::Data(_)) => self.on_data_stream_reset(stream_id, code),
-            Some(PeerStream::Request(_) | PeerStream::JoiningFetch(_)) => {
-                self.take_joining_fetch(stream_id);
+            Some(PeerStream::Request(_)) => {
                 self.peer_streams.remove(&stream_id);
-                self.act(TransportAction::ResetStream {
-                    stream_id,
-                    code: ResetStreamErrorCode::CANCELLED,
-                });
-                self.check_for_close_on_drain();
+                self.on_unanswered_reset(stream_id);
             }
             _ => {
                 self.peer_streams.remove(&stream_id);
@@ -174,16 +169,27 @@ impl MoQSession {
         }
     }
 
+    /// Of a request that nobody has seen. Our half ends as well.
+    fn on_unanswered_reset(&mut self, stream_id: StreamId) {
+        self.act(TransportAction::ResetStream {
+            stream_id,
+            code: ResetStreamErrorCode::CANCELLED,
+        });
+        self.check_for_close_on_drain();
+    }
+
     pub(super) fn on_stop_sending(&mut self, stream_id: StreamId, code: ResetStreamErrorCode) {
         if self.control.is_ours(stream_id) {
             return self.violation("the peer does not read our control stream");
         }
-        if let Some(PeerStream::Request(_) | PeerStream::JoiningFetch(_)) =
-            self.peer_streams.get(&stream_id)
-        {
+        let is_request = matches!(
+            self.peer_streams.get(&stream_id),
+            Some(PeerStream::Request(_))
+        );
+        if is_request || self.requests.joining(stream_id).is_some() {
             return self.cancel_request(stream_id, ResetStreamErrorCode::CANCELLED);
         }
-        if let Some(&request_id) = self.request_streams.get(&stream_id) {
+        if let Some(request_id) = self.requests.by_stream(stream_id) {
             return self.on_request_stop_sending(request_id, stream_id, code);
         }
         if let Some(&(request_id, data_stream_id)) = self.data_streams.get(&stream_id) {
@@ -309,10 +315,8 @@ impl MoQSession {
     // --- Request streams
 
     pub(super) fn has_open_requests(&self) -> bool {
-        let is_open = |stream: &PeerStream| {
-            matches!(stream, PeerStream::Request(_) | PeerStream::JoiningFetch(_))
-        };
-        !self.requests.is_empty() || self.peer_streams.values().any(is_open)
+        let is_request = |stream: &PeerStream| matches!(stream, PeerStream::Request(_));
+        self.requests.has_open() || self.peer_streams.values().any(is_request)
     }
 
     fn read_request(&mut self, stream_id: StreamId, fin: bool) {
@@ -399,7 +403,7 @@ impl MoQSession {
 
     /// `false`: the session is closed.
     pub(super) fn check_peer_request_id(&mut self, wire_id: u64) -> bool {
-        let is_new = self.peer_request_ids.insert(wire_id);
+        let is_new = self.requests.use_peer_id(wire_id);
         if !is_new {
             self.close_with(
                 SessionCloseErrorCode::INVALID_REQUEST_ID,
@@ -424,12 +428,6 @@ impl MoQSession {
         code.is_none()
     }
 
-    pub(super) fn next_peer_request(&mut self) -> RequestId {
-        let request_id = RequestId::Peer(self.next_peer_request);
-        self.next_peer_request += 1;
-        request_id
-    }
-
     /// REQUEST_ERROR, then FIN. The application never sees the request.
     pub(super) fn reject_request(
         &mut self,
@@ -437,7 +435,7 @@ impl MoQSession {
         request: FrameType,
         error: RequestError,
     ) {
-        let request_id = self.next_peer_request();
+        let request_id = self.requests.name_peer_request();
         self.stats_rejected(request_id, request, error.error_code);
         let context = StreamContext::Request {
             request,
@@ -466,11 +464,11 @@ impl MoQSession {
     /// About a request that is open.
     pub(super) fn stats(&mut self, request_id: RequestId, event: MoQStatsEvent) {
         if self.context.settings().events.stats
-            && let Some(request) = self.requests.get(&request_id)
+            && let Some(request) = self.requests.get(request_id)
         {
             let is_publisher = request.is_publisher();
             // The application does not know a FETCH that stands in for a fill.
-            let request_id = self.fill_of(request_id).unwrap_or(request_id);
+            let request_id = self.requests.fill_of(request_id).unwrap_or(request_id);
             self.emit_stats(request_id, is_publisher, event);
         }
     }

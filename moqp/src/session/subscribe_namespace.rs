@@ -26,7 +26,7 @@ impl MoQSession {
         let prefix = subscribe_namespace.track_namespace_prefix.clone();
         self.check_our_prefix(KIND, &prefix, None)?;
         let frame = Frame::SubscribeNamespace {
-            request_id: self.next_request_id,
+            request_id: self.requests.next_wire_id(),
             subscribe_namespace,
         };
         let none = TrackSettings::without_data();
@@ -80,7 +80,7 @@ impl MoQSession {
     }
 
     fn namespaces(&mut self, request_id: RequestId) -> Option<(&TrackNamespace, &mut Namespaces)> {
-        let request = self.requests.get_mut(&request_id)?;
+        let request = self.requests.get_mut(request_id)?;
         match &mut request.track {
             Track::Namespaces(namespaces) => {
                 Some((&request.full_track_name.track_namespace, namespaces))

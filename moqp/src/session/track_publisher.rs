@@ -181,7 +181,7 @@ impl MoQSession {
         {
             return Ok(()); // The application cannot know it yet.
         }
-        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
         let Track::Publisher(publisher) = &request.track else {
             return Err(api_error("the peer publishes this track, not we"));
         };
@@ -286,20 +286,14 @@ impl MoQSession {
         }
     }
 
-    pub(super) fn publisher(&mut self, request_id: RequestId) -> Option<&mut TrackPublisher> {
-        match &mut self.requests.get_mut(&request_id)?.track {
-            Track::Publisher(publisher) => Some(publisher),
-            Track::Subscriber(_) | Track::Fetch(_) | Track::Status | Track::Namespaces(_) => None,
-        }
-    }
-
     /// One that the application has not ended.
     fn send_stream(
         &mut self,
         request_id: RequestId,
         data_stream_id: DataStreamId,
     ) -> Result<&mut StreamPublisher, Error> {
-        self.publisher(request_id)
+        self.requests
+            .publisher(request_id)
             .and_then(|publisher| publisher.streams.get_mut(&data_stream_id))
             .filter(|stream| !stream.fin)
             .ok_or(Error::UnknownId)
@@ -315,7 +309,7 @@ impl MoQSession {
     ) -> Result<(), Error> {
         let version = self.context.version();
         let has_room = self.has_room_for(MAX_HEADER_BYTES);
-        let request = self.requests.get_mut(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get_mut(request_id).ok_or(Error::UnknownId)?;
         if !request.settings.forward {
             return Err(api_error("the subscription is paused"));
         }
@@ -351,7 +345,7 @@ impl MoQSession {
         data_stream_id: DataStreamId,
         stream: StreamPublisher,
     ) {
-        if let Some(publisher) = self.publisher(request_id) {
+        if let Some(publisher) = self.requests.publisher(request_id) {
             let bytes = stream.buffered();
             let (lane, rank) = (stream.lane(request_id, data_stream_id), stream.rank);
             publisher.streams.insert(data_stream_id, stream);
@@ -371,7 +365,7 @@ impl MoQSession {
     ) -> Result<(), Error> {
         let version = self.context.version();
         let has_room = self.has_room_for(MAX_HEADER_BYTES);
-        let request = self.requests.get_mut(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get_mut(request_id).ok_or(Error::UnknownId)?;
         let wire_id = request.wire_id;
         let range_filters = request.settings.range_filters.clone();
         let Track::Publisher(TrackPublisher {
@@ -457,7 +451,7 @@ impl MoQSession {
             return Err(MoQPublishError::MalformedTrack(reason).into());
         }
         let fetch = stream.fetch;
-        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
         let location = AbsoluteLocation::new(header.group, header.id);
         let mut header = Cow::Borrowed(header);
         match &fetch {
@@ -549,7 +543,7 @@ impl MoQSession {
         data_stream_id: DataStreamId,
         header: &ObjectHeader,
     ) -> Result<(bool, bool), Error> {
-        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
         let Track::Publisher(publisher) = &request.track else {
             return Err(Error::UnknownId);
         };
@@ -564,7 +558,7 @@ impl MoQSession {
     }
 
     fn on_object_sent(&mut self, request_id: RequestId, header: &ObjectHeader) {
-        if let Some(publisher) = self.publisher(request_id) {
+        if let Some(publisher) = self.requests.publisher(request_id) {
             let location = AbsoluteLocation::new(header.group, header.id);
             publisher.largest = publisher.largest.max(Some(location));
         }
@@ -622,7 +616,7 @@ impl MoQSession {
         }
         stream.fin = true;
         stream.complete_at.get_or_insert(now);
-        if let Some(publisher) = self.publisher(request_id)
+        if let Some(publisher) = self.requests.publisher(request_id)
             && let Some(fetch) = &mut publisher.fetch
         {
             fetch.has_ended = true;
@@ -662,7 +656,7 @@ impl MoQSession {
         data_stream_id: DataStreamId,
         code: ResetStreamErrorCode,
     ) {
-        if let Some(publisher) = self.publisher(request_id)
+        if let Some(publisher) = self.requests.publisher(request_id)
             && let Some(fetch) = &mut publisher.fetch
         {
             fetch.has_ended = true;
@@ -736,7 +730,8 @@ impl MoQSession {
     }
 
     pub(super) fn data_stream_ids(&mut self, request_id: RequestId) -> Vec<DataStreamId> {
-        self.publisher(request_id)
+        self.requests
+            .publisher(request_id)
             .map(|publisher| publisher.streams.keys().copied().collect())
             .unwrap_or_default()
     }
@@ -752,7 +747,7 @@ impl MoQSession {
         last_in_group: bool,
         at: Instant,
     ) -> Result<(), Error> {
-        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
         check_object(request, header)?;
         let Track::Publisher(publisher) = &request.track else {
             return Err(Error::UnknownId);

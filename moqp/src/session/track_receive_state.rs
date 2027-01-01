@@ -449,13 +449,6 @@ impl Request {
         }
     }
 
-    fn subscriber_mut(&mut self) -> Option<&mut SubscribeTrackReceiveState> {
-        match &mut self.track {
-            Track::Subscriber(subscriber) => Some(subscriber),
-            Track::Publisher(_) | Track::Fetch(_) | Track::Status | Track::Namespaces(_) => None,
-        }
-    }
-
     /// Whether we have to look at each object. If the publisher sends more than
     /// it should for any other reason, that is for the application to see.
     fn has_to_filter(&self) -> bool {
@@ -508,17 +501,10 @@ impl Request {
 }
 
 impl MoQSession {
-    pub(super) fn subscriber(
-        &mut self,
-        request_id: RequestId,
-    ) -> Option<&mut SubscribeTrackReceiveState> {
-        self.requests.get_mut(&request_id)?.subscriber_mut()
-    }
-
     /// We ask for `filter`.
     pub(super) fn note_filter(&mut self, request_id: RequestId, filter: Option<LocationFilter>) {
         let trims = filter.is_some_and(|filter| must_trim(self.context.version(), filter));
-        if let Some(subscriber) = self.subscriber(request_id) {
+        if let Some(subscriber) = self.requests.subscriber(request_id) {
             subscriber.trims |= trims;
         }
     }
@@ -536,7 +522,7 @@ impl MoQSession {
         }
         // After PUBLISH_DONE, the alias is free again.
         let requests = live.requests.clone();
-        let is_ending = |id| self.requests.get(id).is_some_and(Request::is_ending);
+        let is_ending = |id: &RequestId| self.requests.get(*id).is_some_and(Request::is_ending);
         if !requests.iter().all(is_ending) {
             self.close_with(
                 SessionCloseErrorCode::DUPLICATE_TRACK_ALIAS,
@@ -556,7 +542,7 @@ impl MoQSession {
 
     /// `release_alias` has to follow when the subscription is accepted.
     pub(super) fn add_alias(&mut self, request_id: RequestId, alias: u64) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let full_track_name = request.full_track_name.clone();
@@ -576,11 +562,11 @@ impl MoQSession {
         } else {
             Vec::new()
         };
-        if let Some(subscriber) = self.subscriber(request_id) {
+        if let Some(subscriber) = self.requests.subscriber(request_id) {
             subscriber.track_alias = Some(alias);
         }
         for request_id in sharing {
-            if let Some(subscriber) = self.subscriber(request_id) {
+            if let Some(subscriber) = self.requests.subscriber(request_id) {
                 subscriber.shares_alias = true;
             }
         }
@@ -604,7 +590,7 @@ impl MoQSession {
 
     /// `false`: the subscription takes no new streams.
     pub(super) fn count_stream(&mut self, stream_id: StreamId, request_id: RequestId) -> bool {
-        let Some(subscriber) = self.subscriber(request_id) else {
+        let Some(subscriber) = self.requests.subscriber(request_id) else {
             return false;
         };
         if subscriber.is_final {
@@ -618,7 +604,7 @@ impl MoQSession {
 
     /// Of a subscription or a FETCH.
     pub(super) fn open_data_streams(&self, request_id: RequestId) -> Vec<StreamId> {
-        match self.requests.get(&request_id).map(|request| &request.track) {
+        match self.requests.get(request_id).map(|request| &request.track) {
             Some(Track::Subscriber(subscriber)) => {
                 subscriber.open_streams.iter().copied().collect()
             }
@@ -662,6 +648,7 @@ impl MoQSession {
 
     pub(super) fn release_track(&mut self, request_id: RequestId) {
         if let Some(alias) = self
+            .requests
             .subscriber(request_id)
             .and_then(|subscriber| subscriber.track_alias)
         {
@@ -671,9 +658,9 @@ impl MoQSession {
 
     fn destination(&self, alias: u64) -> Destination {
         if let Some(live) = self.aliases.live.get(&alias) {
-            let is_accepted = |id| {
+            let is_accepted = |id: &RequestId| {
                 self.requests
-                    .get(id)
+                    .get(*id)
                     .is_some_and(|request| request.accepted)
             };
             return if live.requests.iter().any(is_accepted) {
@@ -692,7 +679,12 @@ impl MoQSession {
         let is_unanswered = |request: &Request| {
             request.is_ours && request.request == FrameType::Subscribe && !request.accepted
         };
-        if has_ended && !self.requests.values().any(is_unanswered) {
+        if has_ended
+            && !self
+                .requests
+                .iter()
+                .any(|(_, request)| is_unanswered(request))
+        {
             Destination::Discard
         } else {
             Destination::WaitForAlias
@@ -818,7 +810,7 @@ impl MoQSession {
     /// Without a filter, even an empty subgroup is of interest.
     fn begin_unfiltered(&mut self, stream: &mut DataStream, stream_id: StreamId) {
         for request_id in self.requests_of(stream.alias()) {
-            if let Some(request) = self.requests.get(&request_id)
+            if let Some(request) = self.requests.get(request_id)
                 && request.accepted
                 && !request.has_to_filter()
                 && request.is_open_for_streams()
@@ -851,7 +843,7 @@ impl MoQSession {
                 format = SubgroupIdFormat::Present(subgroup);
             }
         }
-        if let Some(request) = self.requests.get(&request_id)
+        if let Some(request) = self.requests.get(request_id)
             && request.has_to_filter()
             && !request.takes_last_of(group)
         {
@@ -934,7 +926,7 @@ impl MoQSession {
                 for request_id in self.requests_of(stream.alias()) {
                     let is_receiver = |r: &Receiver| r.request_id == request_id;
                     let has_begun = stream.receivers.iter().any(is_receiver);
-                    let takes_object = self.requests.get(&request_id).is_some_and(|request| {
+                    let takes_object = self.requests.get(request_id).is_some_and(|request| {
                         request.takes(&header) && (has_begun || request.is_open_for_streams())
                     });
                     if takes_object && !has_begun {
@@ -1006,7 +998,7 @@ impl MoQSession {
             return self.on_fetch_stream_ended(stream_id, fetch);
         }
         for request_id in self.requests_of(stream.alias()) {
-            if let Some(subscriber) = self.subscriber(request_id) {
+            if let Some(subscriber) = self.requests.subscriber(request_id) {
                 subscriber.open_streams.remove(&stream_id);
             }
             self.check_publish_done(request_id);
@@ -1146,7 +1138,7 @@ impl MoQSession {
             at,
         } = datagram;
         for request_id in self.requests_of(Some(alias)) {
-            let request = self.requests.get(&request_id);
+            let request = self.requests.get(request_id);
             if request.is_some_and(|request| request.takes(&header)) {
                 let paused = self.paused_requests.get(&request_id);
                 if paused.is_some_and(|paused| paused.bytes >= limits.per_stream_receive) {
@@ -1255,7 +1247,7 @@ impl MoQSession {
         state: FlowControlState,
     ) -> Result<(), Error> {
         let is_paused = self.paused_requests.contains_key(&request_id);
-        match self.requests.get(&request_id) {
+        match self.requests.get(request_id) {
             Some(request) if request.is_publisher() => {
                 return Err(api_error("we publish this track, so no data comes in"));
             }
@@ -1493,7 +1485,7 @@ impl MoQSession {
             self.forget_data(request_id, &streams);
         }
         for request_id in requests {
-            if let Some(subscriber) = self.subscriber(request_id) {
+            if let Some(subscriber) = self.requests.subscriber(request_id) {
                 for stream_id in streams {
                     subscriber.open_streams.remove(stream_id);
                 }
@@ -1556,6 +1548,7 @@ impl MoQSession {
     ) {
         self.reset_receivers(request_id, code);
         let real = self
+            .requests
             .subscriber(request_id)
             .and_then(|subscriber| subscriber.publish_done.take());
         self.deliver_publish_done(request_id, real.unwrap_or(publish_done));
@@ -1580,14 +1573,14 @@ impl MoQSession {
                 self.stop_data_stream(stream_id, code);
             }
         }
-        let Some(subscriber) = self.subscriber(request_id) else {
+        let Some(subscriber) = self.requests.subscriber(request_id) else {
             return;
         };
         let open_streams = std::mem::take(&mut subscriber.open_streams);
         for fetch_id in std::mem::take(&mut subscriber.fill_fetches) {
             self.abandon_request(fetch_id, code);
         }
-        let Some(subscriber) = self.subscriber(request_id) else {
+        let Some(subscriber) = self.requests.subscriber(request_id) else {
             return;
         };
         let Some(alias) = subscriber.track_alias.take() else {

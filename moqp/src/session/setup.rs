@@ -131,8 +131,7 @@ impl MoQSession {
         ) {
             Ok(setup) => {
                 self.control.on_peer_setup();
-                self.peer_max_request_updates = setup.max_request_updates.unwrap_or(0);
-                self.peer_max_filter_ranges = setup.max_filter_ranges.unwrap_or(0);
+                self.requests.on_peer_setup(&setup);
                 self.emit(Event::Setup(setup));
                 self.check_setup_complete();
             }

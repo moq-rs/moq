@@ -7,7 +7,6 @@ use bytes::Bytes;
 use super::MoQSession;
 use super::bidi_stream_control::Track;
 use super::request_stream::RequestStream;
-use super::streams::PeerStream;
 use crate::compat18::{JoiningStart, joining_range};
 use crate::framer::FrameType;
 use crate::timers::TimerId;
@@ -38,14 +37,12 @@ impl MoQSession {
         if !self.check_peer_tokens(&joining.params.auth_tokens) {
             return;
         }
-        if self.joining_fetches.len() >= MAX_JOINING_FETCHES {
+        if self.requests.joining_streams().len() >= MAX_JOINING_FETCHES {
             let code = RequestErrorCode::EXCESSIVE_LOAD;
             let error = RequestError::new(code, "too many FETCHes wait for a subscription");
             return self.reject_request(joining.stream, FrameType::Fetch, error);
         }
-        self.joining_fetches.push(stream_id);
-        self.peer_streams
-            .insert(stream_id, PeerStream::JoiningFetch(Box::new(joining)));
+        self.requests.add_joining(stream_id, joining);
         let timeout = self.context.settings().joining_fetch_timeout;
         self.arm(TimerId::JoiningFetch(stream_id), timeout);
         self.check_joining_fetches();
@@ -53,7 +50,7 @@ impl MoQSession {
 
     /// Bytes behind the FETCH.
     pub(super) fn on_joining_fetch_data(&mut self, stream_id: StreamId, data: Bytes, fin: bool) {
-        let Some(PeerStream::JoiningFetch(joining)) = self.peer_streams.get_mut(&stream_id) else {
+        let Some(joining) = self.requests.joining(stream_id) else {
             return;
         };
         joining.stream.push(data);
@@ -75,20 +72,21 @@ impl MoQSession {
             Some((_, request)) if !request.accepted || !request.received_updates.is_empty() => {
                 Joined::Waits
             }
-            Some((request_id, _)) => Joined::Ready(*request_id),
+            Some((request_id, _)) => Joined::Ready(request_id),
             // Each request has a stream of its own, so the SUBSCRIBE may come later.
-            None if self.peer_request_ids.may_come(joining_request_id) => Joined::Waits,
+            None if self.requests.may_come(joining_request_id) => Joined::Waits,
             None => Joined::Unknown,
         }
     }
 
     /// After anything that one of them may have waited for.
     pub(super) fn check_joining_fetches(&mut self) {
-        for stream_id in self.joining_fetches.clone() {
-            let Some(PeerStream::JoiningFetch(joining)) = self.peer_streams.get(&stream_id) else {
+        for stream_id in self.requests.joining_streams() {
+            let Some(joining) = self.requests.joining(stream_id) else {
                 continue;
             };
-            match self.find_joined(joining.joining_request_id) {
+            let joining_request_id = joining.joining_request_id;
+            match self.find_joined(joining_request_id) {
                 Joined::Waits => {}
                 Joined::Ready(request_id) => self.resolve_joining_fetch(stream_id, request_id),
                 Joined::Unknown => {
@@ -101,7 +99,7 @@ impl MoQSession {
     }
 
     fn resolve_joining_fetch(&mut self, stream_id: StreamId, request_id: RequestId) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let Track::Publisher(publisher) = &request.track else {
@@ -144,19 +142,9 @@ impl MoQSession {
     }
 
     /// It does not wait any more.
-    pub(super) fn take_joining_fetch(&mut self, stream_id: StreamId) -> Option<Box<JoiningFetch>> {
-        self.joining_fetches.retain(|waiting| *waiting != stream_id);
+    pub(super) fn take_joining_fetch(&mut self, stream_id: StreamId) -> Option<JoiningFetch> {
         self.output.cancel(TimerId::JoiningFetch(stream_id));
-        if !matches!(
-            self.peer_streams.get(&stream_id),
-            Some(PeerStream::JoiningFetch(_))
-        ) {
-            return None;
-        }
-        let Some(PeerStream::JoiningFetch(mut joining)) = self.peer_streams.remove(&stream_id)
-        else {
-            return None;
-        };
+        let mut joining = self.requests.take_joining(stream_id)?;
         joining.stream.limit(&self.context, &mut self.output, true);
         Some(joining)
     }

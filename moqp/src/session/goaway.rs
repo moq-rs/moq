@@ -17,7 +17,7 @@ impl MoQSession {
             return Err(api_error("a client cannot send the server to another URI"));
         }
         let timeout = goaway.timeout.filter(|timeout| !timeout.is_zero());
-        let request_id = goaway_request_id(self.context.version(), self.peer_request_ids.next());
+        let request_id = goaway_request_id(self.context.version(), self.requests.next_peer_id());
         let frame = Frame::Goaway { goaway, request_id };
         let message = self.encode(StreamContext::None, frame)?;
         self.control
@@ -66,7 +66,7 @@ impl MoQSession {
         request_id: RequestId,
         goaway: Goaway,
     ) -> Result<(), Error> {
-        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
         if request.goaway_sent {
             return Err(api_error("a second GOAWAY is not allowed"));
         }
@@ -86,7 +86,7 @@ impl MoQSession {
         };
         let message = self.encode_on_request(request_id, frame)?;
         self.queue_on_request(request_id, message, false);
-        if let Some(request) = self.requests.get_mut(&request_id) {
+        if let Some(request) = self.requests.get_mut(request_id) {
             request.goaway_sent = true;
         }
         if let Some(timeout) = timeout {
@@ -98,7 +98,7 @@ impl MoQSession {
     /// A hint. If the peer means it, it resets the stream later.
     pub(super) fn on_request_goaway(&mut self, request_id: RequestId, goaway: Goaway) {
         let is_from_client = self.context.role() == Role::Server;
-        let Some(request) = self.requests.get_mut(&request_id) else {
+        let Some(request) = self.requests.get_mut(request_id) else {
             return;
         };
         if std::mem::replace(&mut request.goaway_received, true) {
@@ -109,7 +109,7 @@ impl MoQSession {
         }
         let has_ended = request.has_ended_for_application();
         // The application does not know a FETCH that stands in for a fill.
-        if !has_ended && self.fill_of(request_id).is_none() {
+        if !has_ended && self.requests.fill_of(request_id).is_none() {
             self.emit(Event::Control {
                 request_id,
                 message: ControlMessage::Goaway(goaway),

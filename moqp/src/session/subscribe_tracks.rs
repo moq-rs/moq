@@ -42,7 +42,7 @@ impl MoQSession {
         let prefix = subscribe_tracks.track_namespace_prefix.clone();
         self.check_our_prefix(KIND, &prefix, None)?;
         let frame = Frame::SubscribeTracks {
-            request_id: self.next_request_id,
+            request_id: self.requests.next_wire_id(),
             subscribe_tracks,
         };
         self.send_namespace_request(request_id, KIND, prefix, settings, frame)
@@ -54,7 +54,7 @@ impl MoQSession {
     }
 
     pub(super) fn on_publish_blocked(&mut self, request_id: RequestId, blocked: PublishBlocked) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let prefix = &request.full_track_name.track_namespace;

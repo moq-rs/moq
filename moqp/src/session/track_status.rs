@@ -30,7 +30,7 @@ impl MoQSession {
         check_our_tokens(&track_status.params.auth_tokens)?;
         let request = self.new_track_status(&track_status, RequestStream::waiting());
         let frame = Frame::TrackStatus {
-            request_id: self.next_request_id,
+            request_id: self.requests.next_wire_id(),
             track_status,
         };
         let message = self.encode(StreamContext::None, frame)?;
@@ -47,7 +47,7 @@ impl MoQSession {
         if self.check_peer_tokens(&track_status.params.auth_tokens) {
             let request = self
                 .new_track_status(&track_status, stream)
-                .from_peer(wire_id);
+                .of_peer(wire_id);
             self.add_peer_request(request, ControlMessage::TrackStatus(track_status));
         }
     }
@@ -94,7 +94,7 @@ impl MoQSession {
         request_id: RequestId,
         mut notify: crate::PublishStateNotify,
     ) -> Result<(), Error> {
-        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
         let Track::Publisher(publisher) = &request.track else {
             return Err(api_error("only the publisher sends PUBLISH_STATE_NOTIFY"));
         };

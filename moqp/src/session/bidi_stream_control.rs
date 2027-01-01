@@ -91,7 +91,7 @@ impl Request {
     }
 
     /// The peer has made it.
-    pub(super) fn from_peer(mut self, wire_id: u64) -> Self {
+    pub(super) fn of_peer(mut self, wire_id: u64) -> Self {
         self.wire_id = wire_id;
         self
     }
@@ -300,10 +300,7 @@ impl MoQSession {
         if !matches!(request_id, RequestId::Local(_)) {
             return Err(api_error("our own requests have a `RequestId::Local`"));
         }
-        if self.requests.contains_key(&request_id)
-            || self.updates.contains_key(&request_id)
-            || self.paused_requests.contains_key(&request_id)
-        {
+        if self.requests.is_in_use(request_id) || self.paused_requests.contains_key(&request_id) {
             return Err(Error::IdInUse);
         }
         Ok(())
@@ -316,11 +313,7 @@ impl MoQSession {
         self.check_new_id(request_id)
     }
 
-    /// Our next Request ID on the wire. `frame` must have been encoded with it.
-    pub(super) fn use_request_id(&mut self) {
-        self.next_request_id += 2;
-    }
-
+    /// `frame` must have been encoded with our next Request ID.
     pub(super) fn add_our_request(
         &mut self,
         request_id: RequestId,
@@ -328,10 +321,8 @@ impl MoQSession {
         frame: Bytes,
     ) {
         request.is_ours = true;
-        request.wire_id = self.next_request_id;
-        self.use_request_id();
-        self.requests.insert(request_id, request);
-        self.waiting_requests.push_back(request_id);
+        request.wire_id = self.requests.use_wire_id();
+        self.requests.add(request_id, request);
         self.queue_on_request(request_id, frame, false);
         self.open_request_streams();
     }
@@ -339,20 +330,13 @@ impl MoQSession {
     /// As far as there is credit. The control stream goes first.
     pub(super) fn open_request_streams(&mut self) {
         while self.control.is_open()
-            && !self.waiting_requests.is_empty()
+            && self.requests.has_waiting()
             && let Some(stream_id) = self.credit.open_bidi()
+            && let Some((request_id, request)) = self.requests.give_stream(stream_id)
         {
-            let request_id = self.waiting_requests.pop_front();
-            let Some(request_id) = request_id else {
-                break;
-            };
-            let Some(request) = self.requests.get_mut(&request_id) else {
-                continue;
-            };
             let finished = request
                 .stream
                 .open(&self.context, &mut self.output, stream_id);
-            self.request_streams.insert(stream_id, request_id);
             self.track_finished(finished);
             if finished.is_some() {
                 self.remove_request(request_id, ResetStreamErrorCode::CANCELLED);
@@ -381,13 +365,13 @@ impl MoQSession {
         request_id: RequestId,
         frame: Frame,
     ) -> Result<Bytes, Error> {
-        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
         let update = matches!(frame, Frame::RequestUpdateOk(_));
         self.encode(Self::context(request, update), frame)
     }
 
     pub(super) fn queue_on_request(&mut self, request_id: RequestId, message: Bytes, fin: bool) {
-        let Some(request) = self.requests.get_mut(&request_id) else {
+        let Some(request) = self.requests.get_mut(request_id) else {
             return;
         };
         let finished = request
@@ -406,7 +390,7 @@ impl MoQSession {
 
     /// We have nothing more to say.
     pub(super) fn finish_request_stream(&mut self, request_id: RequestId) {
-        if let Some(request) = self.requests.get_mut(&request_id) {
+        if let Some(request) = self.requests.get_mut(request_id) {
             let finished = request.stream.finish(&self.context, &mut self.output);
             self.track_finished(finished);
         }
@@ -417,7 +401,7 @@ impl MoQSession {
     /// What follows a request waits until we have accepted it, and at draft 18
     /// also while too many updates have no answer yet.
     fn may_read(&self, request: &Request) -> bool {
-        let has_room = || request.received_updates.len() < self.max_request_updates;
+        let has_room = || self.requests.has_room_for_update(request);
         (request.is_ours || request.accepted)
             && (has_max_request_updates(self.context.version()) || has_room())
     }
@@ -425,11 +409,11 @@ impl MoQSession {
     pub(super) fn read_request_stream(&mut self, stream_id: StreamId, fin: bool) {
         let mut fin = fin;
         // What a message does may end the request.
-        while let Some(&request_id) = self.request_streams.get(&stream_id)
-            && let Some(request) = self.requests.get(&request_id)
+        while let Some(request_id) = self.requests.by_stream(stream_id)
+            && let Some(request) = self.requests.get(request_id)
         {
             let may_read = self.may_read(request);
-            let Some(request) = self.requests.get_mut(&request_id) else {
+            let Some(request) = self.requests.get_mut(request_id) else {
                 return;
             };
             if std::mem::take(&mut fin) {
@@ -469,7 +453,7 @@ impl MoQSession {
     }
 
     fn on_request_frame(&mut self, request_id: RequestId, frame: Frame) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let is_ours = request.is_ours;
@@ -558,7 +542,7 @@ impl MoQSession {
 
     /// All messages of the peer were read, and no more will come.
     fn on_request_fin(&mut self, request_id: RequestId) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let is_complete = match request.track {
@@ -589,7 +573,7 @@ impl MoQSession {
     }
 
     pub(super) fn on_request_reset(&mut self, request_id: RequestId, code: ResetStreamErrorCode) {
-        let Some(request) = self.requests.get_mut(&request_id) else {
+        let Some(request) = self.requests.get_mut(request_id) else {
             return;
         };
         request.stream.on_receive_ended();
@@ -610,11 +594,11 @@ impl MoQSession {
         code: ResetStreamErrorCode,
     ) {
         self.on_write_complete(stream_id);
-        let Some(request) = self.requests.get_mut(&request_id) else {
+        let Some(request) = self.requests.get_mut(request_id) else {
             return;
         };
         request.stream.reset(&self.context, &mut self.output, code);
-        if let Some(request) = self.requests.get(&request_id)
+        if let Some(request) = self.requests.get(request_id)
             && request.is_served_by_us()
         {
             self.stats_ended(request_id, false);
@@ -630,14 +614,12 @@ impl MoQSession {
         request_id: RequestId,
         code: Option<ResetStreamErrorCode>,
     ) -> Result<(), Error> {
-        if !self.requests.contains_key(&request_id)
-            && self.paused_requests.contains_key(&request_id)
-        {
+        if !self.requests.contains(request_id) && self.paused_requests.contains_key(&request_id) {
             // It has ended, but the application has not seen that.
             self.discard_data(request_id);
             return Ok(());
         }
-        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
         let Some(code) = code else {
             return self.finish_namespace_request(request_id);
         };
@@ -652,7 +634,7 @@ impl MoQSession {
 
     /// Ends both halves without a message, and forgets the request.
     pub(super) fn abandon_request(&mut self, request_id: RequestId, code: ResetStreamErrorCode) {
-        let Some(request) = self.requests.get_mut(&request_id) else {
+        let Some(request) = self.requests.get_mut(request_id) else {
             return;
         };
         request
@@ -670,7 +652,7 @@ impl MoQSession {
         code: ResetStreamErrorCode,
         reason: &str,
     ) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let is_unanswered = request.is_ours && !request.accepted;
@@ -681,7 +663,7 @@ impl MoQSession {
             // For a FETCH with an answer, the end of its stream is the end.
             if self
                 .requests
-                .get(&request_id)
+                .get(request_id)
                 .is_some_and(Request::is_ending)
             {
                 // The application has had the last word already, or knows.
@@ -703,7 +685,7 @@ impl MoQSession {
 
     /// The peer did not accept our request.
     fn on_request_rejected(&mut self, request_id: RequestId, error: RequestError) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let (kind, is_ending) = (request.request, request.is_ending());
@@ -749,23 +731,16 @@ impl MoQSession {
         self.fail_sent_updates(request_id);
         self.stop_receiving(request_id, code);
         self.drop_data_streams(request_id, code);
-        let Some(request) = self.requests.remove(&request_id) else {
+        let Some(request) = self.requests.remove(request_id) else {
             return;
         };
-        for update in request.received_updates {
-            self.updates.remove(&update.request_id);
-        }
         // Its end was an event, not data.
         let paused = self.paused_requests.get(&request_id);
         if paused.is_some_and(PausedData::is_empty) {
             self.paused_requests.remove(&request_id);
         }
-        match request.stream.stream_id() {
-            Some(stream_id) => {
-                self.request_streams.remove(&stream_id);
-                self.early_streams.remove(stream_id);
-            }
-            None => self.waiting_requests.retain(|id| *id != request_id),
+        if let Some(stream_id) = request.stream.stream_id() {
+            self.early_streams.remove(stream_id);
         }
         request.stream.release(&self.context, &mut self.output);
         // A FETCH may have waited for it.

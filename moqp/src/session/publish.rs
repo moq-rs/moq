@@ -51,7 +51,7 @@ impl MoQSession {
             Track::Publisher(TrackPublisher::new(track_alias, largest, &properties)),
         );
         let frame = Frame::Publish {
-            request_id: self.next_request_id,
+            request_id: self.requests.next_wire_id(),
             track_alias,
             publish,
         };
@@ -63,7 +63,7 @@ impl MoQSession {
     }
 
     pub(super) fn on_publish_ok(&mut self, request_id: RequestId, mut ok: PublishOk) {
-        let Some(request) = self.requests.get_mut(&request_id) else {
+        let Some(request) = self.requests.get_mut(request_id) else {
             return;
         };
         request.accepted = true;
@@ -104,7 +104,7 @@ impl MoQSession {
 
     pub(super) fn set_publish_done(&mut self, request_id: RequestId, done: PublishDone) {
         self.stats(request_id, MoQStatsEvent::PublishDone(done.status_code));
-        if let Some(request) = self.requests.get_mut(&request_id)
+        if let Some(request) = self.requests.get_mut(request_id)
             && let Track::Publisher(publisher) = &mut request.track
         {
             publisher.publish_done = Some(done);
@@ -115,7 +115,7 @@ impl MoQSession {
     /// Only when all data streams have ended, because it says how many there
     /// were.
     pub(super) fn send_publish_done(&mut self, request_id: RequestId) {
-        let Some(request) = self.requests.get(&request_id) else {
+        let Some(request) = self.requests.get(request_id) else {
             return;
         };
         let is_on_wire = request.stream.stream_id().is_some();
@@ -202,7 +202,7 @@ impl MoQSession {
             settings,
             Track::Subscriber(subscriber),
         )
-        .from_peer(wire_id);
+        .of_peer(wire_id);
         let message = ControlMessage::Publish(publish);
         let request_id = self.add_peer_request(request, message);
         self.add_alias(request_id, track_alias);
@@ -212,7 +212,7 @@ impl MoQSession {
     /// when the application accepts the PUBLISH.
     fn is_duplicate_publish(&self, publish: &PublishRequest) -> bool {
         allows_one_subscription_per_track(self.context.version())
-            && self.requests.values().any(|request| {
+            && self.requests.iter().any(|(_, request)| {
                 let is_waiting = request.is_ours && !request.accepted;
                 request.is_subscription()
                     && !request.is_publisher()
@@ -224,7 +224,7 @@ impl MoQSession {
 
     pub(super) fn publish_ok(&mut self, request_id: RequestId, ok: PublishOk) -> Result<(), Error> {
         self.check_answer(request_id, FrameType::Publish)?;
-        let request = self.requests.get(&request_id).ok_or(Error::UnknownId)?;
+        let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
         let filter = ok.params.filter;
         check_new_group_request(request, ok.params.new_group_request)?;
         let mut settings = request.settings.clone();
@@ -240,7 +240,7 @@ impl MoQSession {
             self.encode_on_request(
                 request_id,
                 Frame::RequestUpdate {
-                    request_id: self.next_request_id,
+                    request_id: self.requests.next_wire_id(),
                     params: update.clone(),
                 },
             )?;
@@ -248,7 +248,7 @@ impl MoQSession {
 
         self.give_way(&full_track_name);
         self.queue_on_request(request_id, message, false);
-        if let Some(request) = self.requests.get_mut(&request_id) {
+        if let Some(request) = self.requests.get_mut(request_id) {
             request.settings = settings;
             request.accepted = true;
         }
@@ -256,7 +256,7 @@ impl MoQSession {
         self.stats(request_id, MoQStatsEvent::PublishOk);
         let send_ended = |request: &Request| request.stream.has_send_ended();
         if let Some(update) = update
-            && !self.requests.get(&request_id).is_some_and(send_ended)
+            && !self.requests.get(request_id).is_some_and(send_ended)
         {
             self.send_request_update(request_id, None, update)?;
         }
@@ -279,7 +279,7 @@ impl MoQSession {
                 && !request.accepted
                 && request.full_track_name == *full_track_name
         });
-        if let Some((&request_id, _)) = waiting {
+        if let Some((request_id, _)) = waiting {
             let code = RequestErrorCode::DUPLICATE_SUBSCRIPTION;
             self.emit(Event::Control {
                 request_id,
@@ -296,7 +296,7 @@ impl MoQSession {
         publish_done: PublishDone,
     ) {
         let (now, limits) = (self.context.now(), *self.context.settings());
-        let Some(request) = self.requests.get_mut(&request_id) else {
+        let Some(request) = self.requests.get_mut(request_id) else {
             return;
         };
         let timeouts = [
@@ -325,14 +325,14 @@ impl MoQSession {
     }
 
     pub(super) fn on_publish_done_timeout(&mut self, request_id: RequestId) {
-        if let Some(subscriber) = self.subscriber(request_id)
+        if let Some(subscriber) = self.requests.subscriber(request_id)
             && subscriber.misses_streams()
             && let Some(since) = subscriber.publish_done_at
             && let Some(more) = self.more_time(since)
         {
             return self.arm(TimerId::PublishDoneStreamCount(request_id), more);
         }
-        if let Some(request) = self.requests.get_mut(&request_id)
+        if let Some(request) = self.requests.get_mut(request_id)
             && let Track::Subscriber(subscriber) = &mut request.track
         {
             subscriber.is_final = true;
@@ -343,7 +343,7 @@ impl MoQSession {
 
     /// Hands PUBLISH_DONE on when all data streams have ended.
     pub(super) fn check_publish_done(&mut self, request_id: RequestId) {
-        let Some(request) = self.requests.get_mut(&request_id) else {
+        let Some(request) = self.requests.get_mut(request_id) else {
             return;
         };
         let Track::Subscriber(subscriber) = &mut request.track else {
