@@ -30,8 +30,9 @@ pub use namespaces::Namespaces;
 pub use peer::Peer;
 pub use relay_server::RelayServer;
 pub use track::{
-    Mode, Object, Published, Receiver, fetch_all, fetchable, forward, many_streams, publish,
-    publish_and_pause, publish_some, publish_to, serve_fetch, test_track, track_name, write_range,
+    Mode, Object, OpenTrack, Published, Receiver, fetch_all, fetchable, forward, many_streams,
+    publish, publish_and_pause, publish_some, publish_to, serve_fetch, test_track, track_name,
+    write_range,
 };
 pub use transport::IS_WEB_TRANSPORT;
 
@@ -187,8 +188,9 @@ pub async fn serve_next(forwarder: &Forwarder, session: MoQTSession) -> Result<(
 /// For a session that has a track which nobody reads: soon there is no room for it.
 pub fn little_room() -> Config {
     let mut config = Config::default();
-    config.settings.buffering_thresholds.per_session_receive = 256 << 10;
-    config.subscription_receive = 64 << 10;
+    let thresholds = &mut config.settings.buffering_thresholds;
+    thresholds.per_session_receive = 256 << 10;
+    thresholds.per_request_receive = 64 << 10;
     config
 }
 

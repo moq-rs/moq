@@ -90,11 +90,12 @@ impl Forwarder {
         let _subscriber = Subscriber(self, id);
         let mut track = request.accept(ok)?;
         log::info!("a subscriber has come");
+        let mut updates = track.take_updates()?;
         let mut streams = JoinSet::new();
         let mut resets = HashMap::new();
         loop {
             let item = tokio::select! {
-                update = track.next_update() => {
+                update = updates.next() => {
                     let Some(update) = update? else {
                         return Ok(());
                     };

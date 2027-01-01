@@ -33,19 +33,19 @@ impl Fixture {
     }
     async fn send(
         &self,
-        track: &mut TrackPublisher,
+        output: &mut Output,
         t0: Instant,
         opened: &Cell<u64>,
         enabled: bool,
     ) -> Result<()> {
-        let mut forward = enabled || forwarding(track);
+        output.forward |= enabled;
         for i in 0..self.starts.len() {
             let start = self.starts[i];
             let end = self.starts.get(i + 1).copied().unwrap_or(self.data.len());
             let at = t0 + Self::time(start);
             while Instant::now() < at {
                 tokio::select! {
-                    r=update(track,&mut forward)=>r?,
+                    r=output.update()=>r?,
                     _=sleep_until(at)=>break,
                 }
             }
@@ -56,7 +56,7 @@ impl Fixture {
                     self.data.slice(offset..end.min(offset + CHUNK)),
                 )
             });
-            send_group(track, &mut forward, i as u64, chunks).await?;
+            output.send_group(i as u64, chunks).await?;
         }
         Ok(())
     }
@@ -70,22 +70,21 @@ pub(super) async fn test(case: Case, run: &mut Run<'_>, source: &Source) -> Resu
         .set("ts_packaging", "raw 188-byte packets, track ts, subgroup 0");
     let path = source.dir.join("fixture.ts");
     let fixture = Fixture::parse(fs::read(&path)?.into())?;
-    let mut track = source.publish("ts").await?;
+    let mut output = source.publish("ts").await?;
     let subscriber = run.connect("subscriber").await?;
     let opened = Cell::new(0);
     let mut initial = None;
     if !late {
         let subscribe = source.subscribe(&subscriber, "ts");
         tokio::pin!(subscribe);
-        let mut forward = forwarding(&track);
         initial = Some(loop {
             tokio::select! {
                 r=&mut subscribe=>break r?,
-                r=update(&mut track,&mut forward)=>r?,
+                r=output.update()=>r?,
             }
         });
         // The relay may have enabled the track before SUBSCRIBE_OK.
-        ensure!(forward, "track still suppressed after subscription");
+        ensure!(output.forward, "track still suppressed after subscription");
     }
     let t0 = Instant::now();
     let deadline = t0 + SECOND * 30;
@@ -120,9 +119,10 @@ pub(super) async fn test(case: Case, run: &mut Run<'_>, source: &Source) -> Resu
         Ok::<_, anyhow::Error>((objects, bytes, end))
     };
     let send = async {
-        fixture.send(&mut track, t0, &opened, !late).await?;
+        fixture.send(&mut output, t0, &opened, !late).await?;
         sleep_until(t0 + SECOND * 20).await;
-        track.publish_done(PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, ""))?;
+        let done = PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "");
+        output.track.publish_done(done)?;
         Ok::<_, anyhow::Error>(())
     };
     let (_, (mut objects, bytes, end)) =

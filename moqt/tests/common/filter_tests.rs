@@ -86,8 +86,9 @@ fn a_subscription_with_range_filters() {
             join(client.subscribe(request), accept_subscribe(server)).await;
         let mut subscription = subscription.unwrap();
         let publish = async {
+            let mut updates = track.take_updates().unwrap();
             write_group(&mut track, 0).await.unwrap();
-            let update = track.next_update().await.unwrap().unwrap();
+            let update = updates.next().await.unwrap().unwrap();
             update.accept(RequestUpdateOk::default()).unwrap();
             write_group(&mut track, 1).await.unwrap();
             end(track);

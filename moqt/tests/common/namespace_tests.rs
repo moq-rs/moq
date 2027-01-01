@@ -122,7 +122,15 @@ fn a_namespace_until_one_side_ends_it(#[values(Draft18, Draft22)] version: Versi
         let (ours, mut theirs) = published(client, server, "a/b").await;
         ours.publish_namespace_done();
         assert_eq!(theirs.closed().await.unwrap(), Some(CANCELLED));
-        assert!(theirs.next_update().await.unwrap().is_none());
+        assert!(
+            theirs
+                .take_updates()
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // The subscriber does not need it any more.
         let (mut ours, theirs) = published(client, server, "a/b").await;
@@ -141,9 +149,10 @@ fn a_namespace_until_one_side_ends_it(#[values(Draft18, Draft22)] version: Versi
 
         // An update has nothing but new tokens. If it is refused, that is the end.
         let (mut ours, mut theirs) = published(client, server, "a/b").await;
+        let mut updates = theirs.take_updates().unwrap();
         for accept in [true, false] {
             let answer = async {
-                let update = theirs.next_update().await.unwrap().unwrap();
+                let update = updates.next().await.unwrap().unwrap();
                 if accept {
                     update.accept(RequestUpdateOk::default()).unwrap();
                 }
@@ -190,8 +199,9 @@ fn namespaces_come_and_go(
         assert!(theirs.namespace_done(&namespace("live/a")).is_err());
 
         // A new prefix.
+        let mut updates = theirs.take_updates().unwrap();
         let answer = async {
-            let update = theirs.next_update().await.unwrap().unwrap();
+            let update = updates.next().await.unwrap().unwrap();
             assert_eq!(update.params, new_prefix("live/b"));
             update.accept(RequestUpdateOk::default()).unwrap();
             theirs.namespace_done(&namespace("live/b/c")).unwrap();
@@ -408,12 +418,13 @@ fn a_subscription_to_tracks_that_changes(#[values(Draft18, Draft22)] version: Ve
         let mut request = SubscribeTracks::new(namespace("live"));
         request.params.forward = Some(false);
         let (mut ours, mut theirs) = tracks(client, server, request).await;
+        let mut updates = theirs.take_updates().unwrap();
         let mut params = new_prefix("live/a");
         if version == Draft22 {
             params.forward = Some(true);
         }
         let answer = async {
-            let update = theirs.next_update().await.unwrap().unwrap();
+            let update = updates.next().await.unwrap().unwrap();
             assert_eq!(update.params, params);
             update.accept(RequestUpdateOk::default()).unwrap();
             let track = FullTrackName::new(namespace("live/a"), "b");
@@ -426,7 +437,7 @@ fn a_subscription_to_tracks_that_changes(#[values(Draft18, Draft22)] version: Ve
 
         // An update that is refused ends it.
         let refuse = async {
-            let update = theirs.next_update().await.unwrap().unwrap();
+            let update = updates.next().await.unwrap().unwrap();
             let error = RequestError::new(RequestErrorCode::UNAUTHORIZED, "");
             update.reject(error).unwrap();
         };

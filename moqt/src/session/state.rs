@@ -105,6 +105,11 @@ impl Handle {
         inner.with(|state| state.handles += 1);
         Self(inner)
     }
+
+    /// For somebody who does not keep the session alive.
+    pub(super) fn inner(&self) -> &Arc<MoQTSessionRef> {
+        &self.0
+    }
 }
 
 impl std::ops::Deref for Handle {
@@ -150,9 +155,8 @@ pub(crate) enum FrontEnd {
 }
 
 impl FrontEnd {
-    /// `max_items`: see `Config::subscription_receive`.
-    pub(crate) fn handles(max_items: usize) -> Self {
-        Self::Handles(Box::new(Handles::new(max_items)))
+    pub(crate) fn handles() -> Self {
+        Self::Handles(Box::default())
     }
 
     pub(crate) fn raw() -> Self {
@@ -224,7 +228,7 @@ impl SessionState {
         // First, so that no request comes after those that are there.
         let _ = self.core.command(Command::Drain);
         if let FrontEnd::Raw(raw) = &mut self.front {
-            raw.abandon(&mut self.core);
+            raw.abandon();
         }
         self.front.sort(&mut self.core);
         self.core.wake_driver();
@@ -308,7 +312,9 @@ impl SessionState {
 
     /// The driver has nothing more to do.
     pub(crate) fn set_told(&mut self) {
-        if self.core.set_told() {
+        let is_new = self.core.set_told();
+        self.front.sort(&mut self.core);
+        if is_new {
             self.front.finish(&mut self.core);
         }
     }

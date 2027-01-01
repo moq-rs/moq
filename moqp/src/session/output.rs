@@ -212,6 +212,18 @@ impl Output {
         None
     }
 
+    /// Whether an event is there, or the end that nobody has seen.
+    pub(super) fn has_output(&self) -> bool {
+        let is_unseen = matches!(
+            self.state,
+            State::Closed {
+                is_polled: false,
+                ..
+            }
+        );
+        is_unseen || !self.events.is_empty()
+    }
+
     // --- The same by request
 
     pub(super) fn poll_ready(&mut self) -> Option<Ready> {

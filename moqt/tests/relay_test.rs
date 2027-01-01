@@ -305,8 +305,9 @@ async fn a_track_that_is_offered(client: Kind, server: Kind) {
         // Until somebody wants it.
         let ok = track.publish_ok().unwrap();
         let mut forward = ok.params.forward.unwrap_or(true);
+        let mut updates = track.take_updates().unwrap();
         while !forward {
-            let update = track.next_update().await.unwrap().unwrap();
+            let update = updates.next().await.unwrap().unwrap();
             forward = update.params.forward.unwrap_or(forward);
             update.accept(RequestUpdateOk::default()).unwrap();
         }
@@ -413,8 +414,9 @@ async fn only_tracks_that_pass_are_offered(client: Kind, server: Kind) {
         let mut subscription = next_publish(&subscriber).await;
         let ok = track.publish_ok().unwrap();
         let mut forward = ok.params.forward.unwrap_or(true);
+        let mut updates = track.take_updates().unwrap();
         while !forward {
-            let update = track.next_update().await.unwrap().unwrap();
+            let update = updates.next().await.unwrap().unwrap();
             forward = update.params.forward.unwrap_or(forward);
             update.accept(RequestUpdateOk::default()).unwrap();
         }

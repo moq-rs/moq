@@ -182,8 +182,9 @@ pub use error::{Error, TransportError};
 pub use session::{
     Config, FetchHandle, FetchPublisher, FetchStreamPublisher, IncomingRequest, MoQTSession,
     NamespaceEvent, NamespacePublishHandle, PayloadPermit, PublishNamespaceHandle,
-    PublishedNamespace, Request, SessionOutput, StreamPublisher, SubscribeNamespaceHandle,
-    SubscribeTracksHandle, SubscriptionHandle, TrackPublisher, TracksPublishHandle,
+    PublishedNamespace, Request, RequestNotice, RequestNotices, RequestUpdates, SessionOutput,
+    StreamPublisher, SubscribeNamespaceHandle, SubscribeTracksHandle, SubscriptionHandle,
+    TrackPublisher, TracksPublishHandle,
 };
 pub use transport::{Connected, Connection, Transport};
 pub use uri::MoQUri;

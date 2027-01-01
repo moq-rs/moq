@@ -1,13 +1,13 @@
 //! Namespaces that one side has told the other about, with PUBLISH_NAMESPACE.
 
 use moqp::{
-    ControlMessage, Goaway, PublishNamespaceOk, RequestId, RequestUpdate, RequestUpdateOk,
+    ControlMessage, Goaway, PublishNamespaceOk, RequestId, RequestUpdateOk,
     RequestUpdateParameters, ResetStreamErrorCode,
 };
 
-use super::IncomingRequest;
 use super::namespace_request::NamespaceRequest;
 use super::state::Handle;
+use super::{RequestNotices, RequestUpdates};
 use crate::Error;
 
 /// A namespace that we have told the peer about, from
@@ -80,6 +80,16 @@ impl PublishNamespaceHandle {
         self.request.request_update(params).await
     }
 
+    /// Returns where the peer says something about this request itself, for example that it should be made again
+    /// somewhere else.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Api`] if it was taken before.
+    pub fn take_notices(&mut self) -> Result<RequestNotices, Error> {
+        self.request.take_notices()
+    }
+
     /// Asks the subscriber to end this, as
     /// [`SubscriptionHandle::goaway`](super::SubscriptionHandle::goaway) does for a subscription.
     pub fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
@@ -119,10 +129,25 @@ impl PublishedNamespace {
         self.request.closed().await
     }
 
-    /// Waits for the next update that the publisher asks for. Returns `None` when there will be no
-    /// more.
-    pub async fn next_update(&mut self) -> Result<Option<IncomingRequest<RequestUpdate>>, Error> {
-        self.request.next_update().await
+    /// Returns what the publisher wants to change.
+    ///
+    /// Somebody has to read them: an update that waits can hold up everything else on this request.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Api`] if it was taken before.
+    pub fn take_updates(&mut self) -> Result<RequestUpdates, Error> {
+        self.request.take_updates()
+    }
+
+    /// Returns where the peer says something about this request itself, for example that it should be made again
+    /// somewhere else.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Api`] if it was taken before.
+    pub fn take_notices(&mut self) -> Result<RequestNotices, Error> {
+        self.request.take_notices()
     }
 
     /// Asks the publisher to end this, as

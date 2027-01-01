@@ -244,7 +244,8 @@ fn requests_that_were_cancelled(#[values(Draft18, Draft22)] version: Version) {
         let mut track = request.accept(SubscribeOk::default()).unwrap();
         let error = begin(&mut track, 0).await.unwrap_err();
         assert!(matches!(error, Error::DeliveryCancelled(_)), "{error:?}");
-        assert!(track.next_update().await.unwrap().is_none());
+        let mut updates = track.take_updates().unwrap();
+        assert!(updates.next().await.unwrap().is_none());
         drop(track);
         assert!(client.next_event().await_nothing(runtime).await);
         assert!(server.next_event().await_nothing(runtime).await);
@@ -276,8 +277,9 @@ fn updates_and_their_answers(#[values(Draft18, Draft22)] version: Version) {
             params.priority = Some(priority);
             params
         };
+        let mut updates = track.take_updates().unwrap();
         let accept = async |priority| {
-            let update = track.next_update().await.unwrap().unwrap();
+            let update = updates.next().await.unwrap().unwrap();
             assert_eq!(update.params.priority, Some(priority));
             update.accept(RequestUpdateOk::default()).unwrap();
         };
@@ -295,7 +297,7 @@ fn updates_and_their_answers(#[values(Draft18, Draft22)] version: Version) {
         ok.unwrap();
 
         // An update that is dropped is refused, and that ends the subscription.
-        let refuse = async { drop(track.next_update().await) };
+        let refuse = async { drop(updates.next().await) };
         let (result, ()) = join(subscription.request_update(params(10)), refuse).await;
         assert_eq!(code(&result.unwrap_err()), RequestErrorCode::NOT_SUPPORTED);
         while subscription.next().await.unwrap_or(None).is_some() {}
@@ -322,8 +324,9 @@ fn a_publisher_that_updates(#[values(Draft18, Draft22)] version: Version) {
         let (track, mut subscription) = join(publish, accept).await;
         let mut track = track.unwrap();
         let update = track.request_update(RequestUpdateParameters::default());
+        let mut updates = subscription.take_updates().unwrap();
         let accept = async {
-            let update = subscription.next_update().await.unwrap().unwrap();
+            let update = updates.next().await.unwrap().unwrap();
             update.accept(RequestUpdateOk::default()).unwrap();
         };
         join(update, accept).await.0.unwrap();
@@ -472,13 +475,14 @@ async fn whole_session(simulation: &Simulation, step: &AtomicUsize) {
     let (mut subscription, mut track) = subscribed(&client, &server, "a").await;
     at(2);
     let publish = async {
+        let mut updates = track.take_updates().unwrap();
         let mut stream = begin(&mut track, 0).await.unwrap();
         for id in 0..2 {
             let payload = Bytes::from(vec![7; SIZE]);
             stream.object(header(0, id), payload).await.unwrap();
         }
         stream.end_of_subgroup().unwrap();
-        let update = track.next_update().await.unwrap().unwrap();
+        let update = updates.next().await.unwrap().unwrap();
         update.accept(RequestUpdateOk::default()).unwrap();
         track.publish_done(ended()).unwrap();
     };

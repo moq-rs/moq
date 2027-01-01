@@ -106,6 +106,13 @@ impl MoQSession {
             .discard_data(&self.context, &mut self.output, request_id);
     }
 
+    /// Returns `true` if [`poll_event`](sansio::Protocol::poll_event) or
+    /// [`poll_read`](sansio::Protocol::poll_read) has something, for a host that takes the output in
+    /// order.
+    pub fn has_output(&self) -> bool {
+        self.output.has_output() || self.receive.has_data()
+    }
+
     /// [`Event::Closed`] as soon as the session has ended, also if something else still waits.
     pub fn closed(&self) -> Option<Event> {
         self.output.closed()

@@ -128,6 +128,7 @@ async fn main() -> Result<()> {
     let session = util::connect(&args.connect_url, &args.ca, &args.versions).await?;
     let mut subscription = session.subscribe(args.subscribe()).await?;
     log::info!("{:?}", subscription.subscribe_ok());
+    let mut notices = subscription.take_notices()?;
     let mut receiver = TextReceiver::default();
     let is_enough = |received| args.objects.is_some_and(|objects| received >= objects);
     // A new one in each round would miss a signal between two rounds.
@@ -139,7 +140,8 @@ async fn main() -> Result<()> {
                 Some(item) => receiver.on_item(item)?,
                 None => break,
             },
-            // Such as a GOAWAY.
+            // Such as a GOAWAY, for this request or for all of them.
+            Ok(Some(notice)) = notices.next() => log::info!("{notice:?}"),
             event = session.next_event() => match event.context("the session has ended")? {
                 Some(event) => log::info!("{event:?}"),
                 None => break,

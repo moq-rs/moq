@@ -187,6 +187,11 @@ impl EventQueue {
         self.is_full
     }
 
+    /// Whether `pop` has something.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
     /// Whether something of this request waits.
     pub(crate) fn has_events(&self, request_id: RequestId) -> bool {
         self.requests.contains_key(&request_id)

@@ -35,8 +35,7 @@ struct Fragment {
 struct Media<'a> {
     spec: &'a Track,
     file: Bytes,
-    track: TrackPublisher,
-    forward: bool,
+    output: Output,
 }
 impl<'a> Media<'a> {
     async fn open(source: &Source, name: &'static str, spec: &'a Track) -> Result<Self> {
@@ -57,13 +56,8 @@ impl<'a> Media<'a> {
                 );
             }
         }
-        let track = source.publish(name).await?;
-        Ok(Self {
-            forward: forwarding(&track),
-            file,
-            track,
-            spec,
-        })
+        let output = source.publish(name).await?;
+        Ok(Self { spec, file, output })
     }
     async fn send(&mut self, t0: Instant, range: std::ops::Range<usize>) -> Result<()> {
         for g in &self.spec.groups[range] {
@@ -73,7 +67,7 @@ impl<'a> Media<'a> {
                     self.file.slice(f.offset..f.offset + f.bytes),
                 )
             });
-            send_group(&mut self.track, &mut self.forward, g.group, objects).await?;
+            self.output.send_group(g.group, objects).await?;
         }
         Ok(())
     }
@@ -87,15 +81,10 @@ async fn serve(source: &Source, catalog: Bytes) -> Result<()> {
     while let Some(req) = source.publisher.next_request().await? {
         match req {
             Request::Subscribe(r) if r.full_track_name == name => {
-                let mut track = r.accept(SubscribeOk::default())?;
-                send_group(
-                    &mut track,
-                    &mut true,
-                    0,
-                    std::iter::once((Instant::now(), catalog.clone())),
-                )
-                .await?;
-                held.push(track);
+                let mut output = Output::new(r.accept(SubscribeOk::default())?)?;
+                let object = (Instant::now(), catalog.clone());
+                output.send_group(0, std::iter::once(object)).await?;
+                held.push(output);
             }
             Request::Fetch(r) if r.full_track_name == name => {
                 let mut fetch = r.accept(FetchOk::new(AbsoluteLocation::new(0, 0), false))?;
@@ -250,8 +239,8 @@ pub(super) async fn test(case: Case, run: &mut Run<'_>, source: &Source) -> Resu
             let (_sub, v, a) = loop {
                 tokio::select! {
                     result=&mut subscribe=>break result?,
-                    r=update(&mut video.track,&mut video.forward)=>r?,
-                    r=update(&mut audio.track,&mut audio.forward)=>r?,
+                    r=video.output.update()=>r?,
+                    r=audio.output.update()=>r?,
                 }
             };
             let resume = Instant::now();
