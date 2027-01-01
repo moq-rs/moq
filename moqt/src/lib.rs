@@ -181,9 +181,9 @@ pub use moqp as proto;
 pub use error::{Error, TransportError};
 pub use session::{
     Config, FetchHandle, FetchPublisher, FetchStreamPublisher, IncomingRequest, MoQTSession,
-    NamespaceEvent, NamespacePublishHandle, PublishNamespaceHandle, PublishedNamespace, Request,
-    SessionOutput, StreamPublisher, SubscribeNamespaceHandle, SubscribeTracksHandle,
-    SubscriptionHandle, TrackPublisher, TracksPublishHandle,
+    NamespaceEvent, NamespacePublishHandle, PayloadPermit, PublishNamespaceHandle,
+    PublishedNamespace, Request, SessionOutput, StreamPublisher, SubscribeNamespaceHandle,
+    SubscribeTracksHandle, SubscriptionHandle, TrackPublisher, TracksPublishHandle,
 };
 pub use transport::{Connected, Connection, Transport};
 pub use uri::MoQUri;

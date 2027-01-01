@@ -687,20 +687,19 @@ impl Handles {
         }
     }
 
-    /// The same for a piece of the object that was begun.
-    pub(super) fn poll_payload(
+    /// Ready when the stream accepts a piece, whether there is room for it or not.
+    pub(super) fn poll_flushed(
         &mut self,
         core: &mut CoreSession,
         key: StreamKey,
-        payload: &Bytes,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Error>> {
-        // One that is still there comes first.
-        ready!(self.writers.poll_flushed(key, core, cx))?;
-        Poll::Ready(self.write_payload(core, key, payload))
+        self.writers.poll_flushed(key, core, cx)
     }
 
-    fn write_payload(
+    /// Writes a piece of the object that was begun. No other one may wait, see
+    /// [`poll_flushed`](Self::poll_flushed).
+    pub(super) fn write_payload(
         &mut self,
         core: &mut CoreSession,
         key: StreamKey,

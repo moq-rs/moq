@@ -32,7 +32,8 @@ subscribes to live media, or to any other data, over QUIC and WebTransport.
 - **Four transports:** QUIC and WebTransport, each on `quinn` or on Cloudflare's `quiche`. WebTransport and
   native QUIC can share a port.
 - **Safe to cancel.** Any future can be dropped at any time, so all of them can be in a `select!`. A
-  write that was dropped before it was ready has written nothing.
+  write that was dropped before it was ready has written nothing, and with a permit, the data stays
+  with the caller while it waits.
 - **Limits everywhere.** Writing waits for room, and a track that nobody reads does not hold up the
   others.
 - **Tested against others:** [Google's QUICHE and Meta's moxygen][interop].

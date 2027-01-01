@@ -10,7 +10,7 @@ use moqp::{
 
 use super::IncomingRequest;
 use super::state::Handle;
-use super::stream_publisher::ObjectWriter;
+use super::stream_publisher::{ObjectWriter, PayloadPermit};
 use super::subscription_handle::next_update;
 use super::track_publisher::begin_stream;
 use crate::Error;
@@ -195,14 +195,27 @@ impl FetchStreamPublisher {
     /// # Cancel safety
     ///
     /// If the future is dropped before it is ready, nothing of this piece was written. It is lost
-    /// with the future, so keep a clone if the future may be dropped, for example in a `select!`.
-    /// Then send the same piece again, or [`reset`](Self::reset) the stream: an object that is not
-    /// complete cannot be followed by another one.
+    /// with the future, so use [`await_ready_to_consume`](Self::await_ready_to_consume) if the
+    /// future may be dropped, for example in a `select!`. Or keep a clone, and send the same piece
+    /// again, or [`reset`](Self::reset) the stream: an object that is not complete cannot be followed
+    /// by another one.
     ///
     /// Once this has returned `Ok`, do not send the piece again. It goes out in its place, unless
     /// the stream is reset or ends early.
     pub async fn object_payload(&mut self, payload: Bytes) -> Result<(), Error> {
         self.writer.object_payload(payload).await
+    }
+
+    /// Waits until the next piece of an object can be sent, and returns a permit for it. Until then,
+    /// the piece stays with the caller, as with
+    /// [`StreamPublisher::await_ready_to_consume`](super::StreamPublisher::await_ready_to_consume),
+    /// which has an example.
+    ///
+    /// # Cancel safety
+    ///
+    /// If the future is dropped, nothing has changed. The same is true of a permit that is not used.
+    pub async fn await_ready_to_consume(&mut self) -> Result<PayloadPermit<'_>, Error> {
+        self.writer.await_ready_to_consume().await
     }
 
     /// Says that up to `end`, inclusive, there is no object besides those that were sent.
