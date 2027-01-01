@@ -1,6 +1,6 @@
 //! The relay (section 7): it connects those who publish with those who subscribe.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use moqp::{
@@ -12,6 +12,7 @@ use moqp::{
 use crate::timers::Timers;
 use crate::{CacheSettings, ForwarderSettings, MoQCache};
 
+mod fetch;
 mod fetches;
 pub(crate) mod item_queue;
 mod namespaces;
@@ -21,7 +22,7 @@ mod subscribe_namespace;
 mod subscribe_tracks;
 mod tracks;
 
-use fetches::{FetchId, FetchState};
+use fetches::{FetchId, Fetches};
 use namespaces::Namespaces;
 use peers::{Next, Peers, Reader, Request, StatusFor, begins_stream};
 use tracks::Track;
@@ -165,9 +166,7 @@ pub struct MoQRelay {
     namespaces: Namespaces,
 
     cache: Option<MoQCache>,
-    fetches: BTreeMap<FetchId, FetchState>,
-    /// FETCHes that wait for an object of a subscription.
-    waiting_for_live: BTreeSet<FetchId>,
+    fetches: Fetches,
 }
 
 fn control(request_id: RequestId, message: ControlMessage) -> Command {
@@ -200,8 +199,7 @@ impl MoQRelay {
             names: HashMap::new(),
             namespaces: Namespaces::default(),
             cache: settings.cache.map(MoQCache::new),
-            fetches: BTreeMap::new(),
-            waiting_for_live: BTreeSet::new(),
+            fetches: Fetches::default(),
             settings,
         }
     }
@@ -221,7 +219,7 @@ impl MoQRelay {
     pub fn buffered_bytes(&self) -> usize {
         let forwarders = self.tracks.values().flat_map(|track| &track.forwarder);
         let tracks: usize = forwarders.map(|forwarder| forwarder.buffered_bytes()).sum();
-        let fetches: usize = self.fetches.values().map(FetchState::buffered_bytes).sum();
+        let fetches: usize = self.fetches.buffered_bytes();
         let held: usize = self.tracks.values().map(Track::held_bytes).sum();
         tracks + fetches + held
     }
@@ -231,7 +229,7 @@ impl MoQRelay {
     pub(crate) fn counted_bytes(&self) -> usize {
         let forwarders = self.tracks.values().flat_map(|track| &track.forwarder);
         let tracks: usize = forwarders.map(|forwarder| forwarder.counted_bytes()).sum();
-        let fetches: usize = self.fetches.values().map(FetchState::counted_bytes).sum();
+        let fetches: usize = self.fetches.counted_bytes();
         let held: usize = self.tracks.values().map(Track::counted_held_bytes).sum();
         tracks + fetches + held
     }
@@ -243,11 +241,10 @@ impl MoQRelay {
             ("timers", usize::from(self.timers.next().is_some())),
             ("tracks", self.tracks.len()),
             ("names", self.names.len()),
-            ("fetches", self.fetches.len()),
-            ("waiting fetches", self.waiting_for_live.len()),
         ];
         leftovers.extend(self.peers.leftovers());
         leftovers.extend(self.namespaces.leftovers());
+        leftovers.extend(self.fetches.leftovers());
         leftovers.retain(|(_, count)| *count > 0);
         leftovers
     }
@@ -415,8 +412,8 @@ impl MoQRelay {
         };
         match reader {
             Reader::Fetch(fetch) => {
-                if let Some(fetch) = self.fetches.get_mut(&fetch) {
-                    fetch.is_blocked = state == FlowControlState::Blocked;
+                if let Some(fetch) = self.fetches.get_mut(fetch) {
+                    fetch.set_blocked(state == FlowControlState::Blocked);
                 }
             }
             Reader::Subscriber(track, id) => {

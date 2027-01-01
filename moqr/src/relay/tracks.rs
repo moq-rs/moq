@@ -1150,7 +1150,7 @@ impl MoQRelay {
         }
         self.mark_readers(track_id);
         self.arm_track(track_id);
-        if !self.waiting_for_live.is_empty()
+        if self.fetches.is_any_waiting()
             && let Some(track) = self.tracks.get(&track_id)
         {
             let name = track.name.clone();
