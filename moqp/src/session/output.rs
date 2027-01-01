@@ -154,6 +154,11 @@ impl Output {
         self.unread = bytes;
     }
 
+    #[cfg(test)]
+    pub(super) fn buffered(&self) -> (usize, usize) {
+        (self.unsent, self.unread)
+    }
+
     /// The buffers have reached a limit, or are empty enough again.
     pub(super) fn emit_buffered(&mut self, context: &Context) {
         if context.settings().events.stats && !self.is_closed() {

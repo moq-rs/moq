@@ -3,6 +3,8 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use bytes::Bytes;
+
 use super::expected_fetch::{ExpectedFetch, FetchData, FetchKind};
 use super::tracks::{Destination, ReceivedTrack};
 use super::{Ended, MAX_HELD_STREAMS, ReceiveStreams};
@@ -150,19 +152,12 @@ impl ReceiveStreams {
         self.streams.contains_key(&stream_id)
     }
 
-    /// `false`: it is none of ours.
-    pub(in crate::session) fn push(
-        &mut self,
-        context: &Context,
-        stream_id: StreamId,
-        data: bytes::Bytes,
-    ) -> bool {
-        let Some(stream) = self.streams.get_mut(&stream_id) else {
-            return false;
-        };
-        stream.codec.push(data);
-        self.on_data(context);
-        true
+    /// What comes on other streams is thrown away. `read` has to follow.
+    pub(in crate::session) fn push(&mut self, context: &Context, stream_id: StreamId, data: Bytes) {
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
+            stream.codec.push(data);
+            self.on_data(context);
+        }
     }
 
     /// New bytes are in the codec.

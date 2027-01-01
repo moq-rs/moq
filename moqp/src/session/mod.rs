@@ -1,13 +1,27 @@
 //! One session with one peer: the state machine at the center of this crate.
 //!
-//! The modules below each have one part of it. Those with the name of a message handle that message
-//! in both directions. The others:
+//! [`MoQSession`] consists of parts. Each has its own fields, which nobody else can change, and does
+//! not know the others:
+//!
+//! - `context`: the time, the version, and the settings. All parts can read it.
+//! - `output`: the only way out, for actions, events and timers. It also knows whether the session
+//!   has ended.
+//! - `stream_credit`: how many streams we may open.
+//! - `control_streams`: both control streams, and how far the setup and the end are.
+//! - `peer_streams`: streams of the peer that no other part has yet.
+//! - `requests`: all requests, with the names that they have on the wire and for the application.
+//!   The stream of a request is in `request_stream`.
+//! - `send_streams`: the data that we send.
+//! - `receive_streams`: the data that we receive.
+//!
+//! A part gets what it needs as arguments, and returns what has to happen elsewhere. The session
+//! asks one part, and gives the answer to the next. This is in the other modules. Those with the
+//! name of a message handle that message in both directions. The rest:
 //!
 //! - `setup` and `goaway`: how a session begins and ends.
-//! - `streams`: the streams of the peer, from their first byte to their last, and the statistics.
+//! - `streams`: which part gets what arrives on a stream, and the statistics.
 //! - `bidi_stream_control`: what all requests have in common.
-//! - `track_publisher` and `stream_publisher`: the data that we send.
-//! - `track_receive_state` and `fetch_stream`: the data that we receive.
+//! - `track_publisher` and `track_receive_state`: what the data of a track means for its request.
 //! - `fill`: the fills of subscriptions.
 
 pub(crate) mod bidi_stream_control;
@@ -34,6 +48,8 @@ mod streams;
 mod subscribe;
 mod subscribe_namespace;
 mod subscribe_tracks;
+#[cfg(test)]
+mod test;
 mod track_publisher;
 mod track_receive_state;
 mod track_status;
@@ -259,16 +275,11 @@ fn api_error(reason: &'static str) -> Error {
 pub struct MoQSession {
     context: Context,
     output: Output,
-
     credit: StreamCredit,
     control: ControlStreams,
-
     peer_streams: PeerStreams,
-
     requests: Requests,
-
     send: SendStreams,
-
     receive: ReceiveStreams,
 }
 
@@ -379,6 +390,8 @@ impl MoQSession {
             assert_eq!(selection, request.selection().as_ref(), "{request_id:?}");
         }
         self.peer_streams.check();
+        // What `Event::Buffered` says.
+        assert_eq!(self.output.buffered(), self.buffered_bytes());
     }
 
     // --- Output
