@@ -24,6 +24,10 @@ impl MoQSession {
     ///
     /// A request of the peer is only named here after it was taken with
     /// [`poll_request`](Self::poll_request).
+    ///
+    /// [`Ready::Request`] and [`Ready::SessionEvent`] belong to nobody, so any number of tasks may
+    /// wait for them. If one has taken something and more is left, they come again. So it is enough
+    /// to wake one task each time.
     pub fn poll_ready(&mut self) -> Option<Ready> {
         if self.output.drop_dead_updates() {
             self.on_room_for_events(None);
@@ -121,6 +125,16 @@ impl MoQSession {
     /// What the peer has sent in its SETUP. `None`: it has not arrived.
     pub fn peer_setup(&self) -> Option<&Setup> {
         self.control.peer_setup()
+    }
+
+    /// Returns `true` if there is room to begin a stream with data, for a host whose write has failed
+    /// with [`TooFarBehind`](crate::MoQPublishError::TooFarBehind).
+    ///
+    /// Nothing else says so, because there is no stream yet that an
+    /// [`Event::FlowControl`] could name. So look here after each input and each timeout, and after
+    /// a stream was reset, as long as somebody waits.
+    pub fn can_begin_stream(&self) -> bool {
+        self.send.check_room_for_stream(&self.context).is_ok()
     }
 
     /// Returns `true` if there is something for the transport, so that `poll_write` has to be

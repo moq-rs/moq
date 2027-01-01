@@ -112,6 +112,11 @@ impl Pair {
         (pair, client, MoQTSession::new(begun(server_handle)))
     }
 
+    /// Whether the transport says that it has sent something.
+    pub(super) fn set_stuck(&mut self, is_stuck: bool) {
+        self.is_stuck = is_stuck;
+    }
+
     pub(super) fn input(&self, side: usize, input: TransportInput) {
         self.sides[side].inner.with(|state| {
             let input = Timed::new(state.now(), input);
@@ -1281,20 +1286,24 @@ fn a_relay_learns_that_there_is_room() {
     let too_far_behind = Err(MoQPublishError::TooFarBehind.into());
     assert_eq!(write(begin(1)), too_far_behind);
     pair.run();
-    while let Some(output) = relay.try_next() {
-        if output == SessionOutput::HasRoom {
-            assert_eq!(write(begin(1)), too_far_behind);
-        }
+    let has_room = || {
+        let outputs = std::iter::from_fn(|| relay.try_next());
+        let is_room = |output: &SessionOutput| *output == SessionOutput::HasRoom;
+        outputs.filter(is_room).count()
+    };
+    // Nobody is told while there is none, whatever else comes in.
+    for size in 1_200..1_210 {
+        pair.input(SERVER, TransportInput::MaxDatagramSize(Some(size)));
     }
+    assert_eq!(write(begin(2)), too_far_behind);
+    assert_eq!(has_room(), 0);
     pair.is_stuck = false;
     pair.run();
-    let mut outputs = std::iter::from_fn(|| relay.try_next());
-    assert!(outputs.any(|output| output == SessionOutput::HasRoom));
+    assert_eq!(has_room(), 1);
     write(begin(1)).unwrap();
     // Nobody has to be told twice.
     pair.run();
-    let mut outputs = std::iter::from_fn(|| relay.try_next());
-    assert!(!outputs.any(|output| output == SessionOutput::HasRoom));
+    assert_eq!(has_room(), 0);
 }
 
 /// Nobody answers any more, so whoever still waits hears that.

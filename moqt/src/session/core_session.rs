@@ -157,6 +157,13 @@ impl CoreSession {
         self.session.as_ref().is_some_and(|it| it.has_output())
     }
 
+    /// See `MoQSession::can_begin_stream`.
+    pub(super) fn can_begin_stream(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|it| it.can_begin_stream())
+    }
+
     fn on_setup(&mut self, mut setup: Setup) {
         // The core has refused them in SETUP if the transport has them.
         if let Some(uri) = &self.uri {

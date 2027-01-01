@@ -16,7 +16,7 @@ use crate::Error;
 pub(crate) struct Raw {
     /// The core has refused to begin a stream.
     is_waiting: bool,
-    /// There may be room now.
+    /// There is room again, and nobody knows it yet.
     has_room: bool,
     /// Nobody will read any more.
     is_abandoned: bool,
@@ -34,6 +34,12 @@ impl Raw {
             self.finish(core.wakes());
         }
         if core.has_output() {
+            core.wakes().event_received();
+        }
+        // There is one who waits, for all streams together.
+        if self.is_waiting && core.can_begin_stream() {
+            self.is_waiting = false;
+            self.has_room = true;
             core.wakes().event_received();
         }
     }
@@ -76,16 +82,8 @@ impl Raw {
         result
     }
 
-    /// There may be room to begin a stream.
-    pub(super) fn on_room(&mut self, wakes: &mut Wakes) {
-        if std::mem::take(&mut self.is_waiting) {
-            self.has_room = true;
-            wakes.event_received();
-        }
-    }
-
     pub(super) fn finish(&mut self, wakes: &mut Wakes) {
-        wakes.event_received();
+        wakes.all_events_received();
     }
 
     /// Nobody reads any more, and nobody will.

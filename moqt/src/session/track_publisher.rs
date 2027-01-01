@@ -243,14 +243,38 @@ impl TrackPublisher {
     }
 }
 
+/// Where a future waits for room to begin a stream. When it is dropped, the others move up.
+struct Place<'a> {
+    handle: &'a Handle,
+    request_id: RequestId,
+    is_waiting: bool,
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        if self.is_waiting {
+            self.handle
+                .handles(|handles, core| handles.drop_beginner(core, self.request_id));
+        }
+    }
+}
+
 /// `item`: what the stream begins with.
 pub(super) async fn begin_stream(
     handle: &Handle,
     request_id: RequestId,
     item: impl Fn(DataStreamId) -> TrackItem,
 ) -> Result<ObjectWriter, Error> {
+    let mut place = Place {
+        handle,
+        request_id,
+        is_waiting: false,
+    };
     let begin = poll_fn(|cx| {
-        handle.handles(|handles, core| handles.poll_begin_stream(core, request_id, &item, cx))
+        let begun =
+            handle.handles(|handles, core| handles.poll_begin_stream(core, request_id, &item, cx));
+        place.is_waiting = begun.is_pending();
+        begun
     });
     let data_stream_id = begin.await?;
     Ok(ObjectWriter::new(

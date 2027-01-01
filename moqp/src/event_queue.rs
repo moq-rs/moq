@@ -229,7 +229,8 @@ impl EventQueue {
 
     // --- By request
 
-    /// What has got its first event since it was asked for.
+    /// What has got its first event since it was asked for. What anybody may take, and not only the
+    /// owner of a request, comes again as long as something is left.
     pub(crate) fn pop_ready(&mut self) -> Option<Ready> {
         self.ready.pop_first()
     }
@@ -255,18 +256,26 @@ impl EventQueue {
             self.discard(request_id);
             return Some(Err(request_id));
         }
-        self.pop_from(Place::Opening(request_id)).map(Ok)
+        let opening = self.pop_from(Place::Opening(request_id));
+        if !self.openings.is_empty() {
+            self.ready.insert(Ready::Request);
+        }
+        opening.map(Ok)
     }
 
     /// Those of no request, with the optional ones.
     pub(crate) fn pop_common(&mut self) -> Option<Timed<Event>> {
         let number = |queue: &VecDeque<Numbered>| queue.front().map(|(number, _)| *number);
-        match (number(&self.common), number(&self.optional)) {
+        let event = match (number(&self.common), number(&self.optional)) {
             (Some(common), optional) if optional.is_none_or(|optional| common < optional) => {
                 self.pop_from(Place::Common)
             }
             _ => self.next_optional(),
+        };
+        if !self.common.is_empty() || !self.optional.is_empty() {
+            self.ready.insert(Ready::SessionEvent);
         }
+        event
     }
 
     pub(crate) fn pop_signal(&mut self, request_id: RequestId) -> Option<Timed<Event>> {

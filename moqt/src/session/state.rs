@@ -170,13 +170,6 @@ impl FrontEnd {
         }
     }
 
-    fn on_room(&mut self, core: &mut CoreSession) {
-        match self {
-            Self::Handles(handles) => handles.on_room(core.wakes()),
-            Self::Raw(raw) => raw.on_room(core.wakes()),
-        }
-    }
-
     fn finish(&mut self, core: &mut CoreSession) {
         match self {
             Self::Handles(handles) => handles.finish(core.wakes()),
@@ -282,7 +275,6 @@ impl SessionState {
     ) {
         self.core.handle_input(input, error);
         self.front.sort(&mut self.core);
-        self.front.on_room(&mut self.core);
     }
 
     pub(crate) fn poll_timeout(&mut self) -> Option<Instant> {
@@ -292,7 +284,6 @@ impl SessionState {
     pub(crate) fn handle_timeout(&mut self, now: Instant) {
         self.core.handle_timeout(now);
         self.front.sort(&mut self.core);
-        self.front.on_room(&mut self.core);
     }
 
     /// At once, whatever is still open.

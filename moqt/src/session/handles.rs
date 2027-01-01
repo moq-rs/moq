@@ -51,7 +51,8 @@ impl Default for Handles {
 impl Handles {
     // --- What is removed can still have the waker of a future that is gone.
 
-    fn remove_track(&mut self, request_id: RequestId, wakes: &mut Wakes) {
+    fn remove_track(&mut self, request_id: RequestId, core: &mut CoreSession) {
+        let wakes = core.wakes();
         if let Some(track) = self.tracks.remove(&request_id) {
             track.retire(wakes);
             // Their answers do not come any more.
@@ -63,7 +64,7 @@ impl Handles {
                 is_kept
             });
         }
-        self.writers.remove_beginner(request_id, wakes);
+        self.writers.remove_beginner(request_id, core);
     }
 
     fn remove_answer(&mut self, request_id: RequestId, wakes: &mut Wakes) {
@@ -109,6 +110,11 @@ impl Handles {
 
     /// Gives everybody what they wait for, or wakes them if it can stay in the core.
     pub(super) fn sort(&mut self, core: &mut CoreSession) {
+        self.sort_output(core);
+        self.writers.wake_beginner(core);
+    }
+
+    fn sort_output(&mut self, core: &mut CoreSession) {
         while let Some(ready) = core.poll_ready() {
             match ready {
                 Ready::Request => {
@@ -261,7 +267,7 @@ impl Handles {
             track.cancelled = Some(code.unwrap_or(ResetStreamErrorCode::CANCELLED));
             track.is_finished = code.is_none();
             track.wake_all(core.wakes());
-            self.writers.wake_beginner(request_id, core.wakes());
+            self.writers.cancel_beginner(request_id, core.wakes());
         }
     }
 
@@ -364,7 +370,7 @@ impl Handles {
         );
         if result.is_err() {
             self.remove_answer(request_id, core.wakes());
-            self.remove_track(request_id, core.wakes());
+            self.remove_track(request_id, core);
         }
         result.map(|()| request_id)
     }
@@ -527,7 +533,7 @@ impl Handles {
         command: Option<Command>,
     ) {
         let had_track = self.tracks.contains_key(&request_id);
-        self.remove_track(request_id, core.wakes());
+        self.remove_track(request_id, core);
         self.remove_answer(request_id, core.wakes());
         if let Some(command) = command {
             let _ = self.command(core, command); // An error: it has ended.
@@ -549,11 +555,14 @@ impl Handles {
         request_id: RequestId,
         item: TrackItem,
     ) -> Result<(), Error> {
-        let track = self.tracks.get(&request_id);
-        if let Some(code) = track.and_then(|track| track.cancelled) {
-            return Err(Error::DeliveryCancelled(code));
-        }
+        self.check_not_cancelled(request_id)?;
         self.write(core, request_id, item)
+    }
+
+    fn check_not_cancelled(&self, request_id: RequestId) -> Result<(), Error> {
+        let track = self.tracks.get(&request_id);
+        let code = track.and_then(|track| track.cancelled);
+        code.map_or(Ok(()), |code| Err(Error::DeliveryCancelled(code)))
     }
 
     // --- Requests about namespaces
@@ -640,9 +649,17 @@ impl Handles {
         item: impl FnOnce(DataStreamId) -> TrackItem,
         cx: &mut Context<'_>,
     ) -> Poll<Result<DataStreamId, Error>> {
-        let (key, item) = self.writers.begin(request_id, item);
-        let result = self.publish(core, request_id, item);
-        self.writers.on_begun(key, result, core.wakes(), cx)
+        let (key, item) = self.writers.begin(request_id, item, core.wakes());
+        let result = self.check_not_cancelled(request_id);
+        let result = result.and_then(|()| core.write(request_id, item));
+        // Whether it is the turn of the next one depends on what becomes of this one.
+        self.sort_output(core);
+        self.writers.on_begun(key, result, core, cx)
+    }
+
+    /// The future that has waited for [`poll_begin_stream`](Self::poll_begin_stream) is gone.
+    pub(super) fn drop_beginner(&mut self, core: &mut CoreSession, request_id: RequestId) {
+        self.writers.remove_beginner(request_id, core);
     }
 
     /// Writes `item` and the payload that belongs to it, together and in the poll that is ready.
@@ -717,7 +734,6 @@ impl Handles {
         };
         let result = self.write(core, key.0, item);
         self.on_stream_ended(key.0, Some(kind), core.wakes());
-        self.on_room(core.wakes());
         result
     }
 
@@ -754,11 +770,6 @@ impl Handles {
         }
     }
 
-    /// There may be room to begin a stream.
-    pub(super) fn on_room(&mut self, wakes: &mut Wakes) {
-        self.writers.wake_beginners(wakes);
-    }
-
     // --- The end
 
     /// Wakes everybody.
@@ -770,8 +781,8 @@ impl Handles {
             wakes.wake(&mut answer.waker);
         }
         self.writers.finish(wakes);
-        wakes.request_received();
-        wakes.event_received();
+        wakes.all_requests_received();
+        wakes.all_events_received();
     }
 
     // --- For tests
