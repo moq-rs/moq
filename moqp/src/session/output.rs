@@ -230,11 +230,6 @@ impl Output {
         self.events.pop_update(request_id)
     }
 
-    /// Whether the data of this request has to wait, since the application does not know it yet.
-    pub(super) fn hold_data(&mut self, request_id: RequestId) -> bool {
-        self.events.hold_data(request_id)
-    }
-
     /// Returns the events that the application does not see.
     pub(super) fn discard(&mut self, request_id: RequestId) -> Vec<Timed<Event>> {
         self.events.discard(request_id)

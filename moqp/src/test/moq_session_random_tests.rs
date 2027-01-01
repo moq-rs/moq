@@ -111,6 +111,14 @@ impl Random {
         }
     }
 
+    /// Each request has an owner that takes its output.
+    pub(super) fn take_by_request(&mut self) {
+        for end in &mut self.pair.ends {
+            let seed = self.choices.next(1 << 30) as u64;
+            end.take_by_request(Choices::random(seed + 1));
+        }
+    }
+
     fn new_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
@@ -708,6 +716,9 @@ fn random_applications(
         let mut random = Random::new(version, 4 * round + part + 1);
         if let Some(max) = PER_REQUEST.get(round as usize % 4) {
             random.pair.limit_unwritten(*max);
+        }
+        if round / 4 % 2 == 1 {
+            random.take_by_request();
         }
         for _ in 0..1_000 {
             random.step();

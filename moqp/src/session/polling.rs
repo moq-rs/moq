@@ -21,18 +21,11 @@ use crate::{Event, Ready, RequestId, Setup, Timed, TrackData};
 impl MoQSession {
     /// What has something to take since the last time that it was empty or reported here.
     ///
-    /// What belongs to a request of the peer comes after the request itself was taken with
+    /// A request of the peer is only named here after it was taken with
     /// [`poll_request`](Self::poll_request).
     pub fn poll_ready(&mut self) -> Option<Ready> {
-        if let Some(ready) = self.output.poll_ready() {
-            return Some(ready);
-        }
-        loop {
-            let request_id = self.receive.poll_ready()?;
-            if !self.output.hold_data(request_id) {
-                return Some(Ready::Data(request_id));
-            }
-        }
+        let ready = self.output.poll_ready();
+        ready.or_else(|| self.receive.poll_ready().map(Ready::Data))
     }
 
     /// The oldest request of the peer that was not taken yet.

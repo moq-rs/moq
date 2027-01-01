@@ -68,12 +68,11 @@ impl Place {
 /// What waits for one request.
 #[derive(Debug, Default)]
 struct RequestEvents {
-    /// The number of its opening. The application does not know the request before it has that.
+    /// The number of its opening. Before the application has that, it cannot accept the request, so
+    /// only a cancellation can follow.
     opening: Option<u64>,
     signals: VecDeque<Numbered>,
     updates: VecDeque<Numbered>,
-    /// There is data too, and it waits for the opening.
-    has_data: bool,
 }
 
 impl RequestEvents {
@@ -84,8 +83,8 @@ impl RequestEvents {
     fn is_cancelled(&self) -> bool {
         let is_cancel = |event: &Event| matches!(event, Event::Cancel { .. });
         self.signals
-            .iter()
-            .any(|(_, event)| is_cancel(&event.message))
+            .front()
+            .is_some_and(|(_, event)| is_cancel(&event.message))
     }
 }
 
@@ -118,7 +117,7 @@ impl EventQueue {
             }
             Place::Update(request_id) => {
                 let request = self.requests.entry(request_id).or_default();
-                if request.updates.is_empty() && request.opening.is_none() {
+                if request.updates.is_empty() {
                     self.ready.insert(Ready::Update(request_id));
                 }
                 request.updates.push_back(numbered);
@@ -196,17 +195,6 @@ impl EventQueue {
         self.pop_from(Place::Update(request_id))
     }
 
-    /// The application does not know this request yet, so it cannot ask for its data. It hears of
-    /// that right after the request.
-    pub(crate) fn hold_data(&mut self, request_id: RequestId) -> bool {
-        let request = self.requests.get_mut(&request_id);
-        let request = request.filter(|request| request.opening.is_some());
-        request.is_some_and(|request| {
-            request.has_data = true;
-            true
-        })
-    }
-
     /// Nobody can answer its updates any more.
     pub(crate) fn on_request_ended(&mut self, request_id: RequestId) {
         let request = self.requests.get(&request_id);
@@ -229,12 +217,6 @@ impl EventQueue {
             Place::Opening(request_id) => {
                 let request = self.requests.get_mut(&request_id)?;
                 let number = request.opening.take()?;
-                // Now the application knows it.
-                let mut ready = |is_ready, entry| is_ready && self.ready.insert(entry);
-                ready(!request.signals.is_empty(), Ready::Signal(request_id));
-                ready(!request.updates.is_empty(), Ready::Update(request_id));
-                ready(request.has_data, Ready::Data(request_id));
-                request.has_data = false;
                 (number, self.openings.remove(&number)?)
             }
             Place::Signal(request_id) => self.requests.get_mut(&request_id)?.signals.pop_front()?,
@@ -321,6 +303,10 @@ impl EventQueue {
             let opening = request.opening;
             assert!(opening.is_none_or(|number| self.openings.contains_key(&number)));
             order.extend(opening.map(|number| (number, Place::Opening(*request_id))));
+            if opening.is_some() {
+                assert!(request.updates.is_empty() && request.signals.len() < 2);
+                assert_eq!(request.is_cancelled(), request.signals.len() == 1);
+            }
             let signals = request.signals.iter();
             order.extend(signals.map(|(number, _)| (*number, Place::Signal(*request_id))));
             let updates = request.updates.iter();

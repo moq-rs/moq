@@ -296,6 +296,9 @@ struct Invariants {
     /// FETCHes that have their answer, and those whose stream has ended.
     answered: BTreeSet<RequestId>,
     data_ended: BTreeSet<RequestId>,
+    /// The application takes the events of a request apart from its data, so it may see the end of
+    /// the data first.
+    takes_apart: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -425,6 +428,8 @@ impl Invariants {
                     }
                     self.end(*request_id);
                 }
+                ControlMessage::Goaway(_) | ControlMessage::PublishStateNotify(_)
+                    if self.takes_apart => {}
                 _ => assert!(self.open.contains_key(request_id), "{event:?}"),
             },
             Event::Cancel { request_id, .. } => self.end(*request_id),
@@ -625,8 +630,27 @@ pub(super) struct Endpoint {
     last_data: Instant,
     /// Takes what waits in any order, one at a time. `None`: as a driver does.
     pub(super) drain: Option<Choices>,
+    /// Takes the output of each request apart, in any order.
+    by_request: Option<ByRequest>,
     /// Of all that came out.
     pub(super) record: Option<Record>,
+}
+
+/// An application in which each request has an owner.
+#[derive(Debug)]
+struct ByRequest {
+    order: Choices,
+    /// Who was told that there is something. Each of them takes what is its own at some time.
+    ready: BTreeSet<Ready>,
+}
+
+impl ByRequest {
+    fn new(order: Choices) -> Self {
+        Self {
+            order,
+            ready: BTreeSet::new(),
+        }
+    }
 }
 
 /// A hash over all output of a session, to compare two builds of it. It costs time, so only some
@@ -698,8 +722,15 @@ impl Endpoint {
             last_output: now,
             last_data: now,
             drain: None,
+            by_request: None,
             record: None,
         }
+    }
+
+    /// Each request has an owner that takes its output.
+    pub(super) fn take_by_request(&mut self, order: Choices) {
+        self.by_request = Some(ByRequest::new(order));
+        self.invariants.takes_apart = true;
     }
 
     pub(super) fn closed(&self) -> Option<(SessionCloseErrorCode, bool)> {
@@ -710,7 +741,8 @@ impl Endpoint {
     }
 
     fn check_time(&mut self, now: Instant, present: Instant) {
-        assert!(self.last_output <= now && now <= present, "{now:?}");
+        let is_in_order = self.invariants.takes_apart || self.last_output <= now;
+        assert!(is_in_order && now <= present, "{now:?}");
         self.last_output = now;
     }
 
@@ -759,6 +791,9 @@ impl Endpoint {
         if let Some(mut order) = self.drain.take() {
             self.poll_in_any_order(present, &mut actions, &mut order);
             self.drain = Some(order);
+        } else if let Some(mut owners) = self.by_request.take() {
+            self.poll_by_request(present, &mut actions, &mut owners);
+            self.by_request = Some(owners);
         } else {
             loop {
                 let mut is_idle = true;
@@ -805,10 +840,66 @@ impl Endpoint {
         }
     }
 
+    /// Until nobody has anything left to take.
+    fn poll_by_request(
+        &mut self,
+        present: Instant,
+        actions: &mut Vec<TransportAction>,
+        owners: &mut ByRequest,
+    ) {
+        loop {
+            while self.poll_action(present, actions) {}
+            assert!(!self.session.has_actions());
+            owners
+                .ready
+                .extend(std::iter::from_fn(|| self.session.poll_ready()));
+            let can_take = |ready: &&Ready| self.reads || !matches!(ready, Ready::Data(_));
+            let ready: Vec<_> = owners.ready.iter().filter(can_take).copied().collect();
+            if ready.is_empty() {
+                break;
+            }
+            let next = ready[owners.order.next(ready.len())];
+            let event = match next {
+                Ready::Request => self.session.poll_request(),
+                Ready::SessionEvent => self.session.poll_session_event(),
+                Ready::Signal(request_id) => self.session.poll_request_event(request_id),
+                Ready::Update(request_id) => self.session.poll_request_update(request_id),
+                Ready::Data(request_id) => {
+                    match self.session.poll_request_data(request_id) {
+                        Some(data) => self.take_data(data, present),
+                        None => assert!(owners.ready.remove(&next)),
+                    }
+                    continue;
+                }
+            };
+            match event {
+                Some(event) => self.take_event(event, present),
+                None => assert!(owners.ready.remove(&next)),
+            }
+        }
+        // Nobody was forgotten. What the others do not read does not hold back the end.
+        if self.reads && self.closed().is_none() {
+            assert_eq!(self.session.poll_read(), None);
+            let last = self.session.poll_event();
+            assert_eq!(
+                last.as_ref().map(|it| &it.message),
+                self.session.closed().as_ref()
+            );
+            if let Some(last) = last {
+                self.take_event(last, present);
+            }
+        }
+    }
+
     fn poll_event(&mut self, present: Instant) -> bool {
         let Some(event) = self.session.poll_event() else {
             return false;
         };
+        self.take_event(event, present);
+        true
+    }
+
+    fn take_event(&mut self, event: Timed<Event>, present: Instant) {
         assert_eq!(self.closed(), None, "{event:?} after `Closed`");
         if let Some(record) = &mut self.record {
             record.note(Some(event.now), &event.message);
@@ -826,7 +917,6 @@ impl Endpoint {
                 self.events.push(message);
             }
         }
-        true
     }
 
     fn poll_data(&mut self, present: Instant) -> bool {
@@ -836,7 +926,14 @@ impl Endpoint {
         let Some(data) = self.session.poll_read() else {
             return false;
         };
-        assert!(self.last_data <= data.now && data.now <= present);
+        self.take_data(data, present);
+        true
+    }
+
+    fn take_data(&mut self, data: Timed<TrackData>, present: Instant) {
+        // The times of different requests have nothing to do with each other.
+        let is_in_order = self.invariants.takes_apart || self.last_data <= data.now;
+        assert!(is_in_order && data.now <= present);
         self.last_data = data.now;
         assert_eq!(self.closed(), None, "{data:?} after `Closed`");
         if let Some(record) = &mut self.record {
@@ -844,7 +941,6 @@ impl Endpoint {
         }
         self.invariants.on_read(&data.message);
         self.data.push(data.message);
-        true
     }
 
     fn poll_action(&mut self, present: Instant, actions: &mut Vec<TransportAction>) -> bool {
