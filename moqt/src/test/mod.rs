@@ -15,4 +15,6 @@ mod mock_test;
 #[cfg(doctest)]
 mod mode_doctest;
 #[cfg(test)]
+mod receiver_test;
+#[cfg(test)]
 mod state_test;

@@ -29,25 +29,25 @@ use crate::session::{
 };
 use crate::{Error, Runtime};
 
-const CLIENT: usize = 0;
-const SERVER: usize = 1;
+pub(super) const CLIENT: usize = 0;
+pub(super) const SERVER: usize = 1;
 /// The type of the message, in front of it.
 const REQUEST_ERROR: u8 = 0x05;
 const CANCELLED: ResetStreamErrorCode = ResetStreamErrorCode::CANCELLED;
 
-struct Side {
+pub(super) struct Side {
     inner: Arc<MoQTSessionRef>,
     /// By stream: how much the transport has got, and whether that was all.
     written: BTreeMap<StreamId, (u64, bool)>,
-    closed: Option<SessionCloseErrorCode>,
+    pub(super) closed: Option<SessionCloseErrorCode>,
     /// The streams that this side does not read at the moment.
     paused: BTreeSet<StreamId>,
     /// The requests of the peer that this side has answered with a REQUEST_ERROR, in order.
     refusals: Vec<StreamId>,
 }
 
-struct Pair {
-    sides: [Side; 2],
+pub(super) struct Pair {
+    pub(super) sides: [Side; 2],
     /// The transport does not say that it has sent anything.
     is_stuck: bool,
 }
@@ -62,7 +62,7 @@ fn other(stream_id: StreamId) -> StreamId {
 }
 
 impl Pair {
-    fn new(version: Version, config: &Config) -> (Self, MoQTSession, MoQTSession) {
+    pub(super) fn new(version: Version, config: &Config) -> (Self, MoQTSession, MoQTSession) {
         Self::with_modes(version, config)
     }
 
@@ -112,7 +112,7 @@ impl Pair {
         (pair, client, MoQTSession::new(begun(server_handle)))
     }
 
-    fn input(&self, side: usize, input: TransportInput) {
+    pub(super) fn input(&self, side: usize, input: TransportInput) {
         self.sides[side].inner.with(|state| {
             let input = Timed::new(state.now(), input);
             state.handle_input(input, None);
@@ -120,7 +120,7 @@ impl Pair {
     }
 
     /// Until nobody has anything to say.
-    fn run(&mut self) {
+    pub(super) fn run(&mut self) {
         while self.carry(CLIENT) | self.carry(SERVER) {}
         if !self.is_stuck {
             for side in [CLIENT, SERVER] {
@@ -201,28 +201,28 @@ impl Pair {
     }
 
     /// Of answers, tracks and streams that we write.
-    fn leftovers(&self, side: usize) -> [usize; 3] {
+    pub(super) fn leftovers(&self, side: usize) -> [usize; 3] {
         let inner = &self.sides[side].inner;
         inner.handles(|handles, _| handles.leftovers())
     }
 
     #[track_caller]
-    fn assert_empty(&self) {
+    pub(super) fn assert_empty(&self) {
         assert_eq!(self.leftovers(CLIENT), [0; 3]);
         assert_eq!(self.leftovers(SERVER), [0; 3]);
     }
 
     /// The task is gone, but has not closed the session.
-    fn lose_driver(&self, side: usize) {
+    pub(super) fn lose_driver(&self, side: usize) {
         self.sides[side].inner.with(SessionState::set_told);
     }
 }
 
-fn wants(name: &'static str) -> SubscribeRequest {
+pub(super) fn wants(name: &'static str) -> SubscribeRequest {
     SubscribeRequest::new(FullTrackName::new(TrackNamespace::new(["test"]), name))
 }
 
-fn next_subscribe(session: &MoQTSession) -> IncomingRequest<SubscribeRequest> {
+pub(super) fn next_subscribe(session: &MoQTSession) -> IncomingRequest<SubscribeRequest> {
     match now_or_never(session.next_request()).unwrap().unwrap() {
         Request::Subscribe(request) => request,
         request => panic!("{request:?}"),
@@ -230,7 +230,7 @@ fn next_subscribe(session: &MoQTSession) -> IncomingRequest<SubscribeRequest> {
 }
 
 /// The server publishes.
-fn subscribed(
+pub(super) fn subscribed(
     pair: &mut Pair,
     client: &MoQTSession,
     server: &MoQTSession,
@@ -248,7 +248,7 @@ fn subscribed(
     (subscription.unwrap(), track.unwrap())
 }
 
-fn begin(
+pub(super) fn begin(
     track: &mut TrackPublisher,
     group: u64,
 ) -> impl Future<Output = Result<StreamPublisher, Error>> {
@@ -256,22 +256,22 @@ fn begin(
     track.begin_subgroup(group, SubgroupIdFormat::Present(0), None, options)
 }
 
-fn header(group: u64, object: u64) -> ObjectHeader {
+pub(super) fn header(group: u64, object: u64) -> ObjectHeader {
     let mut header = ObjectHeader::new(group, object);
     header.subgroup = Some(0);
     header
 }
 
-fn ended() -> PublishDone {
+pub(super) fn ended() -> PublishDone {
     PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "")
 }
 
-fn zeros(size: usize) -> Bytes {
+pub(super) fn zeros(size: usize) -> Bytes {
     Bytes::from(vec![0; size])
 }
 
 /// The sizes of all complete objects that are there, and how many streams have ended.
-fn received(subscription: &mut SubscriptionHandle) -> (Vec<usize>, usize) {
+pub(super) fn received(subscription: &mut SubscriptionHandle) -> (Vec<usize>, usize) {
     let wakes = Arc::new(Wakes::default());
     let mut open = BTreeMap::new();
     let (mut objects, mut ended) = (Vec::new(), 0);
