@@ -45,7 +45,7 @@ applications, and a relay.
 | Crate | What it is | |
 | --- | --- | --- |
 | [`moqx`](moqx) | **MoQ X Apps.** Command-line applications and shared utilities | [docs](https://docs.rs/moqx) |
-| [`moqt`](moqt) | **For applications.** Async library for sessions over QUIC and WebTransport, for clients and servers | [docs](https://docs.rs/moqt) |
+| [`moqt`](moqt) | **For applications:** an async library for client and server sessions over QUIC and WebTransport. | [docs](https://docs.rs/moqt) |
 | [`moqr`](moqr) | **For relays.** Routing, forwarder and cache, as a Sans-IO library | [docs](https://docs.rs/moqr) |
 | [`moqp`](moqp) | **The protocol.** Types, codec and session, as a Sans-IO library | [docs](https://docs.rs/moqp) |
 
