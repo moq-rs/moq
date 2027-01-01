@@ -10,11 +10,11 @@ use std::task::{Context, Poll, Wake, Waker};
 use bytes::Bytes;
 use moqp::{
     BeginSubgroupOptions, Command, ControlMessage, DataStreamId, Event, FullTrackName, Goaway,
-    MoQPublishError, ObjectHeader, PublishDone, PublishDoneStatusCode, PublishRequest, RequestId,
-    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, Role, SessionCloseErrorCode,
-    StreamId, SubgroupIdFormat, SubscribeNamespace, SubscribeNamespaceOk, SubscribeOk,
-    SubscribeRequest, Timed, TrackData, TrackItem, TrackNamespace, TransportAction, TransportInput,
-    TransportType, Version,
+    MoQPublishError, ObjectHeader, PublishDone, PublishDoneStatusCode, PublishRequest,
+    RequestErrorCode, RequestId, RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode,
+    Role, SessionCloseErrorCode, StreamId, SubgroupIdFormat, SubscribeNamespace,
+    SubscribeNamespaceOk, SubscribeOk, SubscribeRequest, Timed, TrackData, TrackItem,
+    TrackNamespace, TransportAction, TransportInput, TransportType, Version,
 };
 use rstest::rstest;
 use sansio::Protocol;
@@ -31,6 +31,8 @@ use crate::{Error, Runtime};
 
 const CLIENT: usize = 0;
 const SERVER: usize = 1;
+/// The type of the message, in front of it.
+const REQUEST_ERROR: u8 = 0x05;
 const CANCELLED: ResetStreamErrorCode = ResetStreamErrorCode::CANCELLED;
 
 struct Side {
@@ -38,6 +40,8 @@ struct Side {
     /// By stream: how much the transport has got, and whether that was all.
     written: BTreeMap<StreamId, (u64, bool)>,
     closed: Option<SessionCloseErrorCode>,
+    /// The requests of the peer that this side has answered with a REQUEST_ERROR, in order.
+    refusals: Vec<StreamId>,
 }
 
 struct Pair {
@@ -69,6 +73,7 @@ impl Pair {
                 inner,
                 written: BTreeMap::new(),
                 closed: None,
+                refusals: Vec::new(),
             };
             (side, handle)
         });
@@ -143,6 +148,10 @@ impl Pair {
                     let written = self.sides[side].written.entry(stream_id).or_default();
                     written.0 += data.len() as u64;
                     written.1 |= fin;
+                    let is_request = matches!(stream_id, StreamId::Peer(_));
+                    if is_request && data.first() == Some(&REQUEST_ERROR) {
+                        self.sides[side].refusals.push(stream_id);
+                    }
                     let stream_id = other(stream_id);
                     TransportInput::StreamData {
                         stream_id,
@@ -1132,6 +1141,111 @@ fn a_relay_session_that_is_dropped(#[values(Version::Draft18, Version::Draft22)]
         };
         assert!(matches!(error, Error::Request(_)), "{error:?}");
     }
+    let closed = Some(SessionCloseErrorCode::NO_ERROR);
+    assert_eq!(pair.sides[SERVER].closed, closed);
+}
+
+/// The reader had one output, and the rest was still in the core. Each request gets one answer,
+/// in the order of the requests, and what the peer has cancelled gets none.
+#[rstest]
+fn a_relay_session_that_is_dropped_refuses_in_order(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[values(None, Some(0), Some(1))] cancelled: Option<usize>,
+) {
+    let (mut pair, client, relay) = raw_pair(version, &Config::default());
+    let wakes = Arc::new(Wakes::default());
+    let mut publish = pin!(client.publish(PublishRequest::new(wants("p").full_track_name)));
+    assert!(wakes.poll(publish.as_mut()).is_pending());
+    let mut subscribes = ["a", "b"].map(|name| Some(Box::pin(client.subscribe(wants(name)))));
+    for subscribe in subscribes.iter_mut().flatten() {
+        assert!(wakes.poll(subscribe.as_mut()).is_pending());
+    }
+    pair.run();
+    // The PUBLISH was there first. Now `a` is the next output, and `b` is in the core.
+    assert!(matches!(
+        relay.try_next(),
+        Some(SessionOutput::Event(Event::Control {
+            message: ControlMessage::Publish(_),
+            ..
+        }))
+    ));
+    if let Some(cancelled) = cancelled {
+        subscribes[cancelled] = None;
+        pair.run();
+    }
+    drop(relay);
+    pair.run();
+
+    // Whoever has read a request had to answer it. So the PUBLISH ends with the session.
+    let mut refused = 0;
+    for subscribe in subscribes.iter_mut().flatten() {
+        let Poll::Ready(Err(Error::Request(error))) = wakes.poll(subscribe.as_mut()) else {
+            panic!("no answer");
+        };
+        assert_eq!(error.error_code, RequestErrorCode::NOT_SUPPORTED);
+        refused += 1;
+    }
+    let refusals = &pair.sides[SERVER].refusals;
+    assert_eq!(refusals.len(), refused, "{refusals:?}");
+    assert!(refusals.is_sorted(), "{refusals:?}");
+    assert!(pair.sides[SERVER].inner.with(|state| state.is_abandoned()));
+}
+
+/// A request that comes after the drop is not for this relay any more: its peer should go.
+#[rstest]
+fn a_request_after_the_drop(#[values(Version::Draft18, Version::Draft22)] version: Version) {
+    let (mut pair, client, relay) = raw_pair(version, &Config::default());
+    let wakes = Arc::new(Wakes::default());
+    // It keeps the session open.
+    let mut publish = pin!(client.publish(PublishRequest::new(wants("p").full_track_name)));
+    assert!(wakes.poll(publish.as_mut()).is_pending());
+    pair.run();
+    assert!(relay.try_next().is_some());
+    drop(relay);
+    pair.run();
+    let mut subscribe = pin!(client.subscribe(wants("a")));
+    assert!(wakes.poll(subscribe.as_mut()).is_pending());
+    pair.run();
+    let Poll::Ready(Err(Error::Request(error))) = wakes.poll(subscribe.as_mut()) else {
+        panic!("no answer");
+    };
+    assert_eq!(error.error_code, RequestErrorCode::GOING_AWAY);
+    assert_eq!(pair.sides[SERVER].closed, None);
+}
+
+/// Nobody reads the data any more, so its track is cancelled. With nothing else open, the session
+/// closes at once.
+#[rstest]
+fn a_relay_session_that_is_dropped_with_data(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+) {
+    let (mut pair, client, relay) = raw_pair(version, &Config::default());
+    let wakes = Arc::new(Wakes::default());
+    let mut publish = pin!(client.publish(PublishRequest::new(wants("a").full_track_name)));
+    assert!(wakes.poll(publish.as_mut()).is_pending());
+    pair.run();
+    let Some(SessionOutput::Event(Event::Control { request_id, .. })) = relay.try_next() else {
+        panic!("there is a request");
+    };
+    let ok = ControlMessage::PublishOk(Default::default());
+    relay.handle_event(control(request_id, ok)).unwrap();
+    pair.run();
+    let Poll::Ready(Ok(mut track)) = wakes.poll(publish.as_mut()) else {
+        panic!("it was accepted");
+    };
+    let mut stream = now_or_never(begin(&mut track, 0)).unwrap();
+    pair.run();
+    now_or_never(stream.object(header(0, 0), zeros(1000))).unwrap();
+    now_or_never(stream.object(header(0, 1), zeros(1000))).unwrap();
+    pair.run();
+    drop(relay);
+    pair.run();
+    assert!(now_or_never(track.next_update()).unwrap().is_none());
+    let error = now_or_never(stream.object(header(0, 2), zeros(1))).unwrap_err();
+    assert!(
+        matches!(error, Error::DeliveryCancelled(_) | Error::Closed { .. }),
+        "{error:?}"
+    );
     let closed = Some(SessionCloseErrorCode::NO_ERROR);
     assert_eq!(pair.sides[SERVER].closed, closed);
 }
