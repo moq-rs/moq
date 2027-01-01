@@ -415,6 +415,51 @@ fn both_sides_learn_of_the_end(
     simulation.finish();
 }
 
+/// The guide to deadlines says so. Nobody is there any more to hear of the end.
+#[rstest]
+fn closing_takes_a_second_at_most(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(true, false)] is_cut: bool,
+) {
+    let simulation = Simulation::new(&Options::new(version));
+    let (client, server) = simulation.sessions();
+    if is_cut {
+        simulation.up(|up| up.link.lost_per_mille = 1000);
+        simulation.down(|down| down.link.lost_per_mille = 1000);
+    }
+    simulation.runtime.block_on(async {
+        let begin = simulation.runtime.now();
+        client.close().await;
+        let time = simulation.runtime.now() - begin;
+        assert!(time <= Duration::from_millis(1100), "{time:?}");
+    });
+    drop((client, server));
+}
+
+/// A limit around `connect`: it says goodbye and nothing more, and the next one can begin.
+#[rstest]
+fn a_connect_with_a_deadline(#[values(Draft18, Draft22)] version: Version) {
+    let mut options = Options::new(version);
+    options.up.lost_per_mille = 1000;
+    let simulation = Simulation::new(&options);
+    let limit = Duration::from_secs(3);
+    let connect = timeout(&simulation.runtime, limit, simulation.connect());
+    let result = simulation.runtime.block_on(connect);
+    assert!(result.is_none(), "{result:?}");
+    let sent_after = |time| {
+        let runtime = &simulation.runtime;
+        runtime.block_on(runtime.sleep(time));
+        simulation.up(|up| up.lost)
+    };
+    let sent = sent_after(SECOND);
+    assert_eq!(sent_after(20 * SECOND), sent, "the connection goes on");
+    simulation.up(|up| up.link.lost_per_mille = 0);
+    let begin = simulation.runtime.now();
+    drop(simulation.sessions());
+    assert!(simulation.runtime.now() - begin < limit);
+    simulation.finish();
+}
+
 /// The keep-alive holds the connection as long as the link works.
 #[rstest]
 fn a_connection_that_is_lost_ends_the_sessions(#[values(Draft18, Draft22)] version: Version) {

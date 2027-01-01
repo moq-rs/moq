@@ -314,6 +314,9 @@ impl<M: Mode> MoQTSession<M> {
     ///
     /// The mode is the one of the type: see [above](Self#which-mode-it-is).
     ///
+    /// If nobody answers at `addr`, this can take 30 seconds, until the transport gives up. For less,
+    /// see [deadlines](crate#deadlines).
+    ///
     /// # Errors
     ///
     /// - [`Error::InvalidUri`] if `uri` is not the URI of a MOQT server.
@@ -413,6 +416,9 @@ impl<M: Mode> MoQTSession<M> {
 
     /// Closes the session at once with a code and a reason for the peer, and waits until it has
     /// been told.
+    ///
+    /// It waits until the code has been sent, and not for an answer. With the transports of this
+    /// crate, that takes a second at most, even if the peer is gone.
     pub async fn close_with(&self, code: SessionCloseErrorCode, reason: impl Into<String>) {
         let reason = reason.into();
         // An error: it has ended already. A client may be gone before it has the code.

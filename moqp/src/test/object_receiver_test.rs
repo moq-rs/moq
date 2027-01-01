@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use bytes::Bytes;
+use rstest::rstest;
 
 use super::is_api_error;
 use super::moq_session_test_common::{A, B, begin, end_of_subgroup, object, payload, track_ended};
@@ -216,6 +217,77 @@ fn what_is_too_large_is_left_out() {
     give(&mut receiver, payload(A, b"a"));
     let whole = format!("live 0.2 {}", "a".repeat(60));
     assert_eq!(read(&mut receiver), [whole]);
+}
+
+/// The limit counts the payload, in the same way for streams and datagrams. What is left out
+/// comes with its length.
+#[rstest]
+fn the_limit_is_the_largest_payload(
+    #[values(true, false)] is_datagram: bool,
+    #[values(0, 1, 100)] limit: usize,
+) {
+    for length in [limit.saturating_sub(1), limit, limit + 1] {
+        let mut receiver = ObjectReceiver::new(limit);
+        let now = Instant::now();
+        let text = "x".repeat(length);
+        if is_datagram {
+            let datagram = TrackItem::Datagram {
+                header: ObjectHeader::new(3, 0),
+                payload: text.clone().into(),
+                last_in_group: false,
+                at: now,
+            };
+            give(&mut receiver, datagram);
+        } else {
+            give(&mut receiver, begin(A, 3));
+            assert_eq!(read(&mut receiver), ["BeginSubgroup"]);
+            give(&mut receiver, object(A, 3, 0, length as u64, now));
+            if length > 0 {
+                give(&mut receiver, payload(A, text.as_bytes()));
+            }
+        }
+        let expected = match length <= limit {
+            true => format!("live 3.0 {text}"),
+            false => format!("too large 3.0: {length}"),
+        };
+        assert_eq!(read(&mut receiver), [expected]);
+    }
+}
+
+/// Whoever gets `TooFarBehind` has to read, so there is something to read. And whoever reads gets
+/// everything in the end, whatever the limit is.
+#[rstest]
+fn there_is_always_something_to_read(#[values(0, 1, 63, 64, 65, 200)] limit: usize) {
+    let mut receiver = ObjectReceiver::new(limit);
+    let now = Instant::now();
+    let mut items = Vec::new();
+    for group in 0..4 {
+        items.push(begin(A, group));
+        items.push(object(A, group, 0, 0, now));
+        items.push(object(A, group, 1, 70, now));
+        items.extend((0..2).map(|_| payload(A, &[b'x'; 35])));
+        items.push(TrackItem::Datagram {
+            header: ObjectHeader::new(group, 2),
+            payload: Bytes::from(vec![b'd'; 80]),
+            last_in_group: false,
+            at: now,
+        });
+        items.push(end_of_subgroup(A));
+    }
+    items.push(track_ended());
+    let mut received = Vec::new();
+    for item in items {
+        while let Err(error) = receiver.consume(REQUEST, item.clone()) {
+            assert_eq!(error, MoQPublishError::TooFarBehind.into());
+            received.push(receiver.poll_read().expect("nothing to read"));
+        }
+    }
+    received.extend(std::iter::from_fn(|| receiver.poll_read()));
+    // For each group its begin, three objects, and its end.
+    assert_eq!(received.len(), 4 * 5 + 1);
+    let is_left_out = |item: &&ReceivedItem| matches!(item, ReceivedItem::TooLarge { .. });
+    let expected = 4 * usize::from(limit < 70) + 4 * usize::from(limit < 80);
+    assert_eq!(received.iter().filter(is_left_out).count(), expected);
 }
 
 #[test]

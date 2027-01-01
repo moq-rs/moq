@@ -135,6 +135,44 @@
 //! | [`SubscribeNamespaceHandle`], [`SubscribeTracksHandle`] | The request is cancelled. Tracks that have come go on |
 //! | [`PublishedNamespace`], [`NamespacePublishHandle`], [`TracksPublishHandle`] | The request ends with an error. `finish` ends it in good order |
 //!
+//! # Deadlines
+//!
+//! No method takes a time limit, because every runtime has a way to set one. What a limit means
+//! follows from the rule above: the future is dropped. So a [`connect`](MoQTSession::connect) that
+//! takes too long ends its connection, and a request is cancelled.
+//!
+//! ```no_run
+//! # use std::{net::SocketAddr, sync::Arc, time::Duration};
+//! # use moqt::{Config, Error, MoQTSession, Runtime, Transport};
+//! use tokio::time::timeout;
+//!
+//! /// `None`: the relay does not answer, so try another one.
+//! async fn try_relay(
+//!     runtime: Arc<dyn Runtime>,
+//!     transport: &dyn Transport,
+//!     addr: SocketAddr,
+//!     uri: &str,
+//! ) -> Option<Result<MoQTSession, Error>> {
+//!     let session = MoQTSession::connect(runtime, transport, addr, uri, Config::default());
+//!     timeout(Duration::from_secs(3), session).await.ok()
+//! }
+//!
+//! /// Lets the open requests end if they do so soon, and closes in any case.
+//! async fn leave(session: MoQTSession) {
+//!     if timeout(Duration::from_secs(5), session.drain()).await.is_err() {
+//!         session.close().await;
+//!     }
+//! }
+//! ```
+//!
+//! | Without a limit of your own | How long it can take |
+//! | --- | --- |
+//! | [`connect`](MoQTSession::connect), [`accept`](MoQTSession::accept) | 30 seconds for QUIC by default, then 10 for WebTransport if it is used, and then 5 for the SETUPs, which is [`setup_timeout`](proto::MoQSettings::setup_timeout) |
+//! | an answer, like the one of [`subscribe`](MoQTSession::subscribe) | as long as the peer wants. For a track that nobody publishes yet, `rendezvous_timeout` in the request says how long a relay may wait |
+//! | [`drain`](MoQTSession::drain) | until the last request has ended, which can be never |
+//! | [`goaway`](MoQTSession::goaway) | the same, or [`Goaway::timeout`](proto::Goaway::timeout) if it is set |
+//! | [`close`](MoQTSession::close) | a second. Call it before the program exits, or the peer waits until its own timeout |
+//!
 //! # Flow control and memory
 //!
 //! Writing waits until there is room, and whoever does not read slows down only the publisher of

@@ -195,8 +195,29 @@ impl MoQTSession<Endpoint> {
     /// What the peer says about a single request comes out of the method `take_notices` of its
     /// handle, for example [`SubscriptionHandle::take_notices`].
     ///
-    /// Nobody has to call this. If too many optional events wait, the oldest ones are thrown away,
-    /// and [`Event::Lost`] counts them.
+    /// # If nobody reads
+    ///
+    /// Nobody has to call this, and the session works without it.
+    ///
+    /// - [`Event::Goaway`] always waits for its reader. There is at most one.
+    /// - Of the optional events, 1,024 or 1 MiB can wait. If there are more, the oldest ones are
+    ///   thrown away, and the next event is [`Event::Lost`] with their number.
+    ///
+    /// Requests, updates, answers and objects are never among them: they do not come from here.
+    ///
+    /// # After [`Event::Lost`]
+    ///
+    /// The session itself has lost nothing. But whatever the application adds up from these events
+    /// is no longer right:
+    ///
+    /// - Totals from [`Event::PublisherStats`] and [`Event::SubscriberStats`] are too low. Begin a new
+    ///   period, or mark this one as incomplete.
+    /// - An [`Event::Delivered`] may never come, so do not wait for a single one.
+    /// - A log of [`Event::Frame`] has a hole.
+    /// - [`Event::Buffered`] says how it is now, so the next one is as good as ever.
+    ///
+    /// If this happens again and again, read in a task of its own, or turn off the events that are not
+    /// needed.
     pub async fn next_event(&self) -> Result<Option<Event>, Error> {
         self.handle
             .wait(&self.handle.signals.event_received, |state| {
