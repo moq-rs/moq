@@ -141,7 +141,7 @@ fn the_end_does_not_wait_for_it() {
     assert_eq!(server.closed_with(), SessionCloseErrorCode::NO_ERROR);
 }
 
-/// A peer that opens all its streams, and sends nothing on them, gets new ones only slowly.
+/// A peer that opens many streams, and sends nothing on them, does not keep them.
 #[test]
 fn streams_come_back() {
     let mut server = Solo::connected(Draft22, Server);
@@ -177,9 +177,12 @@ fn the_other_side() {
     client.input(TransportInput::StopSending { stream_id, code });
     client.input(TransportInput::ResetStream { stream_id, code });
     client.assert_open();
-    let is_cancel = |event: &Event| matches!(event, Event::Cancel { .. });
-    assert_eq!(
-        client.end.events.iter().filter(|it| is_cancel(it)).count(),
-        1
-    );
+    let is_error = |event: &&Event| {
+        let message = match event {
+            Event::Control { message, .. } => message,
+            _ => return false,
+        };
+        matches!(message, ControlMessage::RequestError(_))
+    };
+    assert_eq!(client.end.events.iter().filter(is_error).count(), 1);
 }
