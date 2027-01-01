@@ -7,8 +7,7 @@ use moqp::Version;
 use quinn::crypto::rustls::{NoInitialCipherSuite, QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, IdleTimeout, ServerConfig, TransportConfig, VarInt};
 
-/// Streams of each kind that the peer can have open.
-const MAX_STREAMS: u32 = 1024;
+use crate::transport::MAX_STREAMS;
 
 /// Received data of one stream that waits in `quinn`.
 const STREAM_WINDOW: u32 = 1 << 20;

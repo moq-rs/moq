@@ -51,6 +51,9 @@ use moqp::{Timed, TransportAction, TransportInput, TransportType, Version};
 
 use crate::{MoQUri, TransportError};
 
+/// Streams of each kind that the peer can have open, with our transports.
+pub(crate) const MAX_STREAMS: u32 = 1024;
+
 /// One connection, for one session.
 ///
 /// It carries out the actions of the core, and reports what has happened. What is below it, packets
@@ -69,7 +72,11 @@ use crate::{MoQUri, TransportError};
 /// - report `Written` for all streams: without it, data streams stop after a few KiB, and request
 ///   streams with many messages end;
 /// - report what concerns only one stream as a [`TransportInput`], never as the end of the
-///   connection.
+///   connection;
+/// - let the peer open more streams than
+///   [`max_unread_streams`](moqp::MoQSettings::max_unread_streams). Otherwise streams that nobody
+///   reads can take all the places, and nothing else gets through. The transports of this crate
+///   allow 1,024 of each kind.
 ///
 /// Dropping it ends the connection, if nothing has ended it before.
 pub trait Connection: Debug + Send + 'static {

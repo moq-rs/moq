@@ -30,14 +30,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use moqp::{
-    Command, Goaway, MoQSettings, Role, SessionCloseErrorCode, Setup, TransportType, Version,
+    Command, Goaway, MoQPublishError, MoQSettings, Role, SessionCloseErrorCode, Setup,
+    TransportType, Version,
 };
 
 use self::state::{FrontEnd, Handle, MoQTSessionRef};
 use crate::Runtime;
 use crate::driver::MoQDriver;
 use crate::mode::{self, Endpoint, Mode};
-use crate::transport::{Connection, Transport};
+use crate::transport::{Connection, MAX_STREAMS, Transport};
 use crate::{Error, MoQUri};
 
 pub use self::fetch_handle::FetchHandle;
@@ -75,6 +76,9 @@ pub struct Config {
     /// set here.
     pub setup: Setup,
     /// The limits and timeouts of the session.
+    ///
+    /// [`max_unread_streams`](MoQSettings::max_unread_streams) has to be below 1,024, the streams
+    /// that the peer may have open. If your transport allows fewer, it has to be below those.
     pub settings: MoQSettings,
     /// How many bytes may wait in the handle of a subscription or a FETCH. The default is 256 KiB.
     /// A session in the mode [`Relay`](crate::mode::Relay) has no handles, so it does not use this.
@@ -107,6 +111,10 @@ impl Config {
 
     /// Finds mistakes before anybody hears of us.
     fn check(&self, runtime: &Arc<dyn Runtime>, role: Role) -> Result<(), moqp::Error> {
+        if self.settings.max_unread_streams >= MAX_STREAMS as usize {
+            let reason = "max_unread_streams has to be below the streams that the peer may open";
+            return Err(MoQPublishError::ApiError(reason).into());
+        }
         let version = Version::ALL[0];
         let session = self.begin(runtime.now(), version, role, TransportType::Quic);
         session.map(drop)
