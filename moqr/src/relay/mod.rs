@@ -35,6 +35,9 @@ mod subscribe_tracks;
 mod track_status;
 mod tracks;
 
+#[cfg(test)]
+mod test;
+
 use fetches::{FetchId, Fetches};
 use namespaces::Namespaces;
 use peers::{Next, Peers, Reader, Request, begins_stream};

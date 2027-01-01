@@ -20,6 +20,7 @@ moqt.workspace = true
 moqr.workspace = true
 
 tokio = { workspace = true, features = ["full"] }
+event-listener.workspace = true
 env_logger.workspace = true
 clap = { workspace = true, features = ["env"] }
 chrono.workspace = true

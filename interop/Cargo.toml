@@ -38,6 +38,7 @@ moqt.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 env_logger.workspace = true
+event-listener.workspace = true
 log.workspace = true
 rcgen.workspace = true
 rstest.workspace = true

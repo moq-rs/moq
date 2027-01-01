@@ -103,6 +103,7 @@ pub(super) struct Read {
 
 /// What the publisher has to be told.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // It lives only between two calls.
 pub(super) enum News {
     /// Nobody wants the track, and we can ask for it again.
     Cancel(RequestKey),
@@ -553,7 +554,8 @@ impl Track {
         self.upstream.as_ref().map(|upstream| upstream.key)
     }
 
-    /// Who wants the track first. It is never asked for its own request.
+    /// Who wants the track, or the first of them. A publisher is never asked for a track that it
+    /// wants itself.
     pub(super) fn first_reader(&self) -> Option<SessionId> {
         let waiting = self.waiting.first().map(|waiting| waiting.key.0);
         waiting.or_else(|| Some(self.subscribers.values().next()?.key.0))
