@@ -141,10 +141,67 @@ pub(super) struct Link {
     is_known: bool,
 }
 
+impl<T> SessionMessage<T> {
+    fn map<U>(self, into: impl FnOnce(T) -> U) -> SessionMessage<U> {
+        SessionMessage::new(self.session_id, into(self.message))
+    }
+}
+
+/// The bytes of everything that waits, which is all but the cache.
+pub(super) fn waiting_bytes(relay: &MoQRelay) -> usize {
+    let backlog = relay.backlog();
+    backlog.subgroup_bytes
+        + backlog.datagram_bytes
+        + backlog.refused_bytes
+        + backlog.held_bytes
+        + backlog.fetch_bytes
+}
+
+/// A hash over all that the relay tells its sessions, to compare two builds of it.
+pub(super) struct Record {
+    start: Instant,
+    pub(super) hash: u64,
+    pub(super) entries: u64,
+}
+
+impl Record {
+    pub(super) fn new(start: Instant) -> Self {
+        Self {
+            start,
+            hash: 0xCBF2_9CE4_8422_2325,
+            entries: 0,
+        }
+    }
+
+    /// FNV-1a, which is the same everywhere.
+    fn add(&mut self, text: &str) {
+        for byte in text.bytes() {
+            self.hash = (self.hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3);
+        }
+    }
+
+    fn note(&mut self, now: Instant, output: &impl std::fmt::Debug) {
+        self.entries += 1;
+        self.add(&format!("{:?} ", now - self.start));
+        // An `Instant` is another one in each run.
+        let text = format!("{output:?}");
+        let mut parts = text.split("Instant {");
+        self.add(parts.next().unwrap_or_default());
+        for part in parts {
+            self.add(part.split_once('}').map_or("", |(_, rest)| rest));
+        }
+    }
+}
+
 pub(super) struct Net {
     pub(super) relay: MoQRelay,
     pub(super) links: Vec<Link>,
     pub(super) now: Instant,
+    /// It costs time, so only some tests keep one.
+    pub(super) record: Option<Record>,
+    max_cached_bytes: usize,
+    /// The program asks for data before commands, which is the wrong order.
+    pub(super) asks_data_first: bool,
 }
 
 impl Net {
@@ -154,10 +211,14 @@ impl Net {
 
     pub(super) fn with(settings: RelaySettings) -> Self {
         let now = Instant::now();
+        let max_cached_bytes = settings.cache.map_or(0, |cache| cache.max_cached_bytes);
         Self {
             relay: MoQRelay::new(now, settings),
             links: Vec::new(),
             now,
+            record: None,
+            max_cached_bytes,
+            asks_data_first: false,
         }
     }
 
@@ -203,7 +264,7 @@ impl Net {
             is_known: true,
         });
         let link = self.links.len() - 1;
-        self.relay.add_session(SessionId::new(link as u64));
+        assert_eq!(self.relay.add_session(), SessionId(link as u64));
         self.run();
         let events = std::mem::take(&mut self.links[link].events);
         assert!(matches!(&events[..], [Event::Setup(_)]), "{events:?}");
@@ -216,7 +277,7 @@ impl Net {
             assert!(round < 10_000, "it does not come to rest");
             let mut has_moved = false;
             for (index, link) in self.links.iter_mut().enumerate() {
-                let session_id = SessionId::new(index as u64);
+                let session_id = SessionId(index as u64);
                 has_moved |= transfer(
                     &mut link.client,
                     &mut link.server,
@@ -259,9 +320,12 @@ impl Net {
                     has_moved = true;
                 }
             }
-            let links = &mut self.links;
-            self.relay.flush(self.now, |session_id, action| {
+            let (links, record) = (&mut self.links, &mut self.record);
+            let mut run = |session_id: SessionId, action: Timed<RelayAction>| {
                 has_moved = true;
+                if let Some(record) = record {
+                    record.note(action.now, &(session_id, &action.message));
+                }
                 let link = &mut links[session_id.0 as usize];
                 assert!(link.is_known, "{action:?} for a session that is gone");
                 match action.message {
@@ -272,11 +336,35 @@ impl Net {
                         link.server.handle_write(Timed::new(action.now, data))
                     }
                 }
-            });
+            };
+            while self.asks_data_first {
+                let action = match self.relay.poll_write() {
+                    Some(data) => Some(data.message.map(RelayAction::Data)),
+                    None => self.relay.poll_event().map(|command| {
+                        let command = command.message;
+                        command.map(RelayAction::Command)
+                    }),
+                };
+                let Some(SessionMessage {
+                    session_id,
+                    message,
+                }) = action
+                else {
+                    break;
+                };
+                if let Err(error) = run(session_id, Timed::new(self.now, message.clone())) {
+                    self.relay.action_failed(session_id, message, error);
+                }
+            }
+            self.relay.flush(self.now, run);
             // Nobody may ever call it again.
             assert_eq!(self.relay.poll_action(), None);
+            let cached = self.relay.cache().map_or(0, |cache| cache.cached_bytes());
+            assert!(cached <= self.max_cached_bytes, "{cached}");
             // No item is forgotten, and none counts twice.
-            assert_eq!(self.relay.buffered_bytes(), self.relay.counted_bytes());
+            let refused = self.relay.backlog().refused_bytes;
+            let waiting = waiting_bytes(&self.relay) - refused;
+            assert_eq!(waiting, self.relay.counted_bytes());
             if !has_moved {
                 return;
             }
@@ -363,7 +451,7 @@ impl Net {
             }
         }
         assert_eq!(self.relay.num_tracks(), 0);
-        assert_eq!(self.relay.buffered_bytes(), 0);
+        assert_eq!(waiting_bytes(&self.relay), 0);
         let left = self.relay.leftovers();
         assert!(left.is_empty(), "{left:?}");
     }

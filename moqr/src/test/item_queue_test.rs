@@ -4,7 +4,7 @@ use bytes::Bytes;
 use moqp::{DataStreamId, ObjectHeader, TrackItem};
 
 use super::Random;
-use crate::relay::item_queue::ItemQueue;
+use crate::item_queue::ItemQueue;
 
 const S: DataStreamId = DataStreamId::new(1);
 

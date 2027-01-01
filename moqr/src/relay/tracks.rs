@@ -1,37 +1,40 @@
-//! Subscriptions: many for each track, and one to its publisher (7.2 to 7.5).
+//! The tracks of the relay: who reads each of them, who waits for an answer, and the one
+//! subscription to its publisher.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::time::Instant;
 
 use moqp::{
-    AbsoluteLocation, Command, ControlMessage, Extensions, FillParameters, FullTrackName,
-    LocationFilter, MoQPublishError, ObjectHeader, PublishDone, PublishDoneStatusCode, PublishOk,
-    PublishRequest, RequestError, RequestErrorCode, RequestId, RequestUpdate, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, SubscribeOk, SubscribeRequest, TrackConsumer,
-    TrackData, TrackItem, TrackStatus, TrackStatusOk,
+    AbsoluteLocation, DataStreamId, Error, Extensions, FillParameters, FlowControlState,
+    FullTrackName, GroupOrder, LocationFilter, MoQPublishError, ObjectHeader, PublishDone,
+    PublishDoneStatusCode, PublishOk, PublishRequest, RequestError, RequestId, RequestUpdateOk,
+    RequestUpdateParameters, SubscribeOk, SubscribeRange, SubscribeRequest, TrackConsumer,
+    TrackItem, TrackNamespace, TrackProperties,
 };
 
-use super::item_queue::ItemQueue;
-use super::namespaces::TracksSubscriber;
-use super::{
-    MoQRelay, Reader, Request, RequestKey, SessionId, StatusFor, TimerId, TrackId, cancelled,
-};
+use super::{RequestKey, SessionId, TrackId};
 use crate::cache::Verdict;
-use crate::{MoQSubscriptionForwarder, SubscriberId};
+use crate::item_queue::ItemQueue;
+use crate::{ForwarderBacklog, ForwarderSettings, MoQSubscriptionForwarder, SubscriberId};
 
 /// Of the data that waits until the publisher has answered.
 const MAX_HELD_BYTES: usize = 64 << 10;
 
-/// For a PUBLISH that a publisher must have sent already.
-const PUBLISH_TIMEOUT: Duration = Duration::from_secs(2);
+/// All tracks.
+#[derive(Debug, Default)]
+pub(super) struct Tracks {
+    tracks: BTreeMap<TrackId, Track>,
+    /// Those that can get subscribers.
+    names: HashMap<FullTrackName, TrackId>,
+}
 
 #[derive(Debug)]
 pub(super) struct Track {
-    pub(super) name: FullTrackName,
+    name: FullTrackName,
     /// As soon as a publisher has told what the track is like.
-    pub(super) forwarder: Option<MoQSubscriptionForwarder>,
-    pub(super) upstream: Option<Upstream>,
-    pub(super) subscribers: BTreeMap<SubscriberId, Subscriber>,
+    forwarder: Option<MoQSubscriptionForwarder>,
+    upstream: Option<Upstream>,
+    subscribers: BTreeMap<SubscriberId, Subscriber>,
     /// They get their answer when the publisher has given its own.
     waiting: Vec<Waiting>,
     waiting_updates: Vec<WaitingUpdate>,
@@ -46,34 +49,35 @@ pub(super) struct Track {
 }
 
 #[derive(Debug)]
-pub(super) struct Subscriber {
-    pub(super) key: RequestKey,
+struct Subscriber {
+    key: RequestKey,
     /// Their streams end before the subscription does.
-    pub(super) fills: usize,
+    fills: usize,
     done: Option<PublishDone>,
-    group_order: Option<moqp::GroupOrder>,
+    group_order: Option<GroupOrder>,
     /// What a fill gets if it does not say it itself.
     filter: LocationFilter,
 }
 
+/// A SUBSCRIBE without an answer.
 #[derive(Debug)]
-struct Waiting {
-    key: RequestKey,
-    request: SubscribeRequest,
+pub(super) struct Waiting {
+    pub(super) key: RequestKey,
+    pub(super) request: SubscribeRequest,
 }
 
 /// A REQUEST_UPDATE that starts a paused subscription.
 #[derive(Debug)]
-struct WaitingUpdate {
-    key: RequestKey,
-    id: SubscriberId,
-    params: RequestUpdateParameters,
+pub(super) struct WaitingUpdate {
+    pub(super) key: RequestKey,
+    pub(super) id: SubscriberId,
+    pub(super) params: RequestUpdateParameters,
 }
 
 /// Our subscription.
 #[derive(Debug)]
-pub(super) struct Upstream {
-    pub(super) key: RequestKey,
+struct Upstream {
+    key: RequestKey,
     /// It was the publisher who began.
     is_publish: bool,
     is_established: bool,
@@ -88,9 +92,158 @@ pub(super) struct Upstream {
     held: ItemQueue,
 }
 
+/// What a subscriber gets next.
+#[derive(Debug)]
+pub(super) struct Read {
+    pub(super) key: RequestKey,
+    pub(super) item: TrackItem,
+    /// Of the stream that begins here: its last object is there already, since then.
+    pub(super) completed_at: Option<Instant>,
+}
+
+/// What the publisher has to be told.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // It lives only between two calls.
+pub(super) enum News {
+    /// Nobody wants the track, and we can ask for it again.
+    Cancel(RequestKey),
+    Update(RequestKey, RequestUpdateParameters),
+}
+
+/// Data that was held. Whoever waits begins between the two.
+#[derive(Debug)]
+pub(super) struct Released {
+    /// The subscription that it belongs to.
+    pub(super) key: RequestKey,
+    /// Up to the Largest Object. The publisher had sent it before the pause.
+    pub(super) old: Vec<TrackItem>,
+    pub(super) new: Vec<TrackItem>,
+}
+
+/// Who had no answer when the track has ended.
+#[derive(Debug, Default)]
+pub(super) struct Unanswered {
+    pub(super) requests: Vec<RequestKey>,
+    pub(super) updates: Vec<RequestKey>,
+}
+
+impl Tracks {
+    pub(super) fn get(&self, id: TrackId) -> Option<&Track> {
+        self.tracks.get(&id)
+    }
+
+    pub(super) fn get_mut(&mut self, id: TrackId) -> Option<&mut Track> {
+        self.tracks.get_mut(&id)
+    }
+
+    /// The one that can get subscribers.
+    pub(super) fn named(&self, name: &FullTrackName) -> Option<(TrackId, &Track)> {
+        let id = *self.names.get(name)?;
+        Some((id, self.tracks.get(&id)?))
+    }
+
+    /// How many can get subscribers.
+    pub(super) fn num_named(&self) -> usize {
+        self.names.len()
+    }
+
+    /// A new one, which takes the name.
+    pub(super) fn insert(&mut self, id: TrackId, name: FullTrackName) {
+        self.names.insert(name.clone(), id);
+        self.tracks.insert(id, Track::new(name));
+    }
+
+    /// Who comes from now on gets another track. This one goes on for those who have it.
+    pub(super) fn release_name(&mut self, id: TrackId) {
+        if let Some(track) = self.tracks.get(&id)
+            && self.names.get(&track.name) == Some(&id)
+        {
+            self.names.remove(&track.name);
+        }
+    }
+
+    /// Forgets a track that nobody needs. `true`: it is gone.
+    pub(super) fn remove_if_unused(&mut self, id: TrackId) -> bool {
+        let is_unused = self.tracks.get(&id).is_some_and(Track::is_unused);
+        if is_unused {
+            self.release_name(id);
+            self.tracks.remove(&id);
+        }
+        is_unused
+    }
+
+    /// Those in this namespace that have no publisher, the oldest first.
+    pub(super) fn without_publisher(&self, namespace: &TrackNamespace) -> Vec<TrackId> {
+        self.named_where(|track| {
+            track.name.track_namespace.starts_with(namespace) && track.upstream.is_none()
+        })
+    }
+
+    /// Those that can get subscribers, the oldest first.
+    pub(super) fn named_where(&self, is_one: impl Fn(&Track) -> bool) -> Vec<TrackId> {
+        let ids = self.names.values().copied();
+        let mut ids: Vec<_> = ids
+            .filter(|id| self.tracks.get(id).is_some_and(&is_one))
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// This SUBSCRIBE_TRACKS has ended. Returns the tracks that it was waiting for.
+    pub(super) fn remove_offers(&mut self, key: RequestKey) -> Vec<TrackId> {
+        let tracks = self.tracks.iter_mut();
+        tracks
+            .filter_map(|(id, track)| track.waiting_offers.remove(&key).then_some(*id))
+            .collect()
+    }
+
+    /// What waits for the subscribers of each track.
+    pub(super) fn backlogs(&self) -> impl Iterator<Item = ForwarderBacklog> + '_ {
+        let forwarders = self.tracks.values().flat_map(|track| &track.forwarder);
+        forwarders.map(MoQSubscriptionForwarder::backlog)
+    }
+
+    /// What waits for answers of the publishers.
+    pub(super) fn held_bytes(&self) -> usize {
+        let upstreams = self.tracks.values().flat_map(|track| &track.upstream);
+        upstreams.map(|upstream| upstream.held.bytes()).sum()
+    }
+
+    /// Both, from the items themselves.
+    #[cfg(test)]
+    pub(super) fn counted_bytes(&self) -> usize {
+        let forwarders = self.tracks.values().flat_map(|track| &track.forwarder);
+        let tracks: usize = forwarders.map(|forwarder| forwarder.counted_bytes()).sum();
+        let held = self.tracks.values().flat_map(|track| &track.upstream);
+        tracks + held.map(|it| it.held.counted_bytes()).sum::<usize>()
+    }
+
+    /// For tests: what is left.
+    #[cfg(test)]
+    pub(super) fn leftovers(&self) -> [(&'static str, usize); 2] {
+        [("tracks", self.tracks.len()), ("names", self.names.len())]
+    }
+}
+
+pub(super) fn wants_data(request: &SubscribeRequest) -> bool {
+    request.params.forward.unwrap_or(true)
+}
+
 impl Upstream {
+    fn new(key: RequestKey, is_publish: bool, forward: bool, new_group: Option<u64>) -> Self {
+        Self {
+            key,
+            is_publish,
+            is_established: false,
+            forward,
+            update: None,
+            new_group,
+            held: ItemQueue::default(),
+        }
+    }
+
     /// The publisher sends, and what it says is new.
-    pub(super) fn is_live(&self) -> bool {
+    fn is_live(&self) -> bool {
         self.is_established && self.forward && !self.is_resuming()
     }
 
@@ -114,21 +267,25 @@ impl Track {
         }
     }
 
+    pub(super) fn name(&self) -> &FullTrackName {
+        &self.name
+    }
+
+    /// Once a publisher has told them.
+    pub(super) fn extensions(&self) -> Option<&Extensions> {
+        Some(self.forwarder.as_ref()?.extensions())
+    }
+
+    pub(super) fn largest(&self) -> Option<AbsoluteLocation> {
+        self.forwarder.as_ref()?.largest()
+    }
+
     pub(super) fn is_live(&self) -> bool {
         self.upstream.as_ref().is_some_and(Upstream::is_live)
     }
 
-    pub(super) fn held_bytes(&self) -> usize {
-        self.upstream.as_ref().map_or(0, |it| it.held.bytes())
-    }
-
-    #[cfg(test)]
-    pub(super) fn counted_held_bytes(&self) -> usize {
-        let upstream = self.upstream.as_ref();
-        upstream.map_or(0, |it| it.held.counted_bytes())
-    }
-
-    fn is_wanted(&self) -> bool {
+    /// Whether anybody wants data.
+    pub(super) fn is_wanted(&self) -> bool {
         self.waiting.iter().any(|w| wants_data(&w.request))
             || !self.waiting_updates.is_empty()
             || !self.waiting_offers.is_empty()
@@ -139,33 +296,511 @@ impl Track {
         self.waiting.iter().any(|w| w.key.0 == session_id)
             || self.subscribers.values().any(|s| s.key.0 == session_id)
     }
-}
 
-fn wants_data(request: &SubscribeRequest) -> bool {
-    request.params.forward.unwrap_or(true)
-}
-
-/// For the subscribers, when a publisher ends its subscription, or somebody else does.
-fn to_downstream(done: PublishDone) -> PublishDone {
-    match done.status_code {
-        PublishDoneStatusCode::TRACK_ENDED
-        | PublishDoneStatusCode::SUBSCRIPTION_ENDED
-        | PublishDoneStatusCode::EXPIRED
-        | PublishDoneStatusCode::MALFORMED_TRACK => done,
-        // About the session with the publisher.
-        _ => PublishDone::new(PublishDoneStatusCode::INTERNAL_ERROR, done.reason_phrase),
+    fn is_unused(&self) -> bool {
+        self.upstream.is_none() && self.subscribers.is_empty() && self.waiting.is_empty()
     }
-}
 
-/// Whether another publisher could go on.
-fn is_final(code: PublishDoneStatusCode) -> bool {
-    matches!(
-        code,
-        PublishDoneStatusCode::TRACK_ENDED
-            | PublishDoneStatusCode::SUBSCRIPTION_ENDED
-            | PublishDoneStatusCode::EXPIRED
-            | PublishDoneStatusCode::MALFORMED_TRACK
-    )
+    // --- Who waits for an answer
+
+    pub(super) fn add_waiting(&mut self, key: RequestKey, request: SubscribeRequest) {
+        self.waiting.push(Waiting { key, request });
+    }
+
+    pub(super) fn remove_waiting(&mut self, key: RequestKey) {
+        self.waiting.retain(|waiting| waiting.key != key);
+    }
+
+    /// Whose turn it is: the publisher has given its own answer, and sends if they want data.
+    /// Otherwise, the Largest Object could be old.
+    pub(super) fn take_waiting(&mut self) -> Option<Waiting> {
+        if !self.upstream.as_ref()?.is_established {
+            return None;
+        }
+        let is_live = self.is_live();
+        let mut waiting = self.waiting.iter();
+        let index = waiting.position(|w| is_live || !wants_data(&w.request))?;
+        Some(self.waiting.remove(index))
+    }
+
+    /// An update that has to wait because the publisher does not send yet. Otherwise it comes
+    /// back.
+    pub(super) fn hold_update(&mut self, update: WaitingUpdate) -> Option<WaitingUpdate> {
+        // Behind the others, in any case.
+        let is_waiting = self.waiting_updates.iter().any(|it| it.id == update.id);
+        let wants_data = update.params.forward == Some(true);
+        let must_wait = wants_data && !self.is_live() && self.upstream.is_some();
+        if !is_waiting && !must_wait {
+            return Some(update);
+        }
+        self.waiting_updates.push(update);
+        None
+    }
+
+    pub(super) fn take_waiting_update(&mut self) -> Option<WaitingUpdate> {
+        (self.is_live() && !self.waiting_updates.is_empty()).then(|| self.waiting_updates.remove(0))
+    }
+
+    pub(super) fn take_waiting_offers(&mut self) -> BTreeSet<RequestKey> {
+        match self.is_live() {
+            true => std::mem::take(&mut self.waiting_offers),
+            false => BTreeSet::new(),
+        }
+    }
+
+    // --- The subscribers
+
+    /// Its request can be answered. `None`: no publisher has told anything yet.
+    pub(super) fn add_subscriber(
+        &mut self,
+        key: RequestKey,
+        request: &SubscribeRequest,
+    ) -> Option<Result<(SubscriberId, SubscribeOk), RequestError>> {
+        let added = self.forwarder.as_mut()?.add_subscriber(request);
+        if let Ok((id, _)) = &added {
+            let subscriber = Subscriber {
+                key,
+                fills: 0,
+                done: None,
+                group_order: request.params.group_order,
+                filter: request.params.filter.unwrap_or(LocationFilter::None),
+            };
+            self.subscribers.insert(*id, subscriber);
+        }
+        Some(added)
+    }
+
+    /// Our PUBLISH for this session, if it may have one now. [`set_offered`](Self::set_offered)
+    /// says what has become of it.
+    ///
+    /// Only what is published, and not to whoever has it.
+    pub(super) fn offer(
+        &mut self,
+        for_request: RequestKey,
+        forward: bool,
+    ) -> Option<(SubscriberId, PublishRequest)> {
+        let session_id = for_request.0;
+        let upstream = self.upstream.as_ref()?;
+        if !upstream.is_publish || upstream.key.0 == session_id || self.is_known_to(session_id) {
+            return None;
+        }
+        if forward && !self.is_live() {
+            self.waiting_offers.insert(for_request);
+            return None;
+        }
+        let forwarder = self.forwarder.as_mut()?;
+        let mut request = forwarder.publish_request();
+        let id = forwarder.add_publish_subscriber(forward).ok()?;
+        if !forward {
+            request.params.forward = Some(false);
+        }
+        Some((id, request))
+    }
+
+    pub(super) fn set_offered(&mut self, id: SubscriberId, key: RequestKey) {
+        let subscriber = Subscriber {
+            key,
+            fills: 0,
+            done: None,
+            group_order: None,
+            filter: LocationFilter::None,
+        };
+        self.subscribers.insert(id, subscriber);
+    }
+
+    /// The answer to an offer.
+    pub(super) fn publish_ok(
+        &mut self,
+        id: SubscriberId,
+        ok: &PublishOk,
+    ) -> Option<Result<(), RequestError>> {
+        Some(self.forwarder.as_mut()?.publish_ok(id, ok))
+    }
+
+    pub(super) fn update_subscriber(
+        &mut self,
+        id: SubscriberId,
+        params: &RequestUpdateParameters,
+    ) -> Option<Result<RequestUpdateOk, RequestError>> {
+        let updated = self.forwarder.as_mut()?.request_update(id, params);
+        if updated.is_ok()
+            && let (Some(filter), Some(subscriber)) = (params.filter, self.subscribers.get_mut(&id))
+        {
+            subscriber.filter = filter;
+        }
+        Some(updated)
+    }
+
+    pub(super) fn remove_subscriber(&mut self, id: SubscriberId) {
+        self.subscribers.remove(&id);
+        self.waiting_updates.retain(|update| update.id != id);
+        if let Some(forwarder) = &mut self.forwarder {
+            forwarder.remove_subscriber(id);
+        }
+    }
+
+    /// All of them, with their sessions.
+    pub(super) fn subscribers(&self) -> impl Iterator<Item = (SubscriberId, SessionId)> + '_ {
+        let subscribers = self.subscribers.iter();
+        subscribers.map(|(id, subscriber)| (*id, subscriber.key.0))
+    }
+
+    /// What a fill gets, and in which order. `None`: nothing, so there is no stream (3.4).
+    pub(super) fn select_fill(
+        &self,
+        id: SubscriberId,
+        fill: &FillParameters,
+        largest: Option<AbsoluteLocation>,
+    ) -> Option<(SubscribeRange, GroupOrder)> {
+        let subscriber = self.subscribers.get(&id)?;
+        let properties = TrackProperties::try_from(self.extensions()?).unwrap_or_default();
+        let order = fill.group_order.or(subscriber.group_order);
+        let order = order.or(properties.default_publisher_group_order);
+        let filter = fill.filter.unwrap_or(subscriber.filter);
+        let range = moqp::to_fetch_range(filter, largest)?;
+        Some((range, order.unwrap_or_default()))
+    }
+
+    /// A fill begins. Returns the subscription that it belongs to.
+    pub(super) fn begin_fill(&mut self, id: SubscriberId) -> Option<RequestKey> {
+        let subscriber = self.subscribers.get_mut(&id)?;
+        subscriber.fills += 1;
+        Some(subscriber.key)
+    }
+
+    /// A fill has ended. Returns whose it was.
+    pub(super) fn end_fill(&mut self, id: SubscriberId) -> Option<SessionId> {
+        let subscriber = self.subscribers.get_mut(&id)?;
+        subscriber.fills = subscriber.fills.saturating_sub(1);
+        Some(subscriber.key.0)
+    }
+
+    /// Asks for a group that begins now, unless the publisher has been asked already.
+    pub(super) fn request_new_group(&mut self, group: u64) {
+        if let (Some(forwarder), Some(upstream)) = (&mut self.forwarder, &mut self.upstream)
+            && forwarder.new_group_request(group)
+        {
+            upstream.new_group = upstream.new_group.max(Some(group));
+        }
+    }
+
+    // --- What they read
+
+    /// After PUBLISH_DONE, the subscriber is gone.
+    pub(super) fn read(&mut self, id: SubscriberId) -> Option<Read> {
+        let forwarder = self.forwarder.as_mut()?;
+        let subscriber = self.subscribers.get_mut(&id)?;
+        let key = subscriber.key;
+        let done = match forwarder.poll_read(id) {
+            Some(TrackItem::PublishDone(done)) => done,
+            Some(item) => {
+                let completed_at = match &item {
+                    TrackItem::BeginSubgroup { data_stream_id, .. } => {
+                        forwarder.completed_at(id, *data_stream_id)
+                    }
+                    _ => None,
+                };
+                return Some(Read {
+                    key,
+                    item,
+                    completed_at,
+                });
+            }
+            None => subscriber.done.take()?,
+        };
+        if subscriber.fills > 0 {
+            subscriber.done = Some(done);
+            return None;
+        }
+        self.subscribers.remove(&id);
+        Some(Read {
+            key,
+            item: TrackItem::PublishDone(done),
+            completed_at: None,
+        })
+    }
+
+    pub(super) fn flow_control(
+        &mut self,
+        id: SubscriberId,
+        stream: DataStreamId,
+        state: FlowControlState,
+    ) {
+        if let Some(forwarder) = &mut self.forwarder {
+            forwarder.flow_control(id, stream, state);
+        }
+    }
+
+    pub(super) fn delivery_cancelled(&mut self, id: SubscriberId, stream: DataStreamId) {
+        if let Some(forwarder) = &mut self.forwarder {
+            forwarder.delivery_cancelled(id, stream);
+        }
+    }
+
+    /// When something that waits goes stale.
+    pub(super) fn poll_timeout(&self) -> Option<Instant> {
+        self.forwarder.as_ref()?.poll_timeout()
+    }
+
+    pub(super) fn handle_timeout(&mut self, now: Instant) {
+        if let Some(forwarder) = &mut self.forwarder {
+            forwarder.handle_timeout(now);
+        }
+    }
+
+    // --- The publisher
+
+    pub(super) fn upstream_key(&self) -> Option<RequestKey> {
+        self.upstream.as_ref().map(|upstream| upstream.key)
+    }
+
+    /// Who wants the track, or the first of them. A publisher is never asked for a track that it
+    /// wants itself.
+    pub(super) fn first_reader(&self) -> Option<SessionId> {
+        let waiting = self.waiting.first().map(|waiting| waiting.key.0);
+        waiting.or_else(|| Some(self.subscribers.values().next()?.key.0))
+    }
+
+    /// Whether this publisher has had the track and could not keep it.
+    pub(super) fn has_failed(&self, publisher: SessionId) -> bool {
+        self.failed.contains(&publisher)
+    }
+
+    /// Our SUBSCRIBE, for all who want the track now.
+    pub(super) fn subscribe_request(&self) -> SubscribeRequest {
+        let mut request = SubscribeRequest::new(self.name.clone());
+        request.params.filter = Some(LocationFilter::NextObject);
+        if !self.is_wanted() {
+            request.params.forward = Some(false);
+        }
+        let groups = self.waiting.iter();
+        let groups = groups.filter_map(|w| w.request.params.new_group_request);
+        request.params.new_group_request = groups.max();
+        request
+    }
+
+    /// It is out.
+    pub(super) fn set_subscribed(&mut self, key: RequestKey, request: &SubscribeRequest) {
+        let new_group = request.params.new_group_request;
+        self.upstream = Some(Upstream::new(key, false, wants_data(request), new_group));
+    }
+
+    /// A PUBLISH has come. Returns the subscription that it replaces.
+    pub(super) fn set_published(&mut self, key: RequestKey, forward: bool) -> Option<RequestKey> {
+        self.failed.clear();
+        let new = Upstream::new(key, true, forward, None);
+        self.upstream.replace(new).map(|old| old.key)
+    }
+
+    /// `largest` and `extensions`: what the publisher says about the track.
+    pub(super) fn establish(
+        &mut self,
+        largest: Option<AbsoluteLocation>,
+        extensions: Extensions,
+        settings: ForwarderSettings,
+    ) {
+        match &mut self.forwarder {
+            Some(forwarder) => {
+                forwarder.change_source();
+                if let Some(largest) = largest {
+                    forwarder.update_largest(largest);
+                }
+            }
+            None => {
+                let name = self.name.clone();
+                let forwarder = MoQSubscriptionForwarder::with_track(name, largest, extensions);
+                self.forwarder = Some(forwarder.with_settings(settings));
+            }
+        }
+        if let Some(upstream) = &mut self.upstream {
+            upstream.is_established = true;
+        }
+    }
+
+    /// What we have asked for in our SUBSCRIBE counts from now on.
+    pub(super) fn on_subscribed(&mut self) {
+        if let (Some(forwarder), Some(upstream)) = (&mut self.forwarder, &mut self.upstream)
+            && let Some(group) = upstream.new_group.take()
+        {
+            forwarder.new_group_request(group);
+        }
+    }
+
+    pub(super) fn update_largest(&mut self, largest: AbsoluteLocation) {
+        if let Some(forwarder) = &mut self.forwarder {
+            forwarder.update_largest(largest);
+        }
+    }
+
+    /// The publisher has gone, or has refused. `false`: it was not the one of this track.
+    pub(super) fn lose_upstream(&mut self, key: RequestKey) -> bool {
+        if self.upstream_key() != Some(key) {
+            return false;
+        }
+        self.upstream = None;
+        self.failed.insert(key.0);
+        true
+    }
+
+    /// Nobody may use it any more.
+    pub(super) fn take_upstream(&mut self) -> Option<RequestKey> {
+        self.upstream.take().map(|upstream| upstream.key)
+    }
+
+    /// Until another publisher has answered, nobody gets anything.
+    pub(super) fn change_source(&mut self) {
+        if let Some(forwarder) = &mut self.forwarder {
+            forwarder.change_source();
+        }
+    }
+
+    pub(super) fn set_refusal(&mut self, error: RequestError) {
+        self.refusal = Some(error);
+    }
+
+    pub(super) fn take_refusal(&mut self) -> Option<RequestError> {
+        self.refusal.take()
+    }
+
+    pub(super) fn is_refused(&self) -> bool {
+        self.refusal.is_some()
+    }
+
+    /// For the subscribers, the track ends when they have read what is there. Whoever has no
+    /// answer yet has to get one.
+    pub(super) fn end(&mut self, now: Instant, done: PublishDone) -> Unanswered {
+        if let Some(forwarder) = &mut self.forwarder {
+            // It takes the end from anybody.
+            let _ = forwarder.at(now).publish_done(RequestId::Local(0), done);
+        }
+        let waiting = std::mem::take(&mut self.waiting).into_iter();
+        let updates = std::mem::take(&mut self.waiting_updates).into_iter();
+        Unanswered {
+            requests: waiting.map(|waiting| waiting.key).collect(),
+            updates: updates.map(|update| update.key).collect(),
+        }
+    }
+
+    // --- Updates
+
+    /// What has changed for the publisher: whether anybody wants data, and new groups. It counts
+    /// as told from now on. [`set_updating`](Self::set_updating) has to follow an update.
+    pub(super) fn poll_news(&mut self) -> Option<News> {
+        let is_wanted = self.is_wanted();
+        let has_subscribers = !self.subscribers.is_empty() || !self.waiting.is_empty();
+        let upstream = self.upstream.as_mut()?;
+        let key = upstream.key;
+        if !upstream.is_publish && !has_subscribers {
+            self.upstream = None;
+            return Some(News::Cancel(key));
+        }
+        let is_changed = upstream.forward != is_wanted || upstream.new_group.is_some();
+        if !upstream.is_established || upstream.update.is_some() || !is_changed {
+            return None;
+        }
+        let mut params = RequestUpdateParameters::default();
+        params.new_group_request = upstream.new_group.take();
+        params.forward = (upstream.forward != is_wanted).then_some(is_wanted);
+        upstream.forward = is_wanted;
+        Some(News::Update(key, params))
+    }
+
+    /// `is_resuming`: the update starts a paused subscription.
+    pub(super) fn set_updating(&mut self, update: RequestId, is_resuming: bool) {
+        if let Some(upstream) = &mut self.upstream {
+            upstream.update = Some((update, is_resuming));
+        }
+    }
+
+    /// The publisher has answered. `None`: not the update that we wait for.
+    pub(super) fn on_updated(&mut self, key: RequestKey, ok: &RequestUpdateOk) -> Option<Released> {
+        let upstream = self.upstream.as_mut()?;
+        let update = upstream.update.map(|(update, _)| (upstream.key.0, update));
+        if update != Some(key) {
+            return None;
+        }
+        upstream.update = None;
+        if let Some(largest) = ok.largest {
+            self.update_largest(largest);
+        }
+        self.release_held()
+    }
+
+    // --- The data
+
+    /// Whether the subscription has to answer before anything of it goes on.
+    pub(super) fn is_holding(&self, key: RequestKey) -> bool {
+        let upstream = self.upstream.as_ref();
+        upstream.is_some_and(|upstream| upstream.key == key && upstream.is_resuming())
+    }
+
+    /// Returns what was held if that is too much now.
+    pub(super) fn hold(&mut self, item: TrackItem) -> Option<Released> {
+        let upstream = self.upstream.as_mut()?;
+        upstream.held.push(item);
+        if upstream.held.bytes() <= MAX_HELD_BYTES {
+            return None;
+        }
+        // Then without the answer. What we know of the track may be old.
+        upstream.update = upstream.update.map(|(id, _)| (id, false));
+        self.release_held()
+    }
+
+    fn release_held(&mut self) -> Option<Released> {
+        let largest = self.largest();
+        let upstream = self.upstream.as_mut()?;
+        let (old, new) = split_at_largest(upstream.held.take(), largest);
+        Some(Released {
+            key: upstream.key,
+            old,
+            new,
+        })
+    }
+
+    /// One item of the publisher, for all subscribers. Returns the streams of those who have begun
+    /// to read, if this was the end of their subgroup.
+    pub(super) fn write(
+        &mut self,
+        key: RequestKey,
+        item: TrackItem,
+        verdict: Verdict,
+        now: Instant,
+    ) -> Result<Vec<(RequestKey, DataStreamId)>, MoQPublishError> {
+        let Some(forwarder) = &mut self.forwarder else {
+            return Ok(Vec::new());
+        };
+        let mut readers = Vec::new();
+        if let TrackItem::EndOfSubgroup { data_stream_id } = &item {
+            readers = forwarder.readers_of(key.1, *data_stream_id);
+        }
+        if let TrackItem::BeginObject { .. } | TrackItem::Datagram { .. } = &item {
+            self.failed.clear();
+        }
+        let written = match (&item, verdict) {
+            (
+                TrackItem::BeginObject {
+                    data_stream_id,
+                    header,
+                    length,
+                    ..
+                },
+                Verdict::Skip,
+            ) => forwarder
+                .at(now)
+                .skip_object(key.1, *data_stream_id, header, *length),
+            (TrackItem::Datagram { .. }, Verdict::Skip) => Ok(()),
+            _ => forwarder.at(now).consume(key.1, item),
+        };
+        // The session has checked all this.
+        written.map_err(|error| match error {
+            Error::MoQPublishError(error) => error,
+            _ => MoQPublishError::MalformedTrack("the data has no stream"),
+        })?;
+        let subscribers = &self.subscribers;
+        let readers = readers.into_iter();
+        let readers = readers.filter_map(|(id, stream)| Some((subscribers.get(&id)?.key, stream)));
+        Ok(readers.collect())
+    }
 }
 
 /// The data up to the Largest Object, and what comes after it. Each stream keeps its order.
@@ -201,1065 +836,22 @@ fn split_at_largest(
     })
 }
 
-// ---------------------------------------------------------------------------
-// From the subscribers
-
-impl MoQRelay {
-    pub(super) fn forwarder(&mut self, track: TrackId) -> Option<&mut MoQSubscriptionForwarder> {
-        self.tracks.get_mut(&track)?.forwarder.as_mut()
-    }
-
-    /// The one that can get subscribers.
-    pub(super) fn track_named(&self, name: &FullTrackName) -> Option<(TrackId, &Track)> {
-        let id = *self.names.get(name)?;
-        Some((id, self.tracks.get(&id)?))
-    }
-
-    fn open_track(&mut self, name: &FullTrackName) -> TrackId {
-        if let Some(track) = self.names.get(name) {
-            return *track;
-        }
-        let track = TrackId(self.next_id());
-        self.tracks.insert(track, Track::new(name.clone()));
-        self.names.insert(name.clone(), track);
-        track
-    }
-
-    pub(super) fn on_subscribe(&mut self, key: RequestKey, request: SubscribeRequest) {
-        let track_id = self.open_track(&request.full_track_name);
-        let timeout = request.params.rendezvous_timeout.unwrap_or_default();
-        let timeout = timeout.min(self.settings.max_rendezvous_timeout);
-        self.set_request(key, Request::Waiting(track_id));
-        if let Some(track) = self.tracks.get_mut(&track_id) {
-            track.waiting.push(Waiting { key, request });
-            if track.upstream.is_none() && !self.subscribe_upstream(track_id) {
-                self.wait_for_publisher(track_id, key, timeout);
-            }
-        }
-        self.after_track(track_id);
-    }
-
-    /// Nobody publishes the track now.
-    fn wait_for_publisher(&mut self, track: TrackId, key: RequestKey, timeout: Duration) {
-        if timeout.is_zero() {
-            let track_state = self.tracks.get(&track);
-            if track_state.is_some_and(|track| track.refusal.is_some()) {
-                return; // There is a publisher, as for those who came before.
-            }
-            self.remove_request(key);
-            self.on_waiting_gone(track, key);
-            let reason = "nobody publishes this track";
-            return self.reject(key, RequestErrorCode::DOES_NOT_EXIST, reason);
-        }
-        let at = self.now().checked_add(timeout);
-        self.timers
-            .arm(TimerId::Rendezvous(track, key.0, key.1), at);
-    }
-
-    pub(super) fn on_rendezvous_timeout(&mut self, track: TrackId, key: RequestKey) {
-        let is_waiting = |track: &Track| track.upstream.is_none();
-        if self.request(key) == Some(&Request::Waiting(track))
-            && self.tracks.get(&track).is_some_and(is_waiting)
-        {
-            self.remove_request(key);
-            self.on_waiting_gone(track, key);
-            let reason = "nobody has published this track in time";
-            self.reject(key, RequestErrorCode::TIMEOUT, reason);
-        }
-    }
-
-    pub(super) fn on_waiting_gone(&mut self, track_id: TrackId, key: RequestKey) {
-        self.timers
-            .arm(TimerId::Rendezvous(track_id, key.0, key.1), None);
-        if let Some(track) = self.tracks.get_mut(&track_id) {
-            track.waiting.retain(|waiting| waiting.key != key);
-        }
-        self.after_track(track_id);
-    }
-
-    /// Answers those whose turn it is: the publisher has given its own answer, and sends if they
-    /// want data. Otherwise, the Largest Object could be old.
-    fn serve_waiting(&mut self, track_id: TrackId) {
-        loop {
-            let Some(track) = self.tracks.get_mut(&track_id) else {
-                return;
-            };
-            let upstream = track.upstream.as_ref();
-            if !upstream.is_some_and(|upstream| upstream.is_established) {
-                return;
-            }
-            let is_live = track.is_live();
-            let mut waiting = track.waiting.iter();
-            let Some(index) = waiting.position(|w| is_live || !wants_data(&w.request)) else {
-                break;
-            };
-            let Waiting { key, request } = track.waiting.remove(index);
-            self.timers
-                .arm(TimerId::Rendezvous(track_id, key.0, key.1), None);
-            self.accept(track_id, key, &request);
-        }
-        while let Some(track) = self.tracks.get_mut(&track_id)
-            && track.is_live()
-            && !track.waiting_updates.is_empty()
-        {
-            let update = track.waiting_updates.remove(0);
-            self.apply_update(update.key, track_id, update.id, &update.params);
-        }
-        if let Some(track) = self.tracks.get_mut(&track_id)
-            && track.is_live()
-        {
-            for key in std::mem::take(&mut track.waiting_offers) {
-                if let Some(subscriber) = self.tracks_subscribers.get(&key).cloned() {
-                    self.offer(track_id, key, &subscriber);
-                }
-            }
-        }
-    }
-
-    /// Its SUBSCRIBE_TRACKS has ended.
-    pub(super) fn remove_offers(&mut self, key: RequestKey) {
-        let tracks = self.tracks.iter_mut();
-        let tracks =
-            tracks.filter_map(|(id, track)| track.waiting_offers.remove(&key).then_some(*id));
-        for track in tracks.collect::<Vec<_>>() {
-            self.after_track(track);
-        }
-    }
-
-    fn accept(&mut self, track_id: TrackId, key: RequestKey, request: &SubscribeRequest) {
-        let Some(track) = self.tracks.get_mut(&track_id) else {
-            return;
-        };
-        let Some(forwarder) = &mut track.forwarder else {
-            return;
-        };
-        let params = &request.params;
-        let (id, ok) = match forwarder.add_subscriber(request) {
-            Ok(added) => added,
-            Err(error) => {
-                self.remove_request(key);
-                return self.answer(key, ControlMessage::RequestError(error));
-            }
-        };
-        let largest = ok.largest;
-        let subscriber = Subscriber {
-            key,
-            fills: 0,
-            done: None,
-            group_order: params.group_order,
-            filter: params.filter.unwrap_or(LocationFilter::None),
-        };
-        track.subscribers.insert(id, subscriber);
-        self.set_request(key, Request::Subscriber(track_id, id));
-        self.answer(key, ControlMessage::SubscribeOk(ok));
-        if let Some(group) = params.new_group_request {
-            self.request_new_group(track_id, group);
-        }
-        if let Some(fill) = &params.fill
-            && wants_data(request)
-        {
-            self.start_fill(track_id, id, None, fill, largest);
-        }
-    }
-
-    /// It does not want the track any more.
-    pub(super) fn on_subscriber_gone(&mut self, track_id: TrackId, id: SubscriberId) {
-        self.remove_fills(track_id, id);
-        if let Some(track) = self.tracks.get_mut(&track_id) {
-            track.subscribers.remove(&id);
-            track.waiting_updates.retain(|update| update.id != id);
-            if let Some(forwarder) = &mut track.forwarder {
-                forwarder.remove_subscriber(id);
-            }
-        }
-        self.after_track(track_id);
-    }
-
-    pub(super) fn on_subscription_update(
-        &mut self,
-        key: RequestKey,
-        track_id: TrackId,
-        id: SubscriberId,
-        params: RequestUpdateParameters,
-    ) {
-        let Some(track) = self.tracks.get_mut(&track_id) else {
-            return;
-        };
-        let has_publisher = track.upstream.is_some();
-        // Behind the others, in any case.
-        let is_waiting = track.waiting_updates.iter().any(|update| update.id == id);
-        let must_wait = params.forward == Some(true) && !track.is_live() && has_publisher;
-        if is_waiting || must_wait {
-            track
-                .waiting_updates
-                .push(WaitingUpdate { key, id, params });
-        } else {
-            self.apply_update(key, track_id, id, &params);
-        }
-        self.after_track(track_id);
-    }
-
-    fn apply_update(
-        &mut self,
-        key: RequestKey,
-        track_id: TrackId,
-        id: SubscriberId,
-        params: &RequestUpdateParameters,
-    ) {
-        let Some(track) = self.tracks.get_mut(&track_id) else {
-            return;
-        };
-        let Some(forwarder) = &mut track.forwarder else {
-            return;
-        };
-        let ok = match forwarder.request_update(id, params) {
-            Ok(ok) => ok,
-            // The session ends the subscription then, and says so.
-            Err(error) => return self.answer(key, ControlMessage::RequestError(error)),
-        };
-        if let (Some(filter), Some(subscriber)) = (params.filter, track.subscribers.get_mut(&id)) {
-            subscriber.filter = filter;
-        }
-        let largest = ok.largest;
-        self.answer(key, ControlMessage::RequestUpdateOk(ok));
-        if let Some(group) = params.new_group_request {
-            self.request_new_group(track_id, group);
-        }
-        if let Some(fill) = &params.fill {
-            self.start_fill(track_id, id, Some(key.1), fill, largest);
-        }
-    }
-
-    fn start_fill(
-        &mut self,
-        track_id: TrackId,
-        id: SubscriberId,
-        update: Option<RequestId>,
-        fill: &FillParameters,
-        largest: Option<AbsoluteLocation>,
-    ) {
-        let Some(track) = self.tracks.get(&track_id) else {
-            return;
-        };
-        let (Some(subscriber), Some(forwarder)) = (track.subscribers.get(&id), &track.forwarder)
-        else {
-            return;
-        };
-        let properties = moqp::TrackProperties::try_from(forwarder.extensions());
-        let default_order = properties.unwrap_or_default().default_publisher_group_order;
-        let order = fill.group_order.or(subscriber.group_order);
-        let order = order.or(default_order).unwrap_or_default();
-        let filter = fill.filter.unwrap_or(subscriber.filter);
-        // If it is empty, there is no stream (3.4).
-        let Some(range) = moqp::to_fetch_range(filter, largest) else {
-            return;
-        };
-        self.fill(track_id, id, update, range, order, fill.fill_timeout);
-    }
-
-    /// Asks the publisher, unless it has been asked already.
-    fn request_new_group(&mut self, track_id: TrackId, group: u64) {
-        if let Some(track) = self.tracks.get_mut(&track_id)
-            && let (Some(forwarder), Some(upstream)) = (&mut track.forwarder, &mut track.upstream)
-            && forwarder.new_group_request(group)
-        {
-            upstream.new_group = upstream.new_group.max(Some(group));
-        }
-    }
-
-    // --- What we offer (PUBLISH)
-
-    pub(super) fn offer(
-        &mut self,
-        track_id: TrackId,
-        for_request: RequestKey,
-        subscriber: &TracksSubscriber,
-    ) {
-        let session_id = for_request.0;
-        let is_usable = self.is_usable(session_id) && self.selects(subscriber, track_id);
-        let Some(track) = self.tracks.get_mut(&track_id) else {
-            return;
-        };
-        // Only what is published, and not to whoever has it.
-        let publisher = track
-            .upstream
-            .as_ref()
-            .filter(|upstream| upstream.is_publish);
-        if !is_usable
-            || publisher.is_none_or(|upstream| upstream.key.0 == session_id)
-            || track.is_known_to(session_id)
-        {
-            return;
-        }
-        if subscriber.forward && !track.is_live() {
-            track.waiting_offers.insert(for_request);
-            return;
-        }
-        let Some(forwarder) = &mut track.forwarder else {
-            return;
-        };
-        let mut request = forwarder.publish_request();
-        let Ok(id) = forwarder.add_publish_subscriber(subscriber.forward) else {
-            return;
-        };
-        if !subscriber.forward {
-            request.params.forward = Some(false);
-        }
-        let what = Request::Subscriber(track_id, id);
-        let request_id = self.send_request(session_id, what, ControlMessage::Publish(request));
-        if let Some(track) = self.tracks.get_mut(&track_id) {
-            let subscriber = Subscriber {
-                key: (session_id, request_id),
-                fills: 0,
-                done: None,
-                group_order: None,
-                filter: LocationFilter::None,
-            };
-            track.subscribers.insert(id, subscriber);
-        }
-    }
-
-    pub(super) fn on_offer_failed(&mut self, key: RequestKey, name: &FullTrackName) {
-        self.on_request_gone(key.0, key.1);
-        self.report_blocked(key.0, name);
-    }
-
-    pub(super) fn on_publish_ok(&mut self, key: RequestKey, ok: PublishOk) {
-        let Some(Request::Subscriber(track_id, id)) = self.request(key).cloned() else {
-            return;
-        };
-        let Some(forwarder) = self.forwarder(track_id) else {
-            return;
-        };
-        if forwarder.publish_ok(id, &ok).is_err() {
-            self.command(key.0, cancelled(key.1));
-            return self.on_request_gone(key.0, key.1);
-        }
-        if let Some(group) = ok.params.new_group_request {
-            self.request_new_group(track_id, group);
-        }
-        self.after_track(track_id);
-    }
-
-    // --- The data
-
-    pub(super) fn read_subscriber(
-        &mut self,
-        track_id: TrackId,
-        id: SubscriberId,
-    ) -> Option<TrackData> {
-        let track = self.tracks.get_mut(&track_id)?;
-        let forwarder = track.forwarder.as_mut()?;
-        let subscriber = track.subscribers.get_mut(&id)?;
-        let key = subscriber.key;
-        let done = match forwarder.poll_read(id) {
-            Some(TrackItem::PublishDone(done)) => done,
-            Some(item) => {
-                if let TrackItem::BeginSubgroup { data_stream_id, .. } = &item
-                    && let Some(at) = forwarder.completed_at(id, *data_stream_id)
-                {
-                    // Its last object is there already.
-                    let command = Command::SubgroupComplete {
-                        request_id: key.1,
-                        data_stream_id: *data_stream_id,
-                        at,
-                    };
-                    self.command(key.0, command);
-                }
-                self.arm_track(track_id);
-                return Some(TrackData::new(key.1, item));
-            }
-            None => subscriber.done.take()?,
-        };
-        if subscriber.fills > 0 {
-            subscriber.done = Some(done);
-            return None;
-        }
-        track.subscribers.remove(&id);
-        self.remove_request(key);
-        self.after_track(track_id);
-        Some(TrackData::new(key.1, TrackItem::PublishDone(done)))
-    }
-
-    // --- After every change
-
-    /// Keeps the rest in line with what has changed: who reads, the timer, what the publisher
-    /// knows, and whether anybody still needs the track.
-    pub(super) fn after_track(&mut self, track_id: TrackId) {
-        self.sync_upstream(track_id);
-        self.serve_waiting(track_id);
-        self.sync_upstream(track_id);
-        self.mark_readers(track_id);
-        self.arm_track(track_id);
-        if let Some(track) = self.tracks.get(&track_id)
-            && track.upstream.is_none()
-            && track.subscribers.is_empty()
-            && track.waiting.is_empty()
-        {
-            if self.names.get(&track.name) == Some(&track_id) {
-                let name = track.name.clone();
-                self.names.remove(&name);
-            }
-            self.tracks.remove(&track_id);
-            self.timers.arm(TimerId::Track(track_id), None);
-            self.timers.arm(TimerId::Refusal(track_id), None);
-        }
-    }
-
-    fn mark_readers(&mut self, track_id: TrackId) {
-        let Some(track) = self.tracks.get(&track_id) else {
-            return;
-        };
-        for (id, subscriber) in &track.subscribers {
-            let session_id = subscriber.key.0;
-            if let Some(session) = self.sessions.get_mut(&session_id) {
-                session.ready.insert(Reader::Subscriber(track_id, *id));
-                if !session.is_full {
-                    self.ready.insert(session_id);
-                }
-            }
-        }
-    }
-
-    fn arm_track(&mut self, track_id: TrackId) {
-        let track = self.tracks.get(&track_id);
-        let forwarder = track.and_then(|track| track.forwarder.as_ref());
-        let at = forwarder.and_then(MoQSubscriptionForwarder::poll_timeout);
-        self.timers.arm(TimerId::Track(track_id), at);
+/// For the subscribers, when a publisher ends its subscription, or somebody else does.
+pub(super) fn to_downstream(done: PublishDone) -> PublishDone {
+    match is_final(done.status_code) {
+        true => done,
+        // About the session with the publisher.
+        false => PublishDone::new(PublishDoneStatusCode::INTERNAL_ERROR, done.reason_phrase),
     }
 }
 
-// ---------------------------------------------------------------------------
-// To and from the publisher
-
-impl MoQRelay {
-    /// Asks the best publisher that has not failed yet. `false`: there is none.
-    fn subscribe_upstream(&mut self, track_id: TrackId) -> bool {
-        let Some(track) = self.tracks.get(&track_id) else {
-            return false;
-        };
-        let first = track.waiting.first().map(|waiting| waiting.key.0);
-        let first = first.or_else(|| Some(track.subscribers.values().next()?.key.0));
-        let Some(asks) = first else {
-            return false;
-        };
-        let publishers = self.publishers_of(&track.name, asks);
-        let mut publishers = publishers.into_iter();
-        let Some(publisher) = publishers.find(|id| !track.failed.contains(id)) else {
-            return false;
-        };
-        let mut request = SubscribeRequest::new(track.name.clone());
-        request.params.filter = Some(LocationFilter::NextObject);
-        let forward = track.is_wanted();
-        if !forward {
-            request.params.forward = Some(false);
-        }
-        let groups = track.waiting.iter();
-        let new_group = groups
-            .filter_map(|w| w.request.params.new_group_request)
-            .max();
-        request.params.new_group_request = new_group;
-        let what = Request::Upstream(track_id);
-        let request_id = self.send_request(publisher, what, ControlMessage::Subscribe(request));
-        if let Some(track) = self.tracks.get_mut(&track_id) {
-            track.upstream = Some(Upstream {
-                key: (publisher, request_id),
-                is_publish: false,
-                is_established: false,
-                forward,
-                update: None,
-                new_group,
-                held: ItemQueue::default(),
-            });
-        }
-        self.forget_refusal(track_id);
-        true
-    }
-
-    /// Somebody publishes this namespace now. There may be SUBSCRIBEs that wait for it.
-    pub(super) fn on_new_publisher(&mut self, namespace: &moqp::TrackNamespace) {
-        let tracks = self.names.iter().filter(|(name, id)| {
-            name.track_namespace.starts_with(namespace)
-                && self
-                    .tracks
-                    .get(id)
-                    .is_some_and(|track| track.upstream.is_none())
-        });
-        let mut tracks: Vec<_> = tracks.map(|(_, id)| *id).collect();
-        tracks.sort_unstable();
-        for track in tracks {
-            self.subscribe_upstream(track);
-        }
-    }
-
-    /// `largest` and `extensions`: what the publisher says about the track.
-    fn establish(
-        &mut self,
-        track_id: TrackId,
-        largest: Option<AbsoluteLocation>,
-        extensions: Extensions,
-    ) {
-        let settings = self.settings.forwarder;
-        let Some(track) = self.tracks.get_mut(&track_id) else {
-            return;
-        };
-        if let Some(cache) = &mut self.cache {
-            cache.end_live(&track.name);
-            cache.set_extensions(&track.name, &extensions);
-        }
-        match &mut track.forwarder {
-            Some(forwarder) => {
-                forwarder.change_source();
-                if let Some(largest) = largest {
-                    forwarder.update_largest(largest);
-                }
-            }
-            None => {
-                let name = track.name.clone();
-                let forwarder = MoQSubscriptionForwarder::with_track(name, largest, extensions);
-                track.forwarder = Some(forwarder.with_settings(settings));
-            }
-        }
-        if let Some(upstream) = &mut track.upstream {
-            upstream.is_established = true;
-        }
-    }
-
-    pub(super) fn on_subscribe_ok(&mut self, key: RequestKey, ok: SubscribeOk) {
-        let Some(Request::Upstream(track_id)) = self.request(key).cloned() else {
-            return;
-        };
-        self.establish(track_id, ok.largest, ok.extensions);
-        if let Some(track) = self.tracks.get_mut(&track_id)
-            && let (Some(forwarder), Some(upstream)) = (&mut track.forwarder, &mut track.upstream)
-            && let Some(group) = upstream.new_group.take()
-        {
-            // It was in the SUBSCRIBE.
-            forwarder.new_group_request(group);
-        }
-        self.after_track(track_id);
-    }
-
-    /// The SUBSCRIBE has failed.
-    pub(super) fn on_upstream_refused(
-        &mut self,
-        track_id: TrackId,
-        key: RequestKey,
-        error: RequestError,
-    ) {
-        let Some(track) = self.tracks.get_mut(&track_id) else {
-            return;
-        };
-        if track
-            .upstream
-            .as_ref()
-            .is_none_or(|upstream| upstream.key != key)
-        {
-            return;
-        }
-        track.upstream = None;
-        track.failed.insert(key.0);
-        if self.subscribe_upstream(track_id) {
-            return self.after_track(track_id);
-        }
-        if error.error_code == RequestErrorCode::DUPLICATE_SUBSCRIPTION {
-            // Requests have streams of their own, so the PUBLISH may come later than this.
-            if let Some(track) = self.tracks.get_mut(&track_id) {
-                track.refusal = Some(error);
-            }
-            let at = self.now().checked_add(PUBLISH_TIMEOUT);
-            self.timers.arm(TimerId::Refusal(track_id), at);
-            return self.after_track(track_id);
-        }
-        self.end_refused_track(track_id, error);
-    }
-
-    /// There is a publisher.
-    fn forget_refusal(&mut self, track_id: TrackId) {
-        if let Some(track) = self.tracks.get_mut(&track_id)
-            && track.refusal.take().is_some()
-        {
-            self.timers.arm(TimerId::Refusal(track_id), None);
-        }
-    }
-
-    pub(super) fn on_refusal_timeout(&mut self, track_id: TrackId) {
-        if let Some(track) = self.tracks.get_mut(&track_id)
-            && let Some(error) = track.refusal.take()
-        {
-            self.end_refused_track(track_id, error);
-        }
-    }
-
-    fn end_refused_track(&mut self, track_id: TrackId, mut error: RequestError) {
-        error.reason_phrase = format!("the publisher has refused: {}", error.reason_phrase);
-        let reason = error.reason_phrase.clone();
-        let done = PublishDone::new(PublishDoneStatusCode::INTERNAL_ERROR, reason);
-        self.end_track(track_id, done, error);
-    }
-
-    pub(super) fn on_publish(&mut self, key: RequestKey, request: PublishRequest) {
-        let name = request.full_track_name.clone();
-        if !self.is_allowed(&name.track_namespace) {
-            let reason = "this namespace may not be published here";
-            return self.reject(key, RequestErrorCode::UNAUTHORIZED, reason);
-        }
-        let track_id = self.open_track(&name);
-        let proposed = request.params.forward.unwrap_or(true);
-        let is_offered = self.is_wanted_by_prefix(&name, &request.extensions, key.0);
-        let Some(track) = self.tracks.get_mut(&track_id) else {
-            return;
-        };
-        // Who comes last has it.
-        let old = track.upstream.take();
-        track.failed.clear();
-        let forward = proposed && (track.is_wanted() || is_offered);
-        track.upstream = Some(Upstream {
-            key,
-            is_publish: true,
-            is_established: false,
-            forward,
-            update: None,
-            new_group: None,
-            held: ItemQueue::default(),
-        });
-        if let Some(old) = old {
-            self.remove_request(old.key);
-            self.command(old.key.0, cancelled(old.key.1));
-        }
-        let mut ok = PublishOk::default();
-        if proposed && !forward {
-            ok.params.forward = Some(false);
-        }
-        self.forget_refusal(track_id);
-        self.set_request(key, Request::Upstream(track_id));
-        self.answer(key, ControlMessage::PublishOk(ok));
-        self.establish(track_id, request.largest, request.extensions);
-        // First those who have asked for this track, so that they do not get it twice.
-        self.serve_waiting(track_id);
-        self.offer_track(track_id);
-        self.after_track(track_id);
-    }
-
-    /// The publisher has ended the subscription, or is gone.
-    pub(super) fn on_upstream_lost(&mut self, track_id: TrackId, key: RequestKey, reason: &str) {
-        let done = PublishDone::new(PublishDoneStatusCode::INTERNAL_ERROR, reason);
-        self.on_upstream_done(track_id, key, done);
-    }
-
-    fn on_upstream_done(&mut self, track_id: TrackId, key: RequestKey, done: PublishDone) {
-        let Some(track) = self.tracks.get_mut(&track_id) else {
-            return;
-        };
-        if track
-            .upstream
-            .as_ref()
-            .is_none_or(|upstream| upstream.key != key)
-        {
-            return;
-        }
-        track.upstream = None;
-        track.failed.insert(key.0);
-        if let Some(cache) = &mut self.cache {
-            cache.end_live(&track.name);
-        }
-        if !is_final(done.status_code) && self.subscribe_upstream(track_id) {
-            // Until then, nobody gets anything.
-            if let Some(forwarder) = self.forwarder(track_id) {
-                forwarder.change_source();
-            }
-            return self.after_track(track_id);
-        }
-        let error = RequestError::new(RequestErrorCode::DOES_NOT_EXIST, &*done.reason_phrase);
-        self.end_track(track_id, to_downstream(done), error);
-    }
-
-    /// For the subscribers, the track ends when they have read what is there. Whoever has no
-    /// answer yet gets the error.
-    fn end_track(&mut self, track_id: TrackId, done: PublishDone, error: RequestError) {
-        let now = self.now();
-        let Some(track) = self.tracks.get_mut(&track_id) else {
-            return;
-        };
-        if let Some(forwarder) = &mut track.forwarder {
-            // It takes the end from anybody.
-            let _ = forwarder.at(now).publish_done(RequestId::Local(0), done);
-        }
-        let waiting = std::mem::take(&mut track.waiting);
-        let updates = std::mem::take(&mut track.waiting_updates);
-        let name = track.name.clone();
-        if self.names.get(&name) == Some(&track_id) {
-            self.names.remove(&name);
-        }
-        for Waiting { key, .. } in waiting {
-            self.timers
-                .arm(TimerId::Rendezvous(track_id, key.0, key.1), None);
-            self.remove_request(key);
-            self.answer(key, ControlMessage::RequestError(error.clone()));
-        }
-        for update in updates {
-            // It changes nothing any more.
-            let ok = ControlMessage::RequestUpdateOk(RequestUpdateOk::default());
-            self.answer(update.key, ok);
-        }
-        self.after_track(track_id);
-        self.retry_live_fetches(&name);
-    }
-
-    /// The track breaks the rules, so nobody may use it any more (12.1).
-    pub(super) fn on_malformed(&mut self, name: &FullTrackName, error: &MoQPublishError) {
-        if let Some(cache) = &mut self.cache {
-            cache.remove_track(name);
-        }
-        self.reset_fetches(name, ResetStreamErrorCode::MALFORMED_TRACK);
-        let Some((track_id, track)) = self.track_named(name) else {
-            return;
-        };
-        if let Some(upstream) = &track.upstream {
-            let (session_id, request_id) = upstream.key;
-            let command = Command::Cancel {
-                request_id,
-                code: Some(ResetStreamErrorCode::MALFORMED_TRACK),
-            };
-            self.remove_request((session_id, request_id));
-            self.command(session_id, command);
-        }
-        if let Some(track) = self.tracks.get_mut(&track_id) {
-            track.upstream = None;
-        }
-        let reason = error.to_string();
-        let done = PublishDone::new(PublishDoneStatusCode::MALFORMED_TRACK, &*reason);
-        let error = RequestError::new(RequestErrorCode::MALFORMED_TRACK, reason);
-        self.end_track(track_id, done, error);
-    }
-
-    // --- Updates
-
-    /// Tells the publisher what has changed: whether anybody wants data, and new groups.
-    fn sync_upstream(&mut self, track_id: TrackId) {
-        let Some(track) = self.tracks.get_mut(&track_id) else {
-            return;
-        };
-        let is_wanted = track.is_wanted();
-        let has_subscribers = !track.subscribers.is_empty() || !track.waiting.is_empty();
-        let Some(upstream) = &mut track.upstream else {
-            return;
-        };
-        let key = upstream.key;
-        if !upstream.is_publish && !has_subscribers {
-            // Nobody wants it, and we can ask for it again.
-            track.upstream = None;
-            if let Some(cache) = &mut self.cache {
-                cache.end_live(&track.name);
-            }
-            self.remove_request(key);
-            return self.command(key.0, cancelled(key.1));
-        }
-        let new_group = upstream.new_group;
-        let is_changed = upstream.forward != is_wanted || new_group.is_some();
-        if !upstream.is_established || upstream.update.is_some() || !is_changed {
-            return;
-        }
-        let mut params = RequestUpdateParameters::default();
-        params.new_group_request = new_group;
-        params.forward = (upstream.forward != is_wanted).then_some(is_wanted);
-        upstream.new_group = None;
-        upstream.forward = is_wanted;
-        let is_resuming = params.forward == Some(true);
-        let update = ControlMessage::RequestUpdate(RequestUpdate::new(key.1, params));
-        let update_id = self.send_request(key.0, Request::UpstreamUpdate(track_id), update);
-        if let Some(track) = self.tracks.get_mut(&track_id)
-            && let Some(upstream) = &mut track.upstream
-        {
-            upstream.update = Some((update_id, is_resuming));
-        }
-    }
-
-    pub(super) fn on_upstream_updated(&mut self, key: RequestKey, ok: Option<RequestUpdateOk>) {
-        if let Some(Request::UpstreamUpdate(track)) = self.remove_request(key) {
-            self.on_update_answered(track, key, ok);
-        }
-    }
-
-    /// Our own session has refused the update, so the publisher never hears of it, and what we
-    /// want of the track does not count there. That is the end of `request`, too.
-    pub(super) fn on_update_refused(
-        &mut self,
-        update: RequestKey,
-        request: RequestKey,
-        error: &moqp::Error,
-    ) {
-        let Some(Request::UpstreamUpdate(track)) = self.remove_request(update) else {
-            return;
-        };
-        if self.request(request) == Some(&Request::Upstream(track)) {
-            self.remove_request(request);
-            self.command(request.0, cancelled(request.1));
-            let reason = format!("the publisher cannot be asked for more: {error}");
-            self.on_upstream_lost(track, request, &reason);
-        }
-    }
-
-    /// `None`: it has failed. That is the end of the subscription, and PUBLISH_DONE follows.
-    pub(super) fn on_update_answered(
-        &mut self,
-        track_id: TrackId,
-        key: RequestKey,
-        ok: Option<RequestUpdateOk>,
-    ) {
-        let Some(track) = self.tracks.get_mut(&track_id) else {
-            return;
-        };
-        let upstream = track.upstream.as_mut().filter(|upstream| {
-            let update = upstream.update.map(|(update, _)| (upstream.key.0, update));
-            update == Some(key)
-        });
-        let (Some(upstream), Some(ok)) = (upstream, ok) else {
-            return;
-        };
-        upstream.update = None;
-        if let (Some(largest), Some(forwarder)) = (ok.largest, &mut track.forwarder) {
-            forwarder.update_largest(largest);
-        }
-        self.release_held(track_id);
-    }
-
-    // --- The data
-
-    /// `true`: not now.
-    fn hold(&mut self, track_id: TrackId, key: RequestKey, item: &TrackItem) -> bool {
-        let track = self.tracks.get_mut(&track_id);
-        let Some(upstream) = track.and_then(|track| track.upstream.as_mut()) else {
-            return false;
-        };
-        if upstream.key != key || !upstream.is_resuming() {
-            return false;
-        }
-        upstream.held.push(item.clone());
-        if upstream.held.bytes() > MAX_HELD_BYTES {
-            // Then without the answer. What we know of the track may be old.
-            upstream.update = upstream.update.map(|(id, _)| (id, false));
-            self.release_held(track_id);
-        }
-        true
-    }
-
-    /// Whoever has waited becomes a subscriber, with the Largest Object that we know now. What it
-    /// covers comes before that: the publisher had sent it before the pause.
-    fn release_held(&mut self, track_id: TrackId) {
-        let mut held = VecDeque::new();
-        let (mut key, mut largest) = (None, None);
-        if let Some(track) = self.tracks.get_mut(&track_id)
-            && let Some(upstream) = &mut track.upstream
-        {
-            held = upstream.held.take();
-            key = Some(upstream.key);
-            largest = track.forwarder.as_ref().and_then(|it| it.largest());
-        }
-        let (old, new) = split_at_largest(held, largest);
-        self.replay(track_id, key, old);
-        self.after_track(track_id);
-        self.replay(track_id, key, new);
-    }
-
-    fn replay(&mut self, track_id: TrackId, key: Option<RequestKey>, items: Vec<TrackItem>) {
-        for item in items {
-            // It ends if the track turns out to be malformed.
-            if let Some(key) = key
-                && self.request(key) == Some(&Request::Upstream(track_id))
-            {
-                self.on_live_item(track_id, key, item);
-            }
-        }
-    }
-
-    pub(super) fn on_live_item(&mut self, track_id: TrackId, key: RequestKey, item: TrackItem) {
-        let now = self.now();
-        if let TrackItem::PublishDone(done) = item {
-            self.remove_request(key);
-            return self.on_upstream_done(track_id, key, done);
-        }
-        if self.hold(track_id, key, &item) {
-            return;
-        }
-        let Some(track) = self.tracks.get_mut(&track_id) else {
-            return;
-        };
-        let written = match &mut self.cache {
-            Some(cache) => cache.write_live(&track.name, &item, now),
-            None => Ok(Verdict::Forward),
-        };
-        let Some(forwarder) = &mut track.forwarder else {
-            return;
-        };
-        let mut complete = Vec::new();
-        if let TrackItem::EndOfSubgroup { data_stream_id } = &item {
-            complete = forwarder.readers_of(key.1, *data_stream_id);
-        }
-        if let TrackItem::BeginObject { .. } | TrackItem::Datagram { .. } = &item {
-            track.failed.clear();
-        }
-        let consumed = written.map(|verdict| match (&item, verdict) {
-            (
-                TrackItem::BeginObject {
-                    data_stream_id,
-                    header,
-                    length,
-                    ..
-                },
-                Verdict::Skip,
-            ) => forwarder
-                .at(now)
-                .skip_object(key.1, *data_stream_id, header, *length),
-            (TrackItem::Datagram { .. }, Verdict::Skip) => Ok(()),
-            _ => forwarder.at(now).consume(key.1, item),
-        });
-        match consumed {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                // The session has checked all this.
-                let error = match error {
-                    moqp::Error::MoQPublishError(error) => error,
-                    _ => MoQPublishError::MalformedTrack("the data has no stream"),
-                };
-                let name = track.name.clone();
-                return self.on_malformed(&name, &error);
-            }
-            Err(error) => {
-                let name = track.name.clone();
-                return self.on_malformed(&name, &error);
-            }
-        }
-        for (id, data_stream_id) in complete {
-            if let Some(subscriber) = track.subscribers.get(&id) {
-                let (session_id, request_id) = subscriber.key;
-                let command = Command::SubgroupComplete {
-                    request_id,
-                    data_stream_id,
-                    at: now,
-                };
-                self.commands
-                    .push_back(super::SessionMessage::new(session_id, command));
-            }
-        }
-        self.mark_readers(track_id);
-        self.arm_track(track_id);
-        if !self.waiting_for_live.is_empty()
-            && let Some(track) = self.tracks.get(&track_id)
-        {
-            let name = track.name.clone();
-            self.retry_live_fetches(&name);
-        }
-    }
-
-    // --- TRACK_STATUS
-
-    pub(super) fn on_track_status(&mut self, key: RequestKey, request: TrackStatus) {
-        if let Some((_, track)) = self.track_named(&request.full_track_name)
-            && track.is_live()
-            && let Some(forwarder) = &track.forwarder
-        {
-            let mut ok = TrackStatusOk::default();
-            ok.largest = forwarder.largest();
-            ok.track_properties = forwarder.extensions().clone();
-            return self.answer(key, ControlMessage::TrackStatusOk(ok));
-        }
-        self.set_request(key, Request::TrackStatus);
-        let status = StatusFor::Request(key);
-        if !self.ask_status(&request.full_track_name, key.0, status) {
-            self.remove_request(key);
-            let reason = "nobody publishes this track";
-            self.reject(key, RequestErrorCode::DOES_NOT_EXIST, reason);
-        }
-    }
-
-    pub(super) fn ask_status(
-        &mut self,
-        name: &FullTrackName,
-        asks: SessionId,
-        status: StatusFor,
-    ) -> bool {
-        let publishers = self.all_publishers_of(name, asks);
-        let Some(publisher) = publishers.first() else {
-            return false;
-        };
-        let request = TrackStatus::new(name.clone());
-        let what = Request::UpstreamStatus(status);
-        self.send_request(*publisher, what, ControlMessage::TrackStatus(request));
-        true
-    }
-
-    /// Whoever has published just this track comes first.
-    pub(super) fn all_publishers_of(
-        &self,
-        name: &FullTrackName,
-        asks: SessionId,
-    ) -> Vec<SessionId> {
-        let track = self.track_named(name);
-        let upstream = track.and_then(|(_, track)| track.upstream.as_ref());
-        let first = upstream.map(|upstream| upstream.key.0);
-        let first = first.filter(|id| *id != asks && self.is_usable(*id));
-        let mut publishers = self.publishers_of(name, asks);
-        publishers.retain(|id| Some(*id) != first);
-        first.into_iter().chain(publishers).collect()
-    }
-
-    pub(super) fn on_track_status_answer(
-        &mut self,
-        key: RequestKey,
-        answer: Result<TrackStatusOk, RequestError>,
-    ) {
-        if let Some(Request::UpstreamStatus(status)) = self.remove_request(key) {
-            self.on_status(status, key.0, answer);
-        }
-    }
-
-    pub(super) fn on_status(
-        &mut self,
-        status: StatusFor,
-        publisher: SessionId,
-        answer: Result<TrackStatusOk, RequestError>,
-    ) {
-        match status {
-            StatusFor::Request(request) => {
-                if self.remove_request(request) != Some(Request::TrackStatus) {
-                    return; // It has gone.
-                }
-                let answer =
-                    answer.map_or_else(ControlMessage::RequestError, ControlMessage::TrackStatusOk);
-                self.answer(request, answer);
-            }
-            StatusFor::Fetch(fetch) => self.on_fetch_status(fetch, publisher, answer),
-        }
-    }
-
-    /// Whether a PUBLISH of this track goes to somebody who wants data.
-    fn is_wanted_by_prefix(
-        &self,
-        name: &FullTrackName,
-        extensions: &Extensions,
-        publisher: SessionId,
-    ) -> bool {
-        let mut subscribers = self.tracks_subscribers.iter();
-        subscribers.any(|((session_id, _), subscriber)| {
-            *session_id != publisher && subscriber.forward && subscriber.selects(name, extensions)
-        })
-    }
-
-    pub(super) fn subscriber_mut(
-        &mut self,
-        track: TrackId,
-        id: SubscriberId,
-    ) -> Option<&mut Subscriber> {
-        self.tracks.get_mut(&track)?.subscribers.get_mut(&id)
-    }
-
-    /// A stream of the subscription that is not one of the forwarder.
-    pub(super) fn fill_ended(&mut self, track: TrackId, id: SubscriberId) {
-        if let Some(subscriber) = self.subscriber_mut(track, id) {
-            subscriber.fills = subscriber.fills.saturating_sub(1);
-            let session_id = subscriber.key.0;
-            self.mark_ready(session_id, Reader::Subscriber(track, id));
-        }
-    }
+/// The track itself is over, so no other publisher could go on.
+pub(super) fn is_final(code: PublishDoneStatusCode) -> bool {
+    matches!(
+        code,
+        PublishDoneStatusCode::TRACK_ENDED
+            | PublishDoneStatusCode::SUBSCRIPTION_ENDED
+            | PublishDoneStatusCode::EXPIRED
+            | PublishDoneStatusCode::MALFORMED_TRACK
+    )
 }

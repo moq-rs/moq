@@ -25,6 +25,7 @@ const DEFAULT_PRIORITY: u8 = 128;
 /// How much a [`MoQCache`] keeps.
 ///
 /// Whatever is above a limit is thrown away, beginning with what was not used for the longest time.
+/// If a limit is zero, the relay has no cache, as without these settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CacheSettings {
@@ -34,6 +35,11 @@ pub struct CacheSettings {
     pub max_cached_groups_per_track: usize,
     /// How many bytes to keep of all tracks together, with the objects that are still arriving. The
     /// default is 16 MiB.
+    ///
+    /// Each object counts with its payload, its properties, and 256 bytes more. An object that does
+    /// not fit goes to the subscribers all the same. What the cache knows besides objects is not in
+    /// this number: for each track its name, its properties, and up to 2,048 ranges of objects that
+    /// do not exist, with 32 bytes each.
     pub max_cached_bytes: usize,
 }
 
@@ -44,6 +50,15 @@ impl Default for CacheSettings {
             max_cached_groups_per_track: 3,
             max_cached_bytes: 16 << 20,
         }
+    }
+}
+
+impl CacheSettings {
+    /// Whether there is room for anything.
+    pub(crate) fn is_on(&self) -> bool {
+        self.max_cached_tracks > 0
+            && self.max_cached_groups_per_track > 0
+            && self.max_cached_bytes > 0
     }
 }
 
@@ -486,7 +501,7 @@ impl MoQCache {
             }
             return *key;
         }
-        while self.tracks.len() >= self.settings.max_cached_tracks.max(1) {
+        while self.tracks.len() >= self.settings.max_cached_tracks {
             let oldest = self.tracks.iter().min_by_key(|(_, track)| track.used);
             let Some(oldest) = oldest.map(|(key, _)| *key) else {
                 break;
@@ -607,12 +622,19 @@ impl MoQCache {
         }
     }
 
-    fn make_room(&mut self) {
-        while self.cached_bytes() > self.settings.max_cached_bytes
+    /// Whether there is room for so much more. Groups that were not used for a long time make it,
+    /// but only if that is enough.
+    fn reserve(&mut self, bytes: usize) -> bool {
+        let max = self.settings.max_cached_bytes;
+        if self.partial_bytes.saturating_add(bytes) > max {
+            return false;
+        }
+        while self.cached_bytes() + bytes > max
             && let Some((_, (key, group))) = self.used.first_key_value()
         {
             self.remove_group(*key, *group);
         }
+        true
     }
 
     /// The group is there from now on, and used last.
@@ -627,7 +649,7 @@ impl MoQCache {
                 ..Group::default()
             });
             self.used.insert(used, (key, id));
-            if track.groups.len() > self.settings.max_cached_groups_per_track.max(1) {
+            if track.groups.len() > self.settings.max_cached_groups_per_track {
                 let oldest = track.groups.iter().min_by_key(|(_, group)| group.used);
                 if let Some(oldest) = oldest.map(|(id, _)| *id) {
                     self.remove_group(key, oldest);
@@ -803,18 +825,25 @@ impl MoQCache {
             self.complete(key, header, &[], at, now)?;
             return Ok(verdict);
         }
-        let partial = Partial {
-            header: header.clone(),
-            at,
-            missing: length,
-            pieces: Vec::new(),
-            bytes: OBJECT_BYTES,
-        };
-        // It could not stay.
-        let fits = length <= (self.settings.max_cached_bytes / 2) as u64;
-        if fits && track.properties.max_cache_duration != Some(Duration::ZERO) {
-            stream.object = Some(partial);
-            self.partial_bytes += OBJECT_BYTES;
+        // Otherwise it could not stay. But its length is only a promise, which takes no room yet.
+        let is_wanted = length <= (self.settings.max_cached_bytes / 2) as u64
+            && track.properties.max_cache_duration != Some(Duration::ZERO);
+        let bytes = OBJECT_BYTES + header.extensions.len();
+        if !is_wanted || !self.reserve(bytes) {
+            return Ok(verdict);
+        }
+        let track = self.tracks.get_mut(&key);
+        if let Some(track) = track
+            && let Some(stream) = track.writers.get_mut(&writer)
+        {
+            stream.object = Some(Partial {
+                header: header.clone(),
+                at,
+                missing: length,
+                pieces: Vec::new(),
+                bytes,
+            });
+            self.partial_bytes += bytes;
             if let Writer::Live(_) = writer {
                 track.in_progress.insert(location_of(header));
             }
@@ -829,28 +858,30 @@ impl MoQCache {
         payload: &Bytes,
         now: Instant,
     ) -> Result<(), MoQPublishError> {
-        let Some(track) = self.tracks.get_mut(&key) else {
+        if self.partial(key, writer).is_none() {
             return Ok(());
-        };
-        let stream = track.writers.get_mut(&writer);
-        let Some(partial) = stream.and_then(|stream| stream.object.as_mut()) else {
+        }
+        if !self.reserve(payload.len()) {
+            self.take_partial(key, writer);
+            return Ok(());
+        }
+        let Some(partial) = self.partial(key, writer) else {
             return Ok(());
         };
         partial.missing = partial.missing.saturating_sub(payload.len() as u64);
         partial.pieces.push(payload.clone());
         partial.bytes += payload.len();
+        let is_complete = partial.missing == 0;
         self.partial_bytes += payload.len();
-        if partial.missing == 0 {
-            if let Some(partial) = self.take_partial(key, writer) {
-                self.complete(key, &partial.header, &partial.pieces, partial.at, now)?;
-            }
-            return Ok(());
-        }
-        self.make_room();
-        if self.cached_bytes() > self.settings.max_cached_bytes {
-            self.take_partial(key, writer);
+        if is_complete && let Some(partial) = self.take_partial(key, writer) {
+            self.complete(key, &partial.header, &partial.pieces, partial.at, now)?;
         }
         Ok(())
+    }
+
+    fn partial(&mut self, key: u64, writer: Writer) -> Option<&mut Partial> {
+        let track = self.tracks.get_mut(&key)?;
+        track.writers.get_mut(&writer)?.object.as_mut()
     }
 
     fn take_partial(&mut self, key: u64, writer: Writer) -> Option<Partial> {
@@ -897,7 +928,6 @@ impl MoQCache {
         let is_expired = track.is_expired(&object, now);
         let known = track.groups.get(&header.group);
         let known = known.and_then(|group| group.objects.get(&header.id));
-        let mut old_bytes = 0;
         if let Some(known) = known {
             if known.payload != object.payload {
                 return Err(malformed("an object has two payloads"));
@@ -905,9 +935,18 @@ impl MoQCache {
             if !track.is_expired(known, now) {
                 return Ok(());
             }
-            old_bytes = bytes_of(known);
+            self.remove_object(key, location);
         }
         let (group_gap, _) = gaps_of(&header.extensions)?;
+        let bytes = bytes_of(&object);
+        if is_expired || !self.reserve(bytes) {
+            return Ok(());
+        }
+        // It may have been in the way.
+        self.open_group(key, header.group);
+        let Some(track) = self.tracks.get_mut(&key) else {
+            return Ok(());
+        };
         let Some(group) = track.groups.get_mut(&header.group) else {
             return Ok(());
         };
@@ -920,13 +959,9 @@ impl MoQCache {
             });
             subgroup.largest = subgroup.largest.max(header.id);
         }
-        if !is_expired {
-            let bytes = bytes_of(&object);
-            group.objects.insert(header.id, object);
-            group.bytes = group.bytes + bytes - old_bytes;
-            self.bytes = self.bytes + bytes - old_bytes;
-        }
-        self.make_room();
+        group.objects.insert(header.id, object);
+        group.bytes += bytes;
+        self.bytes += bytes;
         Ok(())
     }
 

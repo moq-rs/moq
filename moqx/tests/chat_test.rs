@@ -445,7 +445,7 @@ async fn a_slow_subscriber_does_not_hold_up_the_others() {
                     _ => {}
                 }
             }
-            assert!(forwarder.with(|forwarder, _| forwarder.buffered_bytes()) <= MAX_BYTES);
+            assert!(forwarder.with(|forwarder, _| forwarder.backlog().subgroup_bytes) <= MAX_BYTES);
         }
         let done = PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "");
         let done = TrackItem::PublishDone(done);

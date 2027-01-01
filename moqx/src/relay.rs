@@ -1,16 +1,18 @@
-//! `MoQRelay` with tasks: each session has one, and there is one more for the timeouts.
+//! `MoQRelay` with tasks: each session has one, and there is one more for the timeouts. Timers and
+//! tasks come from the [`Runtime`] alone, so this works with every runtime that `moqt` knows.
 
 use std::collections::HashMap;
-use std::future::{pending, poll_fn};
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
 use std::time::Instant;
 
+use event_listener::Event as Signal;
 use moqr::{MoQRelay, RelayAction, RelaySettings, SessionId, SessionMessage};
 use moqt::proto::{Goaway, Timed};
 use moqt::{Error, MoQTSession, Runtime, SessionOutput, mode};
 use sansio::Protocol;
-use tokio::sync::Notify;
 
 /// What a session may say before it is somebody else's turn.
 const MAX_OUTPUTS: usize = 64;
@@ -24,21 +26,20 @@ struct Shared {
     runtime: Arc<dyn Runtime>,
     inner: Mutex<Inner>,
     /// The next timeout is earlier now, or there is none any more.
-    changed: Arc<Notify>,
+    changed: Arc<Signal>,
 }
 
 #[derive(Debug)]
 struct Inner {
     relay: MoQRelay,
     sessions: HashMap<SessionId, Arc<MoQTSession<mode::Relay>>>,
-    next_id: u64,
     /// When the task for the timeouts looks again.
     wakes_at: Option<Instant>,
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        self.changed.notify_one();
+        self.changed.notify(1);
     }
 }
 
@@ -60,10 +61,9 @@ impl Relay {
         let inner = Inner {
             relay: MoQRelay::new(runtime.now(), settings),
             sessions: HashMap::new(),
-            next_id: 0,
             wakes_at: None,
         };
-        let changed = Arc::new(Notify::new());
+        let changed = Arc::new(Signal::new());
         let shared = Arc::new(Shared {
             runtime: runtime.clone(),
             inner: Mutex::new(inner),
@@ -78,10 +78,8 @@ impl Relay {
     pub async fn run(&self, session: MoQTSession<mode::Relay>) -> Result<(), Error> {
         let session = Arc::new(session);
         let id = self.0.with(|inner, _| {
-            let id = SessionId::new(inner.next_id);
-            inner.next_id += 1;
+            let id = inner.relay.add_session();
             inner.sessions.insert(id, session.clone());
-            inner.relay.add_session(id);
             id
         });
         let _guest = Guest(&self.0, id);
@@ -133,7 +131,7 @@ impl Shared {
         let next = inner.relay.poll_timeout();
         if next.is_some_and(|next| inner.wakes_at.is_none_or(|at| next < at)) {
             inner.wakes_at = next;
-            self.changed.notify_one();
+            self.changed.notify(1);
         }
         result
     }
@@ -179,9 +177,11 @@ impl Inner {
 }
 
 /// Until the last `Relay` is gone.
-async fn run_timeouts(runtime: Arc<dyn Runtime>, relay: Weak<Shared>, changed: Arc<Notify>) {
+async fn run_timeouts(runtime: Arc<dyn Runtime>, relay: Weak<Shared>, changed: Arc<Signal>) {
     let mut timer = runtime.new_timer(runtime.now());
     loop {
+        // Before the look at the relay, so that no change in between is lost.
+        let mut notified = changed.listen();
         let Some(shared) = relay.upgrade() else {
             return;
         };
@@ -194,19 +194,19 @@ async fn run_timeouts(runtime: Arc<dyn Runtime>, relay: Weak<Shared>, changed: A
             inner.wakes_at
         });
         drop(shared);
-        let timeout = async {
-            match next {
-                Some(next) => {
-                    timer.as_mut().reset(next);
-                    poll_fn(|cx| timer.as_mut().poll(cx)).await;
-                }
-                None => pending().await,
-            }
-        };
-        tokio::select! {
-            () = timeout => {}
-            () = changed.notified() => {}
+        if let Some(next) = next {
+            timer.as_mut().reset(next);
         }
+        poll_fn(|cx| {
+            if Pin::new(&mut notified).poll(cx).is_ready() {
+                return Poll::Ready(());
+            }
+            match next {
+                Some(_) => timer.as_mut().poll(cx),
+                None => Poll::Pending,
+            }
+        })
+        .await;
     }
 }
 

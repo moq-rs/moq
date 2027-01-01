@@ -173,3 +173,23 @@ fn a_relay_on_smol(#[values(Version::Draft18, Version::Draft22)] version: Versio
         assert!(matches!(done, Some(TrackItem::PublishDone(_))), "{done:?}");
     });
 }
+
+/// The task for the timeouts waits for a change of the relay, and its end is one.
+#[test]
+fn the_task_of_a_relay_ends_with_it() {
+    let runtime = runtime();
+    let relay = Relay::new(runtime.clone(), RelaySettings::default());
+    smol::block_on(async {
+        // The task waits by now.
+        smol::Timer::after(Duration::from_millis(20)).await;
+        assert!(Arc::strong_count(&runtime) > 1);
+        drop(relay);
+        for _ in 0..1000 {
+            if Arc::strong_count(&runtime) == 1 {
+                return;
+            }
+            smol::Timer::after(Duration::from_millis(5)).await;
+        }
+        panic!("the task goes on");
+    });
+}

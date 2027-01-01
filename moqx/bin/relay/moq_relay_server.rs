@@ -61,9 +61,8 @@ impl Args {
         let mut cache = CacheSettings::default();
         cache.max_cached_tracks = self.max_cached_tracks;
         cache.max_cached_groups_per_track = self.max_cached_groups_per_track;
-        let has_cache = self.enable_cache && self.max_cached_tracks > 0;
         let mut settings = RelaySettings::default();
-        settings.cache = has_cache.then_some(cache);
+        settings.cache = self.enable_cache.then_some(cache);
         settings.allowed_namespace_prefix = TrackNamespace::new(self.allowed_ns.clone());
         settings
     }

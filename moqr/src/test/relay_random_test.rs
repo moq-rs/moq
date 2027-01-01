@@ -12,7 +12,7 @@ use moqp::Version::{Draft18, Draft22};
 use moqp::*;
 
 use super::Random;
-use super::relay_net::Net;
+use super::relay_net::{Net, Record, waiting_bytes};
 use crate::location_ranges::range;
 use crate::{CacheSettings, RelaySettings};
 
@@ -137,9 +137,10 @@ impl World {
         }
         let mut settings = RelaySettings::default();
         let cache = CacheSettings {
-            max_cached_tracks: 1 + random.below(4) as usize,
+            max_cached_tracks: random.below(5) as usize,
             max_cached_groups_per_track: 1 + random.below(5) as usize,
-            max_cached_bytes: 500 + random.below(5000) as usize,
+            max_cached_bytes: [1024, 200, 5000][random.below(3) as usize]
+                + random.below(500) as usize,
         };
         settings.cache = (random.below(5) > 0).then_some(cache);
         settings.max_fetch_bytes = 200 + random.below(2000) as usize;
@@ -940,6 +941,48 @@ fn objects(track: u64, items: &[&TrackItem]) -> Vec<AbsoluteLocation> {
     found
 }
 
+/// The same input gives the same output. This also compares two versions of the crate, for changes
+/// that must not change what it does: with `MOQR_RECORD`, the first run writes the hashes to this
+/// file, and the runs after it compare theirs. `MOQR_RANDOM_SEEDS` is how many there are.
+#[test]
+fn the_output_only_depends_on_the_input() {
+    let seeds = std::env::var("MOQR_RANDOM_SEEDS");
+    let seeds: u64 = seeds.map_or(100, |seeds| seeds.parse().unwrap());
+    let record = |seed| {
+        let mut world = World::new(seed);
+        world.net.record = Some(Record::new(world.net.now));
+        for _ in 0..4 {
+            world.connect();
+        }
+        for _ in 0..150 {
+            world.step();
+        }
+        world.settle();
+        let record = world.net.record.take().unwrap();
+        assert!(record.entries > 20);
+        record.hash
+    };
+    let mut all = String::new();
+    for seed in 0..seeds {
+        let hash = record(seed);
+        if seed < 100 {
+            assert_eq!(hash, record(seed), "{seed}");
+        }
+        all += &format!("{seed} {hash:x}\n");
+    }
+    let Ok(path) = std::env::var("MOQR_RECORD") else {
+        return;
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(before) => {
+            let mut lines = before.lines().zip(all.lines());
+            assert_eq!(lines.find(|(one, two)| one != two), None);
+            assert_eq!(before.len(), all.len());
+        }
+        Err(_) => std::fs::write(&path, all).unwrap(),
+    }
+}
+
 #[test]
 fn whatever_happens_the_right_objects_arrive() {
     let seeds = std::env::var("MOQR_RANDOM_SEEDS");
@@ -949,6 +992,7 @@ fn whatever_happens_the_right_objects_arrive() {
     for seed in first..first + seeds {
         let run = || {
             let mut world = World::new(seed);
+            world.net.asks_data_first = seed % 4 == 3;
             for _ in 0..4 {
                 world.connect();
             }
@@ -958,7 +1002,7 @@ fn whatever_happens_the_right_objects_arrive() {
             }
             world.settle();
             world.check();
-            assert_eq!(world.net.relay.buffered_bytes(), 0, "nobody waits");
+            assert_eq!(waiting_bytes(&world.net.relay), 0, "nobody waits");
             world.net.finish();
         };
         if let Err(panic) = std::panic::catch_unwind(run) {

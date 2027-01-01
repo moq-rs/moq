@@ -97,7 +97,7 @@ cargo run -p moqx --bin moq_relay_server -- --cert cert.pem --key key.pem
 ```rust
 use std::time::{Duration, Instant};
 
-use moqr::{CacheSettings, MoQRelay, RelaySettings, SessionId};
+use moqr::{CacheSettings, MoQRelay, RelaySettings};
 use moqp::TrackNamespace;
 use sansio::Protocol;
 
@@ -111,22 +111,25 @@ settings.allowed_namespace_prefix = TrackNamespace::new(["live"]);
 settings.max_rendezvous_timeout = Duration::from_secs(10);
 
 let mut relay = MoQRelay::new(Instant::now(), settings);
-relay.add_session(SessionId::new(1));
+let session_id = relay.add_session();
 assert!(relay.poll_event().is_none(), "nobody has asked for anything");
 ```
 
 | `RelaySettings` | Default | |
 | --- | --- | --- |
 | `cache` | on | `None`: every FETCH goes to the publisher |
-| `cache.max_cached_tracks` | 100 | what was not used for the longest time goes first |
+| `cache.max_cached_tracks` | 100 | what was not used for the longest time goes first. Zero in any of the three: no cache |
 | `cache.max_cached_groups_per_track` | 3 | |
-| `cache.max_cached_bytes` | 16 MiB | of all tracks |
+| `cache.max_cached_bytes` | 16 MiB | of all tracks, with the objects that are still arriving |
 | `forwarder.max_bytes` | 16 MiB | of one track, for subscribers that are behind |
 | `forwarder.max_datagrams` | 64 | for one subscriber |
 | `allowed_namespace_prefix` | everything | others may not be published here |
 | `max_rendezvous_timeout` | 30 s | how long a subscriber may wait for its publisher |
 | `max_fetch_bytes` | 256 KiB | of one FETCH. If there is more, the publisher waits |
 | `max_tracks_filter_ranges` | 4,096 | in the filters of all SUBSCRIBE_TRACKS together |
+
+`MoQRelay::backlog()` says how much of all this is in use: what waits for slow subscribers, what waits for an
+answer, and what the cache has.
 
 The relay does not decide who may do what, apart from `allowed_namespace_prefix`. A program can look at each
 request before the relay gets it, and answer it itself.

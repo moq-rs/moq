@@ -1,0 +1,108 @@
+use moqp::{BeginSubgroupOptions, Command, RequestId, SubgroupIdFormat, TrackItem};
+
+use super::{S, datagram, key};
+use crate::SubscriberId;
+use crate::relay::peers::{Next, Peers, Reader, Request};
+use crate::relay::{SessionId, TrackId};
+
+fn begin() -> TrackItem {
+    TrackItem::BeginSubgroup {
+        data_stream_id: S,
+        group: 0,
+        subgroup: SubgroupIdFormat::Zero,
+        priority: None,
+        options: BeginSubgroupOptions::default(),
+    }
+}
+
+fn cancel() -> Command {
+    Command::Cancel {
+        request_id: RequestId::Peer(0),
+        code: None,
+    }
+}
+
+fn reader(subscriber: u64) -> Reader {
+    Reader::Subscriber(TrackId(1), SubscriberId(subscriber))
+}
+
+/// What comes next, in short.
+fn next(peers: &mut Peers) -> Option<(u64, &'static str)> {
+    Some(match peers.poll_next()? {
+        Next::Again(data) => (data.session_id.0, "again"),
+        Next::Read(session_id, _) => (session_id.0, "read"),
+    })
+}
+
+/// An old ID never means a new session.
+#[test]
+fn ids_are_not_used_again() {
+    let mut peers = Peers::default();
+    let one = peers.add();
+    peers.remove(one);
+    assert_ne!(peers.add(), one);
+}
+
+#[test]
+fn nothing_is_left_of_a_session() {
+    let mut peers = Peers::default();
+    let (one, two) = (peers.add(), peers.add());
+    for session_id in [one, two] {
+        peers.command(session_id, cancel());
+        peers.mark_ready(session_id, reader(0));
+    }
+    peers.remove(one);
+    assert_eq!(peers.poll_command().unwrap().session_id, two);
+    assert!(!peers.has_commands());
+    assert_eq!(next(&mut peers), Some((two.0, "read")));
+    peers.remove(two);
+    assert!(peers.leftovers().iter().all(|(_, left)| *left == 0));
+}
+
+#[test]
+fn who_goes_away_gets_no_requests() {
+    let mut peers = Peers::default();
+    let one = peers.add();
+    assert!(peers.is_usable(one));
+    peers.set_going_away(one);
+    assert!(!peers.is_usable(one));
+    assert!(!peers.is_usable(SessionId(7)));
+}
+
+/// A session without room for a stream gets nothing until it has some. The others go on.
+#[test]
+fn a_full_session_is_left_out() {
+    let mut peers = Peers::default();
+    let (one, two) = (peers.add(), peers.add());
+    peers.set_request(key(one.0, 0), Request::SubscribeNamespace);
+    peers.mark_ready(one, reader(0));
+    peers.refuse(key(one.0, 0), S, begin());
+    assert_eq!(peers.refused().count(), 1);
+    assert_eq!(next(&mut peers), None);
+    peers.mark_ready(two, reader(1));
+    assert_eq!(next(&mut peers), Some((two.0, "read")));
+    peers.mark_read(two, reader(1));
+
+    peers.has_room(one);
+    assert_eq!(next(&mut peers), Some((one.0, "again")));
+    assert_eq!(next(&mut peers), Some((one.0, "read")));
+}
+
+/// Within a stream, what was refused waits for the stream alone.
+#[test]
+fn a_refused_item_waits_for_its_stream() {
+    let mut peers = Peers::default();
+    let one = peers.add();
+    let key = key(one.0, 0);
+    peers.refuse(key, S, TrackItem::EndOfSubgroup { data_stream_id: S });
+    peers.mark_ready(one, reader(0));
+    assert_eq!(next(&mut peers), Some((one.0, "read")));
+    peers.unblock(key, S);
+    assert_eq!(next(&mut peers), Some((one.0, "again")));
+    assert_eq!(peers.refused().count(), 0);
+
+    // With the request, the item goes too.
+    peers.refuse(key, S, datagram(0));
+    peers.remove_request(key);
+    assert_eq!(peers.refused().count(), 0);
+}
