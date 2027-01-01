@@ -256,6 +256,8 @@ impl ReceiveStreams {
         if stream.is_held || end.is_none() {
             self.limit_data_stream(context, output, stream_id, &mut stream);
             self.streams.insert(stream_id, stream);
+            // Maybe what it held was for nobody.
+            self.resume_data_stream(context, output, stream_id);
             if self.held_streams.len() > MAX_HELD_STREAMS {
                 return self.give_up_streams(context, output, &[self.held_streams[0]]);
             }

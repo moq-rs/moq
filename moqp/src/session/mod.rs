@@ -214,7 +214,15 @@ pub struct BufferingThresholds {
     /// For one stream: bytes that have arrived, and the application has not read yet. The default
     /// is 256 KiB. When it is reached, the transport stops reading the stream.
     pub per_stream_receive: usize,
-    /// The same for all streams together. The default is 16 MiB.
+    /// The same for one request, with all its streams and datagrams. The default is 256 KiB.
+    ///
+    /// When it is reached, the transport stops reading the streams of the request until half of it
+    /// has been read. Datagrams get lost, because nobody can hold them back.
+    pub per_request_receive: usize,
+    /// The same for the whole session. The default is 16 MiB.
+    ///
+    /// A stream with nothing waiting may always read. So each open stream can add one piece of
+    /// data to what the limits allow.
     pub per_session_receive: usize,
 }
 
@@ -224,6 +232,7 @@ impl Default for BufferingThresholds {
             per_stream_send: 64 << 10,
             per_session_send: 4 << 20,
             per_stream_receive: 256 << 10,
+            per_request_receive: 256 << 10,
             per_session_receive: 16 << 20,
         }
     }
@@ -331,7 +340,7 @@ impl MoQSession {
             peer_streams: PeerStreams::default(),
             requests,
             send: SendStreams::default(),
-            receive: ReceiveStreams::new(now),
+            receive: ReceiveStreams::new(now, &settings.buffering_thresholds),
         };
         session.arm(TimerId::Setup, settings.setup_timeout);
         Ok(session)

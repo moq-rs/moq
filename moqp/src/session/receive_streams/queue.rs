@@ -73,8 +73,8 @@ impl ReceiveStreams {
         context: &Context,
         output: &mut Output,
     ) -> Option<Timed<TrackData>> {
-        let queued = self.queues.pop()?;
-        Some(self.on_next_data(context, output, queued))
+        let request_id = self.queues.first()?;
+        self.next_data_of(context, output, request_id)
     }
 
     /// The same for one request.
@@ -84,33 +84,26 @@ impl ReceiveStreams {
         output: &mut Output,
         request_id: RequestId,
     ) -> Option<Timed<TrackData>> {
-        let queued = self.queues.pop_of(request_id)?;
-        Some(self.on_next_data(context, output, queued))
-    }
-
-    /// A request whose data can be taken, since the last time that it was asked for.
-    pub(in crate::session) fn poll_ready(&mut self) -> Option<RequestId> {
-        self.queues.pop_ready()
-    }
-
-    fn on_next_data(
-        &mut self,
-        context: &Context,
-        output: &mut Output,
-        queued: QueuedData,
-    ) -> Timed<TrackData> {
+        let was_paused = self.queues.is_paused(request_id);
+        let queued = self.queues.pop(request_id)?;
         let half = context.settings().buffering_thresholds.per_session_receive / 2;
         let was_over_half = self.received_bytes > half;
         self.on_data_taken(context, output, queued.stream_id, queued.bytes);
         if !output.is_closed() && !self.paused_streams.is_empty() {
             // There may be many of them, so only when it matters to all.
-            if was_over_half && self.received_bytes <= half {
+            let has_room = was_paused && !self.queues.is_paused(request_id);
+            if has_room || was_over_half && self.received_bytes <= half {
                 self.resume_data_streams(context, output);
             } else if let Some(stream_id) = queued.stream_id {
                 self.resume_data_stream(context, output, stream_id);
             }
         }
-        queued.data
+        Some(queued.data)
+    }
+
+    /// A request whose data can be taken, since the last time that it was asked for.
+    pub(in crate::session) fn poll_ready(&mut self) -> Option<RequestId> {
+        self.queues.pop_ready()
     }
 
     fn on_data_taken(
@@ -165,13 +158,13 @@ impl ReceiveStreams {
         }
     }
 
-    /// Nobody takes what this stream brings.
-    fn is_paused_by_application(&self, stream: &DataStream) -> bool {
+    /// All requests that the stream is for are blocked or full.
+    pub(super) fn waits_for_requests(&self, stream: &DataStream) -> bool {
         if let Some(fetch) = stream.fetch() {
-            return self.queues.is_blocked(fetch.receiver);
+            return self.queues.is_paused(fetch.receiver);
         }
         let live = stream.alias().and_then(|alias| self.aliases.get(alias));
-        live.is_some_and(|live| live.requests.iter().all(|id| self.queues.is_blocked(*id)))
+        live.is_some_and(|live| live.requests.iter().all(|id| self.queues.is_paused(*id)))
     }
 
     /// The application has cancelled the request.
@@ -202,10 +195,7 @@ impl ReceiveStreams {
         let is_full = stream.bytes > 0
             && (stream.bytes >= limits.per_stream_receive
                 || self.received_bytes >= limits.per_session_receive);
-        if !stream.paused
-            && stream.end.is_none()
-            && (is_full || self.is_paused_by_application(stream))
-        {
+        if !stream.paused && stream.end.is_none() && (is_full || self.waits_for_requests(stream)) {
             stream.paused = true;
             self.paused_streams.insert(stream_id);
             output.act(
@@ -229,7 +219,12 @@ impl ReceiveStreams {
         }
     }
 
-    fn resume_data_stream(&mut self, context: &Context, output: &mut Output, stream_id: StreamId) {
+    pub(super) fn resume_data_stream(
+        &mut self,
+        context: &Context,
+        output: &mut Output,
+        stream_id: StreamId,
+    ) {
         if !self.paused_streams.contains(&stream_id) {
             return;
         }
@@ -241,7 +236,7 @@ impl ReceiveStreams {
         let limits = context.settings().buffering_thresholds;
         let has_room = self.received_bytes <= limits.per_session_receive / 2
             && stream.bytes <= limits.per_stream_receive / 2;
-        if (stream.bytes == 0 || has_room) && !self.is_paused_by_application(&stream) {
+        if (stream.bytes == 0 || has_room) && !self.waits_for_requests(&stream) {
             stream.paused = false;
             self.paused_streams.remove(&stream_id);
             output.act(
@@ -267,7 +262,7 @@ impl ReceiveStreams {
     ) {
         let is_unread = stream.end.is_none()
             && stream.fetch().is_none()
-            && (stream.is_held || self.is_paused_by_application(stream));
+            && (stream.is_held || self.waits_for_requests(stream));
         if stream.unread_since.is_some() != is_unread {
             let since = is_unread.then_some(context.now());
             self.set_unread(context, output, stream_id, stream.unread_since, since);
@@ -394,13 +389,17 @@ impl ReceiveStreams {
         request_id: RequestId,
         streams: &BTreeSet<DataStreamId>,
     ) {
+        let was_paused = self.queues.is_paused(request_id);
         let bytes = self.queues.give_up(request_id, streams);
         self.remove_bytes(output, bytes);
         self.note_received(context, output);
+        if was_paused && !self.queues.is_paused(request_id) {
+            self.resume_data_streams(context, output);
+        }
     }
 
     /// Nobody can hold back a stream that has ended, but the application may have paused its
-    /// request. If the session is full, and a good part of that is such data, the older half of it
+    /// request, or be slow with it. If the session is full, and a good part of that is such data, the older half of it
     /// goes, for the request that has the most.
     pub(super) fn limit_ended_streams(&mut self, context: &Context, output: &mut Output) {
         let limit = context.settings().buffering_thresholds.per_session_receive;

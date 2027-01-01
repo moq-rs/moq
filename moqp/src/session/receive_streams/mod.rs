@@ -39,8 +39,8 @@ use super::context::Context;
 use super::output::Output;
 use crate::timers::TimerId;
 use crate::{
-    AbsoluteLocation, FullTrackName, MoQStatsEvent, ObjectHeader, RequestId, ResetStreamErrorCode,
-    StreamId, TrackItem, TrackProperties, to_fetch_range,
+    AbsoluteLocation, BufferingThresholds, FullTrackName, MoQStatsEvent, ObjectHeader, RequestId,
+    ResetStreamErrorCode, StreamId, TrackItem, TrackProperties, to_fetch_range,
 };
 
 /// Streams with data that nobody can take yet, whether they have ended or not. `BufferingThresholds`
@@ -91,7 +91,7 @@ pub(super) enum Ended {
 }
 
 impl ReceiveStreams {
-    pub(super) fn new(now: Instant) -> Self {
+    pub(super) fn new(now: Instant, limits: &BufferingThresholds) -> Self {
         Self {
             tracks: BTreeMap::new(),
             fetches: BTreeMap::new(),
@@ -101,7 +101,7 @@ impl ReceiveStreams {
             next_data_stream_id: 0,
             held_streams: Vec::new(),
             held_datagrams: HeldDatagrams::default(),
-            queues: DataQueues::default(),
+            queues: DataQueues::new(limits.per_request_receive),
             received_bytes: 0,
             is_full: false,
             paused_streams: BTreeSet::new(),
@@ -290,7 +290,14 @@ impl ReceiveStreams {
             return;
         };
         if self.aliases.remove(alias, request_id) {
-            for stream_id in track.open_streams {
+            // Also those that came when it took no more.
+            let mut streams = track.open_streams;
+            for (stream_id, stream) in &self.streams {
+                if stream.alias() == Some(alias) {
+                    streams.insert(*stream_id);
+                }
+            }
+            for stream_id in streams {
                 self.stop_data_stream(context, output, stream_id, code);
             }
             self.end_alias(context, output, alias);
@@ -464,9 +471,7 @@ impl ReceiveStreams {
         for request_id in self.requests_of(Some(alias)) {
             let track = self.tracks.get(&request_id);
             if track.is_some_and(|track| track.takes(&header)) {
-                if self.queues.is_blocked(request_id)
-                    && self.queues.bytes(request_id) >= limits.per_stream_receive
-                {
+                if self.queues.bytes(request_id) >= limits.per_request_receive {
                     // It must not take the room of the others.
                     self.stats(context, output, request_id, MoQStatsEvent::DatagramDropped);
                     continue;
@@ -589,6 +594,11 @@ impl ReceiveStreams {
             if let Some(since) = stream.unread_since {
                 assert!(self.unread_streams.contains(&(since, *stream_id)));
             }
+            // Otherwise nobody would ever read it again.
+            assert!(
+                !stream.paused || stream.bytes > 0 || self.waits_for_requests(stream),
+                "{stream_id:?}"
+            );
         }
         self.queues.check();
         for queued in self.queues.iter() {

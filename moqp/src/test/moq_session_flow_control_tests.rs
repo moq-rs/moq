@@ -1015,10 +1015,12 @@ fn the_end_of_a_paused_subscription(
     assert_eq!(done, Some(Done::TRACK_ENDED));
 }
 
-/// A paused subscription holds at most as many datagrams as one stream may.
+/// A subscription holds at most as many datagrams as its limit allows.
 #[rstest]
 fn datagrams_of_a_paused_subscription(#[values(Draft18, Draft22)] version: Version) {
-    let mut pair = two_tracks(version, limits(1_000, 100_000, 100), [5, 5]);
+    let mut options = limits(1_000, 100_000, 100);
+    options.settings.buffering_thresholds.per_request_receive = 1_000;
+    let mut pair = two_tracks(version, options, [5, 5]);
     pause(&mut pair, 0, Blocked).unwrap();
     let now = pair.now;
     for id in 0..100 {

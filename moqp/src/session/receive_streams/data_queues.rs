@@ -13,8 +13,10 @@ pub(super) struct QueuedData {
     pub(super) bytes: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct DataQueues {
+    /// A request that has so much here is full, until half of it is gone.
+    max_bytes: usize,
     queues: BTreeMap<RequestId, DataQueue>,
     /// Of the next item.
     number: u64,
@@ -30,77 +32,124 @@ struct DataQueue {
     items: VecDeque<(u64, QueuedData)>,
     bytes: usize,
     /// The application does not take it now.
-    blocked: Option<BlockedStreams>,
+    is_blocked: bool,
+    /// There is enough here for now.
+    is_full: bool,
+    /// While it is blocked or full.
+    streams: Option<QueuedStreams>,
     /// The request has ended, so this goes with the last item.
     is_last: bool,
     /// It is in `ready`.
     is_listed: bool,
 }
 
-/// What may be thrown away while the application has blocked a request.
+/// What may be thrown away when a request has too much here.
 #[derive(Debug, Default)]
-struct BlockedStreams {
-    /// Those in the queue that go on: how much they have there, and whether they are subgroups of
-    /// which the application knows nothing.
-    open: HashMap<DataStreamId, (usize, bool)>,
-    /// Subgroups that have ended. The oldest one is first.
-    ended: VecDeque<(DataStreamId, usize)>,
+struct QueuedStreams {
+    streams: HashMap<DataStreamId, QueuedStream>,
+    /// Subgroups that have ended, by the number of their last item.
+    ended: BTreeMap<u64, DataStreamId>,
     ended_bytes: usize,
 }
 
-impl BlockedStreams {
-    fn push(&mut self, queued: &QueuedData) {
+#[derive(Debug, Default)]
+struct QueuedStream {
+    bytes: usize,
+    /// A subgroup that the application knows nothing of.
+    is_unseen: bool,
+    has_ended: bool,
+}
+
+impl QueuedStreams {
+    fn push(&mut self, number: u64, queued: &QueuedData) {
         let item = &queued.data.message.item;
         let Some(data_stream_id) = item.data_stream_id() else {
             return;
         };
-        let (bytes, is_unseen) = self.open.entry(data_stream_id).or_default();
-        *bytes += queued.bytes;
-        let has_ended = match item {
-            TrackItem::BeginSubgroup { .. } => {
-                *is_unseen = true;
-                false
-            }
-            TrackItem::EndOfSubgroup { .. } => true,
+        let stream = self.streams.entry(data_stream_id).or_default();
+        stream.bytes += queued.bytes;
+        match item {
+            TrackItem::BeginSubgroup { .. } => stream.is_unseen = true,
+            TrackItem::EndOfSubgroup { .. } => stream.has_ended = true,
             // Maybe of a FETCH, if it is one that the application knows.
-            TrackItem::Reset { .. } => *is_unseen,
-            _ => false,
-        };
-        if has_ended {
-            self.ended_bytes += *bytes;
-            self.ended.push_back((data_stream_id, *bytes));
+            TrackItem::Reset { .. } => stream.has_ended = stream.is_unseen,
+            _ => {}
         }
-        if item.is_end_of_stream() {
-            self.open.remove(&data_stream_id);
+        if stream.has_ended {
+            self.ended_bytes += stream.bytes;
+            self.ended.insert(number, data_stream_id);
+        } else if item.is_end_of_stream() {
+            self.streams.remove(&data_stream_id);
+        }
+    }
+
+    /// The application has taken this item, which was the first one.
+    fn pop(&mut self, number: u64, queued: &QueuedData) {
+        let item = &queued.data.message.item;
+        let Some(data_stream_id) = item.data_stream_id() else {
+            return;
+        };
+        let Some(stream) = self.streams.get_mut(&data_stream_id) else {
+            return;
+        };
+        stream.bytes -= queued.bytes;
+        stream.is_unseen = false;
+        if stream.has_ended {
+            self.ended_bytes -= queued.bytes;
+        }
+        if self.ended.remove(&number).is_some() {
+            self.streams.remove(&data_stream_id);
         }
     }
 
     fn give_up(&mut self, streams: &BTreeSet<DataStreamId>) {
-        self.open.retain(|id, _| !streams.contains(id));
-        self.ended.retain(|(id, bytes)| {
-            let is_kept = !streams.contains(id);
-            if !is_kept {
-                self.ended_bytes -= bytes;
+        for data_stream_id in streams {
+            if let Some(stream) = self.streams.remove(data_stream_id)
+                && stream.has_ended
+            {
+                self.ended_bytes -= stream.bytes;
             }
-            is_kept
-        });
+        }
+        self.ended.retain(|_, id| !streams.contains(id));
     }
 
     fn older_half(&self) -> BTreeSet<DataStreamId> {
         let mut bytes = 0;
-        let is_older = |(_, of_stream): &&(DataStreamId, usize)| {
+        let is_older = |id: &&DataStreamId| {
             let is_older = bytes < self.ended_bytes.div_ceil(2);
-            bytes += of_stream;
+            bytes += self.streams.get(*id).map_or(0, |stream| stream.bytes);
             is_older
         };
-        let older = self.ended.iter().take_while(is_older);
-        older.map(|(id, _)| *id).collect()
+        self.ended.values().take_while(is_older).copied().collect()
     }
 }
 
 impl DataQueue {
     fn first(&self) -> Option<u64> {
         self.items.front().map(|(number, _)| *number)
+    }
+
+    fn is_paused(&self) -> bool {
+        self.is_blocked || self.is_full
+    }
+
+    /// After each change.
+    fn update(&mut self, max_bytes: usize) {
+        self.is_full = self.bytes > 0
+            && if self.is_full {
+                self.bytes > max_bytes / 2
+            } else {
+                self.bytes >= max_bytes
+            };
+        if !self.is_paused() {
+            self.streams = None;
+        } else if self.streams.is_none() {
+            let mut streams = QueuedStreams::default();
+            for (number, queued) in &self.items {
+                streams.push(*number, queued);
+            }
+            self.streams = Some(streams);
+        }
     }
 
     fn list(&mut self, request_id: RequestId, ready: &mut BTreeSet<RequestId>) {
@@ -141,14 +190,24 @@ impl DataQueue {
             true
         });
         self.bytes = bytes;
-        if let Some(blocked) = &mut self.blocked {
-            blocked.give_up(streams);
+        if let Some(queued) = &mut self.streams {
+            queued.give_up(streams);
         }
         before - bytes
     }
 }
 
 impl DataQueues {
+    pub(super) fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            queues: BTreeMap::new(),
+            number: 0,
+            order: BTreeMap::new(),
+            ready: BTreeSet::new(),
+        }
+    }
+
     /// `is_open`: whether the request still is. The application gets the rest in any case.
     pub(super) fn push(
         &mut self,
@@ -161,32 +220,36 @@ impl DataQueues {
             ..DataQueue::default()
         });
         queue.bytes += queued.bytes;
-        match &mut queue.blocked {
-            Some(blocked) => blocked.push(&queued),
-            None if queue.items.is_empty() => {
-                self.order.insert(self.number, request_id);
-                queue.list(request_id, &mut self.ready);
-            }
-            None => {}
+        if !queue.is_blocked && queue.items.is_empty() {
+            self.order.insert(self.number, request_id);
+            queue.list(request_id, &mut self.ready);
+        }
+        if let Some(streams) = &mut queue.streams {
+            streams.push(self.number, &queued);
         }
         queue.items.push_back((self.number, queued));
+        queue.update(self.max_bytes);
         self.number += 1;
     }
 
-    /// The next item that the application takes, of any request.
-    pub(super) fn pop(&mut self) -> Option<QueuedData> {
+    /// The request that has the next item for the application.
+    pub(super) fn first(&self) -> Option<RequestId> {
         let (_, request_id) = self.order.first_key_value()?;
-        self.pop_of(*request_id)
+        Some(*request_id)
     }
 
     /// The next item of one request, unless it is blocked.
-    pub(super) fn pop_of(&mut self, request_id: RequestId) -> Option<QueuedData> {
+    pub(super) fn pop(&mut self, request_id: RequestId) -> Option<QueuedData> {
         let queue = self.queues.get_mut(&request_id)?;
-        if queue.blocked.is_some() {
+        if queue.is_blocked {
             return None;
         }
         let (number, queued) = queue.items.pop_front()?;
         queue.bytes -= queued.bytes;
+        if let Some(streams) = &mut queue.streams {
+            streams.pop(number, &queued);
+        }
+        queue.update(self.max_bytes);
         self.order.remove(&number);
         if let Some(next) = queue.first() {
             self.order.insert(next, request_id);
@@ -201,7 +264,7 @@ impl DataQueues {
         while let Some(request_id) = self.ready.pop_first() {
             if let Some(queue) = self.queues.get_mut(&request_id) {
                 queue.is_listed = false;
-                if queue.blocked.is_none() && !queue.items.is_empty() {
+                if !queue.is_blocked && !queue.items.is_empty() {
                     return Some(request_id);
                 }
             }
@@ -247,9 +310,10 @@ impl DataQueues {
         if let Some(first) = queue.first() {
             self.order.remove(&first);
         }
-        queue.bytes = 0;
-        queue.blocked = None;
         let items = std::mem::take(&mut queue.items);
+        queue.bytes = 0;
+        queue.is_blocked = false;
+        queue.update(self.max_bytes);
         self.remove_last(request_id);
         items.into_iter().map(|(_, queued)| queued).collect()
     }
@@ -258,11 +322,17 @@ impl DataQueues {
 
     pub(super) fn is_blocked(&self, request_id: RequestId) -> bool {
         let queue = self.queues.get(&request_id);
-        queue.is_some_and(|queue| queue.blocked.is_some())
+        queue.is_some_and(|queue| queue.is_blocked)
+    }
+
+    /// Nothing more may come for it now: it is blocked, or there is enough here.
+    pub(super) fn is_paused(&self, request_id: RequestId) -> bool {
+        let queue = self.queues.get(&request_id);
+        queue.is_some_and(DataQueue::is_paused)
     }
 
     pub(super) fn blocked(&self) -> Vec<RequestId> {
-        let blocked = self.queues.iter().filter(|(_, it)| it.blocked.is_some());
+        let blocked = self.queues.iter().filter(|(_, queue)| queue.is_blocked);
         blocked.map(|(request_id, _)| *request_id).collect()
     }
 
@@ -272,11 +342,8 @@ impl DataQueues {
         if let Some(first) = queue.first() {
             self.order.remove(&first);
         }
-        let mut blocked = BlockedStreams::default();
-        for (_, queued) in &queue.items {
-            blocked.push(queued);
-        }
-        queue.blocked = Some(blocked);
+        queue.is_blocked = true;
+        queue.update(self.max_bytes);
     }
 
     /// It goes behind all that waits already. Times never go back, so its data comes `now`. When an
@@ -285,7 +352,7 @@ impl DataQueues {
         let Some(queue) = self.queues.get_mut(&request_id) else {
             return;
         };
-        if queue.blocked.take().is_none() {
+        if !std::mem::take(&mut queue.is_blocked) {
             return;
         }
         for (number, queued) in &mut queue.items {
@@ -293,6 +360,9 @@ impl DataQueues {
             *number = self.number;
             self.number += 1;
         }
+        // The numbers in it are not right any more.
+        queue.streams = None;
+        queue.update(self.max_bytes);
         if let Some(first) = queue.first() {
             self.order.insert(first, request_id);
             queue.list(request_id, &mut self.ready);
@@ -301,10 +371,10 @@ impl DataQueues {
         }
     }
 
-    /// Streams that have ended, of requests that are blocked: how many bytes they have here in all,
+    /// Streams that have ended, of requests that are blocked or full: how many bytes they have here in all,
     /// and which request has the most of them.
     pub(super) fn ended(&self) -> (usize, Option<RequestId>) {
-        let of_queue = |queue: &DataQueue| queue.blocked.as_ref().map(|it| it.ended_bytes);
+        let of_queue = |queue: &DataQueue| queue.streams.as_ref().map(|it| it.ended_bytes);
         let ended = self.queues.iter();
         let ended = ended.filter_map(|(id, queue)| Some((*id, of_queue(queue)?)));
         let most = ended.clone().max_by_key(|(_, bytes)| *bytes);
@@ -314,24 +384,32 @@ impl DataQueues {
 
     /// The older half of what has ended.
     pub(super) fn older_half(&self, request_id: RequestId) -> BTreeSet<DataStreamId> {
-        let blocked = self
-            .queues
-            .get(&request_id)
-            .and_then(|it| it.blocked.as_ref());
-        blocked.map(BlockedStreams::older_half).unwrap_or_default()
+        let queue = self.queues.get(&request_id);
+        let streams = queue.and_then(|queue| queue.streams.as_ref());
+        streams.map(QueuedStreams::older_half).unwrap_or_default()
     }
 
-    /// Throws away what is here of these streams, if the request is blocked. Returns how many bytes
-    /// that was.
+    /// Throws away what is here of these streams, if the request is blocked or full. Returns how
+    /// many bytes that was.
     pub(super) fn give_up(
         &mut self,
         request_id: RequestId,
         streams: &BTreeSet<DataStreamId>,
     ) -> usize {
         let queue = self.queues.get_mut(&request_id);
-        queue
-            .filter(|queue| queue.blocked.is_some())
-            .map_or(0, |queue| queue.give_up(streams))
+        let Some(queue) = queue.filter(|queue| queue.is_paused()) else {
+            return 0;
+        };
+        if let Some(first) = queue.first() {
+            self.order.remove(&first);
+        }
+        let bytes = queue.give_up(streams);
+        queue.update(self.max_bytes);
+        if let Some(first) = queue.first().filter(|_| !queue.is_blocked) {
+            self.order.insert(first, request_id);
+        }
+        self.remove_last(request_id);
+        bytes
     }
 
     // --- For tests
@@ -355,10 +433,25 @@ impl DataQueues {
             assert_eq!(queue.bytes, bytes.sum(), "{request_id:?}");
             assert!(queue.items.iter().is_sorted_by(|a, b| a.0 < b.0));
             assert!(!queue.is_last || !queue.items.is_empty(), "{request_id:?}");
-            if let Some(blocked) = &queue.blocked {
-                let ended = blocked.ended.iter().map(|(_, bytes)| bytes);
-                assert_eq!(blocked.ended_bytes, ended.sum());
-            } else if let Some(first) = queue.first() {
+            assert_eq!(queue.streams.is_some(), queue.is_paused());
+            assert!(!queue.is_full || queue.bytes > self.max_bytes / 2);
+            assert!(queue.is_full || queue.bytes == 0 || queue.bytes < self.max_bytes);
+            if let Some(streams) = &queue.streams {
+                let mut of_streams: HashMap<_, usize> = HashMap::new();
+                let mut last = HashMap::new();
+                for (number, queued) in &queue.items {
+                    if let Some(id) = queued.data.message.item.data_stream_id() {
+                        *of_streams.entry(id).or_default() += queued.bytes;
+                        last.insert(id, *number);
+                    }
+                }
+                let ended = streams.ended.iter().map(|(number, id)| {
+                    assert_eq!(last[id], *number);
+                    of_streams[id]
+                });
+                assert_eq!(streams.ended_bytes, ended.sum::<usize>());
+            }
+            if let Some(first) = queue.first().filter(|_| !queue.is_blocked) {
                 order.insert(first, *request_id);
             }
         }

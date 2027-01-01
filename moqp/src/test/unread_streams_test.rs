@@ -360,3 +360,29 @@ fn the_end_while_streams_wait(
     }
     assert_eq!(solo.end.session.leftovers(), []);
 }
+
+/// It has more than a stream may have, but all of it is for nobody.
+#[test]
+fn a_held_stream_that_is_for_nobody() {
+    let mut settings = MoQSettings::default();
+    settings.buffering_thresholds.per_stream_receive = 1_000;
+    let quic = TransportType::Quic;
+    let mut solo = Solo::with(Draft22, Client, quic, Setup::default(), settings).unwrap();
+    let mut theirs = Setup::default();
+    theirs.max_filter_ranges = Some(1);
+    solo.uni(CONTROL, &setup(Draft22, theirs), false);
+    solo.give_credit();
+    solo.take_actions();
+    let mut subscribe = SubscribeRequest::new(track("a"));
+    subscribe.params.range_filters = vec![RangeFilter::object_id(0, [100..=200]).unwrap()];
+    solo.control(Local(0), Message::Subscribe(subscribe))
+        .unwrap();
+    let request = created(&solo.take_actions());
+    let stream_id = StreamId::Peer(10);
+    let readable = |enabled| TransportAction::SetReadable { stream_id, enabled };
+    solo.uni(stream_id, &subgroup_of(7, 0, 50), false);
+    assert_eq!(solo.take_actions(), [readable(false)]);
+    accept(&mut solo, request, 7);
+    assert_eq!(solo.take_actions(), [readable(true)]);
+    assert_eq!(received(&solo, 0), Received::default());
+}

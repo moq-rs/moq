@@ -8,8 +8,8 @@ use crate::session::receive_streams::{
     DataHeader, Ended, FetchData, ReceiveStreams, Selection, TrackState,
 };
 use crate::{
-    BeginSubgroupOptions, FullTrackName, ObjectHeader, RequestId, ResetStreamErrorCode,
-    SubgroupIdFormat, TrackItem, TrackNamespace,
+    BeginSubgroupOptions, BufferingThresholds, FullTrackName, ObjectHeader, RequestId,
+    ResetStreamErrorCode, SubgroupIdFormat, TrackItem, TrackNamespace,
 };
 
 const A: RequestId = RequestId::Local(0);
@@ -25,7 +25,7 @@ struct Receiver {
 impl Receiver {
     fn new() -> Self {
         let host = Host::new();
-        let receive = ReceiveStreams::new(host.context.now());
+        let receive = ReceiveStreams::new(host.context.now(), &BufferingThresholds::default());
         Self { host, receive }
     }
 

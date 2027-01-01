@@ -18,6 +18,8 @@ use Version::{Draft18, Draft22};
 
 const PER_STREAM: usize = 1_500;
 const PER_SESSION: usize = 4_000;
+/// For what has arrived. Above it is the limit of the session, or the other way around.
+const PER_TRACK: [usize; 2] = [1_000, 256 << 10];
 /// Of messages on a request stream. They are small here.
 const PER_REQUEST: [u64; 2] = [60, 10];
 /// The transport hands over this much at once, at most.
@@ -84,6 +86,7 @@ impl Random {
         settings.events.frames = true;
         let thresholds = &mut settings.buffering_thresholds;
         thresholds.per_stream_receive = PER_STREAM;
+        thresholds.per_request_receive = PER_TRACK[seed as usize / 2 % 2];
         thresholds.per_session_receive = PER_SESSION;
         thresholds.per_stream_send = PER_STREAM;
         thresholds.per_session_send = PER_SESSION;

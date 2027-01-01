@@ -80,7 +80,12 @@ fn data_waits_for_its_alias(#[values(Draft18, Draft22)] version: Version) {
 
 #[rstest]
 fn datagrams_without_an_alias_have_a_limit(#[values(Draft18, Draft22)] version: Version) {
-    let mut solo = connected(version);
+    let mut settings = MoQSettings::default();
+    settings.buffering_thresholds.per_request_receive = 2 * MAX_HELD_DATAGRAM_BYTES;
+    let quic = TransportType::Quic;
+    let mut solo = Solo::with(version, Client, quic, Setup::default(), settings).unwrap();
+    solo.uni(CONTROL, &setup(version, Setup::default()), false);
+    solo.give_credit();
     let stream_id = subscribe_solo(&mut solo, 0, "a", None);
     for id in 0..=MAX_HELD_DATAGRAMS as u8 {
         solo.input(raw_datagram(1, 0, id, "x"));
