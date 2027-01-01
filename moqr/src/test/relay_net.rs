@@ -141,6 +141,12 @@ pub(super) struct Link {
     is_known: bool,
 }
 
+impl<T> SessionMessage<T> {
+    fn map<U>(self, into: impl FnOnce(T) -> U) -> SessionMessage<U> {
+        SessionMessage::new(self.session_id, into(self.message))
+    }
+}
+
 /// A hash over all that the relay tells its sessions, to compare two builds of it.
 pub(super) struct Record {
     start: Instant,
@@ -183,6 +189,8 @@ pub(super) struct Net {
     pub(super) now: Instant,
     /// It costs time, so only some tests keep one.
     pub(super) record: Option<Record>,
+    /// The program asks for data before commands, which is the wrong order.
+    pub(super) asks_data_first: bool,
 }
 
 impl Net {
@@ -197,6 +205,7 @@ impl Net {
             links: Vec::new(),
             now,
             record: None,
+            asks_data_first: false,
         }
     }
 
@@ -299,7 +308,7 @@ impl Net {
                 }
             }
             let (links, record) = (&mut self.links, &mut self.record);
-            self.relay.flush(self.now, |session_id, action| {
+            let mut run = |session_id: SessionId, action: Timed<RelayAction>| {
                 has_moved = true;
                 if let Some(record) = record {
                     record.note(action.now, &(session_id, &action.message));
@@ -314,7 +323,27 @@ impl Net {
                         link.server.handle_write(Timed::new(action.now, data))
                     }
                 }
-            });
+            };
+            while self.asks_data_first {
+                let action = match self.relay.poll_write() {
+                    Some(data) => Some(data.message.map(RelayAction::Data)),
+                    None => self.relay.poll_event().map(|command| {
+                        let command = command.message;
+                        command.map(RelayAction::Command)
+                    }),
+                };
+                let Some(SessionMessage {
+                    session_id,
+                    message,
+                }) = action
+                else {
+                    break;
+                };
+                if let Err(error) = run(session_id, Timed::new(self.now, message.clone())) {
+                    self.relay.action_failed(session_id, message, error);
+                }
+            }
+            self.relay.flush(self.now, run);
             // Nobody may ever call it again.
             assert_eq!(self.relay.poll_action(), None);
             // No item is forgotten, and none counts twice.

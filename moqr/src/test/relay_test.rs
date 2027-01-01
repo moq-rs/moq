@@ -2345,3 +2345,31 @@ fn there_are_not_too_many_filters_for_tracks() {
     assert!(net.take(second, id, is_ok).is_some());
     net.finish();
 }
+
+/// Whoever asks for data first gets nothing until the commands are out, so the answer to a request
+/// is always there before its data.
+#[test]
+fn no_data_overtakes_a_command() {
+    let mut alone = Alone::new(1);
+    let request = PublishRequest::new(name("a/t"));
+    alone.says(1, RequestId::Peer(2), M::Publish(request));
+    alone.messages();
+    alone.sends(1, RequestId::Peer(2), begin_group(S, 0));
+    for mut item in long_objects(0..1, alone.now) {
+        if let TrackItem::BeginObject { header, .. } = &mut item {
+            header.subgroup = Some(0);
+        }
+        alone.sends(1, RequestId::Peer(2), item);
+    }
+    let (start, end) = (at(0, 0), at(0, 0));
+    let filter = LocationFilter::AbsoluteRange { start, end };
+    alone.says(0, RequestId::Peer(0), fetch("a/t", filter));
+    assert_eq!(alone.relay.poll_write(), None);
+    let answer = alone.relay.poll_event().unwrap().message;
+    let Command::Control { message, .. } = answer.message else {
+        panic!("{answer:?}");
+    };
+    assert!(matches!(message, M::FetchOk(_)), "{message:?}");
+    let data = alone.relay.poll_write().unwrap().message.message;
+    assert!(matches!(data.item, TrackItem::BeginFetch { .. }));
+}

@@ -149,8 +149,8 @@ enum TimerId {
 ///
 /// Instead of `flush`, a program can use [`poll_action`](Self::poll_action), or
 /// [`poll_event`](sansio::Protocol::poll_event) and [`poll_write`](sansio::Protocol::poll_write).
-/// Commands have to go first then. `poll_write` can lead to more of them, even when it returns
-/// nothing.
+/// Commands go first: `poll_write` returns nothing while one waits. It can lead to more of them,
+/// so there is nothing left to do only when both have returned nothing, one after the other.
 ///
 /// # Which publisher
 ///
@@ -465,8 +465,10 @@ impl MoQRelay {
 
     // --- What goes to the sessions
 
+    /// Nothing while a command waits. It may be the answer that this data needs, and whoever asks
+    /// in the wrong order only loses time then.
     fn poll_data(&mut self) -> Option<SessionMessage<TrackData>> {
-        loop {
+        while !self.peers.has_commands() {
             let (session_id, reader) = match self.peers.poll_next()? {
                 Next::Again(data) => return Some(data),
                 Next::Read(session_id, reader) => (session_id, reader),
@@ -480,6 +482,7 @@ impl MoQRelay {
                 None => self.peers.mark_read(session_id, reader),
             }
         }
+        None
     }
 
     /// Returns what some session has to do next. Commands go first, so that a request has its

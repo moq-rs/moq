@@ -991,6 +991,7 @@ fn whatever_happens_the_right_objects_arrive() {
     for seed in first..first + seeds {
         let run = || {
             let mut world = World::new(seed);
+            world.net.asks_data_first = seed % 4 == 3;
             for _ in 0..4 {
                 world.connect();
             }
