@@ -550,8 +550,8 @@ fn everything_can_be_dropped_at_every_await(#[values(Draft18, Draft22)] version:
     );
 }
 
-/// Each write is given up at every point and begun again. The object is there once and
-/// whole, or not at all.
+/// Writes are given up at different points. Those that were not ready have sent nothing, and the
+/// other objects are there, each once and whole.
 #[rstest]
 fn a_write_that_is_given_up(#[values(Draft18, Draft22)] version: Version) {
     let simulation = Simulation::new(&Options::new(version));
@@ -561,18 +561,24 @@ fn a_write_that_is_given_up(#[values(Draft18, Draft22)] version: Version) {
         let (mut subscription, mut track) = subscribed(&client, &server, "a").await;
         let publish = async {
             let mut stream = begin(&mut track, 0).await.unwrap();
+            let mut accepted = Vec::new();
             for id in 0..60 {
                 let payload = Bytes::from(vec![id as u8; 50_000]);
                 let write = stream.object(header(0, id), payload);
-                if id % 3 == 0 {
-                    write.await.unwrap();
+                let result = if id % 3 == 0 {
+                    Some(write.await)
                 } else {
                     let polls = usize::try_from(id % 3).unwrap();
-                    give_up_after(polls, write).await;
+                    give_up_after(polls, write).await
+                };
+                if let Some(result) = result {
+                    result.unwrap();
+                    accepted.push(id);
                 }
             }
             stream.end_of_subgroup().unwrap();
             track.publish_done(ended()).unwrap();
+            accepted
         };
         let receive = async {
             let (mut objects, mut missing) = (Vec::new(), 0);
@@ -596,9 +602,8 @@ fn a_write_that_is_given_up(#[values(Draft18, Draft22)] version: Version) {
             assert_eq!(missing, 0);
             objects
         };
-        let ((), objects) = join(publish, receive).await;
-        assert!(objects.is_sorted_by(|a, b| a < b), "{objects:?}");
-        assert!((0..60).step_by(3).all(|id| objects.contains(&id)));
+        let (accepted, objects) = join(publish, receive).await;
+        assert_eq!(objects, accepted);
         assert!(objects.len() < 60, "none was given up");
     });
     drop((client, server));

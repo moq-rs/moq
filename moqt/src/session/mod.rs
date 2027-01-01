@@ -151,9 +151,19 @@ impl Config {
 ///
 /// # Cancel safety
 ///
-/// Any future can be dropped at any time, for example in a `select!`. Nothing is lost then, and
-/// nothing is sent twice. If a future waits for the answer to a request, dropping it cancels the
-/// request.
+/// Any future can be dropped at any time, for example in a `select!`. What was dropped before it
+/// was ready:
+///
+/// - **Reading,** such as [`next_request`](Self::next_request): nothing is lost, and the next call
+///   gets it.
+/// - **Requests,** such as [`subscribe`](Self::subscribe): the request is cancelled. Only an update
+///   goes on, and its answer is lost.
+/// - **Writing,** of an object or a piece of it: nothing was written. What was to be written goes
+///   with the future, so keep a clone to send it again. What has returned `Ok` is accepted, once.
+/// - **Closing,** with [`goaway`](Self::goaway), [`drain`](Self::drain) and [`close`](Self::close):
+///   once it was polled, it goes on in the background.
+///
+/// To end a track or a stream does not wait, so there is no future.
 #[derive(Debug)]
 pub struct MoQSession {
     pub(crate) handle: Handle,

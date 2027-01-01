@@ -32,11 +32,6 @@ impl ObjectWriter {
         (self.request_id, self.data_stream_id)
     }
 
-    async fn wait_for_room(&mut self) -> Result<(), Error> {
-        let key = self.key();
-        poll_fn(|cx| self.handle.with(|state| state.poll_stream(key, cx))).await
-    }
-
     pub(super) async fn object(
         &mut self,
         header: ObjectHeader,
@@ -72,37 +67,25 @@ impl ObjectWriter {
         self.write(item, payload).await
     }
 
-    /// `item` and the payload that belongs to it, together or not at all.
+    /// `item` and the payload that belongs to it, together or not at all. Like
+    /// [`object_payload`](Self::object_payload), this is ready in the poll that accepts them, so
+    /// a future that is dropped has written nothing.
     pub(super) async fn write(&mut self, item: TrackItem, payload: Bytes) -> Result<(), Error> {
         let key = self.key();
-        loop {
-            self.wait_for_room().await?;
-            // Nothing can come between the two, not even the end of the future.
-            let is_written = self.handle.with(|state| {
-                let is_written = state.write_header(key, item.clone())?;
-                if is_written && !payload.is_empty() {
-                    state.write_payload(key, payload.clone())?;
-                }
-                Ok::<_, Error>(is_written)
-            })?;
-            if is_written {
-                return self.wait_until_flushed().await;
-            }
-        }
+        poll_fn(|cx| {
+            self.handle
+                .with(|state| state.poll_write(key, &item, &payload, cx))
+        })
+        .await
     }
 
     pub(super) async fn object_payload(&mut self, payload: Bytes) -> Result<(), Error> {
         let key = self.key();
-        // One that is still there comes first.
-        self.wait_until_flushed().await?;
-        self.handle
-            .with(|state| state.write_payload(key, payload))?;
-        self.wait_until_flushed().await
-    }
-
-    async fn wait_until_flushed(&mut self) -> Result<(), Error> {
-        let key = self.key();
-        poll_fn(|cx| self.handle.with(|state| state.poll_flushed(key, cx))).await
+        poll_fn(|cx| {
+            self.handle
+                .with(|state| state.poll_payload(key, &payload, cx))
+        })
+        .await
     }
 
     /// If this is an error, the stream is reset.
@@ -165,7 +148,8 @@ impl StreamPublisher {
     ///
     /// # Cancel safety
     ///
-    /// If the future is dropped, the object goes out whole, or not at all.
+    /// If the future is dropped before it is ready, nothing of the object was written. Once this
+    /// has returned `Ok`, the object goes out whole, unless the stream is reset or ends early.
     pub async fn object(&mut self, header: ObjectHeader, payload: Bytes) -> Result<(), Error> {
         self.writer.object(header, payload).await
     }
@@ -175,6 +159,10 @@ impl StreamPublisher {
     ///
     /// `at` is when the object was made, or when it has arrived if we only pass it on. The delivery
     /// timeouts count from there.
+    ///
+    /// # Cancel safety
+    ///
+    /// If the future is dropped before it is ready, the object has not begun.
     pub async fn begin_object(
         &mut self,
         header: ObjectHeader,
@@ -188,7 +176,13 @@ impl StreamPublisher {
     ///
     /// # Cancel safety
     ///
-    /// If the future is dropped, the payload goes out nevertheless. Do not send it again.
+    /// If the future is dropped before it is ready, nothing of this piece was written. It is lost
+    /// with the future, so keep a clone if the future may be dropped, for example in a `select!`.
+    /// Then send the same piece again, or [`reset`](Self::reset) the stream: an object that is not
+    /// complete cannot be followed by another one.
+    ///
+    /// Once this has returned `Ok`, do not send the piece again. It goes out in its place, unless
+    /// the stream is reset or ends early.
     pub async fn object_payload(&mut self, payload: Bytes) -> Result<(), Error> {
         self.writer.object_payload(payload).await
     }
@@ -201,6 +195,10 @@ impl StreamPublisher {
     }
 
     /// Ends the stream in good order. This does not wait: what was written goes out first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Api`] if the last object is not complete. Then the stream is reset.
     pub fn end_of_subgroup(self) -> Result<(), Error> {
         self.writer.end()
     }

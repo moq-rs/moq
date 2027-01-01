@@ -7,20 +7,20 @@ use std::time::Duration;
 use bytes::Bytes;
 use moqt::proto::{
     AbsoluteLocation, ControlMessage, Event, Fetch, FetchOk, FillParameters, Goaway, GroupOrder,
-    LocationFilter, ObjectHeader, ObjectOrigin, PublishDoneStatusCode, PublishStateNotify,
-    ReceivedItem, RequestError, RequestErrorCode, RequestId, RequestUpdateOk,
+    LocationFilter, ObjectHeader, ObjectOrigin, PublishDone, PublishDoneStatusCode,
+    PublishStateNotify, ReceivedItem, RequestError, RequestErrorCode, RequestId, RequestUpdateOk,
     RequestUpdateParameters, ResetStreamErrorCode, SubscribeOk, SubscribeRequest, TrackItem,
     TrackStatus, TrackStatusOk, Version,
 };
 use moqt::{
-    Error, FetchHandle, FetchPublisher, IncomingRequest, MoQSession, Request, SubscriptionHandle,
-    TrackPublisher,
+    Error, FetchHandle, FetchPublisher, FetchStreamPublisher, IncomingRequest, MoQSession, Request,
+    Runtime, StreamPublisher, SubscriptionHandle, TrackPublisher,
 };
 use rstest::rstest;
 
 use Version::{Draft18, Draft22};
 
-use super::handle_tests::{code, give_up_after, join};
+use super::handle_tests::{begin, code, give_up_after, join};
 use super::live::full_track_name;
 use super::network::Link;
 use super::runtime::timeout;
@@ -108,6 +108,148 @@ pub fn with_sessions(
         .block_on(test(&simulation, &client, &server));
     drop((client, server));
     simulation.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Objects in pieces
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Live,
+    /// Only draft 22 has it.
+    Fill,
+    Fetch,
+}
+
+/// The two types have the same methods for this.
+enum Stream {
+    Live(StreamPublisher),
+    Past(FetchStreamPublisher),
+}
+
+impl Stream {
+    async fn begin_object(&mut self, header: ObjectHeader, length: u64, at: std::time::Instant) {
+        let result = match self {
+            Self::Live(stream) => stream.begin_object(header, length, at).await,
+            Self::Past(stream) => stream.begin_object(header, length, at).await,
+        };
+        result.unwrap();
+    }
+
+    async fn object_payload(&mut self, payload: Bytes) -> Result<(), Error> {
+        match self {
+            Self::Live(stream) => stream.object_payload(payload).await,
+            Self::Past(stream) => stream.object_payload(payload).await,
+        }
+    }
+
+    fn end(self) {
+        let result = match self {
+            Self::Live(stream) => stream.end_of_subgroup(),
+            Self::Past(stream) => stream.end_of_fetch(),
+        };
+        result.unwrap();
+    }
+}
+
+/// Each piece is given up twice after so many polls, and then made again. Those that were accepted
+/// are not. So the object arrives with each byte once, and in its place.
+#[rstest]
+fn pieces_that_are_given_up(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(Kind::Live, Kind::Fill, Kind::Fetch)] kind: Kind,
+    #[values(0, 1, 2, 3)] polls: usize,
+) {
+    if (version, kind) == (Draft18, Kind::Fill) {
+        return;
+    }
+    let pieces = (0..12_usize).map(|piece| {
+        let size = 20_000 + piece % 3 * 40_000;
+        let bytes = (0..size).map(|at| (piece * 20 + at % 19) as u8);
+        bytes.collect::<Bytes>()
+    });
+    let pieces: Vec<Bytes> = pieces.collect();
+    let whole = pieces.concat();
+    with_sessions(
+        &Options::new(version),
+        async |simulation, client, server| {
+            let write = async |mut stream: Stream| {
+                let (length, now) = (whole.len() as u64, simulation.runtime.now());
+                let mut header = header(0, 0);
+                if kind == Kind::Live {
+                    header.priority = None; // That of the subgroup.
+                }
+                stream.begin_object(header, length, now).await;
+                let mut given_up = 0;
+                for piece in &pieces {
+                    let mut is_accepted = false;
+                    for _ in 0..2 {
+                        let write = stream.object_payload(piece.clone());
+                        match give_up_after(polls, write).await {
+                            Some(result) => {
+                                result.unwrap();
+                                is_accepted = true;
+                                break;
+                            }
+                            None => given_up += 1,
+                        }
+                    }
+                    if !is_accepted {
+                        stream.object_payload(piece.clone()).await.unwrap();
+                    }
+                }
+                // The last one may still wait.
+                stream.end();
+                assert!(given_up > 0 || polls > 1, "there was always room");
+            };
+            let (mut payload, mut others) = (Vec::new(), Vec::new());
+            let mut take = |item| match item {
+                TrackItem::ObjectPayload { payload: piece, .. } => payload.extend(piece),
+                TrackItem::BeginObject { length, .. } => assert_eq!(length, whole.len() as u64),
+                item => others.push(item),
+            };
+            if kind == Kind::Fetch {
+                let (mut fetch, mut publisher) = fetched(client, server).await;
+                let publish = async {
+                    let stream = publisher.begin_fetch().await.unwrap();
+                    write(Stream::Past(stream)).await;
+                };
+                let receive = async {
+                    while let Some(item) = fetch.next().await.unwrap() {
+                        take(item);
+                    }
+                };
+                join(publish, receive).await;
+            } else {
+                let mut request = SubscribeRequest::new(full_track_name("a"));
+                let mut ok = SubscribeOk::default();
+                if kind == Kind::Fill {
+                    request = from_the_past(full_track_name("a"), LocationFilter::None);
+                    ok.largest = Some(at(0, 0));
+                }
+                let (mut subscription, mut track) = subscribed(client, server, request, ok).await;
+                let publish = async {
+                    let stream = if kind == Kind::Fill {
+                        Stream::Past(track.begin_fill(None).await.unwrap())
+                    } else {
+                        Stream::Live(begin(&mut track, 0).await.unwrap())
+                    };
+                    write(stream).await;
+                    let done = PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "");
+                    track.publish_done(done).unwrap();
+                };
+                let receive = async {
+                    while let Some(item) = subscription.next().await.unwrap() {
+                        take(item);
+                    }
+                };
+                join(publish, receive).await;
+            }
+            assert!(payload == whole, "{} of {}", payload.len(), whole.len());
+            let is_cut = |item: &TrackItem| matches!(item, TrackItem::Reset { .. });
+            assert!(!others.iter().any(is_cut), "{others:?}");
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------

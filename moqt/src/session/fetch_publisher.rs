@@ -137,7 +137,8 @@ impl Drop for FetchPublisher {
 /// End it with [`end_of_fetch`](Self::end_of_fetch): dropping it before that resets the stream.
 ///
 /// Objects that are left out do not exist, as far as the subscriber can tell. If that is not so,
-/// one of the methods `end_of_…_range` has to say it.
+/// one of the methods `end_of_…_range` has to say it. If the future of one is dropped before it is
+/// ready, it has said nothing.
 ///
 /// [`Error::DeliveryCancelled`] means that this stream has ended early.
 #[derive(Debug)]
@@ -164,7 +165,8 @@ impl FetchStreamPublisher {
     ///
     /// # Cancel safety
     ///
-    /// If the future is dropped, the object goes out whole, or not at all.
+    /// If the future is dropped before it is ready, nothing of the object was written. Once this
+    /// has returned `Ok`, the object goes out whole, unless the stream is reset or ends early.
     pub async fn object(&mut self, header: ObjectHeader, payload: Bytes) -> Result<(), Error> {
         self.writer.object(header, payload).await
     }
@@ -174,6 +176,10 @@ impl FetchStreamPublisher {
     ///
     /// `at` is as in [`StreamPublisher::begin_object`](super::StreamPublisher::begin_object), but
     /// no delivery timeout counts from there.
+    ///
+    /// # Cancel safety
+    ///
+    /// If the future is dropped before it is ready, the object has not begun.
     pub async fn begin_object(
         &mut self,
         header: ObjectHeader,
@@ -187,7 +193,13 @@ impl FetchStreamPublisher {
     ///
     /// # Cancel safety
     ///
-    /// If the future is dropped, the payload goes out nevertheless. Do not send it again.
+    /// If the future is dropped before it is ready, nothing of this piece was written. It is lost
+    /// with the future, so keep a clone if the future may be dropped, for example in a `select!`.
+    /// Then send the same piece again, or [`reset`](Self::reset) the stream: an object that is not
+    /// complete cannot be followed by another one.
+    ///
+    /// Once this has returned `Ok`, do not send the piece again. It goes out in its place, unless
+    /// the stream is reset or ends early.
     pub async fn object_payload(&mut self, payload: Bytes) -> Result<(), Error> {
         self.writer.object_payload(payload).await
     }
@@ -227,6 +239,10 @@ impl FetchStreamPublisher {
     }
 
     /// Ends the stream in good order. This does not wait: what was written goes out first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Api`] if the last object is not complete. Then the stream is reset.
     pub fn end_of_fetch(self) -> Result<(), Error> {
         self.writer.end()
     }
