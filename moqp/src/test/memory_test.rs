@@ -358,7 +358,7 @@ fn pieces_of_an_object_take_little_more_than_its_payload(#[values(1, 10, 100, 12
     let mut receiver = ObjectReceiver::new(LENGTH);
     let mut give = |item| receiver.consume(Local(0), item).unwrap();
     give(begin(A, 1));
-    give(object(A, 1, 0, LENGTH as u64, Instant::now()));
+    give(object(A, 1, 0, LENGTH as u64, std::time::Instant::now()));
     let meter = Meter::new();
     let data = vec![7; piece];
     for _ in 0..LENGTH / piece {
