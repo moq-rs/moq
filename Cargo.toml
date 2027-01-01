@@ -34,7 +34,7 @@ resolver = "2"
 opt-level = 0
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 authors = ["Rain Liu <y@liu.mx>"]
 edition = "2024"
 rust-version = "1.89"
@@ -52,10 +52,10 @@ exhaustive_structs = "deny"
 exhaustive_enums = "deny"
 
 [workspace.dependencies]
-moqp = { version = "0.1.1", path = "moqp" }
-moqt = { version = "0.1.1", path = "moqt" }
-moqr = { version = "0.1.1", path = "moqr" }
-moqx = { version = "0.1.1", path = "moqx" }
+moqp = { version = "0.2.0", path = "moqp" }
+moqt = { version = "0.2.0", path = "moqt" }
+moqr = { version = "0.2.0", path = "moqr" }
+moqx = { version = "0.2.0", path = "moqx" }
 
 # common dependencies
 sansio = "2.0.0"
