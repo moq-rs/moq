@@ -5,7 +5,7 @@ use boring::ssl::{SslContextBuilder, SslMethod};
 use moqp::Version;
 use quiche::Config;
 
-use crate::transport::MAX_STREAMS;
+use crate::transport::{MAX_DATA_STREAMS, MAX_REQUEST_STREAMS};
 
 /// Received data of one stream that waits in `quiche`.
 const STREAM_WINDOW: u64 = 1 << 20;
@@ -111,8 +111,8 @@ pub(in crate::transport) fn configure_for(
 ) -> quiche::Result<()> {
     config.set_application_protos(protocols)?;
     config.set_max_idle_timeout(IDLE_TIMEOUT);
-    config.set_initial_max_streams_uni(MAX_STREAMS.into());
-    config.set_initial_max_streams_bidi(MAX_STREAMS.into());
+    config.set_initial_max_streams_uni(MAX_DATA_STREAMS.into());
+    config.set_initial_max_streams_bidi(MAX_REQUEST_STREAMS.into());
     config.set_initial_max_stream_data_uni(STREAM_WINDOW);
     config.set_initial_max_stream_data_bidi_local(STREAM_WINDOW);
     config.set_initial_max_stream_data_bidi_remote(STREAM_WINDOW);

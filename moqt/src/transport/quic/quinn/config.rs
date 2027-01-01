@@ -7,7 +7,7 @@ use moqp::Version;
 use quinn::crypto::rustls::{NoInitialCipherSuite, QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, IdleTimeout, ServerConfig, TransportConfig, VarInt};
 
-use crate::transport::MAX_STREAMS;
+use crate::transport::{MAX_DATA_STREAMS, MAX_REQUEST_STREAMS};
 
 /// Received data of one stream that waits in `quinn`.
 const STREAM_WINDOW: u32 = 1 << 20;
@@ -30,13 +30,14 @@ const INCOMING_BUFFERS: u64 = 16 << 20;
 /// [`server_config`].
 ///
 /// A connection sends a sign of life every 10 seconds, and ends after 30 seconds without an answer.
-/// The peer may have 1024 streams of each kind open. Change what does not suit you. Only
-/// `send_window` has no effect.
+/// The peer may have 1,024 unidirectional streams open, for its data, and 1,024 bidirectional ones,
+/// for its requests. [`MoQSettings`](moqp::MoQSettings#memory) says how much memory a session can
+/// need for them. Change what does not suit you. Only `send_window` has no effect.
 pub fn transport_config() -> TransportConfig {
     let mut config = TransportConfig::default();
     config
-        .max_concurrent_uni_streams(MAX_STREAMS.into())
-        .max_concurrent_bidi_streams(MAX_STREAMS.into())
+        .max_concurrent_uni_streams(MAX_DATA_STREAMS.into())
+        .max_concurrent_bidi_streams(MAX_REQUEST_STREAMS.into())
         .stream_receive_window(STREAM_WINDOW.into())
         .receive_window(RECEIVE_WINDOW.into())
         // A subscription can be silent for a long time.

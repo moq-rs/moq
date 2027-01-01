@@ -125,6 +125,30 @@ pub enum TransportType {
 ///
 /// The defaults fit most applications. A limit exists for everything that a peer could make grow.
 ///
+/// # Memory
+///
+/// So much can wait in one session at most, whatever the peer does. `P` is the longest piece of
+/// data that the transport hands over, a few KiB.
+///
+/// | For | At most | With the defaults |
+/// | --- | --- | --- |
+/// | The session | [`per_session_receive`](BufferingThresholds::per_session_receive) of data to be read, and one item more for each open stream | 16 MiB |
+/// | | [`per_session_send`](BufferingThresholds::per_session_send) of data to be sent | 4 MiB |
+/// | | Events that the application has to see: 1,024 or 1 MiB, and then one more for each request | 1 MiB |
+/// | | Optional events: 1,024 or 1 MiB. The oldest ones are dropped | 1 MiB |
+/// | | Datagrams of tracks that are not known yet: 1 MiB | 1 MiB |
+/// | Each data stream of the peer | The beginning of an object: twice [`max_object_properties`](Self::max_object_properties) and `P` | 128 KiB and 2 `P` |
+/// | Each request | Messages that have to wait before they are read: twice 16 KiB and `P` | 32 KiB and 2 `P` |
+/// | | The one message that is under way: twice 64 KiB and `P`, instead of the above | 128 KiB and 2 `P` |
+/// | | Messages that the peer does not take: 256 KiB, and then one answer for each update that it has sent before | 256 KiB |
+/// | Each SUBSCRIBE_NAMESPACE | [`max_namespace_bytes`](Self::max_namespace_bytes) of namespaces | 4 MiB |
+///
+/// The transport says how many streams the peer may open, and the application how many requests of
+/// its own it makes. So a peer that only begins things can reach 1,024 times the values for a
+/// stream and for a request, if the transport allows 1,024 of each. Against peers that you do not
+/// trust, allow fewer, and make `max_object_properties` smaller: real properties need some hundred
+/// bytes. [`Event::Buffered`] reports how much of it is there.
+///
 /// # Examples
 ///
 /// ```

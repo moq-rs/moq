@@ -51,8 +51,12 @@ use moqp::{Timed, TransportAction, TransportInput, TransportType, Version};
 
 use crate::{MoQUri, TransportError};
 
-/// Streams of each kind that the peer can have open, with our transports.
-pub(crate) const MAX_STREAMS: u32 = 1024;
+/// Unidirectional streams that the peer can have open, with our transports: its control stream and
+/// its data.
+pub(crate) const MAX_DATA_STREAMS: u32 = 1024;
+
+/// The same for bidirectional streams. Each of them is a request.
+pub(crate) const MAX_REQUEST_STREAMS: u32 = 1024;
 
 /// One connection, for one session.
 ///
@@ -73,10 +77,18 @@ pub(crate) const MAX_STREAMS: u32 = 1024;
 ///   streams with many messages end;
 /// - report what concerns only one stream as a [`TransportInput`], never as the end of the
 ///   connection;
-/// - let the peer open more streams than
+/// - let the peer open more unidirectional streams than
 ///   [`max_unread_streams`](moqp::MoQSettings::max_unread_streams). Otherwise streams that nobody
 ///   reads can take all the places, and nothing else gets through. The transports of this crate
-///   allow 1,024 of each kind.
+///   allow 1,024;
+/// - limit the streams of both kinds, because a session keeps something for each of them: see
+///   [`MoQSettings`](moqp::MoQSettings#memory). The transports of this crate allow 1,024 requests,
+///   too.
+///
+/// The documentation of an implementation should say how long the longest piece of
+/// [`StreamData`](TransportInput::StreamData) is, and how large the largest buffer that such a piece
+/// can be a part of. A session copies what it keeps, but a stream that nobody has looked at yet can
+/// hold one such buffer. With `quinn`, those are 4 KiB and 64 KiB, and with `quiche` 16 KiB each.
 ///
 /// Dropping it ends the connection, if nothing has ended it before.
 pub trait Connection: Debug + Send + 'static {
