@@ -198,6 +198,11 @@ impl EventQueue {
     }
 
     #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_max_events(&mut self, max: usize) {
         self.max_events = max;
     }

@@ -260,6 +260,11 @@ impl Output {
     }
 
     #[cfg(test)]
+    pub(super) fn waiting_events(&self) -> usize {
+        self.events.len()
+    }
+
+    #[cfg(test)]
     pub(super) fn set_max_events(&mut self, max: usize) {
         self.events.set_max_events(max);
     }

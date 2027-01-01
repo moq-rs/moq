@@ -399,6 +399,12 @@ impl MoQSession {
         self.context.set_max_unwritten_request_bytes(max);
     }
 
+    /// That the application needs, and has not taken.
+    #[cfg(test)]
+    pub(crate) fn waiting_events(&self) -> usize {
+        self.output.waiting_events()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_max_events(&mut self, max: usize) {
         self.output.set_max_events(max);

@@ -1071,6 +1071,13 @@ impl Solo {
         self.actions.extend(self.end.poll(self.now));
     }
 
+    /// What the application has not asked for comes when it does again.
+    pub(super) fn set_takes_events(&mut self, takes_events: bool) {
+        self.end.takes_events = takes_events;
+        self.end.invariants.ended.get_or_insert_default();
+        self.actions.extend(self.end.poll(self.now));
+    }
+
     pub(super) fn data(&mut self, stream_id: StreamId, data: &[u8], fin: bool) {
         self.input(TransportInput::StreamData {
             stream_id,
@@ -1279,6 +1286,8 @@ pub(super) struct Pair {
     pub(super) window: u64,
     /// `Written` comes when it likes, not at once.
     pub(super) late_written: bool,
+    /// No credit: nothing that a session has written on these streams arrives.
+    pub(super) withheld: BTreeSet<u64>,
     /// How often a session stopped reading a stream.
     pub(super) pauses: usize,
 }
@@ -1328,6 +1337,7 @@ impl Pair {
             hold_acknowledgements: false,
             window: u64::MAX,
             late_written: false,
+            withheld: BTreeSet::new(),
             pauses: 0,
         };
         for role in ROLES {
@@ -1688,6 +1698,11 @@ impl Pair {
         unreported
     }
 
+    pub(super) fn request_streams(&self) -> Vec<u64> {
+        let requests = self.streams.iter().filter(|(_, stream)| stream.bidi);
+        requests.map(|(id, _)| *id).collect()
+    }
+
     /// Of our messages on each request stream.
     pub(super) fn limit_unwritten(&mut self, max: u64) {
         for end in &mut self.ends {
@@ -1753,7 +1768,11 @@ impl Pair {
                 let half = &stream.halves[index(sender)];
                 if half.reset.is_some() && !half.done {
                     steps.push(Step::Reset(*id, sender));
-                } else if !half.done && !half.paused && (!half.data.is_empty() || half.fin) {
+                } else if !half.done
+                    && !half.paused
+                    && !self.withheld.contains(id)
+                    && (!half.data.is_empty() || half.fin)
+                {
                     steps.push(Step::Data(*id, sender));
                 }
                 if half.stop.is_some() {

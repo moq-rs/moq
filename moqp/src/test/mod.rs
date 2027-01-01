@@ -3,6 +3,7 @@
 // One range is not the numbers in it.
 #![allow(clippy::single_range_in_vec_init)]
 
+mod event_limit_test;
 mod fuzz_test;
 mod known_namespaces_test;
 mod moq_codec_test;
