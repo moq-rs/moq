@@ -91,3 +91,8 @@ required-features = ["runtime-tokio", "transport-quinn"]
 name = "throughput"
 harness = false
 required-features = ["runtime-tokio", "transport-quinn"]
+
+[[bench]]
+name = "relay"
+harness = false
+required-features = ["runtime-tokio", "transport-quinn"]

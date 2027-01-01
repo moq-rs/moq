@@ -350,3 +350,22 @@ fn a_stream_that_is_something_else_now(#[values(Draft18, Draft22)] version: Vers
     let each = meter.live() / 10;
     assert!(each < 6 * KIB + request.len(), "{each}");
 }
+
+/// Whoever sends an object in tiny pieces must not get more than the limit, or nearly so.
+#[rstest]
+fn pieces_of_an_object_take_little_more_than_its_payload(#[values(1, 10, 100, 1200)] piece: usize) {
+    const LENGTH: usize = 1 << 20;
+    let mut receiver = ObjectReceiver::new(LENGTH);
+    let mut give = |item| receiver.consume(Local(0), item).unwrap();
+    give(begin(A, 1));
+    give(object(A, 1, 0, LENGTH as u64, Instant::now()));
+    let meter = Meter::new();
+    let data = vec![7; piece];
+    for _ in 0..LENGTH / piece {
+        // The codec hands out copies.
+        give(payload(A, &data));
+    }
+    let (live, peak) = (meter.live(), meter.peak());
+    assert!(live <= 2 * LENGTH + SMALL, "{live} bytes");
+    assert!(peak <= 3 * LENGTH + SMALL, "{peak} bytes");
+}

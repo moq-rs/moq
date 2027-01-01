@@ -3,6 +3,9 @@
 //!
 //! `cargo bench -p moqp --bench session -- [filter] [--runs N]`, for example `draft22/1/`. All
 //! workloads once are one run, so the runs of a workload are spread over the whole time.
+//!
+//! `pieces/100000/1200` is different: one object of 100,000 bytes for each stream arrives in pieces
+//! of 1,200 bytes, and an `ObjectReceiver` puts it together.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -10,9 +13,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use moqp::{
     BeginSubgroupOptions, Command, ControlMessage, DataStreamId, FullTrackName, MoQSession,
-    MoQSettings, ObjectHeader, RequestId, Role, Setup, StreamId, SubgroupIdFormat, SubscribeOk,
-    SubscribeRequest, Timed, TrackData, TrackItem, TrackNamespace, TransportAction, TransportInput,
-    TransportType, Version,
+    MoQSettings, ObjectHeader, ObjectReceiver, RequestId, Role, Setup, StreamId, SubgroupIdFormat,
+    SubscribeOk, SubscribeRequest, Timed, TrackConsumer, TrackData, TrackItem, TrackNamespace,
+    TransportAction, TransportInput, TransportType, Version,
 };
 use sansio::Protocol;
 
@@ -37,17 +40,33 @@ fn main() {
                     for size in [100, 1200, 16_000] {
                         let name = format!("{draft}/{tracks}/{objects_per_stream}/{size}");
                         if name.contains(&filter) {
-                            report(&name, version, tracks, objects_per_stream, size);
+                            let pair = Pair::new(version, tracks);
+                            report(&name, pair, tracks, objects_per_stream, size);
                         }
                     }
+                }
+            }
+        }
+        for size in [10_000, 100_000, 1_000_000] {
+            for piece in [1, 10, 100, 1200, 16_000, usize::MAX] {
+                let piece_name = match piece {
+                    usize::MAX => "whole".to_owned(),
+                    piece => piece.to_string(),
+                };
+                let name = format!("pieces/{size}/{piece_name}");
+                if name.contains(&filter) {
+                    let mut pair = Pair::new(Version::Draft22, 1);
+                    pair.piece = piece;
+                    pair.receiver = Some(ObjectReceiver::default());
+                    report(&name, pair, 1, 1, size);
                 }
             }
         }
     }
 }
 
-fn report(name: &str, version: Version, tracks: u64, objects_per_stream: u64, size: usize) {
-    let (objects, time) = measure(version, tracks, objects_per_stream, size);
+fn report(name: &str, pair: Pair, tracks: u64, objects_per_stream: u64, size: usize) {
+    let (objects, time) = measure(pair, tracks, objects_per_stream, size);
     let each = time.as_nanos() / u128::from(objects);
     let speed = (objects * size as u64 * 8) as f64 / time.as_nanos() as f64;
     println!("{name:24} {each:6} ns per object, {speed:7.1} Gbit/s");
@@ -58,8 +77,7 @@ fn clock() -> Instant {
     Instant::now()
 }
 
-fn measure(version: Version, tracks: u64, objects_per_stream: u64, size: usize) -> (u64, Duration) {
-    let mut pair = Pair::new(version, tracks);
+fn measure(mut pair: Pair, tracks: u64, objects_per_stream: u64, size: usize) -> (u64, Duration) {
     let payload = Bytes::from(vec![7; size]);
     let start = clock();
     let mut objects = 0;
@@ -82,6 +100,9 @@ struct Pair {
     /// The subscriber and the publisher.
     sides: [MoQSession; 2],
     received: u64,
+    /// The most bytes in which data arrives.
+    piece: usize,
+    receiver: Option<ObjectReceiver>,
 }
 
 fn other(stream_id: StreamId) -> StreamId {
@@ -104,6 +125,8 @@ impl Pair {
             now,
             sides,
             received: 0,
+            piece: usize::MAX,
+            receiver: None,
         };
         for side in [0, 1] {
             let additional = 1000;
@@ -191,11 +214,26 @@ impl Pair {
         while let Some(event) = self.sides[0].poll_event() {
             black_box(event);
         }
+        self.read();
+    }
+
+    /// What the subscriber has got.
+    fn read(&mut self) {
         while let Some(data) = self.sides[0].poll_read() {
             if let TrackItem::BeginObject { .. } = data.message.item {
                 self.received += 1;
             }
-            black_box(data);
+            let Some(receiver) = &mut self.receiver else {
+                black_box(data);
+                continue;
+            };
+            let TrackData {
+                request_id, item, ..
+            } = data.message;
+            receiver.consume(request_id, item).unwrap();
+            while let Some(item) = receiver.poll_read() {
+                black_box(item);
+            }
         }
     }
 
@@ -214,9 +252,19 @@ impl Pair {
                 }
                 TransportAction::WriteStreamData {
                     stream_id,
-                    data,
+                    mut data,
                     fin,
                 } => {
+                    while data.len() > self.piece {
+                        let (stream_id, piece) = (other(stream_id), data.split_to(self.piece));
+                        let input = TransportInput::StreamData {
+                            stream_id,
+                            data: piece,
+                            fin: false,
+                        };
+                        self.input(1 - side, input);
+                        self.read();
+                    }
                     self.input(
                         1 - side,
                         TransportInput::StreamData {
