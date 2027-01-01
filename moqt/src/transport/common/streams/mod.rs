@@ -48,8 +48,11 @@ const CHECK: Duration = Duration::from_millis(100);
 const LOOK: Duration = Duration::from_millis(1);
 
 /// Copies only what is small: of two neighbors in the result, at least one is not.
-pub(crate) fn join(pieces: &[Bytes]) -> Vec<Bytes> {
+pub(crate) fn join(pieces: Vec<Bytes>) -> Vec<Bytes> {
     let are_small = |a: &Bytes, b: &Bytes| a.len() < SMALL && b.len() < SMALL;
+    if !pieces.windows(2).any(|pair| are_small(&pair[0], &pair[1])) {
+        return pieces;
+    }
     let groups = pieces.chunk_by(are_small);
     let joined = groups.map(|group| match group {
         [piece] => piece.clone(),
@@ -643,7 +646,7 @@ impl<L: Library> Streams<L> {
                 break;
             }
         }
-        let mut chunks = join(&chunks);
+        let mut chunks = join(chunks);
         let mut cx = Context::from_waker(&send.waker);
         let written = match send.stream.poll_write(&mut cx, &mut chunks) {
             Poll::Ready(Ok(written)) => written,

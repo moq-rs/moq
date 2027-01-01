@@ -15,22 +15,22 @@ fn lengths(pieces: &[Bytes]) -> Vec<usize> {
 #[test]
 fn small_pieces_are_joined() {
     let tiny = pieces(&[3, 1].repeat(500));
-    let joined = join(&tiny);
+    let joined = join(tiny.clone());
     assert_eq!(lengths(&joined), [2000]);
     assert_eq!(joined.concat(), tiny.concat());
 
     let all = pieces(&[5, SMALL, 5, 7, SMALL - 1, 4000, SMALL, 9]);
-    let joined = join(&all);
+    let joined = join(all.clone());
     assert_eq!(lengths(&joined), [5, SMALL, SMALL + 11, 4000, SMALL, 9]);
     assert_eq!(joined.concat(), all.concat());
-    assert_eq!(join(&[]), Vec::<Bytes>::new());
+    assert_eq!(join(Vec::new()), Vec::<Bytes>::new());
 }
 
 /// Neither are those that have no small neighbor.
 #[test]
 fn large_pieces_are_not_copied() {
     let all = pieces(&[5, 4000, 5, SMALL]);
-    let joined = join(&all);
+    let joined = join(all.clone());
     let addresses = |pieces: &[Bytes]| pieces.iter().map(|it| it.as_ptr()).collect::<Vec<_>>();
     assert_eq!(addresses(&joined), addresses(&all));
 }
