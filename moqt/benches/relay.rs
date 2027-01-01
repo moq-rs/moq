@@ -411,7 +411,7 @@ fn main() {
         let workload = media(tracks, subscribers, 30, 25_000);
         workloads.push((format!("video/{tracks}/{subscribers}"), workload));
     }
-    for (tracks, subscribers) in [(1, 1), (1, 100), (1, 300), (100, 1), (300, 1)] {
+    for (tracks, subscribers) in [(1, 1), (1, 100), (1, 300), (1, 1000), (100, 1), (300, 1)] {
         let workload = media(tracks, subscribers, 50, 200);
         workloads.push((format!("audio/{tracks}/{subscribers}"), workload));
     }
