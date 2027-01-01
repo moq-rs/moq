@@ -31,6 +31,7 @@ mod moq_varint_test;
 mod object_receiver_test;
 mod peer_request_ids_test;
 mod range_filters_test;
+mod request_stream_limits_test;
 mod uni_stream_queue_test;
 mod unread_streams_test;
 

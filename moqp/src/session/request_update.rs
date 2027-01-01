@@ -250,6 +250,7 @@ impl MoQSession {
         self.requests.add_update(update_id, request_id);
         self.stats(request_id, MoQStatsEvent::RequestUpdate);
         if is_refused {
+            // Whoever has read this update also reads the next one.
             self.send_update_answers(request_id);
         } else {
             self.emit(Event::Control {
@@ -288,10 +289,16 @@ impl MoQSession {
         }
         update.answer = Some(answer);
         self.send_update_answers(request_id);
+        // At draft 18, more of them may have waited for this.
+        if let Some(request) = self.requests.get(request_id)
+            && let Some(stream_id) = request.stream.stream_id()
+        {
+            self.read_request_stream(stream_id, false);
+        }
         Ok(())
     }
 
-    /// As many as are ready, in their order.
+    /// As many as are ready, in their order. The caller reads on.
     fn send_update_answers(&mut self, request_id: RequestId) {
         while let Some(request) = self.requests.get_mut(request_id)
             && let Some(update) = request.received_updates.front_mut()
@@ -323,12 +330,6 @@ impl MoQSession {
             if !is_ok {
                 self.end_after_failed_update(request_id);
             }
-        }
-        // At draft 18, more of them may have waited for this.
-        if let Some(request) = self.requests.get(request_id)
-            && let Some(stream_id) = request.stream.stream_id()
-        {
-            self.read_request_stream(stream_id, false);
         }
         self.check_joining_fetches();
         self.check_fetch_sent(request_id);
