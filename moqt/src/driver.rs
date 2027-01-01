@@ -107,7 +107,7 @@ impl MoQDriver {
 
     fn connect(&mut self, cx: &mut Context<'_>) -> Round {
         let is_abandoned = self.inner.with(|state| {
-            state.set_driver(cx.waker());
+            state.set_driver(cx);
             state.is_abandoned()
         });
         if is_abandoned {
@@ -198,7 +198,7 @@ impl MoQDriver {
             has_worked |= self.drive_timer(state, cx);
             let actions = state.take_actions();
             if !has_worked && actions.is_empty() {
-                state.set_driver(cx.waker());
+                state.set_driver(cx);
             }
             (actions, state.has_ended())
         });

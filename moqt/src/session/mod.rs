@@ -17,6 +17,7 @@ mod subscribe_namespace_handle;
 mod subscribe_tracks_handle;
 mod subscription_handle;
 mod track_publisher;
+mod wakes;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -295,7 +296,7 @@ impl MoQSession {
         let handle = Handle::new(inner.clone());
         runtime.spawn(Box::pin(MoQDriver::new(inner, connection, role, config)));
         let begun = handle
-            .wait(&handle.shared.phase_changed, |state| state.poll_begun())
+            .wait(&handle.signals.phase_changed, |state| state.poll_begun())
             .await;
         let (setup, version) = begun?;
         Ok(Self {
@@ -451,7 +452,7 @@ impl MoQSession {
         loop {
             let next = self
                 .handle
-                .wait(&self.handle.shared.request_received, State::poll_request)
+                .wait(&self.handle.signals.request_received, State::poll_request)
                 .await?;
             let Some((request_id, message)) = next else {
                 return Ok(None);
@@ -480,7 +481,7 @@ impl MoQSession {
     /// and [`Event::Lost`] counts them.
     pub async fn next_event(&self) -> Result<Option<Event>, Error> {
         self.handle
-            .wait(&self.handle.shared.event_received, State::poll_event)
+            .wait(&self.handle.signals.event_received, State::poll_event)
             .await
     }
 
@@ -527,7 +528,7 @@ impl MoQSession {
     }
 
     async fn wait_until_over(&self) -> Result<(), Error> {
-        let phase_changed = &self.handle.shared.phase_changed;
+        let phase_changed = &self.handle.signals.phase_changed;
         self.handle
             .wait(phase_changed, |state| state.poll_over())
             .await

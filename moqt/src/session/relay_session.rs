@@ -76,7 +76,7 @@ impl MoQRelaySession {
     /// Only one task may call this.
     pub async fn next(&self) -> Result<Option<SessionOutput>, Error> {
         let handle = &self.session.handle;
-        let event_received = &handle.shared.event_received;
+        let event_received = &handle.signals.event_received;
         handle
             .wait(event_received, |state| state.poll_output())
             .await

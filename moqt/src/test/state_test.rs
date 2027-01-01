@@ -2,9 +2,10 @@
 //! transport. So it sees what the state keeps, and says when there is room.
 
 use std::collections::BTreeMap;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::task::Poll;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
 
 use bytes::Bytes;
 use moqp::{
@@ -1145,4 +1146,100 @@ fn a_relay_session_that_is_dropped(#[values(Version::Draft18, Version::Draft22)]
     }
     let closed = Some(SessionCloseErrorCode::NO_ERROR);
     assert_eq!(pair.sides[SERVER].closed, closed);
+}
+
+// --- Whom the session wakes
+
+/// The waker of a task that looks at the session, as the code of a runtime may.
+struct Careful {
+    inner: Arc<MoQSessionRef>,
+    was_locked: Arc<AtomicBool>,
+}
+
+impl Careful {
+    fn check(&self) {
+        self.was_locked
+            .fetch_or(self.inner.is_locked(), Ordering::Relaxed);
+    }
+}
+
+impl Wake for Careful {
+    fn wake(self: Arc<Self>) {
+        self.check();
+    }
+}
+
+/// The last trace of a task is often its waker, so its future is dropped with it.
+impl Drop for Careful {
+    fn drop(&mut self) {
+        self.check();
+    }
+}
+
+/// What happens to those who wait.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Turn {
+    /// What they wait for comes.
+    Comes,
+    /// Another task takes their place.
+    Replaced,
+    /// Their futures are gone, and then the handles go.
+    Dropped,
+    /// The session ends.
+    Ends,
+}
+
+/// Wakers run code of the runtime, both when they are woken and when they are dropped. If that
+/// uses the session, the session must not be locked.
+#[rstest]
+fn nobody_is_woken_under_the_lock(
+    #[values(Turn::Comes, Turn::Replaced, Turn::Dropped, Turn::Ends)] turn: Turn,
+) {
+    let (mut pair, client, server) = Pair::new(Version::Draft22, &Config::default());
+    let (mut subscription, mut track) = subscribed(&mut pair, &client, &server);
+    let mut stream = write_too_much(&mut pair, &mut track);
+    let _ = received(&mut subscription);
+
+    let was_locked = Arc::new(AtomicBool::new(false));
+    let careful = |side: usize| {
+        let inner = pair.sides[side].inner.clone();
+        let was_locked = was_locked.clone();
+        Waker::from(Arc::new(Careful { inner, was_locked }))
+    };
+    fn wait<F: Future>(future: Pin<&mut F>, waker: Waker) {
+        assert!(future.poll(&mut Context::from_waker(&waker)).is_pending());
+    }
+    {
+        let mut answer = pin!(client.subscribe(wants("b")));
+        let mut item = pin!(subscription.next());
+        let mut update = pin!(track.next_update());
+        let mut write = pin!(stream.object(header(0, 2), zeros(1)));
+        let mut event = pin!(client.next_event());
+        for _ in 0..if turn == Turn::Replaced { 2 } else { 1 } {
+            wait(answer.as_mut(), careful(CLIENT));
+            wait(item.as_mut(), careful(CLIENT));
+            wait(event.as_mut(), careful(CLIENT));
+            wait(update.as_mut(), careful(SERVER));
+            wait(write.as_mut(), careful(SERVER));
+            for side in [CLIENT, SERVER] {
+                let waker = careful(side);
+                let inner = &pair.sides[side].inner;
+                inner.with(|state| state.set_driver(&Context::from_waker(&waker)));
+            }
+        }
+        match turn {
+            Turn::Comes => {
+                pair.is_stuck = false;
+                pair.run();
+            }
+            Turn::Ends => {
+                pair.lose_driver(CLIENT);
+                pair.lose_driver(SERVER);
+            }
+            Turn::Replaced | Turn::Dropped => {}
+        }
+    }
+    drop((stream, track, subscription));
+    drop((client, server));
+    assert!(!was_locked.load(Ordering::Relaxed));
 }

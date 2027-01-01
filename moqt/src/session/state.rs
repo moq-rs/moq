@@ -7,7 +7,6 @@ use std::task::{Context, Poll, Waker, ready};
 use std::time::Instant;
 
 use bytes::Bytes;
-use event_listener::Event as Signal;
 use moqp::{
     Command, ControlMessage, DataStreamId, Event, FlowControlState, Goaway, MoQPublishError,
     RequestError, RequestErrorCode, RequestId, RequestUpdate, ResetStreamErrorCode,
@@ -19,25 +18,16 @@ use sansio::Protocol;
 use super::events::Events;
 use super::relay_session::SessionOutput;
 use super::reports::{Report, Reports};
+use super::wakes::{Signals, Wakes};
 use crate::{Error, TransportError};
 use crate::{MoQUri, Runtime};
 
 /// The session of the core, and who waits for what.
 pub(crate) struct MoQSessionRef {
     pub(crate) runtime: Arc<dyn Runtime>,
-    pub(super) shared: Arc<Shared>,
-    /// Never locked during a system call or an `await`.
+    pub(super) signals: Signals,
+    /// Never locked during a system call or an `await`, or while a task is woken.
     state: Mutex<State>,
-}
-
-/// What any number of tasks may wait for. Everything else has one task, whose waker is in
-/// the `State`.
-#[derive(Debug, Default)]
-pub(super) struct Shared {
-    pub(super) request_received: Signal,
-    pub(super) event_received: Signal,
-    /// The session has begun, or has ended, or the peer has been told that.
-    pub(super) phase_changed: Signal,
 }
 
 /// Every handle prints this, and the state is long.
@@ -50,11 +40,10 @@ impl fmt::Debug for MoQSessionRef {
 impl MoQSessionRef {
     /// `max_items`: see `Config::subscription_receive`.
     pub(crate) fn new(runtime: Arc<dyn Runtime>, max_items: usize) -> Self {
-        let shared = Arc::new(Shared::default());
-        let state = Mutex::new(State::new(runtime.now(), max_items, shared.clone()));
+        let state = Mutex::new(State::new(runtime.now(), max_items));
         Self {
             runtime,
-            shared,
+            signals: Signals::default(),
             state,
         }
     }
@@ -66,13 +55,26 @@ impl MoQSessionRef {
         // must not take the connection down.
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.now = state.now.max(now);
-        action(&mut state)
+        let result = action(&mut state);
+        let wakes = std::mem::take(&mut state.wakes);
+        drop(state);
+        wakes.run(&self.signals);
+        result
+    }
+
+    /// Whether somebody has the lock in this moment.
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        matches!(
+            self.state.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
     }
 
     /// Rechecks the session state whenever the signal fires.
     pub(super) async fn wait<T>(
         &self,
-        signal: &Signal,
+        signal: &event_listener::Event,
         mut look: impl FnMut(&mut State) -> Poll<T>,
     ) -> T {
         loop {
@@ -126,8 +128,8 @@ impl Drop for Handle {
 
 #[derive(Debug)]
 pub(crate) struct State {
-    shared: Arc<Shared>,
     now: Instant,
+    wakes: Wakes,
     /// `None`: the handshake is not through, or the driver has seen the end.
     core: Option<moqp::MoQSession>,
     /// From the peer. Then the session has begun.
@@ -264,13 +266,15 @@ fn is_too_far_behind(error: &Error) -> bool {
     matches!(error, Error::Api(moqp::Error::MoQPublishError(error)) if *error == too_far_behind)
 }
 
-fn wake(waker: &mut Option<Waker>) {
-    if let Some(waker) = waker.take() {
-        waker.wake();
-    }
-}
-
 impl Track {
+    fn waiting(&mut self) -> [&mut Option<Waker>; 3] {
+        [
+            &mut self.reader,
+            &mut self.update_reader,
+            &mut self.beginner,
+        ]
+    }
+
     fn with_prefix(prefix: &TrackNamespace) -> Self {
         Self {
             reports: Reports::new(prefix.clone()),
@@ -280,10 +284,10 @@ impl Track {
 }
 
 impl State {
-    fn new(now: Instant, max_items: usize, shared: Arc<Shared>) -> Self {
+    fn new(now: Instant, max_items: usize) -> Self {
         Self {
-            shared,
             now,
+            wakes: Wakes::default(),
             core: None,
             setup: None,
             uri: None,
@@ -311,7 +315,27 @@ impl State {
     }
 
     fn wake_driver(&mut self) {
-        wake(&mut self.driver);
+        self.wakes.wake(&mut self.driver);
+    }
+
+    // --- What is removed can still have the waker of a future that is gone.
+
+    fn remove_track(&mut self, request_id: RequestId) {
+        if let Some(mut track) = self.tracks.remove(&request_id) {
+            for waker in track.waiting() {
+                self.wakes.retire(waker.take());
+            }
+        }
+    }
+
+    fn remove_answer(&mut self, request_id: RequestId) {
+        let answer = self.answers.remove(&request_id);
+        self.wakes.retire(answer.and_then(|answer| answer.waker));
+    }
+
+    fn remove_writer(&mut self, key: (RequestId, DataStreamId)) {
+        let writer = self.writers.remove(&key);
+        self.wakes.retire(writer.and_then(|writer| writer.waker));
     }
 
     // --- To the core
@@ -379,7 +403,7 @@ impl State {
             }
         }
         if self.raw.as_ref().is_some_and(|raw| !raw.next.is_empty()) {
-            self.shared.event_received.notify(usize::MAX);
+            self.wakes.event_received = true;
         }
     }
 
@@ -400,7 +424,7 @@ impl State {
         Some(next)
     }
 
-    /// See `Shared::event_received`.
+    /// See `Signals::event_received`.
     pub(super) fn poll_output(&mut self) -> Poll<Result<Option<SessionOutput>, Error>> {
         match self.take_output() {
             Some(output) => Poll::Ready(Ok(Some(output))),
@@ -432,7 +456,7 @@ impl State {
                     setup.authority = Some(uri.authority().to_owned());
                 }
                 self.setup = Some(Arc::new(setup));
-                self.shared.phase_changed.notify(usize::MAX);
+                self.wakes.phase_changed = true;
             }
             Event::Control {
                 request_id,
@@ -449,7 +473,7 @@ impl State {
                 if let Some(writer) = self.writers.get_mut(&key) {
                     writer.is_unblocked = is_unblocked;
                     if is_unblocked {
-                        wake(&mut writer.waker);
+                        self.wakes.wake(&mut writer.waker);
                         self.flush(key);
                     }
                 }
@@ -470,7 +494,7 @@ impl State {
     /// For `next_event`.
     fn report(&mut self, event: Event) {
         self.events.push(event);
-        self.shared.event_received.notify(usize::MAX);
+        self.wakes.event_received = true;
     }
 
     fn on_control(&mut self, request_id: RequestId, message: ControlMessage) {
@@ -484,13 +508,13 @@ impl State {
             | ControlMessage::SubscribeTracks(_) => {
                 self.tracks.insert(request_id, Track::default());
                 self.requests.push_back((request_id, message));
-                self.shared.request_received.notify(usize::MAX);
+                self.wakes.request_received = true;
                 self.refuse_if_alone();
             }
             ControlMessage::RequestUpdate(update) if has_handle(update.existing_request_id) => {
                 if let Some(track) = self.tracks.get_mut(&update.existing_request_id) {
                     track.updates.push_back((request_id, update));
-                    wake(&mut track.update_reader);
+                    self.wakes.wake(&mut track.update_reader);
                 }
             }
             ControlMessage::RequestUpdate(_) => self.report(Event::Control {
@@ -522,7 +546,7 @@ impl State {
                         }
                         _ => {}
                     }
-                    wake(&mut track.reader);
+                    self.wakes.wake(&mut track.reader);
                 }
             }
             // Not an answer. If the handle is gone, it does not matter.
@@ -540,11 +564,11 @@ impl State {
                 }
                 match self.answers.get_mut(&request_id) {
                     Some(answer) if answer.is_abandoned => {
-                        self.answers.remove(&request_id);
+                        self.remove_answer(request_id);
                     }
                     Some(answer) => {
                         answer.message = Some(message);
-                        wake(&mut answer.waker);
+                        self.wakes.wake(&mut answer.waker);
                     }
                     None if has_handle(request_id) => {}
                     None => self.report(Event::Control {
@@ -571,7 +595,7 @@ impl State {
         let before = self.requests.len();
         self.requests.retain(|(id, _)| *id != request_id);
         if self.requests.len() < before {
-            self.tracks.remove(&request_id); // Nobody has seen it.
+            self.remove_track(request_id); // Nobody has seen it.
             return;
         }
         match self.tracks.get_mut(&request_id) {
@@ -579,9 +603,9 @@ impl State {
                 track.cancelled = Some(code.unwrap_or(ResetStreamErrorCode::CANCELLED));
                 track.is_finished = code.is_none();
                 track.updates.clear(); // The core has forgotten them.
-                let waiting = [&mut track.reader, &mut track.update_reader];
-                let waiting = waiting.into_iter().chain([&mut track.beginner]);
-                waiting.for_each(wake);
+                for waker in track.waiting() {
+                    self.wakes.wake(waker);
+                }
             }
             None if has_handle(request_id) => {}
             None => self.report(Event::Cancel { request_id, code }),
@@ -599,7 +623,7 @@ impl State {
         };
         track.bytes += item.buffered_size();
         track.items.push_back(item);
-        wake(&mut track.reader);
+        self.wakes.wake(&mut track.reader);
         if !track.is_blocked && track.bytes >= self.max_items {
             track.is_blocked = true;
             let state = FlowControlState::Blocked;
@@ -625,7 +649,7 @@ impl State {
         while self.sessions == 0
             && let Some((request_id, message)) = self.requests.pop_front()
         {
-            self.tracks.remove(&request_id);
+            self.remove_track(request_id);
             let error = refusal(&message);
             self.command_quietly(Command::Control {
                 request_id,
@@ -649,7 +673,7 @@ impl State {
         self.wake_driver();
     }
 
-    /// See `Shared::request_received`.
+    /// See `Signals::request_received`.
     pub(super) fn poll_request(
         &mut self,
     ) -> Poll<Result<Option<(RequestId, ControlMessage)>, Error>> {
@@ -679,7 +703,7 @@ impl State {
         self.command(command)
     }
 
-    /// See `Shared::event_received`.
+    /// See `Signals::event_received`.
     pub(super) fn poll_event(&mut self) -> Poll<Result<Option<Event>, Error>> {
         if let Some(event) = self.events.pop() {
             return Poll::Ready(Ok(Some(event)));
@@ -724,8 +748,8 @@ impl State {
             message,
         });
         if result.is_err() {
-            self.answers.remove(&request_id);
-            self.tracks.remove(&request_id);
+            self.remove_answer(request_id);
+            self.remove_track(request_id);
         }
         result.map(|()| request_id)
     }
@@ -736,35 +760,35 @@ impl State {
         cx: &mut Context<'_>,
     ) -> Poll<Result<ControlMessage, Error>> {
         let answer = self.answers.get_mut(&request_id);
-        let message = answer.and_then(|answer| {
-            answer.waker = Some(cx.waker().clone());
-            answer.message.take()
-        });
+        let message = answer.and_then(|answer| answer.message.take());
         match message {
             // The core says so when the session ends. Why it ended helps more.
             Some(ControlMessage::RequestError(error))
                 if error.error_code == RequestErrorCode::INTERNAL_ERROR && self.end.is_some() => {}
             Some(ControlMessage::RequestError(error)) => {
-                self.answers.remove(&request_id);
+                self.remove_answer(request_id);
                 return Poll::Ready(Err(Error::Request(error)));
             }
             Some(message) => {
-                self.answers.remove(&request_id);
+                self.remove_answer(request_id);
                 return Poll::Ready(Ok(message));
             }
             None => {}
         }
-        match &self.end {
-            Some(end) => Poll::Ready(Err(end.clone())),
-            None => Poll::Pending,
+        if let Some(end) = &self.end {
+            return Poll::Ready(Err(end.clone()));
         }
+        if let Some(answer) = self.answers.get_mut(&request_id) {
+            self.wakes.park(&mut answer.waker, cx);
+        }
+        Poll::Pending
     }
 
     /// Nobody waits for it any more.
     pub(super) fn abandon_answer(&mut self, request_id: RequestId) {
         if let Some(answer) = self.answers.get_mut(&request_id) {
             if answer.message.is_some() {
-                self.answers.remove(&request_id);
+                self.remove_answer(request_id);
             } else {
                 answer.is_abandoned = true;
             }
@@ -806,7 +830,7 @@ impl State {
         if let Some(end) = &self.end {
             return Poll::Ready(Err(end.clone()));
         }
-        track.reader = Some(cx.waker().clone());
+        self.wakes.park(&mut track.reader, cx);
         Poll::Pending
     }
 
@@ -824,14 +848,14 @@ impl State {
         if track.cancelled.is_some() || track.is_done {
             return Poll::Ready(Ok(None));
         }
-        track.update_reader = Some(cx.waker().clone());
+        self.wakes.park(&mut track.update_reader, cx);
         self.poll_no_more()
     }
 
     /// Its handle goes. `command` ends the request, if it has not ended before.
     pub(super) fn drop_track(&mut self, request_id: RequestId, command: Option<Command>) {
-        self.tracks.remove(&request_id);
-        self.answers.remove(&request_id);
+        self.remove_track(request_id);
+        self.remove_answer(request_id);
         if let Some(command) = command {
             let _ = self.command(command); // An error: it has ended.
             // The core does not report what we have ended ourselves, but a stream may still have
@@ -889,7 +913,7 @@ impl State {
             }
             (Some(code), _) => Poll::Ready(Ok(Some(code))),
             (None, None) => {
-                track.reader = Some(cx.waker().clone());
+                self.wakes.park(&mut track.reader, cx);
                 Poll::Pending
             }
         }
@@ -944,12 +968,12 @@ impl State {
         let Err(error) = result else {
             return Poll::Ready(Ok(data_stream_id));
         };
-        self.writers.remove(&key);
+        self.remove_writer(key);
         if is_too_far_behind(&error)
             && let Some(track) = self.tracks.get_mut(&request_id)
         {
             // There is no stream, so there will be no event for it.
-            track.beginner = Some(cx.waker().clone());
+            self.wakes.park(&mut track.beginner, cx);
             self.has_beginners = true;
             return Poll::Pending;
         }
@@ -960,10 +984,10 @@ impl State {
         if let Some(writer) = self.writers.get_mut(&key) {
             writer.cancelled.get_or_insert(code);
             writer.pending = None;
-            wake(&mut writer.waker);
+            self.wakes.wake(&mut writer.waker);
             let (kind, fin) = (writer.kind, writer.fin);
             if fin {
-                self.writers.remove(&key); // The application knows it no more.
+                self.remove_writer(key); // The application knows it no more.
             }
             self.on_stream_ended(key.0, kind);
         }
@@ -975,7 +999,7 @@ impl State {
             && let Some(track) = self.tracks.get_mut(&request_id)
         {
             track.is_done = true;
-            wake(&mut track.update_reader);
+            self.wakes.wake(&mut track.update_reader);
         }
     }
 
@@ -983,10 +1007,10 @@ impl State {
     fn wake_beginners(&mut self) {
         if std::mem::take(&mut self.has_beginners) {
             let tracks = self.tracks.values_mut();
-            tracks.for_each(|track| wake(&mut track.beginner));
+            tracks.for_each(|track| self.wakes.wake(&mut track.beginner));
             if let Some(raw) = &mut self.raw {
                 raw.has_room = true;
-                self.shared.event_received.notify(usize::MAX);
+                self.wakes.event_received = true;
             }
         }
     }
@@ -1050,7 +1074,7 @@ impl State {
             return Poll::Ready(Ok(()));
         }
         if let Some(writer) = self.writers.get_mut(&key) {
-            writer.waker = Some(cx.waker().clone());
+            self.wakes.park(&mut writer.waker, cx);
         }
         Poll::Pending
     }
@@ -1065,7 +1089,7 @@ impl State {
             return Poll::Ready(Ok(()));
         }
         if let Some(writer) = self.writers.get_mut(&key) {
-            writer.waker = Some(cx.waker().clone());
+            self.wakes.park(&mut writer.waker, cx);
         }
         Poll::Pending
     }
@@ -1150,7 +1174,7 @@ impl State {
         if writer.fin {
             // An error: it was cancelled in this moment.
             let _ = write(writer.kind.end(data_stream_id));
-            self.writers.remove(&key);
+            self.remove_writer(key);
         }
     }
 
@@ -1168,7 +1192,7 @@ impl State {
             writer.fin = true;
         } else {
             self.write(key.0, kind.end(key.1))?;
-            self.writers.remove(&key);
+            self.remove_writer(key);
         }
         self.on_stream_ended(key.0, kind);
         Ok(())
@@ -1180,7 +1204,7 @@ impl State {
         code: ResetStreamErrorCode,
     ) -> Result<(), Error> {
         let kind = self.check_writer(key).map(|writer| writer.kind);
-        self.writers.remove(&key);
+        self.remove_writer(key);
         let kind = kind?;
         let data_stream_id = key.1;
         let item = TrackItem::Reset {
@@ -1204,7 +1228,7 @@ impl State {
 
     // --- The begin and the end
 
-    /// See `Shared::phase_changed`.
+    /// See `Signals::phase_changed`.
     pub(crate) fn poll_begun(&self) -> Poll<Result<(Arc<Setup>, Version), Error>> {
         if let Some(end) = &self.end {
             return Poll::Ready(Err(end.clone()));
@@ -1238,20 +1262,20 @@ impl State {
         self.requests.clear();
         for track in self.tracks.values_mut() {
             track.updates.clear();
-            let waiting = [&mut track.reader, &mut track.update_reader];
-            let waiting = waiting.into_iter().chain([&mut track.beginner]);
-            waiting.for_each(wake);
+            for waker in track.waiting() {
+                self.wakes.wake(waker);
+            }
         }
         let answers = self.answers.values_mut();
-        answers.for_each(|answer| wake(&mut answer.waker));
+        answers.for_each(|answer| self.wakes.wake(&mut answer.waker));
         self.writers.retain(|_, writer| {
             writer.pending = None; // It cannot go out any more.
-            wake(&mut writer.waker);
+            self.wakes.wake(&mut writer.waker);
             !writer.fin
         });
-        self.shared.request_received.notify(usize::MAX);
-        self.shared.event_received.notify(usize::MAX);
-        self.shared.phase_changed.notify(usize::MAX);
+        self.wakes.request_received = true;
+        self.wakes.event_received = true;
+        self.wakes.phase_changed = true;
     }
 
     // --- For the driver
@@ -1317,8 +1341,8 @@ impl State {
     }
 
     /// Wakes it when a handle has done something.
-    pub(crate) fn set_driver(&mut self, waker: &Waker) {
-        self.driver = Some(waker.clone());
+    pub(crate) fn set_driver(&mut self, cx: &Context<'_>) {
+        self.wakes.park(&mut self.driver, cx);
     }
 
     /// The driver has nothing more to do.
@@ -1329,7 +1353,7 @@ impl State {
         });
         self.is_told = true;
         self.core = None;
-        self.shared.phase_changed.notify(usize::MAX);
+        self.wakes.phase_changed = true;
     }
 }
 
