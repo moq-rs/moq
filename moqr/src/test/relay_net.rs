@@ -141,10 +141,48 @@ pub(super) struct Link {
     is_known: bool,
 }
 
+/// A hash over all that the relay tells its sessions, to compare two builds of it.
+pub(super) struct Record {
+    start: Instant,
+    pub(super) hash: u64,
+    pub(super) entries: u64,
+}
+
+impl Record {
+    pub(super) fn new(start: Instant) -> Self {
+        Self {
+            start,
+            hash: 0xCBF2_9CE4_8422_2325,
+            entries: 0,
+        }
+    }
+
+    /// FNV-1a, which is the same everywhere.
+    fn add(&mut self, text: &str) {
+        for byte in text.bytes() {
+            self.hash = (self.hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3);
+        }
+    }
+
+    fn note(&mut self, now: Instant, output: &impl std::fmt::Debug) {
+        self.entries += 1;
+        self.add(&format!("{:?} ", now - self.start));
+        // An `Instant` is another one in each run.
+        let text = format!("{output:?}");
+        let mut parts = text.split("Instant {");
+        self.add(parts.next().unwrap_or_default());
+        for part in parts {
+            self.add(part.split_once('}').map_or("", |(_, rest)| rest));
+        }
+    }
+}
+
 pub(super) struct Net {
     pub(super) relay: MoQRelay,
     pub(super) links: Vec<Link>,
     pub(super) now: Instant,
+    /// It costs time, so only some tests keep one.
+    pub(super) record: Option<Record>,
 }
 
 impl Net {
@@ -158,6 +196,7 @@ impl Net {
             relay: MoQRelay::new(now, settings),
             links: Vec::new(),
             now,
+            record: None,
         }
     }
 
@@ -259,9 +298,12 @@ impl Net {
                     has_moved = true;
                 }
             }
-            let links = &mut self.links;
+            let (links, record) = (&mut self.links, &mut self.record);
             self.relay.flush(self.now, |session_id, action| {
                 has_moved = true;
+                if let Some(record) = record {
+                    record.note(action.now, &(session_id, &action.message));
+                }
                 let link = &mut links[session_id.0 as usize];
                 assert!(link.is_known, "{action:?} for a session that is gone");
                 match action.message {
