@@ -13,6 +13,9 @@ use crate::{
     ResetStreamErrorCode, SubgroupIdFormat,
 };
 
+/// What an item that waits counts at least, so that empty objects have a limit too.
+pub(crate) const ITEM_BYTES: usize = 64;
+
 /// One piece of a track.
 ///
 /// Objects travel on data streams, and any number of them can be open at the same time. The items
@@ -153,6 +156,45 @@ impl TrackItem {
             | Self::Reset { data_stream_id, .. } => Some(*data_stream_id),
             Self::Datagram { .. } | Self::PublishDone(_) => None,
         }
+    }
+
+    /// Returns how many bytes the item counts while it waits somewhere.
+    ///
+    /// These are the extensions and the payload, and 64 bytes for the item itself, so that a
+    /// buffer with a limit cannot fill up with empty items. The limits of this library count in
+    /// the same way.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use moqp::{DataStreamId, TrackItem};
+    ///
+    /// let item = TrackItem::ObjectPayload {
+    ///     data_stream_id: DataStreamId::new(1),
+    ///     payload: vec![0; 1000].into(),
+    /// };
+    /// assert_eq!(item.buffered_size(), 1064);
+    /// ```
+    pub fn buffered_size(&self) -> usize {
+        // Without a wildcard: whoever adds a kind of item has to think about its size.
+        let more = match self {
+            Self::BeginObject { header, .. } => header.extensions.len(),
+            Self::ObjectPayload { payload, .. } => payload.len(),
+            Self::Datagram {
+                header, payload, ..
+            } => header.extensions.len() + payload.len(),
+            Self::BeginSubgroup { .. }
+            | Self::BeginFill { .. }
+            | Self::BeginFetch { .. }
+            | Self::EndOfNonExistentRange { .. }
+            | Self::EndOfUnknownRange { .. }
+            | Self::EndOfTimedOutRange { .. }
+            | Self::EndOfSubgroup { .. }
+            | Self::EndOfFetch { .. }
+            | Self::Reset { .. }
+            | Self::PublishDone(_) => 0,
+        };
+        ITEM_BYTES + more
     }
 
     pub(crate) fn is_end_of_stream(&self) -> bool {

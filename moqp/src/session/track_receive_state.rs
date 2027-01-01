@@ -21,6 +21,7 @@ use super::streams::PeerStream;
 use super::{MoQSession, api_error};
 use crate::codec::{MoQObjectStreamCodec, ObjectStreamItem};
 use crate::compat18::{must_trim, object_starts_with_payload};
+use crate::consumers::ITEM_BYTES;
 use crate::framer::{FrameType, SubgroupHeader};
 use crate::range_filters::DEFAULT_PUBLISHER_PRIORITY;
 use crate::timers::TimerId;
@@ -43,9 +44,6 @@ pub(crate) const MAX_HELD_DATAGRAM_BYTES: usize = 1 << 20;
 /// Streams with data that nobody can take yet, whether they have ended or not. `BufferingThresholds`
 /// is for their bytes, but one that has ended cannot be held back.
 pub(crate) const MAX_HELD_STREAMS: usize = 1024;
-
-/// What an item counts at least, so that empty objects have a limit too.
-pub(crate) const ITEM_BYTES: usize = 64;
 
 #[derive(Debug, Default)]
 pub(super) struct SubscribeTrackReceiveState {
@@ -383,20 +381,6 @@ impl PausedData {
             .take_while(is_older)
             .map(|(id, _)| *id)
             .collect()
-    }
-}
-
-impl QueuedData {
-    fn bytes_of(item: &TrackItem) -> usize {
-        ITEM_BYTES
-            + match item {
-                TrackItem::BeginObject { header, .. } => header.extensions.len(),
-                TrackItem::ObjectPayload { payload, .. } => payload.len(),
-                TrackItem::Datagram {
-                    header, payload, ..
-                } => header.extensions.len() + payload.len(),
-                _ => 0,
-            }
     }
 }
 
@@ -1136,7 +1120,7 @@ impl MoQSession {
         request_id: RequestId,
         item: TrackItem,
     ) {
-        let bytes = QueuedData::bytes_of(&item);
+        let bytes = item.buffered_size();
         let stream_id = stream.map(|(stream_id, stream)| {
             stream.bytes += bytes;
             stream_id

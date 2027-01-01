@@ -256,19 +256,6 @@ fn has_handle(request_id: RequestId) -> bool {
     !matches!(request_id, RequestId::Local(id) if id < FIRST_REQUEST_ID)
 }
 
-/// Every item takes some memory, also an empty one.
-fn size(item: &TrackItem) -> usize {
-    const ITEM: usize = 64;
-    ITEM + match item {
-        TrackItem::ObjectPayload { payload, .. } => payload.len(),
-        TrackItem::BeginObject { header, .. } => header.extensions.len(),
-        TrackItem::Datagram {
-            header, payload, ..
-        } => header.extensions.len() + payload.len(),
-        _ => 0,
-    }
-}
-
 fn is_too_far_behind(error: &Error) -> bool {
     let too_far_behind = MoQPublishError::TooFarBehind;
     matches!(error, Error::Api(moqp::Error::MoQPublishError(error)) if *error == too_far_behind)
@@ -607,7 +594,7 @@ impl State {
             let code = Some(ResetStreamErrorCode::CANCELLED);
             return self.command_quietly(Command::Cancel { request_id, code });
         };
-        track.bytes += size(&item);
+        track.bytes += item.buffered_size();
         track.items.push_back(item);
         wake(&mut track.reader);
         if !track.is_blocked && track.bytes >= self.max_items {
@@ -792,7 +779,7 @@ impl State {
             return Poll::Ready(Ok(None));
         };
         if let Some(item) = track.items.pop_front() {
-            track.bytes -= size(&item);
+            track.bytes -= item.buffered_size();
             // A subscription goes on after a stream.
             track.is_done = match item {
                 TrackItem::PublishDone(_) => true,

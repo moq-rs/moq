@@ -5,12 +5,10 @@ use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
 
+use crate::consumers::ITEM_BYTES;
 use crate::{
     DataStreamId, Error, MoQPublishError, ObjectHeader, RequestId, TrackConsumer, TrackItem,
 };
-
-/// What an item takes at least, so that empty ones count as well.
-const ITEM_BYTES: usize = 64;
 
 /// How an object has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

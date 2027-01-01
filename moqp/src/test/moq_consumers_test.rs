@@ -115,6 +115,101 @@ fn every_method_of_a_consumer_builds_its_item() {
 }
 
 #[test]
+fn an_item_counts_its_extensions_and_its_payload() {
+    let data_stream_id = DataStreamId::new(7);
+    let at = Instant::now();
+    let end = AbsoluteLocation::new(3, 5);
+    let payload = Bytes::from_static(b"object");
+    let mut header = ObjectHeader::new(3, 5);
+    header.extensions = encode_properties([(0x3c, PropertyValue::Integer(1))]).unwrap();
+    let extensions = header.extensions.len();
+    assert!(extensions > 0);
+    let begin = |header: &ObjectHeader| TrackItem::BeginObject {
+        data_stream_id,
+        header: header.clone(),
+        // Of the payload, which is not here yet.
+        length: 1000,
+        at,
+    };
+    let datagram = |header: &ObjectHeader, payload: &Bytes| TrackItem::Datagram {
+        header: header.clone(),
+        payload: payload.clone(),
+        last_in_group: false,
+        at,
+    };
+    let part = |payload: &Bytes| TrackItem::ObjectPayload {
+        data_stream_id,
+        payload: payload.clone(),
+    };
+    let plain = ObjectHeader::new(3, 5);
+
+    let sizes = [
+        (begin(&plain), 0),
+        (begin(&header), extensions),
+        (part(&payload), 6),
+        (part(&Bytes::new()), 0),
+        (datagram(&plain, &Bytes::new()), 0),
+        (datagram(&plain, &payload), 6),
+        (datagram(&header, &payload), extensions + 6),
+        (
+            TrackItem::BeginSubgroup {
+                data_stream_id,
+                group: 3,
+                subgroup: SubgroupIdFormat::Zero,
+                priority: None,
+                options: BeginSubgroupOptions::default(),
+            },
+            0,
+        ),
+        (
+            TrackItem::BeginFill {
+                data_stream_id,
+                update: None,
+            },
+            0,
+        ),
+        (TrackItem::BeginFetch { data_stream_id }, 0),
+        (
+            TrackItem::EndOfNonExistentRange {
+                data_stream_id,
+                end,
+            },
+            0,
+        ),
+        (
+            TrackItem::EndOfUnknownRange {
+                data_stream_id,
+                end,
+            },
+            0,
+        ),
+        (
+            TrackItem::EndOfTimedOutRange {
+                data_stream_id,
+                end,
+            },
+            0,
+        ),
+        (TrackItem::EndOfSubgroup { data_stream_id }, 0),
+        (TrackItem::EndOfFetch { data_stream_id }, 0),
+        (
+            TrackItem::Reset {
+                data_stream_id,
+                code: ResetStreamErrorCode::CANCELLED,
+            },
+            0,
+        ),
+        (
+            TrackItem::PublishDone(PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "")),
+            0,
+        ),
+    ];
+    for (item, more) in sizes {
+        assert_eq!(item.buffered_size(), 64 + more, "{item:?}");
+    }
+}
+
+#[test]
 fn a_consumer_that_fails_gets_no_payload() {
     let result = Closed.object(
         REQUEST,
