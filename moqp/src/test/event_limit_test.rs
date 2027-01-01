@@ -110,7 +110,7 @@ fn is_reset(action: &TransportAction) -> bool {
 }
 
 /// A SUBSCRIBE for a track of its own, because draft 18 allows only one for each.
-fn subscribe(version: Version, index: u64) -> Bytes {
+pub(super) fn subscribe(version: Version, index: u64) -> Bytes {
     let mut subscribe = SubscribeRequest::new(track("a"));
     subscribe.full_track_name.track_name = index.to_string().into();
     let request_id = 2 * index;

@@ -44,7 +44,7 @@ impl MoQSession {
         self.peer_streams.insert(stream_id, request);
         if self.control.is_setup_complete() {
             self.expect_request(stream_id);
-        } else if !self.add_early_stream(stream_id, 0, false) {
+        } else if !self.add_early_stream(stream_id, true, 0, false) {
             self.cancel_request(stream_id, ResetStreamErrorCode::EXCESSIVE_LOAD);
         }
     }
@@ -66,7 +66,7 @@ impl MoQSession {
             // An answer to us that is faster than the peer's SETUP.
             if !self.control.is_setup_complete()
                 && !self.peer_streams.is_early(stream_id)
-                && !self.add_early_stream(stream_id, 0, false)
+                && !self.add_early_stream(stream_id, true, 0, false)
             {
                 let code = ResetStreamErrorCode::EXCESSIVE_LOAD;
                 return self.on_request_failed(request_id, code, "too many early streams");
@@ -242,7 +242,7 @@ impl MoQSession {
         self.receive.add_stream(stream_id, codec, header);
         if self.control.is_setup_complete() {
             self.read_data_stream(stream_id, fin);
-        } else if !self.add_early_stream(stream_id, bytes, fin) {
+        } else if !self.add_early_stream(stream_id, false, bytes, fin) {
             self.receive.remove_unread(stream_id);
             self.refuse_data_stream(stream_id, fin);
         }
@@ -496,10 +496,16 @@ impl MoQSession {
     // --- Streams that arrive before the setup is complete
 
     /// `false`: there are too many.
-    fn add_early_stream(&mut self, stream_id: StreamId, bytes: usize, fin: bool) -> bool {
+    fn add_early_stream(
+        &mut self,
+        stream_id: StreamId,
+        is_request: bool,
+        bytes: usize,
+        fin: bool,
+    ) -> bool {
         let (context, output) = (&self.context, &mut self.output);
         self.peer_streams
-            .add_early(context, output, stream_id, bytes, fin)
+            .add_early(context, output, stream_id, is_request, bytes, fin)
     }
 
     /// The setup is complete.

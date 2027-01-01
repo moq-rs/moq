@@ -138,7 +138,8 @@ pub enum TransportType {
 /// | | Optional events: 1,024 or 1 MiB. The oldest ones are dropped | 1 MiB |
 /// | | Datagrams of tracks that are not known yet: 1 MiB | 1 MiB |
 /// | Each data stream of the peer | The beginning of an object: twice [`max_object_properties`](Self::max_object_properties) and `P` | 128 KiB and 2 `P` |
-/// | Each request | Messages that have to wait before they are read: twice 16 KiB and `P` | 32 KiB and 2 `P` |
+/// | Before the setup is complete | Streams that come too early, 100 at most. They take twice `per_session_receive` instead of once, and twice `P` for each | 32 MiB |
+/// | Each request, also a new one that waits because the application is behind with its events | Messages that have to wait before they are read: twice 16 KiB and `P` | 32 KiB and 2 `P` |
 /// | | The one message that is under way: twice 64 KiB and `P`, instead of the above | 128 KiB and 2 `P` |
 /// | | Messages that the peer does not take: 256 KiB, and then one answer for each update that it has sent before | 256 KiB |
 /// | Each SUBSCRIBE_NAMESPACE | [`max_namespace_bytes`](Self::max_namespace_bytes) of namespaces | 4 MiB |
@@ -175,9 +176,13 @@ pub struct MoQSettings {
     /// How long the peer may take to send a request, once it has opened the stream for it. The default
     /// is 30 seconds. After that, the stream is reset, and the session goes on.
     ///
-    /// Otherwise a peer could keep all streams for requests open without ever asking for anything. The
-    /// time does not run while the session does not read the stream: before the setup is complete, and
-    /// while the application is behind with its events.
+    /// Otherwise a peer could keep all streams for requests open without ever asking for anything.
+    ///
+    /// The time begins when the setup is complete. It stops if more of the request comes while the
+    /// application is behind with its events, because the session does not read it then. When the
+    /// session reads it again, **the whole time begins anew,** however much had passed. So a request
+    /// can take longer than this, and only an application that takes its events keeps the peer to
+    /// it.
     pub request_timeout: Duration,
     /// How long data waits for the message that says which track it belongs to. The default is 2
     /// seconds.
@@ -252,6 +257,8 @@ pub struct BufferingThresholds {
     pub per_session_send: usize,
     /// For one stream: bytes that have arrived, and the application has not read yet. The default
     /// is 256 KiB. When it is reached, the transport stops reading the stream.
+    ///
+    /// Streams of requests stop at 16 KiB already, if their messages have to wait.
     pub per_stream_receive: usize,
     /// The same for one request, with all its streams and datagrams. The default is 256 KiB.
     ///
