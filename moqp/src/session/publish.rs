@@ -183,13 +183,12 @@ impl MoQSession {
         let properties = match properties {
             Ok(properties) => properties,
             Err(error) => {
-                self.end_alias(track_alias);
+                self.receive
+                    .end_alias(&self.context, &mut self.output, track_alias);
                 return self.reject_request(stream, FrameType::Publish, error);
             }
         };
-        let mut subscriber = SubscribeTrackReceiveState::default();
-        subscriber.set_properties(&properties);
-        subscriber.largest = publish.largest;
+        let subscriber = SubscribeTrackReceiveState::new(publish.largest, &properties);
         let namespace = &publish.full_track_name.track_namespace;
         let settings = TrackSettings::from_publish(&publish.params, publish.largest);
         let settings = self.settings_for_peer_publish(settings, namespace, &publish.extensions);
@@ -204,6 +203,7 @@ impl MoQSession {
         .of_peer(wire_id);
         let message = ControlMessage::Publish(publish);
         let request_id = self.add_peer_request(request, message);
+        self.receive.set_properties(request_id, &properties);
         self.add_alias(request_id, track_alias);
     }
 
@@ -251,6 +251,7 @@ impl MoQSession {
             request.settings = settings;
             request.accepted = true;
         }
+        self.on_selection_changed(request_id);
         self.note_filter(request_id, filter);
         self.stats(request_id, MoQStatsEvent::PublishOk);
         let send_ended = |request: &Request| request.stream.has_send_ended();
@@ -260,7 +261,9 @@ impl MoQSession {
             self.send_request_update(request_id, None, update)?;
         }
         // The data that is here comes before a PUBLISH_DONE that is.
-        self.release_track(request_id);
+        if let Some(alias) = self.receive.alias_of(request_id) {
+            self.release_alias(alias);
+        }
         self.accept(request_id);
         Ok(())
     }
@@ -307,7 +310,6 @@ impl MoQSession {
         };
         subscriber.publish_done = Some(publish_done);
         subscriber.publish_done_at = Some(now);
-        subscriber.stream_count = stream_count;
         // Late objects may take as long as their delivery timeout.
         let wait = timeouts
             .into_iter()
@@ -317,6 +319,7 @@ impl MoQSession {
             .unwrap_or_default()
             .min(limits.max_publish_done_timeout)
             .max(limits.publish_done_stream_count_timeout);
+        self.receive.set_stream_count(request_id, stream_count);
         self.arm(TimerId::PublishDoneStreamCount(request_id), wait);
         self.fail_sent_updates(request_id);
         self.finish_request_stream(request_id);
@@ -325,30 +328,23 @@ impl MoQSession {
 
     pub(super) fn on_publish_done_timeout(&mut self, request_id: RequestId) {
         if let Some(subscriber) = self.requests.subscriber(request_id)
-            && subscriber.misses_streams()
+            && (!subscriber.fill_fetches.is_empty() || self.receive.misses_streams(request_id))
             && let Some(since) = subscriber.publish_done_at
-            && let Some(more) = self.more_time(since)
+            && let Some(more) = self.receive.more_time(&self.context, since)
         {
             return self.arm(TimerId::PublishDoneStreamCount(request_id), more);
         }
-        if let Some(request) = self.requests.get_mut(request_id)
-            && let Track::Subscriber(subscriber) = &mut request.track
-        {
-            subscriber.is_final = true;
-            self.give_up_fill_fetches(request_id);
-            self.check_publish_done(request_id);
-        }
+        self.receive.set_final(request_id);
+        self.give_up_fill_fetches(request_id);
+        self.check_publish_done(request_id);
     }
 
     /// Hands PUBLISH_DONE on when all data streams have ended.
     pub(super) fn check_publish_done(&mut self, request_id: RequestId) {
-        let Some(request) = self.requests.get_mut(request_id) else {
+        let Some(subscriber) = self.requests.subscriber(request_id) else {
             return;
         };
-        let Track::Subscriber(subscriber) = &mut request.track else {
-            return;
-        };
-        if !subscriber.is_complete() {
+        if !subscriber.fill_fetches.is_empty() || !self.receive.has_all_streams(request_id) {
             return;
         }
         let Some(publish_done) = subscriber.publish_done.take() else {
@@ -358,7 +354,9 @@ impl MoQSession {
             request_id,
             MoQStatsEvent::PublishDone(publish_done.status_code),
         );
-        self.deliver_publish_done(request_id, publish_done);
+        let (context, output) = (&self.context, &mut self.output);
+        self.receive
+            .deliver_publish_done(context, output, request_id, publish_done);
         self.remove_request(request_id, ResetStreamErrorCode::CANCELLED);
         self.check_for_close_on_drain();
     }

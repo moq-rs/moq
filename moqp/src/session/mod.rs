@@ -14,7 +14,6 @@ pub(crate) mod bidi_stream_control;
 mod context;
 mod control_streams;
 mod fetch;
-mod fetch_stream;
 mod fill;
 mod goaway;
 pub(crate) mod joining_fetch;
@@ -23,6 +22,7 @@ mod output;
 mod publish;
 mod publish_namespace;
 pub(crate) mod range_filters;
+pub(crate) mod receive_streams;
 pub(crate) mod request_stream;
 mod request_update;
 mod requests;
@@ -34,26 +34,24 @@ mod subscribe;
 mod subscribe_namespace;
 mod subscribe_tracks;
 mod track_publisher;
-pub(crate) mod track_receive_state;
+mod track_receive_state;
 mod track_status;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-use self::bidi_stream_control::Request;
 pub(crate) use self::bidi_stream_control::TrackSettings;
 use self::context::Context;
 use self::control_streams::ControlStreams;
-use self::fetch_stream::ExpectedFetch;
 use self::output::Output;
+use self::receive_streams::ReceiveStreams;
 use self::request_stream::Finished;
 use self::requests::Requests;
 use self::send_streams::SendStreams;
 use self::stream_credit::StreamCredit;
 use self::streams::{EarlyStreams, PeerStream};
-use self::track_receive_state::{HeldDatagrams, PausedData, QueuedData, TrackAliases};
 use crate::error::ParseError;
 use crate::framer::{Frame, StreamContext};
 use crate::timers::TimerId;
@@ -261,7 +259,6 @@ fn api_error(reason: &'static str) -> Error {
 pub struct MoQSession {
     context: Context,
     output: Output,
-    data: VecDeque<QueuedData>,
 
     credit: StreamCredit,
     control: ControlStreams,
@@ -273,26 +270,7 @@ pub struct MoQSession {
 
     send: SendStreams,
 
-    // Data that we receive.
-    next_data_stream_id: u64,
-    /// By the Request ID in their FETCH_HEADER.
-    expected_fetches: HashMap<u64, ExpectedFetch>,
-    aliases: TrackAliases,
-    /// Nobody can take their data yet. In the order in which they came.
-    held_streams: Vec<StreamId>,
-    /// When the last data came, on a stream or in a datagram.
-    last_data: Instant,
-    held_datagrams: HeldDatagrams,
-    /// Not taken by the application yet.
-    received_bytes: usize,
-    /// We stopped reading them.
-    paused_streams: BTreeSet<StreamId>,
-    /// Open streams with data that nobody takes now, and since when.
-    unread_streams: BTreeSet<(Instant, StreamId)>,
-    /// The application does not take their data now. They may have ended.
-    paused_requests: BTreeMap<RequestId, PausedData>,
-    /// `Event::Buffered` has said so.
-    receive_is_full: bool,
+    receive: ReceiveStreams,
 }
 
 /// Fails to compile if `MoQSession` cannot move to another thread.
@@ -334,24 +312,13 @@ impl MoQSession {
         let mut session = Self {
             context,
             output: Output::default(),
-            data: VecDeque::new(),
             credit: StreamCredit::default(),
             control: ControlStreams::new(setup),
             peer_streams: HashMap::new(),
             early_streams: EarlyStreams::default(),
             requests,
             send: SendStreams::default(),
-            next_data_stream_id: 0,
-            expected_fetches: HashMap::new(),
-            aliases: TrackAliases::default(),
-            held_streams: Vec::new(),
-            last_data: now,
-            held_datagrams: HeldDatagrams::default(),
-            received_bytes: 0,
-            paused_streams: BTreeSet::new(),
-            unread_streams: BTreeSet::new(),
-            paused_requests: BTreeMap::new(),
-            receive_is_full: false,
+            receive: ReceiveStreams::new(now),
         };
         session.arm(TimerId::Setup, settings.setup_timeout);
         Ok(session)
@@ -387,36 +354,32 @@ impl MoQSession {
     /// be left when all have ended.
     #[cfg(test)]
     pub(crate) fn leftovers(&self) -> Vec<(&'static str, usize)> {
-        let mut leftovers = vec![
-            ("aliases", self.aliases.len()),
-            ("held streams", self.held_streams.len()),
-            ("expected FETCHes", self.expected_fetches.len()),
-            ("received bytes", self.received_bytes),
-            ("paused streams", self.paused_streams.len()),
-            ("unread streams", self.unread_streams.len()),
-            ("paused requests", self.paused_requests.len()),
-        ];
-        leftovers.extend(self.requests.leftovers());
+        let mut leftovers = self.requests.leftovers();
         leftovers.extend(self.send.leftovers());
+        leftovers.extend(self.receive.leftovers());
         leftovers.retain(|(_, count)| *count > 0);
         leftovers
     }
 
     #[cfg(test)]
     pub(crate) fn buffered_bytes(&self) -> (usize, usize) {
-        (self.send.unsent_bytes(), self.received_bytes)
+        (self.send.unsent_bytes(), self.receive.received_bytes())
     }
 
     #[cfg(test)]
     pub(crate) fn held_datagram_bytes(&self) -> usize {
-        self.held_datagrams.bytes()
+        self.receive.held_datagram_bytes()
     }
 
     /// Adds up again what the session counts as it goes.
     #[cfg(test)]
     pub(crate) fn check_counters(&self) {
-        self.check_received_bytes();
         self.send.check();
+        self.receive.check();
+        for (request_id, request) in self.requests.iter() {
+            let selection = self.receive.selection(request_id);
+            assert_eq!(selection, request.selection().as_ref(), "{request_id:?}");
+        }
         assert!(self.early_streams.is_consistent());
     }
 
@@ -456,11 +419,6 @@ impl MoQSession {
         self.output.emit(&self.context, event);
     }
 
-    fn emit_buffered(&mut self) {
-        self.output.set_unread(self.received_bytes);
-        self.output.emit_buffered(&self.context);
-    }
-
     fn emit_frame(&mut self, direction: Direction, stream_id: StreamId, message: &Bytes) {
         self.output
             .emit_frame(&self.context, direction, stream_id, message);
@@ -472,25 +430,6 @@ impl MoQSession {
 
     fn arm(&mut self, id: TimerId, after: Duration) {
         self.output.arm(&self.context, id, after);
-    }
-
-    /// We have waited since `since` for streams that have to come, and the timer has expired.
-    /// They may still be on their way, behind other data or because we do not read. `None`: it
-    /// was long enough.
-    fn more_time(&self, since: Instant) -> Option<Duration> {
-        let limits = *self.context.settings();
-        let busy = if self.paused_streams.is_empty() {
-            self.last_data
-        } else {
-            self.context.now()
-        };
-        let quiet = self.context.now().saturating_duration_since(busy);
-        let waited = self.context.now().saturating_duration_since(since);
-        let more = limits
-            .publish_done_stream_count_timeout
-            .saturating_sub(quiet)
-            .min(limits.max_publish_done_timeout.saturating_sub(waited));
-        (!more.is_zero()).then_some(more)
     }
 
     // --- The end
@@ -523,14 +462,10 @@ impl MoQSession {
             let code = ResetStreamErrorCode::SESSION_CLOSED;
             self.on_request_failed(request_id, code, "the session has ended");
         }
-        self.resume_all_requests();
         self.requests.end();
-        self.drop_held_streams();
+        self.receive.end(&self.context, &mut self.output);
         self.peer_streams.clear();
         self.early_streams = EarlyStreams::default();
-        self.held_datagrams = HeldDatagrams::default();
-        self.paused_streams.clear();
-        self.unread_streams.clear();
         self.send.end(&mut self.output);
         self.output.finish(&self.context, code, by_peer);
     }
@@ -609,7 +544,7 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
                 self.on_stop_sending(stream_id, code)
             }
             TransportInput::Datagram(data) => {
-                self.last_data = self.context.now();
+                self.receive.on_data(&self.context);
                 self.on_datagram(&data);
             }
             TransportInput::UniStreamCredit { additional } => {
@@ -659,7 +594,7 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
 
     /// Data plane, to the application.
     fn poll_read(&mut self) -> Option<Timed<TrackData>> {
-        self.next_data()
+        self.receive.next_data(&self.context, &mut self.output)
     }
 
     /// Control plane, from the application.
@@ -694,7 +629,7 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
 
     /// Control plane, to the application.
     fn poll_event(&mut self) -> Option<Timed<Event>> {
-        let event = self.output.poll_event(self.data.is_empty());
+        let event = self.output.poll_event(!self.receive.has_data());
         if let Some(Event::DeliveryCancelled {
             request_id,
             data_stream_id,
@@ -717,7 +652,12 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
                 ),
                 TimerId::Goaway(None) => self.on_goaway_timeout(),
                 TimerId::Goaway(Some(id)) => self.on_request_goaway_timeout(id),
-                TimerId::UnknownAlias(stream_id) => self.on_unknown_alias_timeout(stream_id),
+                TimerId::UnknownAlias(stream_id) => {
+                    let code = ResetStreamErrorCode::CANCELLED;
+                    let (context, output) = (&self.context, &mut self.output);
+                    self.receive
+                        .stop_data_stream(context, output, stream_id, code);
+                }
                 TimerId::UnreadStreams => self.give_up_unread_streams(),
                 TimerId::PublishDoneStreamCount(id) => self.on_publish_done_timeout(id),
                 TimerId::FetchData(id) => self.on_fetch_data_timeout(id),

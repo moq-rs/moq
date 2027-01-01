@@ -88,7 +88,8 @@ impl MoQSession {
             Ok(properties) => properties,
             Err(Some(error)) => {
                 // The publisher thinks that all is well, so it has to be told.
-                self.end_alias(alias);
+                self.receive
+                    .end_alias(&self.context, &mut self.output, alias);
                 self.stats_rejected(request_id, FrameType::Subscribe, error.error_code);
                 self.emit(Event::Control {
                     request_id,
@@ -105,10 +106,11 @@ impl MoQSession {
         request.accepted = true;
         request.settings.range = to_subscribe_range(request.settings.filter, ok.largest);
         if let Track::Subscriber(subscriber) = &mut request.track {
-            subscriber.set_properties(&properties);
-            subscriber.largest = ok.largest;
+            subscriber.accept(ok.largest, &properties);
         }
         let latency = self.context.now().saturating_duration_since(request.since);
+        self.receive.set_properties(request_id, &properties);
+        self.on_selection_changed(request_id);
         self.stats(request_id, MoQStatsEvent::SubscribeSuccess);
         self.stats(request_id, MoQStatsEvent::SubscribeLatency(latency));
         self.emit(Event::Control {
@@ -168,10 +170,7 @@ impl MoQSession {
         message: ControlMessage,
     ) -> RequestId {
         let request_id = self.requests.name_peer_request();
-        if request.is_publisher() {
-            self.send.add_request(request_id, &request.settings, true);
-        }
-        self.requests.add(request_id, request);
+        self.add_request(request_id, request);
         self.emit(Event::Control {
             request_id,
             message,

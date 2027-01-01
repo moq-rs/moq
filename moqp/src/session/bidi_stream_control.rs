@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-use super::fetch::{FetchData, FetchReceiveState};
+use super::fetch::FetchReceiveState;
 use super::namespaces::{Namespaces, has_uri, names_a_track};
 use super::request_stream::RequestStream;
 use super::request_update::{ReceivedUpdate, SentUpdate};
 use super::track_publisher::TrackPublisher;
-use super::track_receive_state::{PausedData, SubscribeTrackReceiveState};
+use super::track_receive_state::SubscribeTrackReceiveState;
 use super::{MoQSession, api_error};
 use crate::compat18::{fin_cancels, has_max_request_updates};
 use crate::delivery_timer::DeliveryTimeouts;
@@ -129,15 +129,6 @@ impl Request {
 
     pub(super) fn is_subscription(&self) -> bool {
         matches!(self.request, FrameType::Subscribe | FrameType::Publish)
-    }
-
-    /// The application has seen or said the last of it, but the session has not.
-    pub(super) fn has_ended_for_application(&self) -> bool {
-        match &self.track {
-            Track::Publisher(_) => self.is_ending(),
-            Track::Fetch(fetch) => self.accepted && fetch.data == FetchData::Ended,
-            Track::Subscriber(_) | Track::Status | Track::Namespaces(_) => false,
-        }
     }
 
     /// The publisher has said that it is done, or we have.
@@ -300,7 +291,7 @@ impl MoQSession {
         if !matches!(request_id, RequestId::Local(_)) {
             return Err(api_error("our own requests have a `RequestId::Local`"));
         }
-        if self.requests.is_in_use(request_id) || self.paused_requests.contains_key(&request_id) {
+        if self.requests.is_in_use(request_id) || self.receive.is_paused(request_id) {
             return Err(Error::IdInUse);
         }
         Ok(())
@@ -322,12 +313,28 @@ impl MoQSession {
     ) {
         request.is_ours = true;
         request.wire_id = self.requests.use_wire_id();
-        if request.is_publisher() {
-            self.send.add_request(request_id, &request.settings, false);
-        }
-        self.requests.add(request_id, request);
+        self.add_request(request_id, request);
         self.queue_on_request(request_id, frame, false);
         self.open_request_streams();
+    }
+
+    /// From either side. The part that has its data gets to know it too.
+    pub(super) fn add_request(&mut self, request_id: RequestId, request: Request) {
+        match &request.track {
+            Track::Publisher(_) => {
+                let is_on_wire = request.stream.stream_id().is_some();
+                self.send
+                    .add_request(request_id, &request.settings, is_on_wire);
+            }
+            Track::Subscriber(_) => {
+                if let Some(selection) = request.selection() {
+                    self.receive.add_track(request_id, selection);
+                }
+            }
+            Track::Fetch(_) => self.receive.add_fetch(request_id),
+            Track::Status | Track::Namespaces(_) => {}
+        }
+        self.requests.add(request_id, request);
     }
 
     /// As far as there is credit. The control stream goes first.
@@ -616,9 +623,10 @@ impl MoQSession {
         request_id: RequestId,
         code: Option<ResetStreamErrorCode>,
     ) -> Result<(), Error> {
-        if !self.requests.contains(request_id) && self.paused_requests.contains_key(&request_id) {
+        if !self.requests.contains(request_id) && self.receive.is_paused(request_id) {
             // It has ended, but the application has not seen that.
-            self.discard_data(request_id);
+            self.receive
+                .discard_data(&self.context, &mut self.output, request_id);
             return Ok(());
         }
         let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
@@ -629,7 +637,8 @@ impl MoQSession {
             return Err(Error::UnknownId); // It has ended for the application.
         }
         self.stats_ended(request_id, true);
-        self.discard_data(request_id);
+        self.receive
+            .discard_data(&self.context, &mut self.output, request_id);
         self.abandon_request(request_id, code);
         Ok(())
     }
@@ -737,11 +746,6 @@ impl MoQSession {
         let Some(request) = self.requests.remove(request_id) else {
             return;
         };
-        // Its end was an event, not data.
-        let paused = self.paused_requests.get(&request_id);
-        if paused.is_some_and(PausedData::is_empty) {
-            self.paused_requests.remove(&request_id);
-        }
         if let Some(stream_id) = request.stream.stream_id() {
             self.early_streams.remove(stream_id);
         }

@@ -5,8 +5,8 @@ use bytes::Bytes;
 use super::MoQSession;
 use super::joining_fetch::JoiningFetch;
 use super::namespaces::check_requested_namespace;
+use super::receive_streams::DataHeader;
 use super::request_stream::RequestStream;
-use super::track_receive_state::{DataHeader, DataStream};
 use crate::codec::{MoQControlCodec, MoQObjectStreamCodec, ObjectStreamItem};
 use crate::framer::{
     Datagram, Frame, FrameType, StreamContext, StreamHeader, parse_datagram, parse_frame,
@@ -25,8 +25,6 @@ pub(super) enum PeerStream {
     /// Unidirectional. What it is for has not arrived yet.
     Unknown(MoQObjectStreamCodec),
     Control(MoQControlCodec),
-    /// A subgroup, a FETCH or a fill.
-    Data(Box<DataStream>),
     /// Its request has not arrived yet, or waits for the end of the setup.
     Request(RequestStream),
     /// Padding, or a request that has ended. What still arrives is thrown away,
@@ -72,15 +70,24 @@ impl EarlyStreams {
 }
 
 impl MoQSession {
+    /// Whether the transport has announced this stream before. It should not do that twice.
+    fn is_known(&self, stream_id: StreamId) -> bool {
+        self.peer_streams.contains_key(&stream_id)
+            || self.receive.contains(stream_id)
+            || self.requests.by_stream(stream_id).is_some()
+            || self.requests.has_joining(stream_id)
+    }
+
     pub(super) fn on_new_uni_stream(&mut self, stream_id: StreamId) {
-        let codec = MoQObjectStreamCodec::new(self.context.version());
-        self.peer_streams
-            .entry(stream_id)
-            .or_insert(PeerStream::Unknown(codec));
+        if !self.is_known(stream_id) {
+            let codec = MoQObjectStreamCodec::new(self.context.version());
+            self.peer_streams
+                .insert(stream_id, PeerStream::Unknown(codec));
+        }
     }
 
     pub(super) fn on_new_bidi_stream(&mut self, stream_id: StreamId) {
-        if self.peer_streams.contains_key(&stream_id) {
+        if self.is_known(stream_id) {
             return;
         }
         let request = PeerStream::Request(RequestStream::of_peer(stream_id));
@@ -104,23 +111,21 @@ impl MoQSession {
                 let code = ResetStreamErrorCode::EXCESSIVE_LOAD;
                 return self.on_request_failed(request_id, code, "too many early streams");
             }
-        } else if self.requests.joining(stream_id).is_some() {
+        } else if self.requests.has_joining(stream_id) {
             return self.on_joining_fetch_data(stream_id, data, fin);
-        } else {
-            // A stream that we do not know has ended before.
-            match self.peer_streams.get_mut(&stream_id) {
-                Some(PeerStream::Control(codec)) => codec.push(data),
-                Some(PeerStream::Request(stream)) => stream.push(data),
-                Some(PeerStream::Unknown(codec)) => {
+        } else if let Some(stream) = self.peer_streams.get_mut(&stream_id) {
+            match stream {
+                PeerStream::Control(codec) => codec.push(data),
+                PeerStream::Request(stream) => stream.push(data),
+                PeerStream::Unknown(codec) => {
                     codec.push(data);
-                    self.last_data = self.context.now();
+                    self.receive.on_data(&self.context);
                 }
-                Some(PeerStream::Data(stream)) => {
-                    stream.codec.push(data);
-                    self.last_data = self.context.now();
-                }
-                Some(PeerStream::Discard) | None => {}
+                PeerStream::Discard => {}
             }
+        } else {
+            // If it is not there either, it has ended before.
+            self.receive.push(&self.context, stream_id, data);
         }
         if let Some(early) = self.early_streams.get_mut(stream_id) {
             early.bytes += len;
@@ -139,12 +144,12 @@ impl MoQSession {
         match self.peer_streams.get(&stream_id) {
             Some(PeerStream::Unknown(_)) => self.read_stream_type(stream_id, fin),
             Some(PeerStream::Control(_)) => self.read_control_stream(stream_id, fin),
-            Some(PeerStream::Data(_)) => self.read_data_stream(stream_id, fin),
             Some(PeerStream::Request(_)) => self.read_request(stream_id, fin),
             Some(PeerStream::Discard) if fin => {
                 self.peer_streams.remove(&stream_id);
             }
-            Some(PeerStream::Discard) | None => {}
+            Some(PeerStream::Discard) => {}
+            None => self.read_data_stream(stream_id, fin),
         }
     }
 
@@ -158,13 +163,17 @@ impl MoQSession {
         }
         match self.peer_streams.get(&stream_id) {
             Some(PeerStream::Control(_)) => self.violation("the control stream was reset"),
-            Some(PeerStream::Data(_)) => self.on_data_stream_reset(stream_id, code),
             Some(PeerStream::Request(_)) => {
                 self.peer_streams.remove(&stream_id);
                 self.on_unanswered_reset(stream_id);
             }
-            _ => {
+            Some(PeerStream::Unknown(_) | PeerStream::Discard) => {
                 self.peer_streams.remove(&stream_id);
+            }
+            None => {
+                let (context, output) = (&self.context, &mut self.output);
+                let ended = self.receive.on_reset(context, output, stream_id, code);
+                self.on_streams_ended(ended);
             }
         }
     }
@@ -186,7 +195,7 @@ impl MoQSession {
             self.peer_streams.get(&stream_id),
             Some(PeerStream::Request(_))
         );
-        if is_request || self.requests.joining(stream_id).is_some() {
+        if is_request || self.requests.has_joining(stream_id) {
             return self.cancel_request(stream_id, ResetStreamErrorCode::CANCELLED);
         }
         if let Some(request_id) = self.requests.by_stream(stream_id) {
@@ -207,7 +216,12 @@ impl MoQSession {
                 header,
                 last_in_group,
                 payload,
-            }) => self.on_object_datagram(track_alias, header, last_in_group, payload),
+            }) => {
+                let (context, output) = (&self.context, &mut self.output);
+                let datagram = (header, last_in_group, payload);
+                self.receive
+                    .on_datagram(context, output, track_alias, datagram);
+            }
             Ok(Datagram::Padding) => {}
             Err(error) => self.close_on(error),
         }
@@ -248,13 +262,15 @@ impl MoQSession {
             StreamHeader::Subgroup(header) => {
                 self.add_data_stream(stream_id, codec, DataHeader::Subgroup(header), fin);
             }
-            StreamHeader::Fetch { request_id } => match self.expected_fetches.remove(&request_id) {
-                Some(fetch) => {
-                    self.add_data_stream(stream_id, codec, DataHeader::Fetch(fetch), fin);
+            StreamHeader::Fetch { request_id } => {
+                match self.receive.take_expected_fetch(request_id) {
+                    Some(fetch) => {
+                        self.add_data_stream(stream_id, codec, DataHeader::Fetch(fetch), fin);
+                    }
+                    // The request has ended, or has its stream.
+                    None => self.refuse_data_stream(stream_id, fin),
                 }
-                // The request has ended, or has its stream.
-                None => self.refuse_data_stream(stream_id, fin),
-            },
+            }
         }
     }
 
@@ -266,13 +282,11 @@ impl MoQSession {
         fin: bool,
     ) {
         let bytes = codec.buffered();
-        let data_stream_id = self.next_data_stream_id();
-        let stream = Box::new(DataStream::new(codec, header, data_stream_id));
-        self.peer_streams
-            .insert(stream_id, PeerStream::Data(stream));
+        self.receive.add_stream(stream_id, codec, header);
         if self.control.is_setup_complete() {
             self.read_data_stream(stream_id, fin);
         } else if !self.keep_early_stream(stream_id, bytes, fin) {
+            self.receive.remove_unread(stream_id);
             self.refuse_data_stream(stream_id, fin);
         }
     }
@@ -298,8 +312,7 @@ impl MoQSession {
 
     /// Nobody waits for it: it belongs to a request that has ended, or there were
     /// too many streams before the setup.
-    pub(super) fn refuse_data_stream(&mut self, stream_id: StreamId, fin: bool) {
-        self.peer_streams.remove(&stream_id);
+    fn refuse_data_stream(&mut self, stream_id: StreamId, fin: bool) {
         if !fin {
             let code = if self.control.is_setup_complete() {
                 ResetStreamErrorCode::CANCELLED

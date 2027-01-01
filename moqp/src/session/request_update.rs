@@ -1,8 +1,8 @@
 //! REQUEST_UPDATE and its answers (9.5), for every request but TRACK_STATUS.
 
 use super::bidi_stream_control::{Request, Track, check_our_tokens};
-use super::fetch_stream::ExpectedFetch;
 use super::namespaces::check_requested_namespace;
+use super::receive_streams::ExpectedFetch;
 use super::{MoQSession, api_error};
 use crate::compat18::{fills_are_fetches, has_max_request_updates};
 use crate::framer::Frame;
@@ -10,7 +10,6 @@ use crate::{
     AbsoluteLocation, ControlMessage, Error, Event, LocationFilter, MoQStatsEvent, PublishDone,
     PublishDoneStatusCode, RangeFilters, RequestError, RequestId, RequestUpdate, RequestUpdateOk,
     RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode, TrackNamespace,
-    to_subscribe_range,
 };
 
 /// We wait for the answer.
@@ -28,13 +27,9 @@ impl SentUpdate {
         self.params.track_namespace_prefix.as_ref()
     }
 
-    /// Whether its location filter selects an object. `None`: it has none.
-    pub(super) fn may_select(&self, location: AbsoluteLocation) -> Option<bool> {
-        Some(match self.params.filter? {
-            // Where it starts, only the answer tells.
-            LocationFilter::NextObject | LocationFilter::RelativeStart(_) => true,
-            filter => to_subscribe_range(filter, None).contains(location),
-        })
+    /// What it asks for, and all range filters after it.
+    pub(super) fn selection(&self) -> (Option<LocationFilter>, RangeFilters) {
+        (self.params.filter, self.range_filters.clone())
     }
 }
 
@@ -121,7 +116,8 @@ impl MoQSession {
         let message = self.encode_on_request(request_id, frame)?;
         self.requests.use_wire_id();
         if let Some(fill) = &params.fill {
-            self.expect_fetch(wire_id, ExpectedFetch::fill(request_id, update_id, fill));
+            self.receive
+                .expect_fetch(wire_id, ExpectedFetch::fill(request_id, update_id, fill));
         }
         self.queue_on_request(request_id, message, false);
         if let Some(update_id) = update_id {
@@ -135,6 +131,7 @@ impl MoQSession {
                 range_filters,
             });
         }
+        self.on_selection_changed(request_id);
         Ok(())
     }
 
@@ -147,6 +144,7 @@ impl MoQSession {
         if let Some(update_id) = update.request_id {
             self.requests.remove_update(update_id);
         }
+        self.on_selection_changed(request_id);
         Some(update)
     }
 
@@ -161,7 +159,8 @@ impl MoQSession {
             ok.largest,
         );
         if update.params.fill.is_some() {
-            self.forget_empty_fill(request_id, update.request_id, ok.largest);
+            self.receive
+                .forget_empty_fill(request_id, update.request_id, ok.largest);
         }
         if let Some(request_id) = update.request_id {
             self.emit(Event::Control {
@@ -354,6 +353,7 @@ impl MoQSession {
             {
                 publisher.joining_location = largest.or(publisher.largest);
             }
+            self.on_selection_changed(request_id);
             self.on_settings_changed(request_id);
         }
     }

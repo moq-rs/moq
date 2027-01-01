@@ -5,8 +5,8 @@
 //! like any other, under a name that the application never gets.
 
 use super::bidi_stream_control::{Request, Track, TrackSettings};
-use super::fetch::{FetchData, FetchReceiveState, to_reset_code};
-use super::fetch_stream::ExpectedFetch;
+use super::fetch::{FetchReceiveState, to_reset_code};
+use super::receive_streams::{ExpectedFetch, FetchData};
 use super::request_stream::RequestStream;
 use super::send_streams::FetchStream;
 use super::{MoQSession, api_error};
@@ -96,7 +96,8 @@ impl MoQSession {
     ) {
         match (plan, joining) {
             (FillPlan::Parameter(fill), _) => {
-                self.expect_fetch(wire_id, ExpectedFetch::fill(request_id, None, &fill));
+                self.receive
+                    .expect_fetch(wire_id, ExpectedFetch::fill(request_id, None, &fill));
             }
             (FillPlan::Join(_, fetch), Some(message)) => {
                 let fetch_id = self.add_fill_fetch(request_id, &fetch, message);
@@ -153,7 +154,7 @@ impl MoQSession {
             }),
         );
         let expected = ExpectedFetch::fill_fetch(request_id, subscription, &fetch.params);
-        self.expect_fetch(wire_id, expected);
+        self.receive.expect_fetch(wire_id, expected);
         if let Some(subscriber) = self.requests.subscriber(subscription) {
             subscriber.fill_fetches.insert(request_id);
         }
@@ -167,7 +168,7 @@ impl MoQSession {
             return;
         };
         let largest = subscriber.largest;
-        self.forget_empty_fill(request_id, None, largest);
+        self.receive.forget_empty_fill(request_id, None, largest);
         let Some(subscriber) = self.requests.subscriber(request_id) else {
             return;
         };
@@ -179,7 +180,13 @@ impl MoQSession {
         if let Some(fetch) = after_ok {
             self.fetch_fill(request_id, fetch, largest);
         }
-        self.release_fill_streams(request_id);
+        for stream_id in self.receive.held_fills(request_id) {
+            let (context, output) = (&self.context, &mut self.output);
+            let ended = self.receive.release_fill(context, output, stream_id);
+            self.on_streams_read(ended);
+        }
+        self.receive
+            .resume_data_streams(&self.context, &mut self.output);
     }
 
     /// `largest`: what SUBSCRIBE_OK says. The subscription delivers what is behind it.
@@ -247,12 +254,13 @@ impl MoQSession {
         if !is_accepted {
             subscriber.failed_fill = Some(code);
         } else if subscriber.largest.is_some() {
-            let data_stream_id = self.next_data_stream_id();
-            let begin = TrackItem::BeginFill {
+            let begin = |data_stream_id| TrackItem::BeginFill {
                 data_stream_id,
                 update: None,
             };
-            self.deliver_failed(request_id, begin, code);
+            let (context, output) = (&self.context, &mut self.output);
+            self.receive
+                .deliver_failed(context, output, request_id, begin, code);
         }
     }
 
@@ -264,20 +272,18 @@ impl MoQSession {
         error: RequestError,
     ) {
         if error.error_code == RequestErrorCode::INVALID_JOINING_REQUEST_ID
+            && self.receive.fetch(fetch_id) == Some(FetchData::NotBegun)
             && let Some(state) = self.requests.fetch(fetch_id)
-            && state.data == FetchData::NotBegun
             && let Some(fetch) = state.instead_of_joining.take()
         {
-            state.data = FetchData::Ended;
+            self.receive.end_fetch(fetch_id);
             // Before the first one ends, because PUBLISH_DONE may only wait for that.
             self.fetch_instead_of_joining(subscription, *fetch);
         }
         if error.error_code == RequestErrorCode::INVALID_RANGE {
             // There is nothing to fill. Then a fill has no stream.
-            if let Some(fetch) = self.requests.fetch(fetch_id)
-                && fetch.data == FetchData::NotBegun
-            {
-                fetch.data = FetchData::Ended;
+            if self.receive.fetch(fetch_id) == Some(FetchData::NotBegun) {
+                self.receive.end_fetch(fetch_id);
             }
         }
         self.on_fill_fetch_failed(fetch_id, subscription, to_reset_code(error.error_code));
@@ -290,20 +296,22 @@ impl MoQSession {
         subscription: RequestId,
         code: ResetStreamErrorCode,
     ) {
-        let Some(fetch) = self.requests.fetch(fetch_id) else {
+        let Some(data) = self.receive.end_fetch(fetch_id) else {
             return;
         };
-        match std::mem::replace(&mut fetch.data, FetchData::Ended) {
+        match data {
             FetchData::NotBegun => self.fail_fill(subscription, code),
             FetchData::Open(stream_id) => {
-                let has_begun = self.reset_receiver(stream_id, subscription, code);
-                self.stop_data_stream(stream_id, code);
+                let (context, output) = (&self.context, &mut self.output);
+                let has_begun =
+                    self.receive
+                        .reset_receiver(context, output, stream_id, subscription, code);
+                self.receive
+                    .stop_data_stream(context, output, stream_id, code);
                 if !has_begun {
                     self.fail_fill(subscription, code);
                 }
-                if let Some(subscriber) = self.requests.subscriber(subscription) {
-                    subscriber.open_streams.remove(&stream_id);
-                }
+                self.receive.forget_stream(subscription, stream_id);
             }
             FetchData::Ended => {}
         }
@@ -334,8 +342,7 @@ impl MoQSession {
             return;
         };
         for fetch_id in subscriber.fill_fetches.clone() {
-            let state = self.requests.fetch(fetch_id).map(|fetch| fetch.data);
-            if state == Some(FetchData::NotBegun) {
+            if self.receive.fetch(fetch_id) == Some(FetchData::NotBegun) {
                 let code = ResetStreamErrorCode::CANCELLED;
                 self.on_fill_fetch_failed(fetch_id, request_id, code);
                 self.abandon_request(fetch_id, code);

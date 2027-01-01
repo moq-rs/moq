@@ -1,5 +1,7 @@
 //! GOAWAY for the whole session or for one request (9.2), and draining.
 
+use super::bidi_stream_control::Track;
+use super::receive_streams::FetchData;
 use super::{MoQSession, Role, api_error};
 use crate::compat18::goaway_request_id;
 use crate::framer::{Frame, StreamContext};
@@ -107,7 +109,14 @@ impl MoQSession {
         if is_from_client && !goaway.new_session_uri.is_empty() {
             return self.violation("a client sent a GOAWAY with a URI");
         }
-        let has_ended = request.has_ended_for_application();
+        // The application has seen or said the last of it, but the session has not.
+        let has_ended = match &request.track {
+            Track::Publisher(_) => request.is_ending(),
+            Track::Fetch(_) => {
+                request.accepted && self.receive.fetch(request_id) == Some(FetchData::Ended)
+            }
+            Track::Subscriber(_) | Track::Status | Track::Namespaces(_) => false,
+        };
         // The application does not know a FETCH that stands in for a fill.
         if !has_ended && self.requests.fill_of(request_id).is_none() {
             self.emit(Event::Control {

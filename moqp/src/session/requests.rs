@@ -272,6 +272,10 @@ impl Requests {
         self.joining.push((stream_id, joining));
     }
 
+    pub(super) fn has_joining(&self, stream_id: StreamId) -> bool {
+        self.joining.iter().any(|(id, _)| *id == stream_id)
+    }
+
     pub(super) fn joining(&mut self, stream_id: StreamId) -> Option<&mut JoiningFetch> {
         let mut joining = self.joining.iter_mut();
         joining
