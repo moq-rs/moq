@@ -226,7 +226,8 @@ To measure it on your computer:
 cargo bench -p moqt --bench throughput
 ```
 
-`TOKIO_WORKER_THREADS` sets the number of threads.
+`TOKIO_WORKER_THREADS` sets the number of threads. With `-- --half-of FILE`, where the file has the output
+of such a run, it sends half as much and reports the latency.
 
 ## MoQ X Apps
 
