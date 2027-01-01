@@ -14,7 +14,7 @@ use moqt::proto::{
 };
 use moqt::{
     Error, FetchHandle, FetchPublisher, FetchStreamPublisher, IncomingRequest, MoQTSession,
-    Request, Runtime, StreamPublisher, SubscriptionHandle, TrackPublisher,
+    PayloadPermit, Request, Runtime, StreamPublisher, SubscriptionHandle, TrackPublisher,
 };
 use rstest::rstest;
 
@@ -143,6 +143,13 @@ impl Stream {
         }
     }
 
+    async fn await_ready_to_consume(&mut self) -> Result<PayloadPermit<'_>, Error> {
+        match self {
+            Self::Live(stream) => stream.await_ready_to_consume().await,
+            Self::Past(stream) => stream.await_ready_to_consume().await,
+        }
+    }
+
     fn end(self) {
         let result = match self {
             Self::Live(stream) => stream.end_of_subgroup(),
@@ -153,12 +160,14 @@ impl Stream {
 }
 
 /// Each piece is given up twice after so many polls, and then made again. Those that were accepted
-/// are not. So the object arrives with each byte once, and in its place.
+/// are not. So the object arrives with each byte once, and in its place. With a permit, only the
+/// wait for it is given up, and permits that come anyway are not used.
 #[rstest]
 fn pieces_that_are_given_up(
     #[values(Draft18, Draft22)] version: Version,
     #[values(Kind::Live, Kind::Fill, Kind::Fetch)] kind: Kind,
     #[values(0, 1, 2, 3)] polls: usize,
+    #[values(false, true)] by_permit: bool,
 ) {
     if (version, kind) == (Draft18, Kind::Fill) {
         return;
@@ -182,6 +191,18 @@ fn pieces_that_are_given_up(
                 stream.begin_object(header, length, now).await;
                 let mut given_up = 0;
                 for piece in &pieces {
+                    if by_permit {
+                        for _ in 0..2 {
+                            let wait = stream.await_ready_to_consume();
+                            match give_up_after(polls, wait).await {
+                                Some(permit) => drop(permit.unwrap()),
+                                None => given_up += 1,
+                            }
+                        }
+                        let permit = stream.await_ready_to_consume().await.unwrap();
+                        permit.object_payload(piece.clone()).unwrap();
+                        continue;
+                    }
                     let mut is_accepted = false;
                     for _ in 0..2 {
                         let write = stream.object_payload(piece.clone());

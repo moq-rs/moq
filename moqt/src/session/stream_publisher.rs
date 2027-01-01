@@ -79,13 +79,20 @@ impl ObjectWriter {
         .await
     }
 
-    pub(super) async fn object_payload(&mut self, payload: Bytes) -> Result<(), Error> {
+    pub(super) async fn await_ready_to_consume(&mut self) -> Result<PayloadPermit<'_>, Error> {
         let key = self.key();
         poll_fn(|cx| {
             self.handle
-                .handles(|handles, core| handles.poll_payload(core, key, &payload, cx))
+                .handles(|handles, core| handles.poll_flushed(core, key, cx))
         })
-        .await
+        .await?;
+        Ok(PayloadPermit { writer: self })
+    }
+
+    /// Nothing waits between the permit and the write, so this is ready in the poll that accepts
+    /// the payload.
+    pub(super) async fn object_payload(&mut self, payload: Bytes) -> Result<(), Error> {
+        self.await_ready_to_consume().await?.object_payload(payload)
     }
 
     /// If this is an error, the stream is reset.
@@ -115,6 +122,39 @@ impl Drop for ObjectWriter {
             // An error: it was cancelled before.
             let _ = self.reset_with(ResetStreamErrorCode::CANCELLED);
         }
+    }
+}
+
+/// The right to send one piece of an object without waiting, from
+/// [`StreamPublisher::await_ready_to_consume`] or
+/// [`FetchStreamPublisher::await_ready_to_consume`](super::FetchStreamPublisher::await_ready_to_consume).
+///
+/// While it exists, nothing else can be written to the stream. Dropping it changes nothing.
+#[derive(Debug)]
+#[must_use = "a permit that is dropped has written nothing"]
+pub struct PayloadPermit<'a> {
+    writer: &'a mut ObjectWriter,
+}
+
+impl PayloadPermit<'_> {
+    /// Sends a piece of the object that was begun, and does not wait.
+    ///
+    /// `Ok` means that the piece is accepted: it goes out in its place, unless the stream is reset
+    /// or ends early. It does not say that the peer has it.
+    ///
+    /// # Errors
+    ///
+    /// Nothing of the piece was written then.
+    ///
+    /// - [`Error::DeliveryCancelled`] if the stream has ended early since there is this permit, for
+    ///   example because the subscriber does not want it any more.
+    /// - [`Error::Api`] if no object was begun, or if the piece is longer than what is missing of it.
+    /// - Any other error says why the session has ended.
+    pub fn object_payload(self, payload: Bytes) -> Result<(), Error> {
+        let key = self.writer.key();
+        self.writer
+            .handle
+            .handles(|handles, core| handles.write_payload(core, key, &payload))
     }
 }
 
@@ -179,14 +219,67 @@ impl StreamPublisher {
     /// # Cancel safety
     ///
     /// If the future is dropped before it is ready, nothing of this piece was written. It is lost
-    /// with the future, so keep a clone if the future may be dropped, for example in a `select!`.
-    /// Then send the same piece again, or [`reset`](Self::reset) the stream: an object that is not
-    /// complete cannot be followed by another one.
+    /// with the future, so use [`await_ready_to_consume`](Self::await_ready_to_consume) if the
+    /// future may be dropped, for example in a `select!`. Or keep a clone, and send the same piece
+    /// again, or [`reset`](Self::reset) the stream: an object that is not complete cannot be followed
+    /// by another one.
     ///
     /// Once this has returned `Ok`, do not send the piece again. It goes out in its place, unless
     /// the stream is reset or ends early.
     pub async fn object_payload(&mut self, payload: Bytes) -> Result<(), Error> {
         self.writer.object_payload(payload).await
+    }
+
+    /// Waits until the next piece of an object can be sent, and returns a permit for it.
+    ///
+    /// [`object_payload`](Self::object_payload) takes the piece before it waits. This does not, so
+    /// the piece stays with the caller until the stream takes it.
+    ///
+    /// # Errors
+    ///
+    /// The same as of [`object_payload`](Self::object_payload) if the stream or the session has
+    /// ended.
+    ///
+    /// # Cancel safety
+    ///
+    /// If the future is dropped, nothing has changed. The same is true of a permit that is not used.
+    ///
+    /// # Examples
+    ///
+    /// Passes on the payload of an object, and goes on reading while the stream is full. If the other
+    /// branch is faster, all pieces are still in `waiting`:
+    ///
+    /// ```no_run
+    /// use std::collections::VecDeque;
+    ///
+    /// use bytes::Bytes;
+    /// use moqt::{Error, StreamPublisher};
+    /// use tokio::sync::mpsc;
+    ///
+    /// async fn pass_on(
+    ///     mut source: mpsc::Receiver<Bytes>,
+    ///     stream: &mut StreamPublisher,
+    /// ) -> Result<(), Error> {
+    ///     let (mut waiting, mut has_ended) = (VecDeque::new(), false);
+    ///     while !has_ended || !waiting.is_empty() {
+    ///         tokio::select! {
+    ///             permit = stream.await_ready_to_consume(), if !waiting.is_empty() => {
+    ///                 let permit = permit?;
+    ///                 if let Some(piece) = waiting.pop_front() {
+    ///                     permit.object_payload(piece)?;
+    ///                 }
+    ///             }
+    ///             piece = source.recv(), if !has_ended && waiting.len() < 16 => match piece {
+    ///                 Some(piece) => waiting.push_back(piece),
+    ///                 None => has_ended = true,
+    ///             },
+    ///         }
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    pub async fn await_ready_to_consume(&mut self) -> Result<PayloadPermit<'_>, Error> {
+        self.writer.await_ready_to_consume().await
     }
 
     /// Says that no more objects will join this subgroup, although some may still have to be

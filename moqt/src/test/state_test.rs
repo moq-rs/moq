@@ -532,6 +532,54 @@ fn payload_waits_for_payload() {
     assert_eq!(received(&mut subscription), (vec![32_762, 50_003], 1));
 }
 
+/// A permit is no place for a piece: it does not matter how often one is given up, and there is
+/// still one accepted piece at most.
+#[rstest]
+fn a_permit_is_for_one_piece(#[values(Version::Draft18, Version::Draft22)] version: Version) {
+    let (mut pair, client, server) = Pair::new(version, &Config::default());
+    let (mut subscription, mut track) = subscribed(&mut pair, &client, &server);
+    let mut stream = now_or_never(begin(&mut track, 0)).unwrap();
+    pair.run();
+    pair.is_stuck = true;
+    now_or_never(stream.object(header(0, 0), zeros(32_762))).unwrap();
+    let at = pair.sides[SERVER].inner.with(|state| state.now());
+    now_or_never(stream.begin_object(header(0, 1), 50_003, at)).unwrap();
+
+    // There is no room, but nothing waits either.
+    drop(now_or_never(stream.await_ready_to_consume()).unwrap());
+    assert_eq!(pending(&pair), None);
+    let permit = now_or_never(stream.await_ready_to_consume()).unwrap();
+    permit.object_payload(zeros(50_000)).unwrap();
+    assert_eq!(pending(&pair), Some(50_000));
+
+    // The next one has to wait, and keeps its piece meanwhile.
+    drop(stream.await_ready_to_consume());
+    let wakes = Arc::new(Wakes::default());
+    for _ in 0..2 {
+        assert!(
+            wakes
+                .poll(pin!(stream.await_ready_to_consume()))
+                .is_pending()
+        );
+        assert_eq!(pending(&pair), Some(50_000));
+    }
+    pair.is_stuck = false;
+    pair.run();
+    assert!(wakes.take() > 0);
+    drop(now_or_never(stream.await_ready_to_consume()).unwrap());
+
+    // One that is refused is not written, and the right one may follow.
+    let permit = now_or_never(stream.await_ready_to_consume()).unwrap();
+    let too_long = permit.object_payload(zeros(4));
+    assert!(matches!(too_long, Err(Error::Api(_))), "{too_long:?}");
+    now_or_never(stream.object_payload(zeros(1))).unwrap();
+    let permit = now_or_never(stream.await_ready_to_consume()).unwrap();
+    permit.object_payload(zeros(2)).unwrap();
+    stream.end_of_subgroup().unwrap();
+    pair.run();
+    assert_eq!(received(&mut subscription), (vec![32_762, 50_003], 1));
+}
+
 /// Also if what is there still waits. Otherwise the end would be refused later, and nobody would
 /// hear of it.
 #[rstest]
@@ -621,6 +669,53 @@ fn a_stream_that_ends_with_an_accepted_piece(
     let again = now_or_never(stream.object_payload(Bytes::from_static(b"end")));
     assert!(again.is_err());
     assert!(stream.end_of_subgroup().is_err());
+    assert_eq!(pair.leftovers(SERVER)[2], 0);
+}
+
+/// The stream ends between the permit and the piece, or while somebody waits for a permit.
+#[rstest]
+fn a_stream_that_ends_with_a_permit(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[values(End::Peer, End::Close, End::DriverLost)] end: End,
+    #[values(false, true)] has_permit: bool,
+) {
+    let (mut pair, client, server) = Pair::new(version, &Config::default());
+    let (subscription, mut track) = subscribed(&mut pair, &client, &server);
+    let mut stream = write_a_piece(&mut pair, &mut track);
+    if has_permit {
+        pair.is_stuck = false;
+        pair.run();
+    }
+    let wakes = Arc::new(Wakes::default());
+    let result = {
+        let mut wait = pin!(stream.await_ready_to_consume());
+        let permit = wakes.poll(wait.as_mut());
+        assert_eq!(permit.is_ready(), has_permit);
+        match end {
+            End::Peer => {
+                drop(subscription);
+                pair.run();
+            }
+            End::Close => pair.sides[SERVER].inner.with(SessionState::close),
+            End::DriverLost => pair.lose_driver(SERVER),
+        }
+        match permit {
+            Poll::Ready(permit) => permit.unwrap().object_payload(Bytes::from_static(b"end")),
+            Poll::Pending => {
+                assert!(wakes.take() > 0);
+                now_or_never(wait).map(drop)
+            }
+        }
+    };
+    let is_right = match &result {
+        Err(Error::DeliveryCancelled(_)) => end == End::Peer,
+        Err(Error::Closed { .. }) => end != End::Peer,
+        _ => false,
+    };
+    assert!(is_right, "{result:?}");
+    assert_eq!(pending(&pair), None);
+    assert!(now_or_never(stream.await_ready_to_consume()).is_err());
+    drop(stream);
     assert_eq!(pair.leftovers(SERVER)[2], 0);
 }
 

@@ -45,7 +45,7 @@ pub use self::fetch_publisher::{FetchPublisher, FetchStreamPublisher};
 pub use self::publish_namespace_handle::{PublishNamespaceHandle, PublishedNamespace};
 pub use self::relay::SessionOutput;
 pub use self::request::{IncomingRequest, Request};
-pub use self::stream_publisher::StreamPublisher;
+pub use self::stream_publisher::{PayloadPermit, StreamPublisher};
 pub use self::subscribe_namespace_handle::{
     NamespaceEvent, NamespacePublishHandle, SubscribeNamespaceHandle,
 };
@@ -204,6 +204,7 @@ impl Config {
 ///   goes on, and its answer is lost.
 /// - **Writing,** of an object or a piece of it: nothing was written. What was to be written goes
 ///   with the future, so keep a clone to send it again. What has returned `Ok` is accepted, once.
+///   With a [`PayloadPermit`], a piece stays with the caller while it waits.
 /// - **Closing,** with [`goaway`](Self::goaway), [`drain`](Self::drain) and [`close`](Self::close):
 ///   once it was polled, it goes on in the background.
 ///
@@ -234,6 +235,7 @@ const _: () = {
     assert_send::<SubscribeTracksHandle>();
     assert_send::<TracksPublishHandle>();
     assert_send::<MoQTSession<mode::Relay>>();
+    assert_send::<PayloadPermit<'static>>();
     assert_send::<Error>();
 };
 
