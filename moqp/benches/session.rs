@@ -1,7 +1,8 @@
 //! What two sessions cost without a network: a publisher and a subscriber that hand everything to
 //! each other. Both sides count.
 //!
-//! `cargo bench -p moqp -- [filter]`
+//! `cargo bench -p moqp --bench session -- [filter] [--runs N]`, for example `draft22/1/`. All
+//! workloads once are one run, so the runs of a workload are spread over the whole time.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -18,23 +19,38 @@ use sansio::Protocol;
 const MEASURE: Duration = Duration::from_millis(500);
 
 fn main() {
-    // Cargo adds `--bench`.
-    let filter = std::env::args().skip(1).find(|arg| !arg.starts_with("--"));
-    let filter = filter.unwrap_or_default();
-    println!("tracks/objects per stream/bytes per object");
-    for tracks in [1, 100] {
-        for objects_per_stream in [1, 1000] {
-            for size in [100, 1200, 16_000] {
-                let name = format!("{tracks}/{objects_per_stream}/{size}");
-                if name.contains(&filter) {
-                    let (objects, time) = measure(tracks, objects_per_stream, size);
-                    let each = time.as_nanos() / u128::from(objects);
-                    let speed = (objects * size as u64 * 8) as f64 / time.as_nanos() as f64;
-                    println!("{name:16} {each:6} ns per object, {speed:7.1} Gbit/s");
+    let (mut filter, mut runs) = (String::new(), 1);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--runs" => runs = args.next().and_then(|n| n.parse().ok()).expect("a number"),
+            // From Cargo.
+            "--bench" => {}
+            _ => filter = arg,
+        }
+    }
+    println!("draft/tracks/objects per stream/bytes per object");
+    for _ in 0..runs {
+        for (draft, version) in [("draft18", Version::Draft18), ("draft22", Version::Draft22)] {
+            for tracks in [1, 100] {
+                for objects_per_stream in [1, 1000] {
+                    for size in [100, 1200, 16_000] {
+                        let name = format!("{draft}/{tracks}/{objects_per_stream}/{size}");
+                        if name.contains(&filter) {
+                            report(&name, version, tracks, objects_per_stream, size);
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+fn report(name: &str, version: Version, tracks: u64, objects_per_stream: u64, size: usize) {
+    let (objects, time) = measure(version, tracks, objects_per_stream, size);
+    let each = time.as_nanos() / u128::from(objects);
+    let speed = (objects * size as u64 * 8) as f64 / time.as_nanos() as f64;
+    println!("{name:24} {each:6} ns per object, {speed:7.1} Gbit/s");
 }
 
 #[allow(clippy::disallowed_methods)] // The core never does this, but here we are outside.
@@ -42,8 +58,8 @@ fn clock() -> Instant {
     Instant::now()
 }
 
-fn measure(tracks: u64, objects_per_stream: u64, size: usize) -> (u64, Duration) {
-    let mut pair = Pair::new(tracks);
+fn measure(version: Version, tracks: u64, objects_per_stream: u64, size: usize) -> (u64, Duration) {
+    let mut pair = Pair::new(version, tracks);
     let payload = Bytes::from(vec![7; size]);
     let start = clock();
     let mut objects = 0;
@@ -77,12 +93,12 @@ fn other(stream_id: StreamId) -> StreamId {
 }
 
 impl Pair {
-    fn new(tracks: u64) -> Self {
+    fn new(version: Version, tracks: u64) -> Self {
         let now = clock();
         let sides = [Role::Client, Role::Server].map(|role| {
             let (setup, settings) = (Setup::default(), MoQSettings::default());
             let quic = TransportType::Quic;
-            MoQSession::new(now, Version::Draft22, role, quic, setup, settings).unwrap()
+            MoQSession::new(now, version, role, quic, setup, settings).unwrap()
         });
         let mut pair = Self {
             now,
@@ -95,6 +111,7 @@ impl Pair {
             pair.input(side, TransportInput::BidiStreamCredit { additional });
         }
         pair.run();
+        assert!(pair.sides.iter().all(|side| side.version() == version));
         for track in 0..tracks {
             let name = track.to_string().into_bytes();
             let name = FullTrackName::new(TrackNamespace::new(["bench"]), name);
