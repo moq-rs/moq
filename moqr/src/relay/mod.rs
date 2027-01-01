@@ -706,8 +706,16 @@ impl MoQRelay {
             ControlMessage::Publish(publish) => self.on_offer_failed(key, &publish.full_track_name),
             ControlMessage::Subscribe(_)
             | ControlMessage::Fetch(_)
-            | ControlMessage::TrackStatus(_)
-            | ControlMessage::RequestUpdate(_) => self.on_request_error(key, error.into()),
+            | ControlMessage::TrackStatus(_) => self.on_request_error(key, error.into()),
+            // It has ended, and its PUBLISH_DONE is on the way, behind the last objects.
+            ControlMessage::RequestUpdate(_)
+                if matches!(error, Error::UnknownId | Error::Closed) =>
+            {
+                self.on_upstream_updated(key, None);
+            }
+            ControlMessage::RequestUpdate(update) => {
+                self.on_update_refused(key, (session_id, update.existing_request_id), &error);
+            }
             // Answers. If the request is gone, an event says so.
             _ if matches!(error, Error::UnknownId | Error::Closed) => {}
             ControlMessage::SubscribeOk(_)

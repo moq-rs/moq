@@ -975,6 +975,25 @@ impl MoQRelay {
         }
     }
 
+    /// Our own session has refused the update, so the publisher never hears of it, and what we
+    /// want of the track does not count there. That is the end of `request`, too.
+    pub(super) fn on_update_refused(
+        &mut self,
+        update: RequestKey,
+        request: RequestKey,
+        error: &moqp::Error,
+    ) {
+        let Some(Request::UpstreamUpdate(track)) = self.remove_request(update) else {
+            return;
+        };
+        if self.request(request) == Some(&Request::Upstream(track)) {
+            self.remove_request(request);
+            self.command(request.0, cancelled(request.1));
+            let reason = format!("the publisher cannot be asked for more: {error}");
+            self.on_upstream_lost(track, request, &reason);
+        }
+    }
+
     /// `None`: it has failed. That is the end of the subscription, and PUBLISH_DONE follows.
     pub(super) fn on_update_answered(
         &mut self,

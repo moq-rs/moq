@@ -1806,11 +1806,23 @@ fn an_early_object_is_not_cut_off(
     test.check_late_end(1);
 }
 
+fn begin_group(data_stream_id: DataStreamId, group: u64) -> TrackItem {
+    TrackItem::BeginSubgroup {
+        data_stream_id,
+        group,
+        subgroup: SubgroupIdFormat::Zero,
+        priority: None,
+        options: BeginSubgroupOptions::default(),
+    }
+}
+
 /// A relay without sessions around it: for what no session would pass on, and for the moment
 /// between two steps.
 struct Alone {
     relay: MoQRelay,
     now: Instant,
+    /// How the subscriptions of session 0 have ended.
+    done: Vec<PublishDoneStatusCode>,
 }
 
 impl Alone {
@@ -1822,7 +1834,8 @@ impl Alone {
         };
         let now = Instant::now();
         let relay = MoQRelay::new(now, settings);
-        let mut alone = Self { relay, now };
+        let done = Vec::new();
+        let mut alone = Self { relay, now, done };
         alone.relay.add_session(SessionId(0));
         for session in 1..=publishers {
             alone.relay.add_session(SessionId(session));
@@ -1850,12 +1863,37 @@ impl Alone {
     }
 
     fn commands(&mut self) -> Vec<(u64, Command)> {
-        let actions = std::iter::from_fn(|| self.relay.poll_action());
-        let commands = actions.filter_map(|(session_id, action)| match action {
-            RelayAction::Command(command) => Some((session_id.0, command)),
-            RelayAction::Data(_) => None,
-        });
-        commands.collect()
+        let mut commands = Vec::new();
+        while let Some((session_id, action)) = self.relay.poll_action() {
+            match action {
+                RelayAction::Command(command) => commands.push((session_id.0, command)),
+                RelayAction::Data(data) => {
+                    if let TrackItem::PublishDone(done) = data.item {
+                        self.done.push(done.status_code);
+                    }
+                }
+            }
+        }
+        commands
+    }
+
+    /// The last publisher has a subscription that starts again, and its data comes before its
+    /// answer. Returns its request, the update of the subscriber, and the one for the publisher,
+    /// which has gone to nobody yet.
+    fn resuming(&mut self) -> (RequestId, RequestId, RelayAction) {
+        let (one, update) = (RequestId::Peer(0), RequestId::Peer(2));
+        self.says(0, one, M::Subscribe(paused("a/t")));
+        let (publisher, track, _) = self.message();
+        self.says(publisher, track, subscribe_ok(None));
+        assert!(matches!(self.message(), (0, _, M::SubscribeOk(_))));
+        let resume = M::RequestUpdate(RequestUpdate::new(one, forward(true)));
+        self.says(0, update, resume);
+        let (session_id, action) = self.relay.poll_action().unwrap();
+        assert_eq!(session_id, SessionId(publisher));
+        for item in [begin_group(S, 0), begin_group(DataStreamId::new(1001), 1)] {
+            self.sends(publisher, track, item);
+        }
+        (track, update, action)
     }
 
     fn messages(&mut self) -> Vec<(u64, RequestId, M)> {
@@ -1917,6 +1955,80 @@ fn early_data_for_nobody_does_not_hold_up_its_publisher(#[case] end: AbsoluteLoc
         },
     };
     assert_eq!(of_publisher, [&expected]);
+}
+
+/// The session of the publisher refuses the update that starts the track again, and data waits for
+/// its answer. The publisher never hears of it, so there is no PUBLISH_DONE either.
+#[rstest]
+fn an_update_that_the_session_refuses_ends_the_subscription(
+    #[values(false, true)] has_another: bool,
+) {
+    let mut alone = Alone::new(if has_another { 2 } else { 1 });
+    let (track, update, command) = alone.resuming();
+    let publisher = if has_another { 2 } else { 1 };
+    assert!(alone.relay.buffered_bytes() > 0);
+    let too_far_behind = Error::MoQPublishError(MoQPublishError::TooFarBehind);
+    alone
+        .relay
+        .action_failed(SessionId(publisher), command, too_far_behind);
+    assert_eq!(alone.relay.buffered_bytes(), 0);
+    let commands = alone.commands();
+    let code = Some(ResetStreamErrorCode::CANCELLED);
+    let cancel = Command::Cancel {
+        request_id: track,
+        code,
+    };
+    assert_eq!(commands[0], (publisher, cancel));
+    if has_another {
+        // The subscriber has its answer when the other one does.
+        let [
+            (
+                1,
+                Command::Control {
+                    request_id,
+                    message: M::Subscribe(request),
+                },
+            ),
+        ] = &commands[1..]
+        else {
+            panic!("{commands:?}");
+        };
+        assert_ne!(request.params.forward, Some(false));
+        alone.says(1, *request_id, subscribe_ok(Some(at(4, 0))));
+        let (0, id, M::RequestUpdateOk(ok)) = alone.message() else {
+            panic!("no answer");
+        };
+        assert_eq!((id, ok.largest), (update, Some(at(4, 0))));
+    } else {
+        let ok = M::RequestUpdateOk(RequestUpdateOk::default());
+        let answer = Command::Control {
+            request_id: update,
+            message: ok,
+        };
+        assert_eq!(commands[1..], [(0, answer)]);
+        assert_eq!(alone.done, [PublishDoneStatusCode::INTERNAL_ERROR]);
+    }
+    // What still comes from there is for nobody.
+    alone.sends(publisher, track, begin_group(S, 1));
+    assert!(alone.commands().is_empty());
+    assert_eq!(alone.relay.buffered_bytes(), 0);
+}
+
+/// The publisher has ended the track, and the session knows that already. So nothing is wrong, and
+/// nobody cancels what is still to come.
+#[test]
+fn an_update_that_comes_too_late_changes_nothing() {
+    let mut alone = Alone::new(2);
+    let (track, _, command) = alone.resuming();
+    alone
+        .relay
+        .action_failed(SessionId(2), command, Error::UnknownId);
+    assert!(alone.commands().is_empty());
+    let done = PublishDone::new(TRACK_ENDED, "");
+    alone.sends(2, track, TrackItem::PublishDone(done));
+    assert!(matches!(alone.message(), (0, _, M::RequestUpdateOk(_))));
+    assert_eq!(alone.done, [TRACK_ENDED]);
+    assert_eq!(alone.relay.buffered_bytes(), 0);
 }
 
 /// What waits for the answer to an update has a limit of 64 KiB, whatever it is.
