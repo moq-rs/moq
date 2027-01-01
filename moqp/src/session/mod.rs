@@ -19,6 +19,7 @@ mod goaway;
 pub(crate) mod joining_fetch;
 mod namespaces;
 mod output;
+pub(crate) mod peer_streams;
 mod publish;
 mod publish_namespace;
 pub(crate) mod range_filters;
@@ -29,7 +30,7 @@ mod requests;
 pub(crate) mod send_streams;
 pub(crate) mod setup;
 mod stream_credit;
-pub(crate) mod streams;
+mod streams;
 mod subscribe;
 mod subscribe_namespace;
 mod subscribe_tracks;
@@ -37,7 +38,6 @@ mod track_publisher;
 mod track_receive_state;
 mod track_status;
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -46,12 +46,12 @@ pub(crate) use self::bidi_stream_control::TrackSettings;
 use self::context::Context;
 use self::control_streams::ControlStreams;
 use self::output::Output;
+use self::peer_streams::PeerStreams;
 use self::receive_streams::ReceiveStreams;
 use self::request_stream::Finished;
 use self::requests::Requests;
 use self::send_streams::SendStreams;
 use self::stream_credit::StreamCredit;
-use self::streams::{EarlyStreams, PeerStream};
 use crate::error::ParseError;
 use crate::framer::{Frame, StreamContext};
 use crate::timers::TimerId;
@@ -263,8 +263,7 @@ pub struct MoQSession {
     credit: StreamCredit,
     control: ControlStreams,
 
-    peer_streams: HashMap<StreamId, PeerStream>,
-    early_streams: EarlyStreams,
+    peer_streams: PeerStreams,
 
     requests: Requests,
 
@@ -314,8 +313,7 @@ impl MoQSession {
             output: Output::default(),
             credit: StreamCredit::default(),
             control: ControlStreams::new(setup),
-            peer_streams: HashMap::new(),
-            early_streams: EarlyStreams::default(),
+            peer_streams: PeerStreams::default(),
             requests,
             send: SendStreams::default(),
             receive: ReceiveStreams::new(now),
@@ -380,7 +378,7 @@ impl MoQSession {
             let selection = self.receive.selection(request_id);
             assert_eq!(selection, request.selection().as_ref(), "{request_id:?}");
         }
-        assert!(self.early_streams.is_consistent());
+        self.peer_streams.check();
     }
 
     // --- Output
@@ -464,8 +462,7 @@ impl MoQSession {
         }
         self.requests.end();
         self.receive.end(&self.context, &mut self.output);
-        self.peer_streams.clear();
-        self.early_streams = EarlyStreams::default();
+        self.peer_streams = PeerStreams::default();
         self.send.end(&mut self.output);
         self.output.finish(&self.context, code, by_peer);
     }

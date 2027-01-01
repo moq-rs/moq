@@ -747,7 +747,7 @@ impl MoQSession {
             return;
         };
         if let Some(stream_id) = request.stream.stream_id() {
-            self.early_streams.remove(stream_id);
+            self.peer_streams.remove_early(stream_id);
         }
         request.stream.release(&self.context, &mut self.output);
         // A FETCH may have waited for it.
