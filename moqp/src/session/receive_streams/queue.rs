@@ -1,8 +1,9 @@
 //! Data on its way to the application, and how much of it there may be.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
+use super::data_queues::QueuedData;
 use super::data_stream::{DataStream, Receiver};
 use super::{Ended, ReceiveStreams};
 use crate::session::context::Context;
@@ -12,126 +13,6 @@ use crate::{
     DataStreamId, MoQStatsEvent, PublishDone, RequestId, ResetStreamErrorCode, StreamId, Timed,
     TrackData, TrackItem, TransportAction,
 };
-
-/// Data for the application, and which stream it came from.
-#[derive(Debug)]
-pub(super) struct QueuedData {
-    pub(super) data: Timed<TrackData>,
-    pub(super) stream_id: Option<StreamId>,
-    pub(super) bytes: usize,
-}
-
-/// What waits for an application that has paused a request.
-#[derive(Debug, Default)]
-pub(super) struct PausedData {
-    pub(super) queue: Vec<QueuedData>,
-    pub(super) bytes: usize,
-    /// Streams in `queue` that go on: how much they have there, and whether they are subgroups of
-    /// which the application knows nothing.
-    open: HashMap<DataStreamId, (usize, bool)>,
-    /// Subgroups that have ended. The oldest one is first.
-    ended: VecDeque<(DataStreamId, usize)>,
-    ended_bytes: usize,
-}
-
-impl PausedData {
-    pub(super) fn is_empty(&self) -> bool {
-        self.queue.is_empty()
-    }
-
-    fn push(&mut self, queued: QueuedData) {
-        let item = &queued.data.message.item;
-        if let Some(data_stream_id) = item.data_stream_id() {
-            let (bytes, is_unseen) = self.open.entry(data_stream_id).or_default();
-            *bytes += queued.bytes;
-            let has_ended = match item {
-                TrackItem::BeginSubgroup { .. } => {
-                    *is_unseen = true;
-                    false
-                }
-                TrackItem::EndOfSubgroup { .. } => true,
-                // Maybe of a FETCH, if it is one that the application knows.
-                TrackItem::Reset { .. } => *is_unseen,
-                _ => false,
-            };
-            if has_ended {
-                self.ended_bytes += *bytes;
-                self.ended.push_back((data_stream_id, *bytes));
-            }
-            if item.is_end_of_stream() {
-                self.open.remove(&data_stream_id);
-            }
-        }
-        self.bytes += queued.bytes;
-        self.queue.push(queued);
-    }
-
-    /// Throws away what is here of these streams. Returns how many bytes that was. The application
-    /// is only told about those that it knows.
-    fn give_up(&mut self, streams: &BTreeSet<DataStreamId>) -> usize {
-        let before = self.bytes;
-        let mut unseen = HashSet::new();
-        let mut bytes = 0;
-        self.queue.retain_mut(|queued| {
-            let item = &mut queued.data.message.item;
-            let Some(data_stream_id) = item.data_stream_id().filter(|id| streams.contains(id))
-            else {
-                bytes += queued.bytes;
-                return true;
-            };
-            match item {
-                TrackItem::BeginSubgroup { .. } => {
-                    unseen.insert(data_stream_id);
-                    return false;
-                }
-                TrackItem::Reset { .. } if !unseen.contains(&data_stream_id) => {}
-                TrackItem::EndOfSubgroup { .. } if !unseen.contains(&data_stream_id) => {
-                    let code = ResetStreamErrorCode::CANCELLED;
-                    *item = TrackItem::Reset {
-                        data_stream_id,
-                        code,
-                    };
-                }
-                _ => return false,
-            }
-            bytes += queued.bytes;
-            true
-        });
-        self.bytes = bytes;
-        self.open.retain(|id, _| !streams.contains(id));
-        self.ended.retain(|(id, bytes)| {
-            let is_kept = !streams.contains(id);
-            if !is_kept {
-                self.ended_bytes -= bytes;
-            }
-            is_kept
-        });
-        before - bytes
-    }
-
-    #[cfg(test)]
-    pub(super) fn check(&self) {
-        let of_queue = self.queue.iter().map(|queued| queued.bytes);
-        assert_eq!(self.bytes, of_queue.sum());
-        let of_ended = self.ended.iter().map(|(_, bytes)| bytes);
-        assert_eq!(self.ended_bytes, of_ended.sum());
-    }
-
-    /// The older half of what has ended.
-    fn older_half(&self) -> BTreeSet<DataStreamId> {
-        let mut bytes = 0;
-        let is_older = |(_, of_stream): &&(DataStreamId, usize)| {
-            let is_older = bytes < self.ended_bytes.div_ceil(2);
-            bytes += of_stream;
-            is_older
-        };
-        self.ended
-            .iter()
-            .take_while(is_older)
-            .map(|(id, _)| *id)
-            .collect()
-    }
-}
 
 impl ReceiveStreams {
     /// `stream`: the one that it counts for, if it is still open.
@@ -154,11 +35,10 @@ impl ReceiveStreams {
             stream_id,
             bytes,
         };
-        if let Some(paused) = self.paused_requests.get_mut(&request_id) {
-            paused.push(queued);
-        } else {
-            self.queue.push_back(queued);
-        }
+        let (tracks, fetches) = (&self.tracks, &self.fetches);
+        self.queues.push(request_id, queued, || {
+            tracks.contains_key(&request_id) || fetches.contains_key(&request_id)
+        });
         self.note_received(context, output);
     }
 
@@ -193,7 +73,7 @@ impl ReceiveStreams {
         context: &Context,
         output: &mut Output,
     ) -> Option<Timed<TrackData>> {
-        let queued = self.queue.pop_front()?;
+        let queued = self.queues.pop()?;
         let half = context.settings().buffering_thresholds.per_session_receive / 2;
         let was_over_half = self.received_bytes > half;
         self.on_data_taken(context, output, queued.stream_id, queued.bytes);
@@ -233,29 +113,12 @@ impl ReceiveStreams {
         output: &mut Output,
         request_id: RequestId,
     ) {
-        let mut paused = PausedData::default();
-        for queued in std::mem::take(&mut self.queue) {
-            if queued.data.message.request_id == request_id {
-                paused.push(queued);
-            } else {
-                self.queue.push_back(queued);
-            }
-        }
-        self.paused_requests.insert(request_id, paused);
+        self.queues.block(request_id);
         for stream_id in self.open_streams(request_id) {
             if let Some(mut stream) = self.streams.remove(&stream_id) {
                 self.limit_data_stream(context, output, stream_id, &mut stream);
                 self.streams.insert(stream_id, stream);
             }
-        }
-    }
-
-    fn resume_request(&mut self, context: &Context, request_id: RequestId) {
-        let paused = self.paused_requests.remove(&request_id);
-        for mut queued in paused.unwrap_or_default().queue {
-            // Times never go back. When an object arrived is in the object.
-            queued.data.now = context.now();
-            self.queue.push_back(queued);
         }
     }
 
@@ -266,28 +129,24 @@ impl ReceiveStreams {
         output: &mut Output,
         request_id: RequestId,
     ) {
-        self.resume_request(context, request_id);
+        self.queues.unblock(request_id, context.now());
         self.resume_data_streams(context, output);
     }
 
     /// At the end of the session: the application has to see how all of them end.
     pub(super) fn resume_all_requests(&mut self, context: &Context) {
-        while let Some((&request_id, _)) = self.paused_requests.first_key_value() {
-            self.resume_request(context, request_id);
+        for request_id in self.queues.blocked() {
+            self.queues.unblock(request_id, context.now());
         }
     }
 
     /// Nobody takes what this stream brings.
     fn is_paused_by_application(&self, stream: &DataStream) -> bool {
         if let Some(fetch) = stream.fetch() {
-            return self.paused_requests.contains_key(&fetch.receiver);
+            return self.queues.is_blocked(fetch.receiver);
         }
         let live = stream.alias().and_then(|alias| self.aliases.get(alias));
-        !self.paused_requests.is_empty()
-            && live.is_some_and(|live| {
-                let is_paused = |id| self.paused_requests.contains_key(id);
-                live.requests.iter().all(is_paused)
-            })
+        live.is_some_and(|live| live.requests.iter().all(|id| self.queues.is_blocked(*id)))
     }
 
     /// The application has cancelled the request.
@@ -297,14 +156,8 @@ impl ReceiveStreams {
         output: &mut Output,
         request_id: RequestId,
     ) {
-        self.resume_request(context, request_id);
-        let queue = std::mem::take(&mut self.queue);
-        for queued in queue {
-            if queued.data.message.request_id == request_id {
-                self.on_data_taken(context, output, queued.stream_id, queued.bytes);
-            } else {
-                self.queue.push_back(queued);
-            }
+        for queued in self.queues.take(request_id) {
+            self.on_data_taken(context, output, queued.stream_id, queued.bytes);
         }
         self.resume_data_streams(context, output);
     }
@@ -516,11 +369,9 @@ impl ReceiveStreams {
         request_id: RequestId,
         streams: &BTreeSet<DataStreamId>,
     ) {
-        if let Some(paused) = self.paused_requests.get_mut(&request_id) {
-            let bytes = paused.give_up(streams);
-            self.remove_bytes(output, bytes);
-            self.note_received(context, output);
-        }
+        let bytes = self.queues.give_up(request_id, streams);
+        self.remove_bytes(output, bytes);
+        self.note_received(context, output);
     }
 
     /// Nobody can hold back a stream that has ended, but the application may have paused its
@@ -529,13 +380,11 @@ impl ReceiveStreams {
     pub(super) fn limit_ended_streams(&mut self, context: &Context, output: &mut Output) {
         let limit = context.settings().buffering_thresholds.per_session_receive;
         while self.received_bytes >= limit {
-            let ended = |paused: &PausedData| paused.ended_bytes;
-            let bytes: usize = self.paused_requests.values().map(ended).sum();
-            let most = self.paused_requests.iter().max_by_key(|(_, it)| ended(it));
-            let Some((&request_id, paused)) = most.filter(|_| bytes >= limit / 4) else {
+            let (bytes, most) = self.queues.ended();
+            let Some(request_id) = most.filter(|_| bytes >= limit / 4) else {
                 return;
             };
-            let streams = paused.older_half();
+            let streams = self.queues.older_half(request_id);
             if streams.is_empty() {
                 return;
             }

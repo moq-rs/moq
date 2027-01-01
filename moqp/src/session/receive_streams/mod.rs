@@ -11,17 +11,19 @@
 //!
 //! Many methods return [`Ended`]: the end of a request may have waited for that.
 
+mod data_queues;
 mod data_stream;
 mod expected_fetch;
 mod held_datagrams;
 mod queue;
 mod tracks;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
+use self::data_queues::DataQueues;
 pub(super) use self::data_stream::DataHeader;
 use self::data_stream::DataStream;
 use self::expected_fetch::FetchKind;
@@ -31,7 +33,6 @@ use self::held_datagrams::{HeldDatagram, HeldDatagrams};
 pub(crate) use self::held_datagrams::{
     MAX_HELD_DATAGRAM_ALIASES, MAX_HELD_DATAGRAM_BYTES, MAX_HELD_DATAGRAMS,
 };
-use self::queue::{PausedData, QueuedData};
 use self::tracks::{Destination, ReceivedTrack, TrackAliases};
 pub(super) use self::tracks::{Selection, TrackState};
 use super::context::Context;
@@ -62,10 +63,8 @@ pub(super) struct ReceiveStreams {
     held_streams: Vec<StreamId>,
     held_datagrams: HeldDatagrams,
 
-    /// What the application can take now.
-    queue: VecDeque<QueuedData>,
-    /// The application does not take their data now. They may have ended.
-    paused_requests: BTreeMap<RequestId, PausedData>,
+    /// What waits for the application, also of requests that have ended.
+    queues: DataQueues,
     /// Not taken by the application yet.
     received_bytes: usize,
     /// `Event::Buffered` has said so.
@@ -102,8 +101,7 @@ impl ReceiveStreams {
             next_data_stream_id: 0,
             held_streams: Vec::new(),
             held_datagrams: HeldDatagrams::default(),
-            queue: VecDeque::new(),
-            paused_requests: BTreeMap::new(),
+            queues: DataQueues::default(),
             received_bytes: 0,
             is_full: false,
             paused_streams: BTreeSet::new(),
@@ -283,11 +281,7 @@ impl ReceiveStreams {
         request_id: RequestId,
         code: ResetStreamErrorCode,
     ) {
-        // Its end was an event, not data.
-        let paused = self.paused_requests.get(&request_id);
-        if paused.is_some_and(PausedData::is_empty) {
-            self.paused_requests.remove(&request_id);
-        }
+        self.queues.on_request_ended(request_id);
         self.fetches.remove(&request_id);
         let Some(track) = self.tracks.remove(&request_id) else {
             return;
@@ -470,8 +464,9 @@ impl ReceiveStreams {
         for request_id in self.requests_of(Some(alias)) {
             let track = self.tracks.get(&request_id);
             if track.is_some_and(|track| track.takes(&header)) {
-                let paused = self.paused_requests.get(&request_id);
-                if paused.is_some_and(|paused| paused.bytes >= limits.per_stream_receive) {
+                if self.queues.is_blocked(request_id)
+                    && self.queues.bytes(request_id) >= limits.per_stream_receive
+                {
                     // It must not take the room of the others.
                     self.stats(context, output, request_id, MoQStatsEvent::DatagramDropped);
                     continue;
@@ -515,12 +510,12 @@ impl ReceiveStreams {
 
     /// Whether the application has to read before it can know the end of the session.
     pub(super) fn has_data(&self) -> bool {
-        !self.queue.is_empty()
+        !self.queues.is_empty()
     }
 
     /// The application has paused the request, which may have ended since.
     pub(super) fn is_paused(&self, request_id: RequestId) -> bool {
-        self.paused_requests.contains_key(&request_id)
+        self.queues.is_blocked(request_id)
     }
 
     fn add_bytes(&mut self, output: &mut Output, bytes: usize) {
@@ -567,7 +562,7 @@ impl ReceiveStreams {
             ("received bytes", self.received_bytes),
             ("paused streams", self.paused_streams.len()),
             ("unread streams", self.unread_streams.len()),
-            ("paused requests", self.paused_requests.len()),
+            ("queues", self.queues.len()),
         ]
     }
 
@@ -595,11 +590,8 @@ impl ReceiveStreams {
                 assert!(self.unread_streams.contains(&(since, *stream_id)));
             }
         }
-        for paused in self.paused_requests.values() {
-            paused.check();
-        }
-        let paused = self.paused_requests.values().flat_map(|it| &it.queue);
-        for queued in self.queue.iter().chain(paused) {
+        self.queues.check();
+        for queued in self.queues.iter() {
             total += queued.bytes;
             let stream = queued.stream_id.and_then(|id| of_streams.get_mut(&id));
             if let Some(bytes) = stream {
