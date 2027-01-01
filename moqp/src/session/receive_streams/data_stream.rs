@@ -43,6 +43,8 @@ pub(super) struct DataStream {
     pub(super) held: VecDeque<(ObjectStreamItem, Instant)>,
     /// Bytes in `codec`, if they count in `bytes`.
     pub(super) unread: usize,
+    /// The other bytes in `codec`: the beginning of an object.
+    pub(super) undecoded: usize,
     /// Draft 18, for a fill: what is outside was not asked for.
     pub(super) takes: Option<SubscribeRange>,
     pub(super) end: Option<StreamEnd>,
@@ -96,6 +98,7 @@ impl DataStream {
             is_held: false,
             held: VecDeque::new(),
             unread: 0,
+            undecoded: 0,
             takes: None,
             end: None,
             object: None,
@@ -138,7 +141,9 @@ impl ReceiveStreams {
         header: DataHeader,
     ) {
         let data_stream_id = self.next_data_stream_id();
-        let stream = Box::new(DataStream::new(codec, header, data_stream_id));
+        let mut stream = Box::new(DataStream::new(codec, header, data_stream_id));
+        // It may have to wait for the end of the setup.
+        stream.codec.compact();
         self.streams.insert(stream_id, stream);
     }
 
@@ -203,7 +208,6 @@ impl ReceiveStreams {
     ) -> Result<Vec<Ended>, ParseError> {
         stream.end = stream.end.or(end);
         if stream.is_held && stream.fetch().is_some() {
-            self.hold_unread(output, &mut stream);
             return Ok(self.put_back(context, output, stream_id, stream));
         }
         loop {
@@ -240,6 +244,10 @@ impl ReceiveStreams {
                 || self.start_data_stream(context, output, stream_id, &mut stream))
         {
             stream.end = stream.end.or(Some(StreamEnd::Reset(code)));
+            if stream.alias().is_some() {
+                // Nobody will decode the rest. A fill that is held can still have whole objects.
+                stream.codec.clear();
+            }
             return self.put_back(context, output, stream_id, stream);
         }
         Vec::new()
@@ -253,13 +261,21 @@ impl ReceiveStreams {
         mut stream: Box<DataStream>,
     ) -> Vec<Ended> {
         let end = stream.end;
+        if stream.is_held && stream.fetch().is_some() {
+            self.hold_unread(output, &mut stream);
+        }
+        let undecoded = stream.codec.buffered() - stream.unread;
+        self.set_undecoded(context, output, &mut stream, undecoded);
         if stream.is_held || end.is_none() {
             self.limit_data_stream(context, output, stream_id, &mut stream);
             self.streams.insert(stream_id, stream);
+            // Maybe what it held was for nobody.
+            self.resume_data_stream(context, output, stream_id);
             if self.held_streams.len() > MAX_HELD_STREAMS {
                 return self.give_up_streams(context, output, &[self.held_streams[0]]);
             }
         } else if let Some(end) = end {
+            self.set_undecoded(context, output, &mut stream, 0);
             return self.end_data_stream(context, output, stream_id, &stream, end);
         }
         Vec::new()
@@ -577,9 +593,10 @@ impl ReceiveStreams {
         self.held_streams.retain(|held| *held != stream_id);
         self.paused_streams.remove(&stream_id);
         output.cancel(TimerId::UnknownAlias(stream_id));
-        let Some(stream) = self.streams.remove(&stream_id) else {
+        let Some(mut stream) = self.streams.remove(&stream_id) else {
             return;
         };
+        self.set_undecoded(context, output, &mut stream, 0);
         self.set_unread(context, output, stream_id, stream.unread_since, None);
         let held = stream.held.iter().map(|(item, _)| item_bytes(item));
         self.remove_bytes(output, held.sum::<usize>() + stream.unread);
@@ -696,11 +713,36 @@ impl ReceiveStreams {
 
     /// The bytes of a fill stay as they are until we know the group order.
     fn hold_unread(&mut self, output: &mut Output, stream: &mut DataStream) {
+        stream.codec.compact();
         let unread = stream.codec.buffered();
         let new = unread - stream.unread;
         stream.unread = unread;
         stream.bytes += new;
         self.add_bytes(output, new);
+    }
+
+    /// What no limit counts, because only more data helps.
+    fn set_undecoded(
+        &mut self,
+        context: &Context,
+        output: &mut Output,
+        stream: &mut DataStream,
+        bytes: usize,
+    ) {
+        self.undecoded_bytes -= std::mem::replace(&mut stream.undecoded, bytes);
+        self.undecoded_bytes += bytes;
+        output.set_undecoded(self.undecoded_bytes);
+        // All that we can do is to say so.
+        let limit = context.settings().buffering_thresholds.per_session_receive;
+        let has_changed = if self.is_full_of_undecoded {
+            self.undecoded_bytes <= limit / 2
+        } else {
+            self.undecoded_bytes >= limit
+        };
+        if has_changed {
+            self.is_full_of_undecoded = !self.is_full_of_undecoded;
+            output.emit_buffered(context);
+        }
     }
 
     /// Fills that wait until this subscription is accepted.

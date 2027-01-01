@@ -5,14 +5,14 @@ use std::future::poll_fn;
 use bytes::Bytes;
 use moqp::{
     BeginSubgroupOptions, Command, ControlMessage, DataStreamId, Goaway, ObjectHeader, PublishDone,
-    PublishDoneStatusCode, PublishOk, PublishStateNotify, RequestId, RequestUpdate,
-    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, SubgroupIdFormat, TrackItem,
+    PublishDoneStatusCode, PublishOk, PublishStateNotify, RequestId, RequestUpdateOk,
+    RequestUpdateParameters, ResetStreamErrorCode, SubgroupIdFormat, TrackItem,
 };
 
 use super::state::Handle;
 use super::stream_publisher::ObjectWriter;
-use super::subscription_handle::{answer, next_update, request_update};
-use super::{FetchStreamPublisher, IncomingRequest, StreamPublisher};
+use super::subscription_handle::{answer, request_update};
+use super::{FetchStreamPublisher, RequestNotices, RequestUpdates, StreamPublisher};
 use crate::Error;
 
 /// A track that we send to one subscriber, from
@@ -87,7 +87,7 @@ impl TrackPublisher {
     /// Returns how the subscriber wants the track that we have offered. `None` if it has begun with
     /// a SUBSCRIBE, which says it instead.
     ///
-    /// At draft 22, this has no parameters. They come out of [`next_update`](Self::next_update).
+    /// At draft 22, this has no parameters. They come out of [`take_updates`](Self::take_updates).
     pub fn publish_ok(&self) -> Option<&PublishOk> {
         self.publish_ok.as_ref()
     }
@@ -173,14 +173,18 @@ impl TrackPublisher {
         })
     }
 
-    /// Waits until the subscriber wants to change something: `forward`, the priority, the filter.
-    /// Returns `None` when it has cancelled the subscription.
+    /// Returns what the subscriber wants to change: `forward`, the priority, the filter.
     ///
     /// Any answer but `accept` ends the subscription. Only so many updates may wait for an answer,
-    /// and then the subscriber cannot send any more. So a task should wait here while others write
-    /// to the streams.
-    pub async fn next_update(&mut self) -> Result<Option<IncomingRequest<RequestUpdate>>, Error> {
-        next_update(&self.handle, self.request_id).await
+    /// and then the subscriber cannot send any more.
+    ///
+    /// Somebody has to read them: an update that waits can hold up everything else on this request.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Api`] if it was taken before.
+    pub fn take_updates(&mut self) -> Result<RequestUpdates, Error> {
+        RequestUpdates::take(&self.handle, self.request_id)
     }
 
     /// Changes a PUBLISH of ours, and waits until the subscriber has agreed. If the subscription
@@ -208,6 +212,16 @@ impl TrackPublisher {
             .handles(|handles, core| handles.command(core, command))
     }
 
+    /// Returns where the peer says something about this request itself, for example that it should
+    /// be made again somewhere else.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Api`] if it was taken before.
+    pub fn take_notices(&mut self) -> Result<RequestNotices, Error> {
+        RequestNotices::take(&self.handle, self.request_id)
+    }
+
     /// Asks the subscriber to subscribe again from somewhere else, and to end this subscription.
     ///
     /// If [`Goaway::timeout`] passes before it does, the subscription ends with
@@ -229,14 +243,38 @@ impl TrackPublisher {
     }
 }
 
+/// Where a future waits for room to begin a stream. When it is dropped, the others move up.
+struct Place<'a> {
+    handle: &'a Handle,
+    request_id: RequestId,
+    is_waiting: bool,
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        if self.is_waiting {
+            self.handle
+                .handles(|handles, core| handles.drop_beginner(core, self.request_id));
+        }
+    }
+}
+
 /// `item`: what the stream begins with.
 pub(super) async fn begin_stream(
     handle: &Handle,
     request_id: RequestId,
     item: impl Fn(DataStreamId) -> TrackItem,
 ) -> Result<ObjectWriter, Error> {
+    let mut place = Place {
+        handle,
+        request_id,
+        is_waiting: false,
+    };
     let begin = poll_fn(|cx| {
-        handle.handles(|handles, core| handles.poll_begin_stream(core, request_id, &item, cx))
+        let begun =
+            handle.handles(|handles, core| handles.poll_begin_stream(core, request_id, &item, cx));
+        place.is_waiting = begun.is_pending();
+        begun
     });
     let data_stream_id = begin.await?;
     Ok(ObjectWriter::new(

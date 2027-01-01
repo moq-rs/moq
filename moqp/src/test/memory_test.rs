@@ -1,0 +1,352 @@
+//! What a session keeps in memory, as the allocator counts it. The transport of these tests hands
+//! over slices of large buffers, as QUIC libraries do.
+
+use bytes::{BufMut, Bytes, BytesMut};
+use rstest::rstest;
+
+use super::allocator::Meter;
+use super::moq_session_test_common::*;
+use crate::codec::{
+    MoQControlCodec, MoQObjectStreamCodec, MoQObjectStreamWriter, ObjectStreamItem,
+};
+use crate::framer::{Datagram, SubgroupHeader, parse_datagram};
+use crate::*;
+
+use RequestId::Local;
+use Role::{Client, Server};
+use Version::{Draft18, Draft22};
+
+const KIB: usize = 1 << 10;
+/// What `bytes` needs to count the owners of a buffer, and a little more.
+const SMALL: usize = 100;
+/// For one object.
+const MAX_PROPERTIES: usize = 64 * KIB;
+
+/// Hands `data` over in pieces, and each of them is in a buffer with so many bytes.
+fn pieces(data: &[u8], piece: usize, buffer: usize) -> impl Iterator<Item = Bytes> {
+    data.chunks(piece)
+        .map(move |piece| in_buffer(piece, buffer))
+}
+
+/// A slice of a buffer with so many bytes.
+fn in_buffer(data: &[u8], buffer: usize) -> Bytes {
+    let mut all = BytesMut::with_capacity(buffer.max(data.len()));
+    all.put_slice(data);
+    all.resize(buffer.max(data.len()), 0);
+    all.freeze().slice(..data.len())
+}
+
+/// A message of this type. Nobody looks into the body here.
+fn message(frame_type: u8, body: usize) -> Vec<u8> {
+    let len = u16::try_from(body).unwrap().to_be_bytes();
+    let mut data = vec![frame_type, len[0], len[1]];
+    data.resize(3 + body, 7);
+    data
+}
+
+/// Properties with exactly so many bytes.
+fn properties(len: usize) -> Extensions {
+    let value = |len| (0x79, PropertyValue::Bytes(vec![7; len].into()));
+    let whole = len.saturating_sub(100) / 8_000;
+    (0..8_200)
+        .rev()
+        .map(|last| {
+            let values = std::iter::repeat_n(8_000, whole).chain([last]);
+            encode_properties(values.map(value)).unwrap()
+        })
+        .find(|extensions| extensions.len() == len)
+        .unwrap()
+}
+
+/// The stream of a subgroup with the alias 7. Each object has properties with so many bytes and
+/// this payload.
+fn stream(version: Version, objects: &[(usize, &[u8])]) -> Vec<u8> {
+    let mut data = BytesMut::new();
+    let header = SubgroupHeader {
+        track_alias: 7,
+        group: 0,
+        subgroup: SubgroupIdFormat::Zero,
+        priority: None,
+        options: BeginSubgroupOptions::default(),
+        has_extensions: true,
+    };
+    let mut writer = MoQObjectStreamWriter::subgroup(&mut data, version, header);
+    for (id, (len, payload)) in objects.iter().enumerate() {
+        let mut header = ObjectHeader::new(0, id as u64);
+        header.subgroup = Some(0);
+        if *len > 0 {
+            header.extensions = properties(*len);
+        }
+        writer
+            .write_object(&mut data, &header, payload.len() as u64)
+            .unwrap();
+        data.put_slice(payload);
+    }
+    data.to_vec()
+}
+
+// --- What is handed out
+
+/// The last message has 4 bytes, and nobody keeps the others.
+#[rstest]
+#[case::small_pieces(1_200, 1_200)]
+#[case::quinn(4 * KIB, 64 * KIB)]
+#[case::quiche(16 * KIB, 16 * KIB)]
+#[case::a_batch(64 * KIB, 64 * KIB)]
+fn a_small_message_behind_a_large_one(#[case] piece: usize, #[case] buffer: usize) {
+    let data = [message(0x20, 60_000), message(0x21, 4)].concat();
+    let meter = Meter::new();
+    let mut codec = MoQControlCodec::new();
+    let mut last = None;
+    for piece in pieces(&data, piece, buffer) {
+        codec.push(piece);
+        while let Some((raw, message)) = codec.poll_raw_frame().unwrap() {
+            assert_eq!(message.len(), raw.body.len() + 3);
+            last = Some(raw);
+        }
+    }
+    assert_eq!(last.as_ref().map(|raw| raw.body.len()), Some(4));
+    assert!(meter.live() < SMALL, "{}", meter.live());
+}
+
+/// Properties of 60 KB, then a payload of one byte. Or many objects, of which one is kept.
+#[rstest]
+#[case::small_pieces(1_200, 1_200)]
+#[case::quinn(4 * KIB, 64 * KIB)]
+#[case::quiche(16 * KIB, 16 * KIB)]
+#[case::a_batch(64 * KIB, 64 * KIB)]
+fn a_small_payload(
+    #[case] piece: usize,
+    #[case] buffer: usize,
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(false, true)] is_behind_properties: bool,
+) {
+    let data = if is_behind_properties {
+        stream(version, &[(60_000, b"x")])
+    } else {
+        stream(version, &[(0, &b"abcd"[..]); 1_000])
+    };
+    let meter = Meter::new();
+    let mut codec = MoQObjectStreamCodec::new(version, MAX_PROPERTIES);
+    let mut last = Bytes::new();
+    for piece in pieces(&data, piece, buffer) {
+        codec.push(piece);
+        while let Some(item) = codec.poll_item().unwrap() {
+            if let ObjectStreamItem::Payload(payload) = item {
+                last = payload;
+            }
+        }
+    }
+    assert!(!last.is_empty());
+    assert!(meter.live() < SMALL, "{}", meter.live());
+}
+
+#[test]
+fn a_datagram_in_a_batch() {
+    let data = [&[0, 7, 0, 0, 0x80][..], b"abcd"].concat();
+    let meter = Meter::new();
+    let datagram = parse_datagram(&in_buffer(&data, 64 * KIB)).unwrap();
+    let Datagram::Object { payload, .. } = &datagram else {
+        panic!("{datagram:?}");
+    };
+    assert_eq!(&payload[..], b"abcd");
+    assert!(meter.live() < SMALL, "{}", meter.live());
+}
+
+// --- What waits for more
+
+/// At most `max(2 * L, T)` stays, and `max(2 * L, T) + T + 2 * L` while two pieces are joined. `L`:
+/// the most undecoded bytes, `T`: the buffer of the transport.
+struct Bounds {
+    meter: Meter,
+    longest: usize,
+    buffer: usize,
+}
+
+impl Bounds {
+    fn new(buffer: usize) -> Self {
+        Self {
+            meter: Meter::new(),
+            longest: 0,
+            buffer,
+        }
+    }
+
+    /// After each piece. `before`: undecoded bytes with the new piece. `after`: without what was
+    /// decoded.
+    fn check(&mut self, before: usize, after: usize) {
+        self.longest = self.longest.max(before);
+        let kept = (2 * self.longest).max(self.buffer);
+        let peak = kept + self.buffer + 2 * self.longest;
+        let meter = &self.meter;
+        assert!(
+            meter.live() <= 2 * after + SMALL,
+            "{} for {after}",
+            meter.live()
+        );
+        assert!(
+            meter.peak() <= peak + 3 * SMALL,
+            "{} of {peak}",
+            meter.peak()
+        );
+    }
+}
+
+/// The largest message, and the largest header of an object.
+#[rstest]
+fn a_large_element_in_pieces(
+    #[values(61, 1_200, 4_096, 16_384)] piece: usize,
+    // The last one is larger than twice the element.
+    #[values(0, 64 * KIB, 200 * KIB)] buffer: usize,
+) {
+    let buffer = buffer.max(piece);
+    let data = message(0x20, 65_535);
+    let mut codec = MoQControlCodec::new();
+    let mut bounds = Bounds::new(buffer);
+    for piece in pieces(&data, piece, buffer) {
+        let before = codec.buffered() + piece.len();
+        codec.push(piece);
+        // Dropped at once.
+        while codec.poll_raw_frame().unwrap().is_some() {}
+        bounds.check(before, codec.buffered());
+    }
+    assert!(bounds.longest >= 65_538 && codec.buffered() == 0);
+
+    let data = stream(Draft22, &[(MAX_PROPERTIES, b"x"), (10, b"y")]);
+    let mut codec = MoQObjectStreamCodec::new(Draft22, MAX_PROPERTIES);
+    let mut bounds = Bounds::new(buffer);
+    for piece in pieces(&data, piece, buffer) {
+        let before = codec.buffered() + piece.len();
+        codec.push(piece);
+        while codec.poll_item().unwrap().is_some() {}
+        bounds.check(before, codec.buffered());
+    }
+    assert!(bounds.longest >= MAX_PROPERTIES && codec.buffered() == 0);
+}
+
+// --- In a session
+
+/// What the peer has said, in a large buffer of the transport.
+fn input(solo: &mut Solo, stream_id: StreamId, data: &[u8]) {
+    solo.input(TransportInput::StreamData {
+        stream_id,
+        data: in_buffer(data, 64 * KIB),
+        fin: false,
+    });
+}
+
+fn undecoded_bytes(solo: &Solo) -> usize {
+    let leftovers = solo.end.session.leftovers();
+    let found = leftovers
+        .iter()
+        .find(|(name, _)| *name == "undecoded bytes");
+    found.map_or(0, |(_, bytes)| *bytes)
+}
+
+/// Streams that stop in the middle of an object, or even before the first one.
+#[rstest]
+fn streams_with_an_unfinished_header(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(1, 3, 1_000)] len: usize,
+) {
+    const STREAMS: u64 = 1_024;
+    let data = stream(version, &[(2_000, b"x")]);
+    let mut solo = Solo::connected(version, Client);
+    solo.give_credit();
+    let request = subscribe_solo(&mut solo, 0, "a", None);
+    accept(&mut solo, request, 7);
+    let meter = Meter::new();
+    for id in 0..STREAMS {
+        let stream_id = StreamId::Peer(10 + id);
+        solo.input(TransportInput::NewUniStream { stream_id });
+        input(&mut solo, stream_id, &data[..len]);
+    }
+    solo.assert_open();
+    let each = meter.live() / STREAMS as usize;
+    // A stream has a fixed size, too, here and in the lists of this test.
+    assert!(each < 2 * len + 1_600, "{each}");
+}
+
+/// They count, but not as what the application can read, and other streams go on.
+#[rstest]
+fn unfinished_headers_are_reported(#[values(Draft18, Draft22)] version: Version) {
+    let mut settings = MoQSettings::default();
+    settings.events.stats = true;
+    settings.buffering_thresholds.per_session_receive = 800;
+    let mut solo = Solo::with(
+        version,
+        Client,
+        TransportType::Quic,
+        Setup::default(),
+        settings,
+    );
+    let solo = solo.as_mut().unwrap();
+    solo.uni(CONTROL, &setup(version, Setup::default()), false);
+    solo.give_credit();
+    let request = subscribe_solo(solo, 0, "a", None);
+    accept(solo, request, 7);
+    let data = stream(version, &[(400, b"x")]);
+    for id in 10..13 {
+        solo.uni(StreamId::Peer(id), &data[..300], false);
+    }
+    // The header of a stream is decoded. Nothing of it waits.
+    let header = stream(version, &[]).len();
+    let undecoded = 3 * (300 - header);
+    assert_eq!(undecoded_bytes(solo), undecoded);
+
+    solo.data(StreamId::Peer(10), &data[300..], true);
+    assert_eq!(undecoded_bytes(solo), undecoded / 3 * 2);
+    // Another stream goes on.
+    solo.uni(StreamId::Peer(20), &subgroup_of(7, 1, 5), false);
+    assert_eq!(Received::of(&solo.end.data, Local(0)).streams.len(), 4);
+    solo.input(TransportInput::ResetStream {
+        stream_id: StreamId::Peer(11),
+        code: ResetStreamErrorCode::CANCELLED,
+    });
+    assert_eq!(undecoded_bytes(solo), undecoded / 3);
+    let reported = solo.end.optional.iter().filter_map(|event| match event {
+        Event::Buffered { undecoded, .. } => Some(*undecoded),
+        _ => None,
+    });
+    assert_eq!(reported.collect::<Vec<_>>(), [undecoded, undecoded / 3]);
+    solo.assert_open();
+}
+
+#[rstest]
+fn a_limit_for_the_properties_of_an_object(#[values(Draft18, Draft22)] version: Version) {
+    for (len, is_open) in [(100, true), (101, false)] {
+        let mut settings = MoQSettings::default();
+        settings.max_object_properties = 100;
+        let quic = TransportType::Quic;
+        let mut solo = Solo::with(version, Client, quic, Setup::default(), settings).unwrap();
+        solo.uni(CONTROL, &setup(version, Setup::default()), false);
+        solo.give_credit();
+        let request = subscribe_solo(&mut solo, 0, "a", None);
+        accept(&mut solo, request, 7);
+        // Only the length has come.
+        let data = stream(version, &[(len, b"x")]);
+        solo.uni(StreamId::Peer(10), &data[..data.len() - len - 2], false);
+        assert_eq!(solo.end.close.is_none(), is_open, "{len}");
+    }
+}
+
+/// A large buffer does not go on with a stream that has little in it.
+#[rstest]
+fn a_stream_that_is_something_else_now(#[values(Draft18, Draft22)] version: Version) {
+    let mut solo = Solo::new(version, Server);
+    let meter = Meter::new();
+    let request = raw_subscribe(version, 0);
+    let ids = (1..11).map(StreamId::Peer);
+    for (index, stream_id) in ids.clone().enumerate() {
+        solo.input(TransportInput::NewBidiStream { stream_id });
+        let request = raw_subscribe(version, 2 * index as u64);
+        // And the beginning of the next message.
+        input(&mut solo, stream_id, &[&request[..], &[2, 0]].concat());
+    }
+    // Nobody has looked at them: these are still the buffers of the transport.
+    assert!(meter.live() > 10 * 64 * KIB, "{}", meter.live());
+    solo.uni(CONTROL, &setup(version, Setup::default()), false);
+    solo.assert_open();
+    let each = meter.live() / 10;
+    assert!(each < 6 * KIB + request.len(), "{each}");
+}

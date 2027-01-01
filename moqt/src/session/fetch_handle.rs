@@ -8,6 +8,7 @@ use moqp::{
     RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, TrackConsumer, TrackItem,
 };
 
+use super::RequestNotices;
 use super::state::Handle;
 use super::subscription_handle::request_update;
 use crate::Error;
@@ -85,7 +86,7 @@ impl FetchHandle {
     /// Waits until the publisher has accepted.
     ///
     /// The publisher may send the objects first. If they are too many for
-    /// [`Config::subscription_receive`](crate::Config::subscription_receive), it cannot go on
+    /// [`per_request_receive`](moqp::BufferingThresholds::per_request_receive), it cannot go on
     /// before [`next`](Self::next) has taken some. So wait for this only after the last object, or
     /// if it is known that the publisher answers first.
     ///
@@ -148,6 +149,16 @@ impl FetchHandle {
         params: RequestUpdateParameters,
     ) -> Result<RequestUpdateOk, Error> {
         request_update(&self.handle, self.request_id, params).await
+    }
+
+    /// Returns where the peer says something about this request itself, for example that it should
+    /// be made again somewhere else.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Api`] if it was taken before.
+    pub fn take_notices(&mut self) -> Result<RequestNotices, Error> {
+        RequestNotices::take(&self.handle, self.request_id)
     }
 
     /// Asks the publisher to end this FETCH, as

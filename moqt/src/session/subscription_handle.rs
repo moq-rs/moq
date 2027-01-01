@@ -8,8 +8,8 @@ use moqp::{
     TrackItem,
 };
 
-use super::IncomingRequest;
 use super::state::Handle;
+use super::{RequestNotices, RequestUpdates};
 use crate::Error;
 
 /// A track that we receive, from [`MoQTSession::subscribe`](super::MoQTSession::subscribe), or
@@ -134,12 +134,26 @@ impl SubscriptionHandle {
         request_update(&self.handle, self.request_id, params).await
     }
 
-    /// Waits for the next update that the publisher asks for. Returns `None` when there will be no
-    /// more.
+    /// Returns what the publisher wants to change. Only one that has begun with a PUBLISH can want
+    /// anything.
     ///
-    /// Only a publisher that has begun with a PUBLISH can send any.
-    pub async fn next_update(&mut self) -> Result<Option<IncomingRequest<RequestUpdate>>, Error> {
-        next_update(&self.handle, self.request_id).await
+    /// Somebody has to read them: an update that waits can hold up everything else on this request.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Api`] if it was taken before.
+    pub fn take_updates(&mut self) -> Result<RequestUpdates, Error> {
+        RequestUpdates::take(&self.handle, self.request_id)
+    }
+
+    /// Returns where the peer says something about this request itself, for example that the publisher has changed it, or that
+    /// it should be made again somewhere else.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Api`] if it was taken before.
+    pub fn take_notices(&mut self) -> Result<RequestNotices, Error> {
+        RequestNotices::take(&self.handle, self.request_id)
     }
 
     /// Asks the publisher to end this subscription, because we are going away.
@@ -180,16 +194,6 @@ pub(super) async fn answer(
     request_id: RequestId,
 ) -> Result<ControlMessage, Error> {
     poll_fn(|cx| handle.handles(|handles, core| handles.poll_answer(core, request_id, cx))).await
-}
-
-pub(super) async fn next_update(
-    handle: &Handle,
-    request_id: RequestId,
-) -> Result<Option<IncomingRequest<RequestUpdate>>, Error> {
-    let next =
-        poll_fn(|cx| handle.handles(|handles, core| handles.poll_update(core, request_id, cx)))
-            .await?;
-    Ok(next.map(|(update_id, update)| IncomingRequest::update(handle, update_id, update)))
 }
 
 pub(super) async fn request_update(

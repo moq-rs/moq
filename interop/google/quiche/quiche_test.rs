@@ -16,15 +16,18 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use moqr::MoQSubscriptionForwarder;
 use moqt::proto::{
-    AbsoluteLocation, AuthToken, ControlMessage, Event, Extensions, Fetch, FillParameters,
-    FullTrackName, Goaway, GroupOrder, LocationFilter, ObjectStatus, PropertyValue,
-    PublishNamespace, PublishNamespaceOk, PublishOk, PublishRequest, PublishStateNotify,
-    RangeFilter, RequestError, RequestErrorCode, RequestUpdateOk, RequestUpdateParameters,
-    ResetStreamErrorCode, SessionCloseErrorCode, SubscribeNamespace, SubscribeNamespaceOk,
-    SubscribeOk, SubscribeRequest, SubscribeTracks, TrackNamespace, TrackStatus, TrackStatusOk,
-    Version, encode_properties, property, to_fetch_range,
+    AbsoluteLocation, AuthToken, Event, Extensions, Fetch, FillParameters, FullTrackName, Goaway,
+    GroupOrder, LocationFilter, ObjectStatus, PropertyValue, PublishNamespace, PublishNamespaceOk,
+    PublishOk, PublishRequest, PublishStateNotify, RangeFilter, RequestError, RequestErrorCode,
+    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode,
+    SubscribeNamespace, SubscribeNamespaceOk, SubscribeOk, SubscribeRequest, SubscribeTracks,
+    TrackNamespace, TrackStatus, TrackStatusOk, Version, encode_properties, property,
+    to_fetch_range,
 };
-use moqt::{Error, MoQTSession, NamespaceEvent, NamespacePublishHandle, Request, TrackPublisher};
+use moqt::{
+    Error, MoQTSession, NamespaceEvent, NamespacePublishHandle, Request, RequestNotice,
+    TrackPublisher,
+};
 use rstest::rstest;
 use tokio::sync::mpsc;
 
@@ -256,8 +259,9 @@ async fn large_objects(
     .await
 }
 
-/// QUICHE publishes 1,200 streams while we read nothing, so our session stops a lot of them. QUICHE
-/// goes on until the end of its track, and we get what was not stopped.
+/// QUICHE publishes 1,200 streams while we read nothing, so our session stops a lot of them, and
+/// throws away the older half of what has ended. QUICHE goes on until the end of its track, and we
+/// get the rest, with the newest objects.
 #[rstest]
 #[tokio::test]
 #[ignore = "needs raw_moqt"]
@@ -289,7 +293,7 @@ async fn we_do_not_read(
         let received = Receiver::new(subscription).rest().await?;
         let objects = test_track(Mode::Spo, GROUPS, BIG);
         assert!((50..1100).contains(&received.len()), "{}", received.len());
-        assert_eq!(received[..5], objects[..5]);
+        assert_eq!(received.last(), objects.last());
         let mut rest = objects.iter();
         assert!(
             received
@@ -1096,14 +1100,11 @@ async fn publish_state_notify() -> Result<()> {
     in_time(async {
         let version = Version::Draft22;
         let (mut peer, session) = serve(version, Mode::Spg, &["--notify_after=3"]).await?;
-        let subscription = session.subscribe(subscribe_request(version)).await?;
+        let mut subscription = session.subscribe(subscribe_request(version)).await?;
+        let mut notices = subscription.take_notices()?;
         let mut receiver = Receiver::new(subscription);
-        let (event, received) = tokio::join!(session.next_event(), receiver.rest());
-        let Some(Event::Control {
-            message: ControlMessage::PublishStateNotify(notify),
-            ..
-        }) = event?
-        else {
+        let (notice, received) = tokio::join!(notices.next(), receiver.rest());
+        let Some(RequestNotice::PublishStateNotify(notify)) = notice? else {
             anyhow::bail!("not a PUBLISH_STATE_NOTIFY");
         };
         assert_eq!(notify.forward, Some(true));
@@ -1278,7 +1279,8 @@ async fn quiche_publishes_a_namespace(
         };
         assert_eq!(request.track_namespace, namespace("live/a"));
         let mut published = request.accept(PublishNamespaceOk::default())?;
-        let update = published.next_update().await?.context("no update")?;
+        let mut updates = published.take_updates()?;
+        let update = updates.next().await?.context("no update")?;
         assert_eq!(update.params.auth_tokens, token("secret"));
         update.accept(RequestUpdateOk::default())?;
         let mut wanted = vec!["PUBLISH_NAMESPACE accepted", "REQUEST_UPDATE accepted"];
@@ -1403,7 +1405,8 @@ async fn quiche_subscribes_to_namespaces(
         subscriber.namespace(&namespace("live/a"))?;
         subscriber.namespace(&namespace("live/b/c"))?;
         subscriber.namespace_done(&namespace("live/a"))?;
-        let update = subscriber.next_update().await?.context("no update")?;
+        let mut updates = subscriber.take_updates()?;
+        let update = updates.next().await?.context("no update")?;
         let prefix = update.params.track_namespace_prefix.clone();
         assert_eq!(prefix, Some(namespace("later/on")));
         update.accept(RequestUpdateOk::default())?;
@@ -1742,13 +1745,14 @@ async fn our_relay_from_quiche_to_quiche(
         // Until then, we have the track, and nothing in it.
         let holder = relay.connect().await?;
         let mut held = holder.publish(PublishRequest::new(track_name())).await?;
+        let mut updates = held.take_updates()?;
         let mut subscribers = Vec::new();
         for version in [Version::Draft18, Version::Draft22, Version::Draft22] {
             let args = ["--role=client", "--action=subscribe"];
             let mut subscriber = start(version, mode, port, &args)?;
             loop {
                 tokio::select! {
-                    update = held.next_update() => {
+                    update = updates.next() => {
                         update?.context("no update")?.accept(RequestUpdateOk::default())?;
                     }
                     result = subscriber.wait_for("sub: accepted") => break result?,
@@ -1789,6 +1793,7 @@ async fn our_relay_filters_the_objects_of_quiche(
         let port = relay.port()?;
         let holder = relay.connect().await?;
         let mut held = holder.publish(PublishRequest::new(track_name())).await?;
+        let mut updates = held.take_updates()?;
         let args = ["--role=client", "--action=subscribe"];
         let mut subscriber = start(Version::Draft22, mode, port, &args)?;
         let subscribe = async {
@@ -1817,7 +1822,7 @@ async fn our_relay_filters_the_objects_of_quiche(
         };
         let hold = async {
             loop {
-                let update = held.next_update().await?.context("no update")?;
+                let update = updates.next().await?.context("no update")?;
                 update.accept(RequestUpdateOk::default())?;
             }
         };

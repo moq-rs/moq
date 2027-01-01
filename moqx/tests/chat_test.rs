@@ -333,8 +333,9 @@ async fn only_the_latest_of_each_device_counts() {
             second.full_track_name,
             FullTrackName::new(alice_since("7"), "chat")
         );
+        let mut updates = first.take_updates().unwrap();
         assert!(
-            first.next_update().await.unwrap().is_none(),
+            updates.next().await.unwrap().is_none(),
             "nobody reads the old one"
         );
         drop(second);

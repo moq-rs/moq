@@ -6,15 +6,16 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use moqt::proto::{
-    AbsoluteLocation, ControlMessage, Event, Fetch, FetchOk, FillParameters, Goaway, GroupOrder,
-    LocationFilter, ObjectHeader, ObjectOrigin, PublishDone, PublishDoneStatusCode,
-    PublishStateNotify, ReceivedItem, RequestError, RequestErrorCode, RequestId, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, SubscribeOk, SubscribeRequest, TrackItem,
-    TrackStatus, TrackStatusOk, Version,
+    AbsoluteLocation, Fetch, FetchOk, FillParameters, Goaway, GroupOrder, LocationFilter,
+    ObjectHeader, ObjectOrigin, PublishDone, PublishDoneStatusCode, PublishStateNotify,
+    ReceivedItem, RequestError, RequestErrorCode, RequestUpdateOk, RequestUpdateParameters,
+    ResetStreamErrorCode, SubscribeOk, SubscribeRequest, TrackItem, TrackStatus, TrackStatusOk,
+    Version,
 };
 use moqt::{
     Error, FetchHandle, FetchPublisher, FetchStreamPublisher, IncomingRequest, MoQTSession,
-    PayloadPermit, Request, Runtime, StreamPublisher, SubscriptionHandle, TrackPublisher,
+    PayloadPermit, Request, RequestNotice, Runtime, StreamPublisher, SubscriptionHandle,
+    TrackPublisher,
 };
 use rstest::rstest;
 
@@ -329,7 +330,15 @@ fn a_fetch_and_its_answer_in_every_order(
                 publisher.fetch_ok(ok()).unwrap();
             }
             assert!(publisher.fetch_ok(ok()).is_err(), "it has one answer");
-            assert!(publisher.next_update().await.unwrap().is_none());
+            assert!(
+                publisher
+                    .take_updates()
+                    .unwrap()
+                    .next()
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         };
         let receive = async {
             if waits_for_answer {
@@ -496,7 +505,15 @@ fn a_subscriber_that_gives_up_a_fetch(#[values(Draft18, Draft22)] version: Versi
             let mut publisher = request.accept(FetchOk::new(at(0, 0), false)).unwrap();
             let error = publisher.begin_fetch().await.unwrap_err();
             assert!(matches!(error, Error::DeliveryCancelled(_)), "{error:?}");
-            assert!(publisher.next_update().await.unwrap().is_none());
+            assert!(
+                publisher
+                    .take_updates()
+                    .unwrap()
+                    .next()
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             // While it sends.
             let (mut fetch, mut publisher) = fetched(client, server).await;
             let mut stream = publisher.begin_fetch().await.unwrap();
@@ -517,7 +534,15 @@ fn a_subscriber_that_gives_up_a_fetch(#[values(Draft18, Draft22)] version: Versi
             };
             let ((), error) = join(receive, publish).await;
             assert!(matches!(error, Error::DeliveryCancelled(_)), "{error:?}");
-            assert!(publisher.next_update().await.unwrap().is_none());
+            assert!(
+                publisher
+                    .take_updates()
+                    .unwrap()
+                    .next()
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         },
     );
 }
@@ -567,8 +592,9 @@ fn a_fetch_that_changes_its_priority(#[values(Draft18, Draft22)] version: Versio
         let mut stream = publisher.begin_fetch().await.unwrap();
         let mut params = RequestUpdateParameters::default();
         params.priority = Some(7);
+        let mut updates = publisher.take_updates().unwrap();
         let accept = async {
-            let update = publisher.next_update().await.unwrap().unwrap();
+            let update = updates.next().await.unwrap().unwrap();
             assert_eq!(update.params.priority, Some(7));
             update.accept(RequestUpdateOk::default()).unwrap();
         };
@@ -580,7 +606,7 @@ fn a_fetch_that_changes_its_priority(#[values(Draft18, Draft22)] version: Versio
             stream.object(header(0, 0), payload).await.unwrap();
             stream.end_of_fetch().unwrap();
         };
-        let (update, ()) = join(publisher.next_update(), end).await;
+        let (update, ()) = join(updates.next(), end).await;
         assert!(update.unwrap().is_none());
         assert_eq!(all(&mut fetch).await.unwrap().order, [at(0, 0)]);
     });
@@ -712,7 +738,11 @@ fn a_late_subscriber_misses_nothing(
         ..Link::default()
     };
     (options.up, options.down) = (link, link);
-    options.client.subscription_receive = 20_000;
+    options
+        .client
+        .settings
+        .buffering_thresholds
+        .per_request_receive = 20_000;
     with_sessions(&options, async |simulation, client, server| {
         const PER_GROUP: u64 = 10;
         let stock = Arc::new(Stock::default());
@@ -777,7 +807,11 @@ fn a_late_subscriber_misses_nothing(
 fn whole_objects_of_the_past_and_the_present(#[values(Draft18, Draft22)] version: Version) {
     let mut options = Options::new(version);
     // Each object is larger than what may wait, so it always comes in pieces.
-    options.client.subscription_receive = 5_000;
+    options
+        .client
+        .settings
+        .buffering_thresholds
+        .per_request_receive = 5_000;
     with_sessions(&options, async |simulation, client, server| {
         let stock = Arc::new(Stock::default());
         let runtime = simulation.dyn_runtime();
@@ -911,6 +945,7 @@ fn fills_in_updates() {
                 matches!(error, Error::Api(_)),
                 "nobody has asked: {error:?}"
             );
+            let mut updates = track.take_updates().unwrap();
             for group in [3, 1] {
                 let mut fill = FillParameters::default();
                 fill.filter = Some(LocationFilter::AbsoluteStartGroupEnd {
@@ -920,7 +955,7 @@ fn fills_in_updates() {
                 let mut params = RequestUpdateParameters::default();
                 params.fill = Some(fill);
                 let publish = async {
-                    let update = track.next_update().await.unwrap().unwrap();
+                    let update = updates.next().await.unwrap().unwrap();
                     let update_id = update.request_id();
                     let mut ok = RequestUpdateOk::default();
                     ok.largest = Some(at(5, 0));
@@ -1017,23 +1052,12 @@ fn the_status_of_a_track(#[values(Draft18, Draft22)] version: Version) {
     );
 }
 
-/// What `next_event` says about a request.
-async fn next_message(session: &MoQTSession) -> (RequestId, ControlMessage) {
-    match session.next_event().await.unwrap() {
-        Some(Event::Control {
-            request_id,
-            message,
-        }) => (request_id, message),
-        other => panic!("{other:?}"),
-    }
-}
-
 #[rstest]
 fn a_publisher_that_tells_of_a_change(#[values(Draft18, Draft22)] version: Version) {
     with_sessions(&Options::new(version), async |_, client, server| {
         let request = SubscribeRequest::new(full_track_name("a"));
         let ok = SubscribeOk::default();
-        let (subscription, mut track) = subscribed(client, server, request, ok).await;
+        let (mut subscription, mut track) = subscribed(client, server, request, ok).await;
         let mut notify = PublishStateNotify::default();
         notify.largest = Some(at(3, 4));
         let result = track.publish_state_notify(notify.clone());
@@ -1043,11 +1067,9 @@ fn a_publisher_that_tells_of_a_change(#[values(Draft18, Draft22)] version: Versi
             return;
         }
         result.unwrap();
-        let expected = ControlMessage::PublishStateNotify(notify);
-        assert_eq!(
-            next_message(client).await,
-            (subscription.request_id(), expected)
-        );
+        let mut notices = subscription.take_notices().unwrap();
+        let expected = RequestNotice::PublishStateNotify(notify);
+        assert_eq!(notices.next().await.unwrap(), Some(expected));
     });
 }
 
@@ -1064,9 +1086,9 @@ fn a_goaway_for_one_request(#[values(Draft18, Draft22)] version: Version) {
         let mut goaway = Goaway::default();
         subscription.goaway(goaway.clone()).unwrap();
         fetch.goaway(goaway.clone()).unwrap();
-        for request_id in [track.request_id(), publisher.request_id()] {
-            let message = ControlMessage::Goaway(goaway.clone());
-            assert_eq!(next_message(server).await, (request_id, message));
+        for mut notices in [track.take_notices(), publisher.take_notices()].map(Result::unwrap) {
+            let expected = RequestNotice::Goaway(goaway.clone());
+            assert_eq!(notices.next().await.unwrap(), Some(expected));
         }
 
         goaway.new_session_uri = "moqt://other.test".to_owned();
@@ -1074,9 +1096,9 @@ fn a_goaway_for_one_request(#[values(Draft18, Draft22)] version: Version) {
         track.goaway(goaway.clone()).unwrap();
         publisher.goaway(goaway.clone()).unwrap();
         assert!(track.goaway(goaway.clone()).is_err(), "only once");
-        for request_id in [subscription.request_id(), fetch.request_id()] {
-            let message = ControlMessage::Goaway(goaway.clone());
-            assert_eq!(next_message(client).await, (request_id, message));
+        for mut notices in [subscription.take_notices(), fetch.take_notices()].map(Result::unwrap) {
+            let expected = RequestNotice::Goaway(goaway.clone());
+            assert_eq!(notices.next().await.unwrap(), Some(expected));
         }
         // They do not go, so they are ended.
         let Some(TrackItem::PublishDone(done)) = subscription.next().await.unwrap() else {
@@ -1090,6 +1112,14 @@ fn a_goaway_for_one_request(#[values(Draft18, Draft22)] version: Version) {
             matches!(end, Some(TrackItem::Reset { code, .. }) if *code == going_away),
             "{end:?}"
         );
-        assert!(track.next_update().await.unwrap().is_none());
+        assert!(
+            track
+                .take_updates()
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .is_none()
+        );
     });
 }

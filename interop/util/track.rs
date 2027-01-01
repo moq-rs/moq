@@ -10,8 +10,8 @@ use moqt::proto::{
     SubgroupIdFormat, SubscribeRange, TrackConsumer, TrackItem, TrackNamespace, to_fetch_range,
 };
 use moqt::{
-    Error, FetchHandle, FetchStreamPublisher, IncomingRequest, StreamPublisher, SubscriptionHandle,
-    TrackPublisher,
+    Error, FetchHandle, FetchStreamPublisher, IncomingRequest, RequestUpdates, StreamPublisher,
+    SubscriptionHandle, TrackPublisher,
 };
 use tokio::time::sleep;
 
@@ -140,10 +140,24 @@ pub struct Published {
     pub updates: u64,
 }
 
+/// A track of ours, and what the subscriber wants to change.
+#[derive(Debug)]
+pub struct OpenTrack {
+    publisher: TrackPublisher,
+    pub updates: RequestUpdates,
+}
+
+impl From<TrackPublisher> for OpenTrack {
+    fn from(mut publisher: TrackPublisher) -> Self {
+        let updates = publisher.take_updates().expect("nobody has taken them");
+        Self { publisher, updates }
+    }
+}
+
 /// Publishes the objects like a live track, one every `interval`: time goes on while the
 /// subscriber has paused. But it begins when `forward` is on for the first time.
 pub async fn publish(
-    track: TrackPublisher,
+    track: impl Into<OpenTrack>,
     objects: Vec<Object>,
     forward: bool,
     interval: Duration,
@@ -155,14 +169,14 @@ pub async fn publish(
 /// overtake the object, and moxygen's relay then does not send that on to a subscriber which has
 /// no stream of the subgroup yet, nor to anybody after GOAWAY.
 pub async fn publish_and_pause(
-    track: TrackPublisher,
+    track: impl Into<OpenTrack>,
     objects: Vec<Object>,
     forward: bool,
     interval: Duration,
 ) -> Result<Published, Error> {
     let objects = with_places(objects, |_| true);
     publish_until_end(
-        track,
+        track.into(),
         objects,
         forward,
         interval,
@@ -173,18 +187,18 @@ pub async fn publish_and_pause(
 
 /// The same, but only with the objects that the subscriber's filter lets through.
 pub async fn publish_some(
-    track: TrackPublisher,
+    track: impl Into<OpenTrack>,
     objects: Vec<Object>,
     is_wanted: impl Fn(&Object) -> bool,
     forward: bool,
     interval: Duration,
 ) -> Result<Published, Error> {
     let objects = with_places(objects, is_wanted);
-    publish_until_end(track, objects, forward, interval, Duration::ZERO).await
+    publish_until_end(track.into(), objects, forward, interval, Duration::ZERO).await
 }
 
 async fn publish_until_end(
-    mut track: TrackPublisher,
+    mut track: OpenTrack,
     objects: Vec<(Object, Place)>,
     mut forward: bool,
     interval: Duration,
@@ -204,7 +218,8 @@ async fn publish_until_end(
             if !before_end.is_zero() {
                 sleep(before_end).await;
             }
-            track.publish_done(PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "end"))?
+            let done = PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "end");
+            track.publisher.publish_done(done)?
         }
     }
     Ok(published)
@@ -253,7 +268,7 @@ fn with_places(objects: Vec<Object>, is_wanted: impl Fn(&Object) -> bool) -> Vec
 }
 
 async fn publish_objects(
-    track: &mut TrackPublisher,
+    track: &mut OpenTrack,
     objects: Vec<(Object, Place)>,
     forward: &mut bool,
     interval: Duration,
@@ -266,7 +281,7 @@ async fn publish_objects(
         loop {
             tokio::select! {
                 () = &mut next, if has_begun => break,
-                update = track.next_update() => {
+                update = track.updates.next() => {
                     let Some(update) = update? else {
                         published.is_cancelled = true;
                         return Ok(());
@@ -293,7 +308,9 @@ async fn publish_objects(
         let (group, subgroup, priority) = (object.group, object.subgroup, object.priority);
         published.sent.push(object);
         let Some(subgroup) = subgroup else {
-            track.datagram(header, payload, place.is_last_in_group)?;
+            track
+                .publisher
+                .datagram(header, payload, place.is_last_in_group)?;
             continue;
         };
         let mut stream = match open.remove(&(group, subgroup)) {
@@ -303,7 +320,8 @@ async fn publish_objects(
                 options.begins_with_first_object = place.is_first_in_subgroup;
                 options.contains_last_in_group = place.is_with_last_in_group;
                 let subgroup = SubgroupIdFormat::Present(subgroup);
-                let stream = track.begin_subgroup(group, subgroup, priority, options);
+                let publisher = &mut track.publisher;
+                let stream = publisher.begin_subgroup(group, subgroup, priority, options);
                 stream.await?
             }
         };

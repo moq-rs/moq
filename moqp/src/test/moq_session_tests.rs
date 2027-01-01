@@ -887,8 +887,9 @@ fn goaway_timeout(#[values(Draft18, Draft22)] version: Version) {
     for timeout in [None, Some(Duration::ZERO), Some(Duration::MAX)] {
         let mut solo = Solo::connected(version, Role::Server);
         solo.bidi(StreamId::Peer(1), &refused_request(version, 0)[..3], false);
+        let before = solo.end.session.poll_timeout();
         solo.command(Command::Goaway(goaway("", timeout))).unwrap();
-        assert_eq!(solo.end.session.poll_timeout(), None);
+        assert_eq!(solo.end.session.poll_timeout(), before);
     }
 }
 
@@ -1213,7 +1214,7 @@ fn optional_events_have_a_limit_in_bytes() {
     for _ in 0..4 {
         queue.push_optional(Timed::new(now, frame(Direction::Received)));
     }
-    let mut next = || queue.pop().map(|event| event.message);
+    let mut next = || queue.pop().map(|event| event.1.message);
     assert_eq!(next(), Some(Event::Lost { count: 2 }));
     for _ in 0..4 {
         assert_eq!(next(), Some(frame(Direction::Received)));

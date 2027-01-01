@@ -34,6 +34,7 @@ pub(crate) mod joining_fetch;
 mod namespaces;
 mod output;
 pub(crate) mod peer_streams;
+mod polling;
 mod publish;
 mod publish_namespace;
 pub(crate) mod range_filters;
@@ -124,6 +125,30 @@ pub enum TransportType {
 ///
 /// The defaults fit most applications. A limit exists for everything that a peer could make grow.
 ///
+/// # Memory
+///
+/// So much can wait in one session at most, whatever the peer does. `P` is the longest piece of
+/// data that the transport hands over, a few KiB.
+///
+/// | For | At most | With the defaults |
+/// | --- | --- | --- |
+/// | The session | [`per_session_receive`](BufferingThresholds::per_session_receive) of data to be read, and one item more for each open stream | 16 MiB |
+/// | | [`per_session_send`](BufferingThresholds::per_session_send) of data to be sent | 4 MiB |
+/// | | Events that the application has to see: 1,024 or 1 MiB, and then one more for each request | 1 MiB |
+/// | | Optional events: 1,024 or 1 MiB. The oldest ones are dropped | 1 MiB |
+/// | | Datagrams of tracks that are not known yet: 1 MiB | 1 MiB |
+/// | Each data stream of the peer | The beginning of an object: twice [`max_object_properties`](Self::max_object_properties) and `P` | 128 KiB and 2 `P` |
+/// | Each request | Messages that have to wait before they are read: twice 16 KiB and `P` | 32 KiB and 2 `P` |
+/// | | The one message that is under way: twice 64 KiB and `P`, instead of the above | 128 KiB and 2 `P` |
+/// | | Messages that the peer does not take: 256 KiB, and then one answer for each update that it has sent before | 256 KiB |
+/// | Each SUBSCRIBE_NAMESPACE | [`max_namespace_bytes`](Self::max_namespace_bytes) of namespaces | 4 MiB |
+///
+/// The transport says how many streams the peer may open, and the application how many requests of
+/// its own it makes. So a peer that only begins things can reach 1,024 times the values for a
+/// stream and for a request, if the transport allows 1,024 of each. Against peers that you do not
+/// trust, allow fewer, and make `max_object_properties` smaller: real properties need some hundred
+/// bytes. [`Event::Buffered`] reports how much of it is there.
+///
 /// # Examples
 ///
 /// ```
@@ -147,6 +172,13 @@ pub struct MoQSettings {
     /// How long a draining session waits, after its last request, for the peer to receive
     /// everything. The default is 2 seconds.
     pub drain_flush_timeout: Duration,
+    /// How long the peer may take to send a request, once it has opened the stream for it. The default
+    /// is 30 seconds. After that, the stream is reset, and the session goes on.
+    ///
+    /// Otherwise a peer could keep all streams for requests open without ever asking for anything. The
+    /// time does not run while the session does not read the stream: before the setup is complete, and
+    /// while the application is behind with its events.
+    pub request_timeout: Duration,
     /// How long data waits for the message that says which track it belongs to. The default is 2
     /// seconds.
     pub unknown_alias_timeout: Duration,
@@ -175,6 +207,12 @@ pub struct MoQSettings {
     /// has reported and the reports that the peer has not read yet. The default is 4 MiB. If there
     /// are more, the request ends.
     pub max_namespace_bytes: usize,
+    /// How many bytes the properties of one object may have, on a stream. The default is 64 KiB. If
+    /// there are more, the session closes: the drafts set no limit, and have no other answer.
+    ///
+    /// They have to be complete before the object can go to the application. Until then, they wait
+    /// beyond all other limits, on each open stream of the peer.
+    pub max_object_properties: usize,
 }
 
 impl Default for MoQSettings {
@@ -184,6 +222,7 @@ impl Default for MoQSettings {
             events: EventSettings::default(),
             setup_timeout: Duration::from_secs(5),
             drain_flush_timeout: Duration::from_secs(2),
+            request_timeout: Duration::from_secs(30),
             unknown_alias_timeout: Duration::from_secs(2),
             max_unread_streams: 256,
             unread_stream_timeout: Duration::from_secs(2),
@@ -191,6 +230,7 @@ impl Default for MoQSettings {
             max_publish_done_timeout: Duration::from_secs(30),
             joining_fetch_timeout: Duration::from_secs(2),
             max_namespace_bytes: 4 << 20,
+            max_object_properties: 64 << 10,
         }
     }
 }
@@ -213,7 +253,19 @@ pub struct BufferingThresholds {
     /// For one stream: bytes that have arrived, and the application has not read yet. The default
     /// is 256 KiB. When it is reached, the transport stops reading the stream.
     pub per_stream_receive: usize,
-    /// The same for all streams together. The default is 16 MiB.
+    /// The same for one request, with all its streams and datagrams. The default is 256 KiB.
+    ///
+    /// When it is reached, the transport stops reading the streams of the request until half of it
+    /// has been read. Datagrams get lost, because nobody can hold them back.
+    pub per_request_receive: usize,
+    /// The same for the whole session. The default is 16 MiB.
+    ///
+    /// A stream with nothing waiting may always read. So each open stream can add one piece of
+    /// data to what the limits allow.
+    ///
+    /// Nobody can hold back a stream that has ended. If the session is full, and a quarter of the
+    /// limit or more is from ended streams of requests that are paused or full, the older half of it
+    /// is thrown away, for the request that has the most. Its application never sees those streams.
     pub per_session_receive: usize,
 }
 
@@ -223,6 +275,7 @@ impl Default for BufferingThresholds {
             per_stream_send: 64 << 10,
             per_session_send: 4 << 20,
             per_stream_receive: 256 << 10,
+            per_request_receive: 256 << 10,
             per_session_receive: 16 << 20,
         }
     }
@@ -257,6 +310,9 @@ fn api_error(reason: &'static str) -> Error {
 ///
 /// After anything has gone in, call all `poll_` methods until they return `None`. The [crate
 /// documentation](crate#two-sessions-in-memory) has a complete example.
+///
+/// A host in which each request has an owner can also take the events and the data
+/// [by request](Self#output-by-request).
 ///
 /// [`at`](Self::at) gives the requests and the data as methods, so that you need not write a
 /// [`Command`] or a [`TrackData`] yourself.
@@ -327,7 +383,7 @@ impl MoQSession {
             peer_streams: PeerStreams::default(),
             requests,
             send: SendStreams::default(),
-            receive: ReceiveStreams::new(now),
+            receive: ReceiveStreams::new(now, &settings.buffering_thresholds),
         };
         session.arm(TimerId::Setup, settings.setup_timeout);
         Ok(session)
@@ -366,6 +422,7 @@ impl MoQSession {
         let mut leftovers = self.requests.leftovers();
         leftovers.extend(self.send.leftovers());
         leftovers.extend(self.receive.leftovers());
+        leftovers.extend(self.output.leftovers());
         leftovers.retain(|(_, count)| *count > 0);
         leftovers
     }
@@ -394,17 +451,51 @@ impl MoQSession {
         self.context.set_max_unwritten_request_bytes(max);
     }
 
+    /// That the application needs, and has not taken.
+    #[cfg(test)]
+    pub(crate) fn waiting_events(&self) -> usize {
+        self.output.waiting_events()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_events(&mut self, max: usize) {
+        self.output.set_max_events(max);
+    }
+
     /// Adds up again what the session counts as it goes.
     #[cfg(test)]
     pub(crate) fn check_counters(&self) {
         self.send.check();
         self.receive.check();
+        self.output.check();
         for (request_id, request) in self.requests.iter() {
             let selection = self.receive.selection(request_id);
             assert_eq!(selection, request.selection().as_ref(), "{request_id:?}");
-            request.stream.check(&self.context);
+            let stream_id = request.stream.stream_id();
+            let is_early = stream_id.is_some_and(|id| self.peer_streams.is_early(id));
+            request.stream.check(&self.context, is_early);
         }
-        self.peer_streams.check();
+        let reads_requests = self.control.is_setup_complete() && !self.output.is_closed();
+        self.peer_streams.check(&self.context, !reads_requests);
+        // Everything goes on that can, or ends in time.
+        if reads_requests {
+            let has_end = self
+                .context
+                .now()
+                .checked_add(self.context.settings().request_timeout);
+            let unread = self.peer_streams.expected_requests();
+            let unread: std::collections::BTreeSet<_> =
+                unread.filter(|_| has_end.is_some()).collect();
+            let timers = self.output.timers().filter_map(|id| match id {
+                TimerId::Request(stream_id @ StreamId::Peer(_)) => Some(stream_id),
+                _ => None,
+            });
+            assert_eq!(timers.collect::<std::collections::BTreeSet<_>>(), unread);
+            assert!(!self.may_admit_request() || !self.peer_streams.has_early());
+            for request_id in self.requests.held() {
+                assert!(self.must_wait_for_events(*request_id), "{request_id:?}");
+            }
+        }
         // What `Event::Buffered` says.
         assert_eq!(self.output.buffered(), self.buffered_bytes());
     }
@@ -440,6 +531,20 @@ impl MoQSession {
 
     fn emit(&mut self, event: Event) {
         self.output.emit(&self.context, event);
+    }
+
+    /// The answer to an update of ours. It belongs to the request that the update is for.
+    fn emit_update_answer(
+        &mut self,
+        request_id: RequestId,
+        update_id: RequestId,
+        answer: ControlMessage,
+    ) {
+        let event = Event::Control {
+            request_id: update_id,
+            message: answer,
+        };
+        self.output.emit_to(&self.context, request_id, event);
     }
 
     fn emit_frame(&mut self, direction: Direction, stream_id: StreamId, message: &Bytes) {
@@ -651,17 +756,9 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
 
     /// Control plane, to the application.
     fn poll_event(&mut self) -> Option<Timed<Event>> {
-        let event = self.output.poll_event(!self.receive.has_data());
-        if let Some(Event::DeliveryCancelled {
-            request_id,
-            data_stream_id,
-            ..
-        }) = event.as_ref().map(|event| &event.message)
-        {
-            // From now on, the application knows.
-            self.send.on_cancel_polled((*request_id, *data_stream_id));
-        }
-        event
+        let (request_id, event) = self.output.poll_event(!self.receive.has_data())?;
+        self.on_event_taken(request_id, &event);
+        Some(event)
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
@@ -674,6 +771,9 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
                 ),
                 TimerId::Goaway(None) => self.on_goaway_timeout(),
                 TimerId::Goaway(Some(id)) => self.on_request_goaway_timeout(id),
+                TimerId::Request(stream_id) => {
+                    self.cancel_request(stream_id, ResetStreamErrorCode::CANCELLED);
+                }
                 TimerId::UnknownAlias(stream_id) => {
                     let code = ResetStreamErrorCode::CANCELLED;
                     let (context, output) = (&self.context, &mut self.output);

@@ -3,7 +3,7 @@
 //! The core says with an event whether there is room in a stream. So whoever writes here has to
 //! pass on the events after each write.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
@@ -21,9 +21,19 @@ pub(super) type StreamKey = (RequestId, DataStreamId);
 pub(super) struct Writers {
     writers: BTreeMap<StreamKey, Writer>,
     next_data_stream_id: u64,
-    /// Those who wait for room to begin a stream. There is no stream yet, so there is no event
-    /// for it either.
-    beginners: BTreeMap<RequestId, Option<Waker>>,
+    /// Those who wait for room to begin a stream, in the order in which they came. There is no
+    /// stream yet, so there is no event for it either.
+    ///
+    /// One of them is woken at a time, and the next one when that one has begun its stream, or has
+    /// gone. It keeps its place until then, in case that somebody else was faster.
+    beginners: VecDeque<Beginner>,
+}
+
+#[derive(Debug)]
+struct Beginner {
+    request_id: RequestId,
+    /// `None`: it was woken.
+    waker: Option<Waker>,
 }
 
 #[derive(Debug)]
@@ -89,7 +99,13 @@ impl Writers {
         &mut self,
         request_id: RequestId,
         item: impl FnOnce(DataStreamId) -> TrackItem,
+        wakes: &mut Wakes,
     ) -> (StreamKey, TrackItem) {
+        // It is here, so it need not be woken.
+        let mut beginners = self.beginners.iter_mut();
+        if let Some(beginner) = beginners.find(|it| it.request_id == request_id) {
+            wakes.retire(beginner.waker.take());
+        }
         let data_stream_id = DataStreamId::new(self.next_data_stream_id);
         self.next_data_stream_id += 1;
         let key = (request_id, data_stream_id);
@@ -112,36 +128,64 @@ impl Writers {
         &mut self,
         key: StreamKey,
         result: Result<(), Error>,
-        wakes: &mut Wakes,
+        core: &mut CoreSession,
         cx: &Context<'_>,
     ) -> Poll<Result<DataStreamId, Error>> {
+        let (request_id, data_stream_id) = key;
         let Err(error) = result else {
-            return Poll::Ready(Ok(key.1));
+            self.remove_beginner(request_id, core);
+            return Poll::Ready(Ok(data_stream_id));
         };
-        self.remove(key, wakes);
-        if is_too_far_behind(&error) {
-            wakes.park(self.beginners.entry(key.0).or_default(), cx);
-            return Poll::Pending;
+        self.remove(key, core.wakes());
+        if !is_too_far_behind(&error) {
+            self.remove_beginner(request_id, core);
+            return Poll::Ready(Err(error));
         }
-        Poll::Ready(Err(error))
+        let mut beginners = self.beginners.iter_mut();
+        if let Some(beginner) = beginners.find(|it| it.request_id == request_id) {
+            core.wakes().park(&mut beginner.waker, cx);
+        } else {
+            self.beginners.push_back(Beginner {
+                request_id,
+                waker: Some(cx.waker().clone()),
+            });
+        }
+        Poll::Pending
     }
 
-    /// There may be room now.
-    pub(super) fn wake_beginners(&mut self, wakes: &mut Wakes) {
-        for mut waker in std::mem::take(&mut self.beginners).into_values() {
-            wakes.wake(&mut waker);
+    /// Wakes the next one if there is room now. This has to follow everything that may have made
+    /// some.
+    ///
+    /// Normally, that is the first one. If that one was woken before and has done nothing since, it
+    /// may be in a future that nobody polls, which must not hold up the others.
+    pub(super) fn wake_beginner(&mut self, core: &mut CoreSession) {
+        let mut beginners = self.beginners.iter_mut();
+        if let Some(beginner) = beginners.find(|beginner| beginner.waker.is_some())
+            && core.can_begin_stream()
+        {
+            core.wakes().wake(&mut beginner.waker);
         }
     }
 
-    pub(super) fn wake_beginner(&mut self, request_id: RequestId, wakes: &mut Wakes) {
-        if let Some(mut waker) = self.beginners.remove(&request_id) {
-            wakes.wake(&mut waker);
+    /// Whoever begins a stream for this request does not wait any more, so it is the turn of the
+    /// next one.
+    pub(super) fn remove_beginner(&mut self, request_id: RequestId, core: &mut CoreSession) {
+        let place = self
+            .beginners
+            .iter()
+            .position(|it| it.request_id == request_id);
+        if let Some(beginner) = place.and_then(|place| self.beginners.remove(place)) {
+            core.wakes().retire(beginner.waker);
+            self.wake_beginner(core);
         }
     }
 
-    /// Nobody begins a stream for this request any more.
-    pub(super) fn remove_beginner(&mut self, request_id: RequestId, wakes: &mut Wakes) {
-        wakes.retire(self.beginners.remove(&request_id).flatten());
+    /// The peer has cancelled the request, which whoever waits for room has to hear.
+    pub(super) fn cancel_beginner(&mut self, request_id: RequestId, wakes: &mut Wakes) {
+        let mut beginners = self.beginners.iter_mut();
+        if let Some(beginner) = beginners.find(|it| it.request_id == request_id) {
+            wakes.wake(&mut beginner.waker);
+        }
     }
 
     // --- To write
@@ -375,7 +419,9 @@ impl Writers {
             wakes.wake(&mut writer.waker);
             !writer.fin
         });
-        self.wake_beginners(wakes);
+        for beginner in &mut self.beginners {
+            wakes.wake(&mut beginner.waker);
+        }
     }
 
     // --- For tests

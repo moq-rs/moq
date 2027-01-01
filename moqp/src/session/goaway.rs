@@ -135,6 +135,8 @@ impl MoQSession {
 
     pub(super) fn drain(&mut self) {
         self.control.drain();
+        // They get an answer now.
+        self.admit_requests();
         self.check_for_close_on_drain();
     }
 

@@ -17,7 +17,7 @@ use Role::{Client, Server};
 use Version::{Draft18, Draft22};
 
 /// The stream of the request that the peer has made.
-const THEIRS: StreamId = StreamId::Peer(1);
+pub(super) const THEIRS: StreamId = StreamId::Peer(1);
 /// So many that a call for each of them, inside the one before, would not fit on the stack.
 const COUNT: u64 = 20_000;
 /// A reason, a URI and a name of the largest size, and a little more.
@@ -25,7 +25,7 @@ const LONGEST_ANSWER: u64 = 1_024 + 8_192 + 4_096 + 100;
 /// What we allow by default.
 const MAX_UPDATES: u64 = 16;
 
-fn with_setup(version: Version, role: Role, ours: Setup, theirs: Setup) -> Solo {
+pub(super) fn with_setup(version: Version, role: Role, ours: Setup, theirs: Setup) -> Solo {
     let settings = MoQSettings::default();
     let mut solo = Solo::with(version, role, TransportType::Quic, ours, settings).unwrap();
     solo.uni(CONTROL, &setup(version, theirs), false);
@@ -34,7 +34,7 @@ fn with_setup(version: Version, role: Role, ours: Setup, theirs: Setup) -> Solo 
 }
 
 /// A track of ours that the peer has subscribed to, with the Request ID 0.
-fn serving(version: Version, ours: Setup) -> Solo {
+pub(super) fn serving(version: Version, ours: Setup) -> Solo {
     let mut solo = with_setup(version, Server, ours, Setup::default());
     solo.bidi(THEIRS, &raw_subscribe(version, 0), false);
     solo.control(Peer(0), subscribe_ok()).unwrap();
@@ -43,7 +43,7 @@ fn serving(version: Version, ours: Setup) -> Solo {
 }
 
 /// A track that the peer has published, with the Request ID 0. We have accepted it.
-fn subscribed(version: Version, ours: Setup) -> Solo {
+pub(super) fn subscribed(version: Version, ours: Setup) -> Solo {
     let mut solo = with_setup(version, Server, ours, Setup::default());
     solo.bidi(THEIRS, &raw_publish(version, 0, 7), false);
     let ok = Message::PublishOk(PublishOk::default());
@@ -53,7 +53,12 @@ fn subscribed(version: Version, ours: Setup) -> Solo {
 }
 
 /// A request of ours, and how the peer accepts it. Returns its stream.
-fn accepted_by_peer(solo: &mut Solo, message: Message, request: FrameType, ok: Frame) -> StreamId {
+pub(super) fn accepted_by_peer(
+    solo: &mut Solo,
+    message: Message,
+    request: FrameType,
+    ok: Frame,
+) -> StreamId {
     solo.take_actions();
     solo.control(Local(0), message).unwrap();
     let stream_id = created(&solo.actions);
@@ -71,14 +76,14 @@ fn subscribe_as_client(solo: &mut Solo) -> StreamId {
     accepted_by_peer(solo, subscribe_to("a"), FrameType::Subscribe, ok)
 }
 
-fn publish_as_client(solo: &mut Solo) -> StreamId {
+pub(super) fn publish_as_client(solo: &mut Solo) -> StreamId {
     let publish = Message::Publish(PublishRequest::new(track("a")));
     let ok = Frame::PublishOk(PublishOk::default());
     accepted_by_peer(solo, publish, FrameType::Publish, ok)
 }
 
 /// Updates of the peer in one piece, with the next Request IDs.
-fn updates(
+pub(super) fn updates(
     version: Version,
     request: FrameType,
     first: u64,
@@ -95,7 +100,7 @@ fn updates(
     data.freeze()
 }
 
-fn small_update(version: Version, request: FrameType, request_id: u64) -> Bytes {
+pub(super) fn small_update(version: Version, request: FrameType, request_id: u64) -> Bytes {
     updates(
         version,
         request,
@@ -115,17 +120,17 @@ fn large_params() -> RequestUpdateParameters {
     params
 }
 
-fn update_ok(object: u64) -> Message {
+pub(super) fn update_ok(object: u64) -> Message {
     let mut ok = RequestUpdateOk::default();
     ok.largest = Some(AbsoluteLocation::new(0, object));
     Message::RequestUpdateOk(ok)
 }
 
-fn update_to(request_id: RequestId, params: RequestUpdateParameters) -> Message {
+pub(super) fn update_to(request_id: RequestId, params: RequestUpdateParameters) -> Message {
     Message::RequestUpdate(RequestUpdate::new(request_id, params))
 }
 
-fn unwritten(solo: &Solo, stream_id: StreamId) -> u64 {
+pub(super) fn unwritten(solo: &Solo, stream_id: StreamId) -> u64 {
     solo.end.session.unwritten_request_bytes(stream_id).unwrap()
 }
 
@@ -146,7 +151,7 @@ fn later_frames(solo: &Solo, stream_id: StreamId, request: FrameType) -> Vec<Fra
     };
     let mut frames = Vec::new();
     while cursor.position() < data.len() {
-        let raw = parse_raw_frame(&mut cursor).unwrap();
+        let (raw, _) = parse_raw_frame(&mut cursor).unwrap();
         frames.push(parse_frame(solo.version, context, &raw).unwrap());
     }
     frames

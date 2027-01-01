@@ -391,12 +391,9 @@ fn a_relay_session_that_is_dropped_while_it_writes(
     #[values(false, true)] is_read: bool,
 ) {
     let mut options = Options::new(version);
-    options.client.subscription_receive = 10_000;
-    options
-        .client
-        .settings
-        .buffering_thresholds
-        .per_session_receive = 50_000;
+    let thresholds = &mut options.client.settings.buffering_thresholds;
+    thresholds.per_request_receive = 10_000;
+    thresholds.per_session_receive = 50_000;
     let simulation = Simulation::new(&options);
     let (client, relay) = simulation.sessions_as::<Endpoint, Relay>();
     let runtime = simulation.runtime.clone();

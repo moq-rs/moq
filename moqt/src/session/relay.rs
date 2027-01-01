@@ -14,7 +14,9 @@ pub enum SessionOutput {
     Event(Event),
     /// A piece of a track.
     Data(TrackData),
-    /// There may be room again, after [`MoQTSession::handle_write`] has refused to begin a stream.
+    /// There is room again, after [`MoQTSession::handle_write`] has refused to begin a stream. This
+    /// comes once, however many were refused. If there is not enough room for all of them, the next
+    /// refusal brings it again.
     HasRoom,
 }
 

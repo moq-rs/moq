@@ -72,10 +72,7 @@ impl Connection for ScriptedConnection {
 
 fn start(script: Script) -> (Arc<Mutex<Script>>, MoQDriver, Handle) {
     let script = Arc::new(Mutex::new(script));
-    let inner = Arc::new(MoQTSessionRef::new(
-        MockRuntime::new(),
-        FrontEnd::handles(1000),
-    ));
+    let inner = Arc::new(MoQTSessionRef::new(MockRuntime::new(), FrontEnd::handles()));
     let handle = Handle::new(inner.clone());
     let connection = Box::new(ScriptedConnection(script.clone()));
     let driver = MoQDriver::new(inner, connection, Role::Client, Config::default());

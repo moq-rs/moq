@@ -246,6 +246,7 @@ async fn publish_track(
 ) {
     let runtime = &stage.runtime;
     let mut publisher = request.accept(SubscribeOk::default()).unwrap();
+    let mut updates = publisher.take_updates().unwrap();
     for group in 0.. {
         let first = group * track.objects_per_group;
         let at = stage.start + track.made_at(first);
@@ -256,7 +257,7 @@ async fn publish_track(
             runtime.sleep_until(at).await;
         };
         let mut begin = std::pin::pin!(begin);
-        while let Either::Second(update) = select(&mut begin, publisher.next_update()).await {
+        while let Either::Second(update) = select(&mut begin, updates.next()).await {
             match update {
                 Ok(Some(update)) => update.accept(RequestUpdateOk::default()).unwrap(),
                 Ok(None) | Err(_) => return,

@@ -61,7 +61,7 @@ fn both_setups_make_it_complete() {
     assert!(control.on_peer_stream());
     assert!(!control.on_peer_stream(), "a second one");
     assert!(!control.has_peer_setup());
-    control.on_peer_setup();
+    control.on_peer_setup(crate::Setup::default());
     assert!(control.has_peer_setup() && !control.is_setup_complete());
     control.open(&host.context, &mut host.output, OURS);
     assert!(control.is_setup_complete());

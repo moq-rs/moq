@@ -544,6 +544,22 @@ pub enum ControlMessage {
     Goaway(Goaway),
 }
 
+impl ControlMessage {
+    /// Whether it is the first message of its stream.
+    pub(crate) fn starts_request(&self) -> bool {
+        matches!(
+            self,
+            Self::Subscribe(_)
+                | Self::Publish(_)
+                | Self::Fetch(_)
+                | Self::TrackStatus(_)
+                | Self::PublishNamespace(_)
+                | Self::SubscribeNamespace(_)
+                | Self::SubscribeTracks(_)
+        )
+    }
+}
+
 /// The options of SETUP, the first message of each side (section 9.1).
 ///
 /// The same type serves both directions. In a SETUP that has arrived, `None` means that the peer

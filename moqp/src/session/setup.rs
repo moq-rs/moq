@@ -130,7 +130,7 @@ impl MoQSession {
             setup,
         ) {
             Ok(setup) => {
-                self.control.on_peer_setup();
+                self.control.on_peer_setup(setup.clone());
                 self.requests.on_peer_setup(&setup);
                 self.emit(Event::Setup(setup));
                 self.check_setup_complete();

@@ -192,12 +192,8 @@ impl MoQTSession<Endpoint> {
     /// These are [`Event::Goaway`] and the optional events that [`Config::settings`](crate::Config::settings)
     /// turns on.
     ///
-    /// Two messages about a single request come here as well, so that whoever reads a track does
-    /// not have to stop for them. They are an [`Event::Control`] with the `request_id` of the
-    /// handle:
-    ///
-    /// - `PublishStateNotify`: a publisher has changed our subscription.
-    /// - `Goaway`: we should make this request again somewhere else, and drop the handle.
+    /// What the peer says about a single request comes out of the method `take_notices` of its
+    /// handle, for example [`SubscriptionHandle::take_notices`].
     ///
     /// Nobody has to call this. If too many optional events wait, the oldest ones are thrown away,
     /// and [`Event::Lost`] counts them.

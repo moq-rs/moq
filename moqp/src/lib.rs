@@ -156,8 +156,10 @@
 //!
 //! - **Nothing that a peer sends can cause a panic or an error.** The session refuses a request, or
 //!   closes with the code that the draft names, and the application sees an [`Event`].
-//! - **Every buffer has a limit.** They are in [`MoQSettings`]. When one is full, the peer has to
-//!   wait, or a request ends.
+//! - **Every buffer has a limit.** [`MoQSettings`] has them, and says [how much
+//!   memory](MoQSettings#memory) a session can need. When one is full, the peer has to wait, or a
+//!   request ends. What comes out of a session has its own memory, and never keeps a large buffer of
+//!   the transport.
 //! - **Every request and every stream ends exactly once,** also when the connection is lost.
 //! - **Both drafts look the same.** The [`Version`] is a parameter of the session, and no type depends
 //!   on it. What one draft cannot express is an [`Error::NotSupported`].
@@ -189,6 +191,7 @@ mod delivery_timer;
 mod egress_ack_tracker;
 mod error;
 mod event_queue;
+mod event_size;
 mod filters;
 mod framer;
 mod known_namespaces;
@@ -221,8 +224,8 @@ pub use known_namespaces::KnownNamespaces;
 pub use location::{SubscribeRange, to_fetch_range, to_subscribe_range};
 pub use object_receiver::{ObjectOrigin, ObjectReceiver, ReceivedItem, ReceivedObject};
 pub use protocol::{
-    Command, Direction, Event, FlowControlState, RankInRequest, SendPriority, StreamId, Timed,
-    TrackData, TransportAction, TransportInput,
+    Command, Direction, Event, FlowControlState, RankInRequest, Ready, SendPriority, StreamId,
+    Timed, TrackData, TransportAction, TransportInput,
 };
 pub use publish_error::MoQPublishError;
 pub use publisher::{

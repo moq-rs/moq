@@ -7,10 +7,10 @@ use moqp::{
     ResetStreamErrorCode, TrackNamespace,
 };
 
-use super::IncomingRequest;
 use super::reports::Report;
 use super::state::Handle;
-use super::subscription_handle::{answer, next_update, request_update};
+use super::subscription_handle::{answer, request_update};
+use super::{RequestNotices, RequestUpdates};
 use crate::Error;
 
 /// What all handles of requests about namespaces have in common. If it is dropped, the request
@@ -78,10 +78,12 @@ impl NamespaceRequest {
         request_update(&self.handle, self.request_id, params).await
     }
 
-    pub(super) async fn next_update(
-        &self,
-    ) -> Result<Option<IncomingRequest<moqp::RequestUpdate>>, Error> {
-        next_update(&self.handle, self.request_id).await
+    pub(super) fn take_notices(&self) -> Result<RequestNotices, Error> {
+        RequestNotices::take(&self.handle, self.request_id)
+    }
+
+    pub(super) fn take_updates(&self) -> Result<RequestUpdates, Error> {
+        RequestUpdates::take(&self.handle, self.request_id)
     }
 
     pub(super) fn goaway(&self, goaway: Goaway) -> Result<(), Error> {

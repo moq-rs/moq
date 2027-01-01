@@ -6,7 +6,7 @@ use super::{Case, Run, wait_for};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use clap::ValueEnum;
-use moqt::{MoQTSession, Request, SubscriptionHandle, TrackPublisher, proto::*};
+use moqt::{MoQTSession, Request, RequestUpdates, SubscriptionHandle, TrackPublisher, proto::*};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
 use tokio::{
@@ -163,11 +163,9 @@ impl Source {
     fn name(&self, name: &'static str) -> FullTrackName {
         FullTrackName::new(self.ns.clone(), name)
     }
-    async fn publish(&self, name: &'static str) -> Result<TrackPublisher> {
-        Ok(self
-            .publisher
-            .publish(PublishRequest::new(self.name(name)))
-            .await?)
+    async fn publish(&self, name: &'static str) -> Result<Output> {
+        let request = PublishRequest::new(self.name(name));
+        Output::new(self.publisher.publish(request).await?)
     }
     async fn subscribe(&self, s: &MoQTSession, name: &'static str) -> Result<SubscriptionHandle> {
         let mut req = SubscribeRequest::new(self.name(name));
@@ -213,58 +211,66 @@ fn header(group: u64, id: u64) -> ObjectHeader {
     h
 }
 
-// Each group owns a stream. A pushed track may start with Forward=0, then
-// become wanted halfway through a group. Never send a suppressed prefix.
-async fn update(track: &mut TrackPublisher, forward: &mut bool) -> Result<()> {
-    let request = track
-        .next_update()
-        .await?
-        .context("publisher track ended")?;
-    *forward = request.params.forward.unwrap_or(*forward);
-    request.accept(RequestUpdateOk::default())?;
-    Ok(())
+// A track that the relay can turn on and off.
+struct Output {
+    track: TrackPublisher,
+    updates: RequestUpdates,
+    forward: bool,
 }
+impl Output {
+    fn new(mut track: TrackPublisher) -> Result<Self> {
+        let ok = track.publish_ok();
+        Ok(Self {
+            forward: ok.and_then(|ok| ok.params.forward).unwrap_or(true),
+            updates: track.take_updates()?,
+            track,
+        })
+    }
 
-async fn send_group(
-    track: &mut TrackPublisher,
-    forward: &mut bool,
-    group: u64,
-    objects: impl Iterator<Item = (Instant, Bytes)>,
-) -> Result<()> {
-    let mut stream = None;
-    for (i, (at, payload)) in objects.enumerate() {
-        loop {
-            tokio::select! {
-                r=update(track,forward)=>r?,
-                _=sleep_until(at)=>break,
+    async fn update(&mut self) -> Result<()> {
+        let request = self.updates.next().await?;
+        let request = request.context("publisher track ended")?;
+        self.forward = request.params.forward.unwrap_or(self.forward);
+        request.accept(RequestUpdateOk::default())?;
+        Ok(())
+    }
+
+    // Each group owns a stream. A pushed track may start with Forward=0, then
+    // become wanted halfway through a group. Never send a suppressed prefix.
+    async fn send_group(
+        &mut self,
+        group: u64,
+        objects: impl Iterator<Item = (Instant, Bytes)>,
+    ) -> Result<()> {
+        let mut stream = None;
+        for (i, (at, payload)) in objects.enumerate() {
+            loop {
+                tokio::select! {
+                    r=self.update()=>r?,
+                    _=sleep_until(at)=>break,
+                }
             }
+            if !self.forward {
+                continue;
+            }
+            if stream.is_none() {
+                let mut opts = BeginSubgroupOptions::default();
+                opts.begins_with_first_object = i == 0;
+                stream = Some(
+                    self.track
+                        .begin_subgroup(group, SubgroupIdFormat::Zero, Some(128), opts)
+                        .await?,
+                );
+            }
+            stream
+                .as_mut()
+                .unwrap()
+                .object(header(group, i as u64), payload)
+                .await?;
         }
-        if !*forward {
-            continue;
+        if let Some(stream) = stream {
+            stream.end_of_subgroup()?;
         }
-        if stream.is_none() {
-            let mut opts = BeginSubgroupOptions::default();
-            opts.begins_with_first_object = i == 0;
-            stream = Some(
-                track
-                    .begin_subgroup(group, SubgroupIdFormat::Zero, Some(128), opts)
-                    .await?,
-            );
-        }
-        stream
-            .as_mut()
-            .unwrap()
-            .object(header(group, i as u64), payload)
-            .await?;
+        Ok(())
     }
-    if let Some(stream) = stream {
-        stream.end_of_subgroup()?;
-    }
-    Ok(())
-}
-fn forwarding(track: &TrackPublisher) -> bool {
-    track
-        .publish_ok()
-        .and_then(|ok| ok.params.forward)
-        .unwrap_or(true)
 }

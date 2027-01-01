@@ -345,7 +345,8 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 6. **TRACK_NAMESPACE_PREFIX at draft 18.** Section 10.2.14 puts no length before the namespace, and neither do we. moxygen writes one at
    18, so the two do not understand each other here.
 7. **Properties of an object.** The drafts set no limit for their length, but they must be in memory before the object can be used. We
-   take 64 KiB; above that we close with INTERNAL_ERROR. Test: `properties_of_an_object_have_a_limit`.
+   take 64 KiB, which is a setting, `max_object_properties`; above that we close with INTERNAL_ERROR. Tests:
+   `properties_of_an_object_have_a_limit`, `a_limit_for_the_properties_of_an_object`.
 8. **Streams before the end of the setup.** We keep 100 of them, as moxygen does for data streams, and stop reading when they hold too many
    bytes. A stream above that number is reset with EXCESSIVE_LOAD, at 18 a data stream too, although 18 mentions only bidirectional ones.
    moxygen closes the session.

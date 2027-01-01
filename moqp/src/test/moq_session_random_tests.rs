@@ -18,6 +18,8 @@ use Version::{Draft18, Draft22};
 
 const PER_STREAM: usize = 1_500;
 const PER_SESSION: usize = 4_000;
+/// For what has arrived. Above it is the limit of the session, or the other way around.
+const PER_TRACK: [usize; 2] = [1_000, 256 << 10];
 /// Of messages on a request stream. They are small here.
 const PER_REQUEST: [u64; 2] = [60, 10];
 /// The transport hands over this much at once, at most.
@@ -55,6 +57,8 @@ pub(super) struct Random {
     pub(super) choices: Choices,
     /// The host is slow: a session hears of a timeout long after it was due.
     pub(super) late_timeouts: bool,
+    /// The applications do not always ask for events. Only a few may wait.
+    may_ignore_events: bool,
     /// For new names. Each is used once.
     next_id: u64,
     /// The group of each stream that we send, and its next object.
@@ -82,6 +86,7 @@ impl Random {
         settings.events.frames = true;
         let thresholds = &mut settings.buffering_thresholds;
         thresholds.per_stream_receive = PER_STREAM;
+        thresholds.per_request_receive = PER_TRACK[seed as usize / 2 % 2];
         thresholds.per_session_receive = PER_SESSION;
         thresholds.per_stream_send = PER_STREAM;
         thresholds.per_session_send = PER_SESSION;
@@ -103,11 +108,20 @@ impl Random {
             pair,
             choices,
             late_timeouts: false,
+            may_ignore_events: false,
             next_id: 0,
             streams: BTreeMap::new(),
             fills: Default::default(),
             seen: [0; 2],
             behind: 0,
+        }
+    }
+
+    /// Each request has an owner that takes its output.
+    pub(super) fn take_by_request(&mut self) {
+        for end in &mut self.pair.ends {
+            let seed = self.choices.next(1 << 30) as u64;
+            end.take_by_request(Choices::random(seed + 1));
         }
     }
 
@@ -548,6 +562,10 @@ impl Random {
             16 => {
                 let reads = self.choices.next(3) > 0;
                 self.pair.set_reads(role, reads);
+                if self.may_ignore_events {
+                    let takes_events = self.choices.next(3) > 0;
+                    self.pair.set_takes_events(role, takes_events);
+                }
             }
             17 => {
                 self.pair.lose_datagram(role);
@@ -709,11 +727,24 @@ fn random_applications(
         if let Some(max) = PER_REQUEST.get(round as usize % 4) {
             random.pair.limit_unwritten(*max);
         }
+        if round / 4 % 2 == 1 {
+            random.take_by_request();
+        }
+        if round / 8 % 2 == 1 {
+            random.may_ignore_events = true;
+            random.pair.limit_events(4);
+            for role in ROLES {
+                random.pair.set_takes_events(role, true);
+            }
+        }
         for _ in 0..1_000 {
             random.step();
         }
         for role in ROLES {
             random.pair.set_reads(role, true);
+            if random.may_ignore_events {
+                random.pair.set_takes_events(role, true);
+            }
         }
         random.pair.window = u64::MAX;
         random.pair.hold_acknowledgements = false;
@@ -803,6 +834,7 @@ fn timeouts_of_any_length(
         let mut random = Random::with(version, seed, |settings| {
             let timeouts = [
                 &mut settings.drain_flush_timeout,
+                &mut settings.request_timeout,
                 &mut settings.unknown_alias_timeout,
                 &mut settings.unread_stream_timeout,
                 &mut settings.publish_done_stream_count_timeout,

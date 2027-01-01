@@ -5,12 +5,12 @@ use std::ops::Deref;
 
 use moqp::{
     Command, ControlMessage, Fetch, FetchOk, PublishNamespace, PublishNamespaceOk, PublishOk,
-    PublishRequest, ReplyContext, RequestError, RequestErrorCode, RequestId, RequestMessage,
-    RequestUpdate, RequestUpdateOk, SubscribeNamespace, SubscribeNamespaceOk, SubscribeOk,
-    SubscribeRequest, SubscribeTracks, SubscribeTracksOk, TrackStatus, TrackStatusOk,
+    PublishRequest, ReplyContext, RequestError, RequestId, RequestMessage, RequestUpdate,
+    RequestUpdateOk, SubscribeNamespace, SubscribeNamespaceOk, SubscribeOk, SubscribeRequest,
+    SubscribeTracks, SubscribeTracksOk, TrackStatus, TrackStatusOk,
 };
 
-use super::handles::refusal;
+use super::handles::{refusal, update_refusal};
 use super::state::Handle;
 use super::{
     FetchPublisher, NamespacePublishHandle, PublishedNamespace, SubscriptionHandle, TrackPublisher,
@@ -259,9 +259,7 @@ impl IncomingRequest<SubscribeTracks> {
 
 impl IncomingRequest<RequestUpdate> {
     pub(super) fn update(handle: &Handle, request_id: RequestId, update: RequestUpdate) -> Self {
-        let code = RequestErrorCode::NOT_SUPPORTED;
-        let error = RequestError::new(code, "the application does not take updates");
-        Self::new(handle, request_id, update, error)
+        Self::new(handle, request_id, update, update_refusal())
     }
 
     /// Accepts the update, which holds from now on.

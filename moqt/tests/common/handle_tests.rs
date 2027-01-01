@@ -244,7 +244,8 @@ fn requests_that_were_cancelled(#[values(Draft18, Draft22)] version: Version) {
         let mut track = request.accept(SubscribeOk::default()).unwrap();
         let error = begin(&mut track, 0).await.unwrap_err();
         assert!(matches!(error, Error::DeliveryCancelled(_)), "{error:?}");
-        assert!(track.next_update().await.unwrap().is_none());
+        let mut updates = track.take_updates().unwrap();
+        assert!(updates.next().await.unwrap().is_none());
         drop(track);
         assert!(client.next_event().await_nothing(runtime).await);
         assert!(server.next_event().await_nothing(runtime).await);
@@ -276,8 +277,9 @@ fn updates_and_their_answers(#[values(Draft18, Draft22)] version: Version) {
             params.priority = Some(priority);
             params
         };
+        let mut updates = track.take_updates().unwrap();
         let accept = async |priority| {
-            let update = track.next_update().await.unwrap().unwrap();
+            let update = updates.next().await.unwrap().unwrap();
             assert_eq!(update.params.priority, Some(priority));
             update.accept(RequestUpdateOk::default()).unwrap();
         };
@@ -295,7 +297,7 @@ fn updates_and_their_answers(#[values(Draft18, Draft22)] version: Version) {
         ok.unwrap();
 
         // An update that is dropped is refused, and that ends the subscription.
-        let refuse = async { drop(track.next_update().await) };
+        let refuse = async { drop(updates.next().await) };
         let (result, ()) = join(subscription.request_update(params(10)), refuse).await;
         assert_eq!(code(&result.unwrap_err()), RequestErrorCode::NOT_SUPPORTED);
         while subscription.next().await.unwrap_or(None).is_some() {}
@@ -322,8 +324,9 @@ fn a_publisher_that_updates(#[values(Draft18, Draft22)] version: Version) {
         let (track, mut subscription) = join(publish, accept).await;
         let mut track = track.unwrap();
         let update = track.request_update(RequestUpdateParameters::default());
+        let mut updates = subscription.take_updates().unwrap();
         let accept = async {
-            let update = subscription.next_update().await.unwrap().unwrap();
+            let update = updates.next().await.unwrap().unwrap();
             update.accept(RequestUpdateOk::default()).unwrap();
         };
         join(update, accept).await.0.unwrap();
@@ -472,13 +475,14 @@ async fn whole_session(simulation: &Simulation, step: &AtomicUsize) {
     let (mut subscription, mut track) = subscribed(&client, &server, "a").await;
     at(2);
     let publish = async {
+        let mut updates = track.take_updates().unwrap();
         let mut stream = begin(&mut track, 0).await.unwrap();
         for id in 0..2 {
             let payload = Bytes::from(vec![7; SIZE]);
             stream.object(header(0, id), payload).await.unwrap();
         }
         stream.end_of_subgroup().unwrap();
-        let update = track.next_update().await.unwrap().unwrap();
+        let update = updates.next().await.unwrap().unwrap();
         update.accept(RequestUpdateOk::default()).unwrap();
         track.publish_done(ended()).unwrap();
     };
@@ -746,6 +750,126 @@ fn streams_that_nobody_reads(#[values(Draft18, Draft22)] version: Version) {
         );
     });
     drop((client, server));
+    simulation.finish();
+}
+
+/// Together, the others may have more than the session has room for. The track that somebody reads
+/// goes on nevertheless, and the session stays within its limit.
+#[rstest]
+fn one_track_is_read_and_a_hundred_are_not(#[values(Draft18, Draft22)] version: Version) {
+    const LIMIT: usize = 4 << 20;
+    const SIZE: usize = 16_000;
+    const COUNT: u64 = 300;
+    let mut options = Options::new(version);
+    for link in [&mut options.up, &mut options.down] {
+        link.bits_per_second = 1_000_000_000;
+        link.queue = 1 << 20;
+    }
+    let settings = &mut options.client.settings;
+    settings.buffering_thresholds.per_request_receive = 64 << 10;
+    settings.buffering_thresholds.per_session_receive = LIMIT;
+    settings.events.stats = true;
+    let simulation = Simulation::new(&options);
+    let (client, server) = simulation.sessions();
+    let runtime = simulation.runtime.clone();
+    runtime.block_on(async {
+        let most = Arc::new(AtomicUsize::new(0));
+        let (events, seen) = (client.clone(), most.clone());
+        runtime.spawn(Box::pin(async move {
+            while let Ok(Some(event)) = events.next_event().await {
+                if let Event::Buffered { receive, .. } = event {
+                    seen.fetch_max(receive, Ordering::Relaxed);
+                }
+            }
+        }));
+        let payload = Bytes::from(vec![7; SIZE]);
+        let mut unread = Vec::new();
+        for _ in 0..100 {
+            let name = format!("unread {}", unread.len());
+            let (subscription, mut track) = subscribed(&client, &server, name.leak()).await;
+            unread.push(subscription);
+            let payload = payload.clone();
+            runtime.spawn(Box::pin(async move {
+                let mut stream = begin(&mut track, 0).await.unwrap();
+                // Until the session ends.
+                for id in 0.. {
+                    if stream.object(header(0, id), payload.clone()).await.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        let (mut read, mut track) = subscribed(&client, &server, "read").await;
+        runtime.sleep(2 * SECOND).await;
+        let start = runtime.now();
+        let publish = async {
+            let mut stream = begin(&mut track, 0).await.unwrap();
+            for id in 0..COUNT {
+                stream.object(header(0, id), payload.clone()).await.unwrap();
+            }
+            stream.end_of_subgroup().unwrap();
+            track.publish_done(ended()).unwrap();
+        };
+        let receive = async {
+            let mut received = 0;
+            while let Some(item) = read.next().await.unwrap() {
+                if let TrackItem::ObjectPayload { payload, .. } = item {
+                    received += payload.len();
+                }
+            }
+            received
+        };
+        let ((), received) = join(publish, receive).await;
+        assert_eq!(received as u64, COUNT * SIZE as u64);
+        let took = runtime.now() - start;
+        assert!(took < 5 * SECOND, "{took:?}");
+        println!("{took:?}, {} bytes", most.load(Ordering::Relaxed));
+        // One more item of each stream.
+        let most = most.load(Ordering::Relaxed);
+        assert!((LIMIT..LIMIT + 101 * SIZE).contains(&most), "{most}");
+        drop(unread);
+        client.close().await;
+    });
+    drop((client, server));
+    simulation.finish();
+}
+
+/// The session is over at once for everybody else, and what has come before can still be read.
+#[rstest]
+fn a_reader_that_is_later_than_the_end(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(false, true)] by_peer: bool,
+) {
+    const SIZE: usize = 100_000;
+    let simulation = Simulation::new(&Options::new(version));
+    let (client, server) = simulation.sessions();
+    let runtime = &simulation.runtime;
+    runtime.block_on(async {
+        let (mut subscription, mut track) = subscribed(&client, &server, "a").await;
+        let mut stream = begin(&mut track, 0).await.unwrap();
+        let payload = Bytes::from(vec![7; SIZE]);
+        stream.object(header(0, 0), payload).await.unwrap();
+        stream.end_of_subgroup().unwrap();
+        runtime.sleep(SECOND).await;
+        let start = runtime.now();
+        if by_peer {
+            server.close().await;
+            assert!(client.next_event().await.unwrap().is_none());
+        }
+        client.close().await;
+        assert!(client.next_request().await.unwrap().is_none());
+        assert!(runtime.now() - start < SECOND);
+        drop(client);
+        runtime.sleep(SECOND).await;
+        let mut received = 0;
+        while let Ok(Some(item)) = subscription.next().await {
+            if let TrackItem::ObjectPayload { payload, .. } = item {
+                received += payload.len();
+            }
+        }
+        assert_eq!(received, SIZE);
+    });
+    drop(server);
     simulation.finish();
 }
 

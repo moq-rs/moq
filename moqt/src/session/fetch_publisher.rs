@@ -5,14 +5,13 @@ use std::time::Instant;
 use bytes::Bytes;
 use moqp::{
     AbsoluteLocation, Command, ControlMessage, DataStreamId, FetchOk, Goaway, ObjectHeader,
-    RequestError, RequestErrorCode, RequestId, RequestUpdate, ResetStreamErrorCode, TrackItem,
+    RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, TrackItem,
 };
 
-use super::IncomingRequest;
 use super::state::Handle;
 use super::stream_publisher::{ObjectWriter, PayloadPermit};
-use super::subscription_handle::next_update;
 use super::track_publisher::begin_stream;
+use super::{RequestNotices, RequestUpdates};
 use crate::Error;
 
 /// A FETCH that we answer, from `accept` or [`accept_later`](super::IncomingRequest::accept_later)
@@ -95,12 +94,27 @@ impl FetchPublisher {
         Ok(FetchStreamPublisher { writer })
     }
 
-    /// Waits until the subscriber asks for another priority. Returns `None` when the FETCH has
-    /// ended.
+    /// Returns what the subscriber wants to change, which can only be the priority.
     ///
     /// Any answer but `accept` ends the FETCH.
-    pub async fn next_update(&mut self) -> Result<Option<IncomingRequest<RequestUpdate>>, Error> {
-        next_update(&self.handle, self.request_id).await
+    ///
+    /// Somebody has to read them: an update that waits can hold up everything else on this request.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Api`] if it was taken before.
+    pub fn take_updates(&mut self) -> Result<RequestUpdates, Error> {
+        RequestUpdates::take(&self.handle, self.request_id)
+    }
+
+    /// Returns where the peer says something about this request itself, for example that it should
+    /// be made again somewhere else.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Api`] if it was taken before.
+    pub fn take_notices(&mut self) -> Result<RequestNotices, Error> {
+        RequestNotices::take(&self.handle, self.request_id)
     }
 
     /// Asks the subscriber to fetch again from somewhere else, as

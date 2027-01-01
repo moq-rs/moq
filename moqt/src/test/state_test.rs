@@ -1,7 +1,7 @@
 //! Two sessions with their handles, and between them only the test: no driver, no
 //! transport. So it sees what the state keeps, and says when there is room.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -29,23 +29,25 @@ use crate::session::{
 };
 use crate::{Error, Runtime};
 
-const CLIENT: usize = 0;
-const SERVER: usize = 1;
+pub(super) const CLIENT: usize = 0;
+pub(super) const SERVER: usize = 1;
 /// The type of the message, in front of it.
 const REQUEST_ERROR: u8 = 0x05;
 const CANCELLED: ResetStreamErrorCode = ResetStreamErrorCode::CANCELLED;
 
-struct Side {
+pub(super) struct Side {
     inner: Arc<MoQTSessionRef>,
     /// By stream: how much the transport has got, and whether that was all.
     written: BTreeMap<StreamId, (u64, bool)>,
-    closed: Option<SessionCloseErrorCode>,
+    pub(super) closed: Option<SessionCloseErrorCode>,
+    /// The streams that this side does not read at the moment.
+    paused: BTreeSet<StreamId>,
     /// The requests of the peer that this side has answered with a REQUEST_ERROR, in order.
     refusals: Vec<StreamId>,
 }
 
-struct Pair {
-    sides: [Side; 2],
+pub(super) struct Pair {
+    pub(super) sides: [Side; 2],
     /// The transport does not say that it has sent anything.
     is_stuck: bool,
 }
@@ -60,7 +62,7 @@ fn other(stream_id: StreamId) -> StreamId {
 }
 
 impl Pair {
-    fn new(version: Version, config: &Config) -> (Self, MoQTSession, MoQTSession) {
+    pub(super) fn new(version: Version, config: &Config) -> (Self, MoQTSession, MoQTSession) {
         Self::with_modes(version, config)
     }
 
@@ -76,7 +78,7 @@ impl Pair {
             let front = if is_raw {
                 FrontEnd::raw()
             } else {
-                FrontEnd::handles(config.subscription_receive)
+                FrontEnd::handles()
             };
             let inner = Arc::new(MoQTSessionRef::new(runtime.clone(), front));
             let handle = Handle::new(inner.clone());
@@ -85,6 +87,7 @@ impl Pair {
                 inner,
                 written: BTreeMap::new(),
                 closed: None,
+                paused: BTreeSet::new(),
                 refusals: Vec::new(),
             };
             (side, handle)
@@ -109,7 +112,12 @@ impl Pair {
         (pair, client, MoQTSession::new(begun(server_handle)))
     }
 
-    fn input(&self, side: usize, input: TransportInput) {
+    /// Whether the transport says that it has sent something.
+    pub(super) fn set_stuck(&mut self, is_stuck: bool) {
+        self.is_stuck = is_stuck;
+    }
+
+    pub(super) fn input(&self, side: usize, input: TransportInput) {
         self.sides[side].inner.with(|state| {
             let input = Timed::new(state.now(), input);
             state.handle_input(input, None);
@@ -117,7 +125,7 @@ impl Pair {
     }
 
     /// Until nobody has anything to say.
-    fn run(&mut self) {
+    pub(super) fn run(&mut self) {
         while self.carry(CLIENT) | self.carry(SERVER) {}
         if !self.is_stuck {
             for side in [CLIENT, SERVER] {
@@ -177,6 +185,15 @@ impl Pair {
                     let stream_id = other(stream_id);
                     TransportInput::StopSending { stream_id, code }
                 }
+                TransportAction::SetReadable { stream_id, enabled } => {
+                    let paused = &mut self.sides[side].paused;
+                    if enabled {
+                        paused.remove(&stream_id);
+                    } else {
+                        paused.insert(stream_id);
+                    }
+                    continue;
+                }
                 TransportAction::CloseSession { code, .. } => {
                     self.sides[side].closed = Some(code);
                     TransportInput::SessionEnd { code: Some(code) }
@@ -189,28 +206,28 @@ impl Pair {
     }
 
     /// Of answers, tracks and streams that we write.
-    fn leftovers(&self, side: usize) -> [usize; 3] {
+    pub(super) fn leftovers(&self, side: usize) -> [usize; 3] {
         let inner = &self.sides[side].inner;
         inner.handles(|handles, _| handles.leftovers())
     }
 
     #[track_caller]
-    fn assert_empty(&self) {
+    pub(super) fn assert_empty(&self) {
         assert_eq!(self.leftovers(CLIENT), [0; 3]);
         assert_eq!(self.leftovers(SERVER), [0; 3]);
     }
 
     /// The task is gone, but has not closed the session.
-    fn lose_driver(&self, side: usize) {
+    pub(super) fn lose_driver(&self, side: usize) {
         self.sides[side].inner.with(SessionState::set_told);
     }
 }
 
-fn wants(name: &'static str) -> SubscribeRequest {
+pub(super) fn wants(name: &'static str) -> SubscribeRequest {
     SubscribeRequest::new(FullTrackName::new(TrackNamespace::new(["test"]), name))
 }
 
-fn next_subscribe(session: &MoQTSession) -> IncomingRequest<SubscribeRequest> {
+pub(super) fn next_subscribe(session: &MoQTSession) -> IncomingRequest<SubscribeRequest> {
     match now_or_never(session.next_request()).unwrap().unwrap() {
         Request::Subscribe(request) => request,
         request => panic!("{request:?}"),
@@ -218,7 +235,7 @@ fn next_subscribe(session: &MoQTSession) -> IncomingRequest<SubscribeRequest> {
 }
 
 /// The server publishes.
-fn subscribed(
+pub(super) fn subscribed(
     pair: &mut Pair,
     client: &MoQTSession,
     server: &MoQTSession,
@@ -236,7 +253,7 @@ fn subscribed(
     (subscription.unwrap(), track.unwrap())
 }
 
-fn begin(
+pub(super) fn begin(
     track: &mut TrackPublisher,
     group: u64,
 ) -> impl Future<Output = Result<StreamPublisher, Error>> {
@@ -244,22 +261,22 @@ fn begin(
     track.begin_subgroup(group, SubgroupIdFormat::Present(0), None, options)
 }
 
-fn header(group: u64, object: u64) -> ObjectHeader {
+pub(super) fn header(group: u64, object: u64) -> ObjectHeader {
     let mut header = ObjectHeader::new(group, object);
     header.subgroup = Some(0);
     header
 }
 
-fn ended() -> PublishDone {
+pub(super) fn ended() -> PublishDone {
     PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "")
 }
 
-fn zeros(size: usize) -> Bytes {
+pub(super) fn zeros(size: usize) -> Bytes {
     Bytes::from(vec![0; size])
 }
 
 /// The sizes of all complete objects that are there, and how many streams have ended.
-fn received(subscription: &mut SubscriptionHandle) -> (Vec<usize>, usize) {
+pub(super) fn received(subscription: &mut SubscriptionHandle) -> (Vec<usize>, usize) {
     let wakes = Arc::new(Wakes::default());
     let mut open = BTreeMap::new();
     let (mut objects, mut ended) = (Vec::new(), 0);
@@ -329,10 +346,7 @@ fn a_panic_under_the_lock_does_not_end_the_session() {
 #[test]
 fn a_session_that_nobody_wants_closes_at_once() {
     let runtime = MockRuntime::new();
-    let inner = Arc::new(MoQTSessionRef::new(
-        runtime.clone(),
-        FrontEnd::handles(1000),
-    ));
+    let inner = Arc::new(MoQTSessionRef::new(runtime.clone(), FrontEnd::handles()));
     drop(Handle::new(inner.clone()));
     let config = Config::default();
     let (version, quic) = (Version::Draft22, TransportType::Quic);
@@ -353,6 +367,7 @@ fn an_answer_that_nobody_waits_for(
 ) {
     let (mut pair, client, server) = Pair::new(version, &Config::default());
     let (mut subscription, mut track) = subscribed(&mut pair, &client, &server);
+    let mut updates = track.take_updates().unwrap();
     let wakes = Arc::new(Wakes::default());
     {
         let params = RequestUpdateParameters::default();
@@ -361,14 +376,14 @@ fn an_answer_that_nobody_waits_for(
         assert_eq!(pair.leftovers(CLIENT)[0], 1);
         pair.run();
         if is_there {
-            let update = now_or_never(track.next_update()).unwrap().unwrap();
+            let update = now_or_never(updates.next()).unwrap().unwrap();
             update.accept(RequestUpdateOk::default()).unwrap();
             pair.run();
         }
     }
     if !is_there {
         assert_eq!(pair.leftovers(CLIENT)[0], 1);
-        let update = now_or_never(track.next_update()).unwrap().unwrap();
+        let update = now_or_never(updates.next()).unwrap().unwrap();
         update.accept(RequestUpdateOk::default()).unwrap();
         pair.run();
     }
@@ -388,7 +403,6 @@ fn requests_that_end_before_anybody_has_seen_them(
         let mut subscribe = pin!(client.subscribe(wants("a")));
         assert!(wakes.poll(subscribe.as_mut()).is_pending());
         pair.run();
-        assert_eq!(pair.leftovers(SERVER)[1], 1);
     }
     pair.run();
     pair.assert_empty();
@@ -405,7 +419,9 @@ fn requests_that_end_before_anybody_has_seen_them(
     pair.run();
     drop(subscription);
     pair.run();
-    assert!(now_or_never(track.next_update()).unwrap().is_none());
+    let mut updates = track.take_updates().unwrap();
+    assert!(now_or_never(updates.next()).unwrap().is_none());
+    drop(updates);
     drop(track);
     pair.assert_empty();
 }
@@ -424,35 +440,35 @@ fn a_request_that_the_session_refuses() {
     drop((subscription, track));
 }
 
+/// What a handle has not taken stays in the core, which stops the stream.
 #[test]
 fn a_full_subscription_goes_on_when_half_of_it_is_gone() {
-    let config = Config {
-        subscription_receive: 1000,
-        ..Config::default()
-    };
+    let mut config = Config::default();
+    let thresholds = &mut config.settings.buffering_thresholds;
+    thresholds.per_request_receive = 1000;
     let (mut pair, client, server) = Pair::new(Version::Draft22, &config);
     let (mut subscription, mut track) = subscribed(&mut pair, &client, &server);
     let mut stream = now_or_never(begin(&mut track, 0)).unwrap();
     pair.run();
-    for object in 0..10 {
-        now_or_never(stream.object(header(0, object), zeros(200))).unwrap();
+    let mut written = 0;
+    while pair.sides[CLIENT].paused.is_empty() {
+        assert!(written < 2000, "{written} bytes, and it does not stop");
+        now_or_never(stream.object(header(0, written / 200), zeros(200))).unwrap();
+        written += 200;
         pair.run();
     }
-    let request_id = subscription.request_id();
-    let look = |pair: &Pair| {
-        let inner = &pair.sides[CLIENT].inner;
-        inner.handles(|handles, _| handles.buffered(request_id))
-    };
-    let (is_blocked, full) = look(&pair);
-    assert!(is_blocked && (1000..1400).contains(&full), "{full}");
-    let mut before = full;
-    while look(&pair).0 {
-        assert!(before > 500, "{before} bytes, and it still waits");
-        before = look(&pair).1;
-        now_or_never(subscription.next()).unwrap();
+    // The headers count, too.
+    assert!((600..=1000).contains(&written), "{written}");
+    let mut taken = 0;
+    while !pair.sides[CLIENT].paused.is_empty() {
+        assert!(taken < written, "nothing is left, and it still waits");
+        let item = now_or_never(subscription.next()).unwrap().unwrap();
+        if let TrackItem::ObjectPayload { payload, .. } = item {
+            taken += payload.len() as u64;
+        }
+        pair.run();
     }
-    // One item more, and it was half empty.
-    assert!((501..800).contains(&before), "{before}");
+    assert!((200..=600).contains(&taken), "{taken}");
 }
 
 /// A stream where the header of the last object fits, but not its payload.
@@ -823,7 +839,8 @@ fn nobody_waits_when_the_driver_is_gone() {
     assert!(wakes[1].poll(item.as_mut()).is_pending());
     let mut payload = pin!(stream.object(header(0, 2), zeros(1)));
     assert!(wakes[2].poll(payload.as_mut()).is_pending());
-    let mut update = pin!(track.next_update());
+    let mut updates = track.take_updates().unwrap();
+    let mut update = pin!(updates.next());
     assert!(wakes[3].poll(update.as_mut()).is_pending());
     let mut event = pin!(server.next_event());
     assert!(wakes[4].poll(event.as_mut()).is_pending());
@@ -871,6 +888,12 @@ fn a_relay_does_not_wait_when_the_driver_is_gone() {
     let output = now_or_never(relay.next()).unwrap();
     assert!(
         matches!(output, Some(SessionOutput::Event(Event::Control { .. }))),
+        "{output:?}"
+    );
+    let code = Some(ResetStreamErrorCode::SESSION_CLOSED);
+    let output = now_or_never(relay.next()).unwrap();
+    assert!(
+        matches!(&output, Some(SessionOutput::Event(Event::Cancel { code: of, .. })) if *of == code),
         "{output:?}"
     );
     assert!(now_or_never(relay.next()).is_err());
@@ -991,7 +1014,8 @@ fn a_prefix_that_changes(
         let mut update = pin!(subscription.request_update(params));
         assert!(wakes.poll(update.as_mut()).is_pending());
         pair.run();
-        let request = now_or_never(publisher.next_update()).unwrap().unwrap();
+        let mut updates = publisher.take_updates().unwrap();
+        let request = now_or_never(updates.next()).unwrap().unwrap();
         // Not before we have agreed.
         let error = publisher.namespace(&name(&["b"])).unwrap_err();
         assert!(matches!(error, Error::Api(_)), "{error:?}");
@@ -1262,20 +1286,24 @@ fn a_relay_learns_that_there_is_room() {
     let too_far_behind = Err(MoQPublishError::TooFarBehind.into());
     assert_eq!(write(begin(1)), too_far_behind);
     pair.run();
-    while let Some(output) = relay.try_next() {
-        if output == SessionOutput::HasRoom {
-            assert_eq!(write(begin(1)), too_far_behind);
-        }
+    let has_room = || {
+        let outputs = std::iter::from_fn(|| relay.try_next());
+        let is_room = |output: &SessionOutput| *output == SessionOutput::HasRoom;
+        outputs.filter(is_room).count()
+    };
+    // Nobody is told while there is none, whatever else comes in.
+    for size in 1_200..1_210 {
+        pair.input(SERVER, TransportInput::MaxDatagramSize(Some(size)));
     }
+    assert_eq!(write(begin(2)), too_far_behind);
+    assert_eq!(has_room(), 0);
     pair.is_stuck = false;
     pair.run();
-    let mut outputs = std::iter::from_fn(|| relay.try_next());
-    assert!(outputs.any(|output| output == SessionOutput::HasRoom));
+    assert_eq!(has_room(), 1);
     write(begin(1)).unwrap();
     // Nobody has to be told twice.
     pair.run();
-    let mut outputs = std::iter::from_fn(|| relay.try_next());
-    assert!(!outputs.any(|output| output == SessionOutput::HasRoom));
+    assert_eq!(has_room(), 0);
 }
 
 /// Nobody answers any more, so whoever still waits hears that.
@@ -1395,7 +1423,8 @@ fn a_relay_session_that_is_dropped_with_data(
     pair.run();
     drop(relay);
     pair.run();
-    assert!(now_or_never(track.next_update()).unwrap().is_none());
+    let mut updates = track.take_updates().unwrap();
+    assert!(now_or_never(updates.next()).unwrap().is_none());
     let error = now_or_never(stream.object(header(0, 2), zeros(1))).unwrap_err();
     assert!(
         matches!(error, Error::DeliveryCancelled(_) | Error::Closed { .. }),
@@ -1467,9 +1496,10 @@ fn nobody_is_woken_under_the_lock(
         assert!(future.poll(&mut Context::from_waker(&waker)).is_pending());
     }
     {
+        let mut updates = track.take_updates().unwrap();
         let mut answer = pin!(client.subscribe(wants("b")));
         let mut item = pin!(subscription.next());
-        let mut update = pin!(track.next_update());
+        let mut update = pin!(updates.next());
         let mut write = pin!(stream.object(header(0, 2), zeros(1)));
         let mut event = pin!(client.next_event());
         for _ in 0..if turn == Turn::Replaced { 2 } else { 1 } {

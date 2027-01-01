@@ -4,12 +4,13 @@ use bytes::Bytes;
 
 use super::context::Context;
 use super::output::Output;
-use crate::{SendPriority, StreamId, TransportAction};
+use crate::{SendPriority, Setup, StreamId, TransportAction};
 
 #[derive(Debug)]
 pub(super) struct ControlStreams {
     ours: OurStream,
     peer: PeerStream,
+    peer_setup: Option<Setup>,
     ending: Ending,
     /// The peer wants no new requests.
     goaway_received: bool,
@@ -25,9 +26,7 @@ enum OurStream {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PeerStream {
     Missing,
-    /// But its SETUP has not arrived.
     Open,
-    SetUp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +43,7 @@ impl ControlStreams {
         Self {
             ours: OurStream::Waits(vec![setup]),
             peer: PeerStream::Missing,
+            peer_setup: None,
             ending: Ending::No,
             goaway_received: false,
         }
@@ -94,11 +94,15 @@ impl ControlStreams {
     }
 
     pub(super) fn has_peer_setup(&self) -> bool {
-        self.peer == PeerStream::SetUp
+        self.peer_setup.is_some()
     }
 
-    pub(super) fn on_peer_setup(&mut self) {
-        self.peer = PeerStream::SetUp;
+    pub(super) fn peer_setup(&self) -> Option<&Setup> {
+        self.peer_setup.as_ref()
+    }
+
+    pub(super) fn on_peer_setup(&mut self, setup: Setup) {
+        self.peer_setup = Some(setup);
     }
 
     /// Both SETUPs are on their way or there.

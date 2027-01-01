@@ -5,8 +5,9 @@ use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use moqp::{
-    Command, ControlMessage, Event, Goaway, MoQPublishError, RequestId, SessionCloseErrorCode,
-    Setup, Timed, TrackData, TrackItem, TransportAction, TransportInput, Version,
+    Command, ControlMessage, Event, Goaway, MoQPublishError, Ready, RequestId,
+    SessionCloseErrorCode, Setup, Timed, TrackData, TrackItem, TransportAction, TransportInput,
+    Version,
 };
 use sansio::Protocol;
 
@@ -17,7 +18,7 @@ use crate::{Error, TransportError};
 #[derive(Debug)]
 pub(crate) struct CoreSession {
     now: Instant,
-    /// `None`: the handshake is not through, or the driver has seen the end.
+    /// `None`: the handshake is not through. It stays after its end, for what nobody has read.
     session: Option<moqp::MoQSession>,
     /// From the peer. Then the session has begun.
     setup: Option<Arc<Setup>>,
@@ -103,28 +104,64 @@ impl CoreSession {
 
     // --- From the core
 
-    /// What is about the session itself stays here. Only its end comes out, too.
-    pub(super) fn poll_event(&mut self) -> Option<Event> {
-        loop {
-            match self.session.as_mut()?.poll_event()?.message {
-                Event::Setup(setup) => self.on_setup(setup),
-                Event::Closed { code, by_peer } => {
-                    let closed = Error::Closed { code, by_peer };
-                    self.finish(self.lost.clone().map_or(closed, Error::Transport));
-                    return Some(Event::Closed { code, by_peer });
-                }
-                event => return Some(event),
-            }
+    /// What is about the session itself, which nobody has to take out of the core. Returns whether
+    /// it has just ended.
+    pub(super) fn look(&mut self) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        if self.setup.is_none()
+            && let Some(setup) = session.peer_setup()
+        {
+            let setup = setup.clone();
+            self.on_setup(setup);
+        }
+        let closed = self.session.as_ref().and_then(moqp::MoQSession::closed);
+        if let Some(Event::Closed { code, by_peer }) = closed {
+            let closed = Error::Closed { code, by_peer };
+            return self.finish(self.lost.clone().map_or(closed, Error::Transport));
+        }
+        false
+    }
+
+    /// Takes something out of the core, which may let more input through then.
+    pub(super) fn take<T>(
+        &mut self,
+        poll: impl FnOnce(&mut moqp::MoQSession) -> Option<Timed<T>>,
+    ) -> Option<T> {
+        let session = self.session.as_mut()?;
+        let (had_actions, timeout) = (session.has_actions(), session.poll_timeout());
+        let output = poll(session)?.message;
+        // If there were some, the driver knows.
+        let has_work = !had_actions && session.has_actions();
+        if has_work || session.poll_timeout() != timeout {
+            self.wake_driver();
+        }
+        Some(output)
+    }
+
+    /// What has something to take now, for somebody who takes the output by request.
+    pub(super) fn poll_ready(&mut self) -> Option<Ready> {
+        self.session.as_mut()?.poll_ready()
+    }
+
+    /// Nobody is left for this request.
+    pub(super) fn discard(&mut self, request_id: RequestId) {
+        if let Some(session) = &mut self.session {
+            session.discard(request_id);
+            self.wake_driver();
         }
     }
 
-    pub(super) fn poll_read(&mut self) -> Option<TrackData> {
-        Some(self.session.as_mut()?.poll_read()?.message)
+    pub(super) fn has_output(&self) -> bool {
+        self.session.as_ref().is_some_and(|it| it.has_output())
     }
 
-    /// Nothing but what is there will come.
-    pub(super) fn is_closed(&self) -> bool {
-        self.session.as_ref().is_none_or(|it| it.is_closed())
+    /// See `MoQSession::can_begin_stream`.
+    pub(super) fn can_begin_stream(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|it| it.can_begin_stream())
     }
 
     fn on_setup(&mut self, mut setup: Setup) {
@@ -200,8 +237,11 @@ impl CoreSession {
             by_peer: false,
         });
         self.is_told = true;
-        self.session = None;
         self.wakes.phase_changed();
+        // Without the driver, nothing more comes. An error: it has ended before.
+        if let Some(session) = &mut self.session {
+            let _ = session.close(self.now);
+        }
         is_new
     }
 

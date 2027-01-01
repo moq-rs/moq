@@ -296,6 +296,12 @@ struct Invariants {
     /// FETCHes that have their answer, and those whose stream has ended.
     answered: BTreeSet<RequestId>,
     data_ended: BTreeSet<RequestId>,
+    /// The application takes the events of a request apart from its data, so it may see the end of
+    /// the data first.
+    takes_apart: bool,
+    /// The application does things although it has not asked for events. So it may have ended what
+    /// they are about. These are the requests.
+    ended: Option<BTreeSet<RequestId>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +331,9 @@ impl Invariants {
     fn end(&mut self, request_id: RequestId) {
         let kind = self.open.remove(&request_id);
         assert!(kind.is_some(), "{request_id:?} has ended before");
+        if let Some(ended) = &mut self.ended {
+            ended.insert(request_id);
+        }
         self.answered.remove(&request_id);
         self.data_ended.remove(&request_id);
         let of_request = |(id, _): &(RequestId, _)| *id == request_id;
@@ -391,7 +400,29 @@ impl Invariants {
         }
     }
 
+    /// The application cannot expect this, but it has not asked in time.
+    fn is_late(&self, event: &Event) -> bool {
+        let request_id = match event {
+            Event::Control {
+                message: ControlMessage::RequestUpdate(update),
+                ..
+            } => update.existing_request_id,
+            Event::Control { request_id, .. } | Event::Cancel { request_id, .. } => *request_id,
+            Event::DeliveryCancelled {
+                request_id,
+                data_stream_id,
+                ..
+            } => return !self.sending.contains(&(*request_id, *data_stream_id)),
+            _ => return false,
+        };
+        let ended = self.ended.as_ref();
+        ended.is_some_and(|ended| ended.contains(&request_id))
+    }
+
     fn on_event(&mut self, event: &Event) {
+        if self.ended.is_some() && self.is_late(event) {
+            return;
+        }
         match event {
             Event::Control {
                 request_id,
@@ -425,6 +456,10 @@ impl Invariants {
                     }
                     self.end(*request_id);
                 }
+                ControlMessage::SubscribeOk(_)
+                | ControlMessage::Goaway(_)
+                | ControlMessage::PublishStateNotify(_)
+                    if self.takes_apart => {}
                 _ => assert!(self.open.contains_key(request_id), "{event:?}"),
             },
             Event::Cancel { request_id, .. } => self.end(*request_id),
@@ -485,6 +520,9 @@ impl Invariants {
             TrackItem::PublishDone(_) => {
                 // Its streams go on until they end.
                 self.open.remove(&request_id);
+                if let Some(ended) = &mut self.ended {
+                    ended.insert(request_id);
+                }
             }
             _ => {}
         }
@@ -620,13 +658,34 @@ pub(super) struct Endpoint {
     pub(super) data: Vec<TrackData>,
     /// `false`: the application does not call `poll_read`.
     pub(super) reads: bool,
+    /// `false`: the application does not ask for events either.
+    takes_events: bool,
     invariants: Invariants,
     last_output: Instant,
     last_data: Instant,
     /// Takes what waits in any order, one at a time. `None`: as a driver does.
     pub(super) drain: Option<Choices>,
+    /// Takes the output of each request apart, in any order.
+    by_request: Option<ByRequest>,
     /// Of all that came out.
     pub(super) record: Option<Record>,
+}
+
+/// An application in which each request has an owner.
+#[derive(Debug)]
+struct ByRequest {
+    order: Choices,
+    /// Who was told that there is something. Each of them takes what is its own at some time.
+    ready: BTreeSet<Ready>,
+}
+
+impl ByRequest {
+    fn new(order: Choices) -> Self {
+        Self {
+            order,
+            ready: BTreeSet::new(),
+        }
+    }
 }
 
 /// A hash over all output of a session, to compare two builds of it. It costs time, so only some
@@ -694,12 +753,20 @@ impl Endpoint {
             bidi_credit: 0,
             data: Vec::new(),
             reads: true,
+            takes_events: true,
             invariants: Invariants::default(),
             last_output: now,
             last_data: now,
             drain: None,
+            by_request: None,
             record: None,
         }
+    }
+
+    /// Each request has an owner that takes its output.
+    pub(super) fn take_by_request(&mut self, order: Choices) {
+        self.by_request = Some(ByRequest::new(order));
+        self.invariants.takes_apart = true;
     }
 
     pub(super) fn closed(&self) -> Option<(SessionCloseErrorCode, bool)> {
@@ -710,7 +777,8 @@ impl Endpoint {
     }
 
     fn check_time(&mut self, now: Instant, present: Instant) {
-        assert!(self.last_output <= now && now <= present, "{now:?}");
+        let is_in_order = self.invariants.takes_apart || self.last_output <= now;
+        assert!(is_in_order && now <= present, "{now:?}");
         self.last_output = now;
     }
 
@@ -759,6 +827,9 @@ impl Endpoint {
         if let Some(mut order) = self.drain.take() {
             self.poll_in_any_order(present, &mut actions, &mut order);
             self.drain = Some(order);
+        } else if let Some(mut owners) = self.by_request.take() {
+            self.poll_by_request(present, &mut actions, &mut owners);
+            self.by_request = Some(owners);
         } else {
             loop {
                 let mut is_idle = true;
@@ -805,10 +876,72 @@ impl Endpoint {
         }
     }
 
+    /// Until nobody has anything left to take.
+    fn poll_by_request(
+        &mut self,
+        present: Instant,
+        actions: &mut Vec<TransportAction>,
+        owners: &mut ByRequest,
+    ) {
+        loop {
+            while self.poll_action(present, actions) {}
+            assert!(!self.session.has_actions());
+            owners
+                .ready
+                .extend(std::iter::from_fn(|| self.session.poll_ready()));
+            let can_take = |ready: &&Ready| match ready {
+                Ready::Data(_) => self.reads,
+                _ => self.takes_events,
+            };
+            let ready: Vec<_> = owners.ready.iter().filter(can_take).copied().collect();
+            if ready.is_empty() {
+                break;
+            }
+            let next = ready[owners.order.next(ready.len())];
+            let event = match next {
+                Ready::Request => self.session.poll_request(),
+                Ready::SessionEvent => self.session.poll_session_event(),
+                Ready::Signal(request_id) => self.session.poll_request_event(request_id),
+                Ready::Update(request_id) => self.session.poll_request_update(request_id),
+                Ready::Data(request_id) => {
+                    match self.session.poll_request_data(request_id) {
+                        Some(data) => self.take_data(data, present),
+                        None => assert!(owners.ready.remove(&next)),
+                    }
+                    continue;
+                }
+            };
+            match event {
+                Some(event) => self.take_event(event, present),
+                None => assert!(owners.ready.remove(&next)),
+            }
+        }
+        // Nobody was forgotten. What the others do not read does not hold back the end.
+        if self.reads && self.takes_events && self.closed().is_none() {
+            assert_eq!(self.session.poll_read(), None);
+            let last = self.session.poll_event();
+            assert_eq!(
+                last.as_ref().map(|it| &it.message),
+                self.session.closed().as_ref()
+            );
+            if let Some(last) = last {
+                self.take_event(last, present);
+            }
+        }
+    }
+
     fn poll_event(&mut self, present: Instant) -> bool {
+        if !self.takes_events {
+            return false;
+        }
         let Some(event) = self.session.poll_event() else {
             return false;
         };
+        self.take_event(event, present);
+        true
+    }
+
+    fn take_event(&mut self, event: Timed<Event>, present: Instant) {
         assert_eq!(self.closed(), None, "{event:?} after `Closed`");
         if let Some(record) = &mut self.record {
             record.note(Some(event.now), &event.message);
@@ -826,7 +959,6 @@ impl Endpoint {
                 self.events.push(message);
             }
         }
-        true
     }
 
     fn poll_data(&mut self, present: Instant) -> bool {
@@ -836,7 +968,14 @@ impl Endpoint {
         let Some(data) = self.session.poll_read() else {
             return false;
         };
-        assert!(self.last_data <= data.now && data.now <= present);
+        self.take_data(data, present);
+        true
+    }
+
+    fn take_data(&mut self, data: Timed<TrackData>, present: Instant) {
+        // The times of different requests have nothing to do with each other.
+        let is_in_order = self.invariants.takes_apart || self.last_data <= data.now;
+        assert!(is_in_order && data.now <= present);
         self.last_data = data.now;
         assert_eq!(self.closed(), None, "{data:?} after `Closed`");
         if let Some(record) = &mut self.record {
@@ -844,7 +983,6 @@ impl Endpoint {
         }
         self.invariants.on_read(&data.message);
         self.data.push(data.message);
-        true
     }
 
     fn poll_action(&mut self, present: Instant, actions: &mut Vec<TransportAction>) -> bool {
@@ -930,6 +1068,13 @@ impl Solo {
     pub(super) fn input(&mut self, input: TransportInput) {
         let input = Timed::new(self.now, input);
         self.end.session.handle_read(input).unwrap();
+        self.actions.extend(self.end.poll(self.now));
+    }
+
+    /// What the application has not asked for comes when it does again.
+    pub(super) fn set_takes_events(&mut self, takes_events: bool) {
+        self.end.takes_events = takes_events;
+        self.end.invariants.ended.get_or_insert_default();
         self.actions.extend(self.end.poll(self.now));
     }
 
@@ -1028,7 +1173,7 @@ impl Solo {
         let mut frames = Vec::new();
         while !data.is_empty() {
             let mut cursor = Cursor::new(&data);
-            let raw = parse_raw_frame(&mut cursor).unwrap();
+            let (raw, _) = parse_raw_frame(&mut cursor).unwrap();
             let len = cursor.position();
             frames.push(parse_frame(self.version, context, &raw).unwrap());
             drop(data.split_to(len));
@@ -1141,6 +1286,8 @@ pub(super) struct Pair {
     pub(super) window: u64,
     /// `Written` comes when it likes, not at once.
     pub(super) late_written: bool,
+    /// No credit: nothing that a session has written on these streams arrives.
+    pub(super) withheld: BTreeSet<u64>,
     /// How often a session stopped reading a stream.
     pub(super) pauses: usize,
 }
@@ -1190,6 +1337,7 @@ impl Pair {
             hold_acknowledgements: false,
             window: u64::MAX,
             late_written: false,
+            withheld: BTreeSet::new(),
             pauses: 0,
         };
         for role in ROLES {
@@ -1328,6 +1476,20 @@ impl Pair {
 
     pub(super) fn take_data(&mut self, role: Role) -> Vec<TrackData> {
         std::mem::take(&mut self.end(role).data)
+    }
+
+    /// So many events wait for an application before the peer has to.
+    pub(super) fn limit_events(&mut self, max: usize) {
+        for end in &mut self.ends {
+            end.session.set_max_events(max);
+        }
+    }
+
+    pub(super) fn set_takes_events(&mut self, role: Role, takes_events: bool) {
+        let end = self.end(role);
+        end.takes_events = takes_events;
+        end.invariants.ended.get_or_insert_default();
+        self.collect(role);
     }
 
     /// The application reads again.
@@ -1536,6 +1698,11 @@ impl Pair {
         unreported
     }
 
+    pub(super) fn request_streams(&self) -> Vec<u64> {
+        let requests = self.streams.iter().filter(|(_, stream)| stream.bidi);
+        requests.map(|(id, _)| *id).collect()
+    }
+
     /// Of our messages on each request stream.
     pub(super) fn limit_unwritten(&mut self, max: u64) {
         for end in &mut self.ends {
@@ -1601,7 +1768,11 @@ impl Pair {
                 let half = &stream.halves[index(sender)];
                 if half.reset.is_some() && !half.done {
                     steps.push(Step::Reset(*id, sender));
-                } else if !half.done && !half.paused && (!half.data.is_empty() || half.fin) {
+                } else if !half.done
+                    && !half.paused
+                    && !self.withheld.contains(id)
+                    && (!half.data.is_empty() || half.fin)
+                {
                     steps.push(Step::Data(*id, sender));
                 }
                 if half.stop.is_some() {

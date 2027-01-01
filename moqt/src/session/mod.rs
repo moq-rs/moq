@@ -5,7 +5,6 @@
 
 mod core_session;
 mod endpoint;
-mod events;
 mod fetch_handle;
 mod fetch_publisher;
 pub(crate) mod handles;
@@ -15,11 +14,14 @@ mod raw;
 mod relay;
 mod reports;
 mod request;
+mod request_notices;
+mod request_updates;
 pub(crate) mod state;
 mod stream_publisher;
 mod subscribe_namespace_handle;
 mod subscribe_tracks_handle;
 mod subscription_handle;
+mod track;
 mod track_publisher;
 mod wakes;
 mod writers;
@@ -38,7 +40,7 @@ use self::state::{FrontEnd, Handle, MoQTSessionRef};
 use crate::Runtime;
 use crate::driver::MoQDriver;
 use crate::mode::{self, Endpoint, Mode};
-use crate::transport::{Connection, MAX_STREAMS, Transport};
+use crate::transport::{Connection, MAX_DATA_STREAMS, Transport};
 use crate::{Error, MoQUri};
 
 pub use self::fetch_handle::FetchHandle;
@@ -46,6 +48,8 @@ pub use self::fetch_publisher::{FetchPublisher, FetchStreamPublisher};
 pub use self::publish_namespace_handle::{PublishNamespaceHandle, PublishedNamespace};
 pub use self::relay::SessionOutput;
 pub use self::request::{IncomingRequest, Request};
+pub use self::request_notices::{RequestNotice, RequestNotices};
+pub use self::request_updates::RequestUpdates;
 pub use self::stream_publisher::{PayloadPermit, StreamPublisher};
 pub use self::subscribe_namespace_handle::{
     NamespaceEvent, NamespacePublishHandle, SubscribeNamespaceHandle,
@@ -67,7 +71,7 @@ pub use self::track_publisher::TrackPublisher;
 /// config.settings.setup_timeout = Duration::from_secs(10);
 /// config.setup.moqt_implementation = Some("player/1.0".into());
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct Config {
     /// What the SETUP of this side says.
@@ -77,41 +81,21 @@ pub struct Config {
     pub setup: Setup,
     /// The limits and timeouts of the session.
     ///
-    /// [`max_unread_streams`](MoQSettings::max_unread_streams) has to be below 1,024, the streams
-    /// that the peer may have open. If your transport allows fewer, it has to be below those.
+    /// [`max_unread_streams`](MoQSettings::max_unread_streams) has to be below 1,024, the
+    /// unidirectional streams that the peer may have open. If your transport allows fewer, it has to
+    /// be below those.
     pub settings: MoQSettings,
-    /// How many bytes may wait in the handle of a subscription or a FETCH. The default is 256 KiB.
-    /// A session in the mode [`Relay`](crate::mode::Relay) has no handles, so it does not use this.
-    ///
-    /// What does not fit there waits in the core, which has limits of its own in
-    /// [`settings`](Self::settings), and then the peer has to wait. When the session ends, the
-    /// handles get everything that the core still has.
-    pub subscription_receive: usize,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            setup: Setup::default(),
-            settings: MoQSettings::default(),
-            subscription_receive: 256 << 10,
-        }
-    }
 }
 
 impl Config {
     /// Creates a configuration from its two main parts.
     pub fn new(setup: Setup, settings: MoQSettings) -> Self {
-        Self {
-            setup,
-            settings,
-            ..Self::default()
-        }
+        Self { setup, settings }
     }
 
     /// Finds mistakes before anybody hears of us.
     fn check(&self, runtime: &Arc<dyn Runtime>, role: Role) -> Result<(), moqp::Error> {
-        if self.settings.max_unread_streams >= MAX_STREAMS as usize {
+        if self.settings.max_unread_streams >= MAX_DATA_STREAMS as usize {
             let reason = "max_unread_streams has to be below the streams that the peer may open";
             return Err(MoQPublishError::ApiError(reason).into());
         }
@@ -157,6 +141,10 @@ impl Config {
 /// | [`next_request`](Self::next_request) | [`Request`], what the peer wants |
 ///
 /// Such a session can be cloned.
+///
+/// What nobody has read waits in the session. That has limits, which are in [`MoQSettings`], and
+/// then the peer has to wait. Each request has a limit of its own, so that one which nobody reads
+/// does not hold up the others.
 ///
 /// # `Relay`
 ///
@@ -206,8 +194,8 @@ impl Config {
 /// Any future can be dropped at any time, for example in a `select!`. What was dropped before it
 /// was ready:
 ///
-/// - **Reading,** such as [`next_request`](Self::next_request) or [`next`](Self::next): nothing is
-///   lost, and the next call gets it.
+/// - **Reading,** such as [`next_request`](Self::next_request), [`next`](Self::next) or
+///   [`RequestUpdates::next`]: nothing is lost, and the next call gets it.
 /// - **Requests,** such as [`subscribe`](Self::subscribe): the request is cancelled. Only an update
 ///   goes on, and its answer is lost.
 /// - **Writing,** of an object or a piece of it: nothing was written. What was to be written goes
@@ -234,6 +222,8 @@ const _: () = {
     assert_send::<TrackPublisher>();
     assert_send::<StreamPublisher>();
     assert_send::<FetchHandle>();
+    assert_send::<RequestNotices>();
+    assert_send::<RequestUpdates>();
     assert_send::<FetchPublisher>();
     assert_send::<FetchStreamPublisher>();
     assert_send::<PublishNamespaceHandle>();
@@ -285,7 +275,7 @@ async fn begin(
     let front = if is_raw {
         FrontEnd::raw()
     } else {
-        FrontEnd::handles(config.subscription_receive)
+        FrontEnd::handles()
     };
     let inner = Arc::new(MoQTSessionRef::new(runtime.clone(), front));
     let handle = Handle::new(inner.clone());

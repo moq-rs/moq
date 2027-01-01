@@ -49,6 +49,6 @@ impl Host {
 
     fn events(&mut self) -> Vec<Event> {
         let events = std::iter::from_fn(|| self.output.poll_event(false));
-        events.map(|event| event.message).collect()
+        events.map(|event| event.1.message).collect()
     }
 }

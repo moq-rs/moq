@@ -1,9 +1,9 @@
 //! What comes out of a session without handles.
 
-use std::collections::VecDeque;
 use std::task::Poll;
 
 use moqp::{Command, ControlMessage, Event, RequestId, ResetStreamErrorCode, TrackItem};
+use sansio::Protocol;
 
 use super::core_session::{CoreSession, is_too_far_behind};
 use super::handles::{is_request, refusal};
@@ -11,55 +11,45 @@ use super::relay::SessionOutput;
 use super::wakes::Wakes;
 use crate::Error;
 
+/// Everything waits in the core, in order.
 #[derive(Debug, Default)]
 pub(crate) struct Raw {
-    /// As long as the session goes on, only one, and the rest waits in the core.
-    next: VecDeque<SessionOutput>,
     /// The core has refused to begin a stream.
     is_waiting: bool,
-    /// There may be room now.
+    /// There is room again, and nobody knows it yet.
     has_room: bool,
-    /// `next` stays empty from now on.
+    /// Nobody will read any more.
     is_abandoned: bool,
 }
 
 impl Raw {
-    /// Takes what comes next out of the core.
+    /// Looks at what the core has after each change.
     pub(super) fn sort(&mut self, core: &mut CoreSession) {
-        // Behind the rest comes the end, for which others wait than those who read this.
-        while self.next.is_empty() || core.is_closed() {
-            if let Some(event) = core.poll_event() {
-                match event {
-                    Event::Closed { .. } => self.finish(core.wakes()),
-                    event => self.push(core, SessionOutput::Event(event)),
-                }
-            } else if let Some(data) = core.poll_read() {
-                self.push(core, SessionOutput::Data(data));
-            } else {
-                break;
-            }
+        while self.is_abandoned
+            && let Some(output) = poll_output(core)
+        {
+            refuse(core, output);
         }
-        if !self.next.is_empty() {
+        if core.look() {
+            self.finish(core.wakes());
+        }
+        if core.has_output() {
+            core.wakes().event_received();
+        }
+        // There is one who waits, for all streams together.
+        if self.is_waiting && core.can_begin_stream() {
+            self.is_waiting = false;
+            self.has_room = true;
             core.wakes().event_received();
         }
     }
 
-    fn push(&mut self, core: &mut CoreSession, output: SessionOutput) {
-        if self.is_abandoned {
-            refuse(core, output);
-        } else {
-            self.next.push_back(output);
-        }
-    }
-
     pub(super) fn take_output(&mut self, core: &mut CoreSession) -> Option<SessionOutput> {
-        let Some(next) = self.next.pop_front() else {
-            let has_room = std::mem::take(&mut self.has_room);
-            return has_room.then_some(SessionOutput::HasRoom);
-        };
-        self.sort(core);
-        core.wake_driver(); // The peer may have waited for room.
-        Some(next)
+        if let Some(output) = poll_output(core) {
+            return Some(output);
+        }
+        let has_room = std::mem::take(&mut self.has_room);
+        has_room.then_some(SessionOutput::HasRoom)
     }
 
     /// See `Signals::event_received`.
@@ -92,26 +82,26 @@ impl Raw {
         result
     }
 
-    /// There may be room to begin a stream.
-    pub(super) fn on_room(&mut self, wakes: &mut Wakes) {
-        if std::mem::take(&mut self.is_waiting) {
-            self.has_room = true;
-            wakes.event_received();
-        }
-    }
-
     pub(super) fn finish(&mut self, wakes: &mut Wakes) {
-        wakes.event_received();
+        wakes.all_events_received();
     }
 
-    /// Nobody reads any more, and nobody will. What has come already goes before what the core
-    /// still has.
-    pub(super) fn abandon(&mut self, core: &mut CoreSession) {
+    /// Nobody reads any more, and nobody will.
+    pub(super) fn abandon(&mut self) {
         self.is_abandoned = true;
-        for output in std::mem::take(&mut self.next) {
-            refuse(core, output);
+    }
+}
+
+/// Events come first, so that an answer is there before the data that follows it.
+fn poll_output(core: &mut CoreSession) -> Option<SessionOutput> {
+    while let Some(event) = core.take(|session| session.poll_event()) {
+        // `peer_setup` and the end of `next` say these two.
+        if !matches!(event, Event::Setup(_) | Event::Closed { .. }) {
+            return Some(SessionOutput::Event(event));
         }
     }
+    core.take(|session| session.poll_read())
+        .map(SessionOutput::Data)
 }
 
 /// What nobody reads. The peer should not wait for it. An error: it does not any more.

@@ -531,7 +531,7 @@ fn messages_match_the_drafts() {
 
             let mut buf = BytesMut::new();
             write_frame(&mut buf, version, context, frame.clone()).unwrap();
-            let raw = parse_raw_frame(&mut Cursor::new(&buf.freeze())).unwrap();
+            let (raw, _) = parse_raw_frame(&mut Cursor::new(&buf.freeze())).unwrap();
             assert_eq!(raw.frame_type, frame_type, "{version:?} {frame:?}");
             assert_eq!(raw.body, body, "{version:?} {frame:?}");
         }

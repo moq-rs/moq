@@ -167,9 +167,9 @@ fn nobody_waits_for_a_task_that_is_gone() {
 #[test]
 fn reading_lets_the_peer_go_on() {
     let mut options = Options::new(Version::Draft22);
-    options.client.subscription_receive = 20_000;
     let thresholds = &mut options.client.settings.buffering_thresholds;
     thresholds.per_stream_receive = 20_000;
+    thresholds.per_request_receive = 20_000;
     options.client_transport = small_windows;
     let (simulation, client) = start(&options);
     let runtime = simulation.runtime.clone();

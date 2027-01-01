@@ -830,7 +830,7 @@ fn parse_reason(cursor: &mut Cursor<'_>) -> ParseResult<String> {
     if len > MAX_REASON_LENGTH as u64 {
         return Err(ParseError::violation("a reason is over 1,024 bytes"));
     }
-    Ok(String::from_utf8_lossy(&cursor.bytes(len)?).into_owned())
+    Ok(String::from_utf8_lossy(cursor.slice(len)?).into_owned())
 }
 
 fn write_reason(buf: &mut BytesMut, reason: &str) {
@@ -841,7 +841,7 @@ fn write_reason(buf: &mut BytesMut, reason: &str) {
     write_length_prefixed(buf, &reason.as_bytes()[..len]);
 }
 
-fn parse_string(bytes: &Bytes, error: ParseError) -> ParseResult<String> {
+fn parse_string(bytes: &[u8], error: ParseError) -> ParseResult<String> {
     match std::str::from_utf8(bytes) {
         Ok(string) => Ok(string.to_owned()),
         Err(_) => Err(error),
@@ -854,7 +854,7 @@ fn parse_uri(cursor: &mut Cursor<'_>) -> ParseResult<String> {
         return Err(ParseError::violation("a URI is over 8,192 bytes"));
     }
     parse_string(
-        &cursor.bytes(len)?,
+        cursor.slice(len)?,
         ParseError::violation("a URI is not UTF-8"),
     )
 }
@@ -1072,14 +1072,15 @@ pub(crate) struct RawFrame {
     pub(crate) body: Bytes,
 }
 
-/// `Underflow`: wait for more.
-pub(crate) fn parse_raw_frame(cursor: &mut Cursor<'_>) -> ParseResult<RawFrame> {
+/// With all bytes of the message. `Underflow`: wait for more.
+pub(crate) fn parse_raw_frame(cursor: &mut Cursor<'_>) -> ParseResult<(RawFrame, Bytes)> {
+    let start = cursor.position();
     let frame_type = cursor.varint()?;
     let len = cursor.u16()?;
-    Ok(RawFrame {
-        frame_type,
-        body: cursor.bytes(len.into())?,
-    })
+    cursor.slice(len.into())?;
+    let message = cursor.bytes_since(start);
+    let body = message.slice(message.len() - usize::from(len)..);
+    Ok((RawFrame { frame_type, body }, message))
 }
 
 /// The error is never `Underflow`.
@@ -1357,7 +1358,7 @@ fn parse_setup(cursor: &mut Cursor<'_>, version: Version) -> ParseResult<Setup> 
     let mut setup = Setup::default();
     let mut previous = 0;
     while !cursor.is_empty() {
-        match parse_key_value(cursor, &mut previous)? {
+        match parse_key_value(cursor, &mut previous, Cursor::bytes)? {
             (setup_key::PATH, PropertyValue::Bytes(value)) => {
                 set(&mut setup.path, parse_string(&value, MALFORMED_PATH)?)?;
             }

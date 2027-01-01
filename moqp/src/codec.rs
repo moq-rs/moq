@@ -3,7 +3,7 @@
 //! A decoder changes its state only when it has a complete element, so it does
 //! not matter how the transport cuts the bytes.
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::error::ParseError;
 #[cfg(test)]
@@ -19,28 +19,54 @@ use crate::{
     SessionCloseErrorCode, SubgroupIdFormat, Version,
 };
 
-/// The drafts set no limit for the properties of one object. They have to be in
-/// memory before the object can be used, so we need one.
-const MAX_OBJECT_PROPERTIES_LENGTH: u64 = 64 << 10;
-
 /// Received bytes that are not decoded yet.
+///
+/// A stream can wait for long with a few of them, and there can be many such streams. So the size
+/// of the buffer matters, and not only the length of what is in it. After `compact`, it is at most
+/// twice that length.
 #[derive(Debug, Default)]
 struct ReadBuffer {
     data: Bytes,
+    /// The whole size of the buffer that we have made for `data`. `None`: it is one of the
+    /// transport, which may be much larger.
+    size: Option<usize>,
 }
 
 impl ReadBuffer {
     /// Copies only if the last element was not complete.
     fn push(&mut self, data: Bytes) {
         if self.data.is_empty() {
-            self.data = data;
-        } else if !data.is_empty() {
-            let mut joined = match std::mem::take(&mut self.data).try_into_mut() {
-                Ok(joined) => joined,
-                Err(shared) => BytesMut::from(shared.as_ref()),
-            };
-            joined.put(data);
-            self.data = joined.freeze();
+            (self.data, self.size) = (data, None);
+            return;
+        }
+        if data.is_empty() {
+            return;
+        }
+        let len = self.data.len() + data.len();
+        let old = std::mem::take(&mut self.data);
+        let mut joined = match old.try_into_mut() {
+            Ok(own) if self.size.is_some() && own.capacity() >= len => own,
+            old => {
+                let mut joined = BytesMut::with_capacity(2 * len);
+                self.size = Some(joined.capacity());
+                match old {
+                    Ok(old) => joined.put(old),
+                    Err(old) => joined.put(old),
+                }
+                joined
+            }
+        };
+        joined.put(data);
+        self.data = joined.freeze();
+    }
+
+    /// The rest may wait for long.
+    fn compact(&mut self) {
+        let len = self.data.len();
+        if len == 0 {
+            (self.data, self.size) = (Bytes::new(), Some(0));
+        } else if self.size.is_none_or(|size| size > 2 * len) {
+            (self.data, self.size) = (Bytes::copy_from_slice(&self.data), Some(len));
         }
     }
 
@@ -56,8 +82,22 @@ impl ReadBuffer {
                 drop(self.data.split_to(read));
                 Ok(Some(value))
             }
-            Err(ParseError::Underflow) => Ok(None),
+            Err(ParseError::Underflow) => {
+                self.compact();
+                Ok(None)
+            }
             Err(error) => Err(error),
+        }
+    }
+
+    /// `is_waiting`: nobody has looked at the bytes, so they can still be in a buffer of the
+    /// transport.
+    #[cfg(test)]
+    fn check(&self, is_waiting: bool) {
+        let len = self.data.len();
+        match self.size {
+            Some(size) => assert!(size <= 2 * len, "{size} for {len} bytes"),
+            None => assert!(is_waiting || len == 0, "{len} bytes of the transport"),
         }
     }
 }
@@ -79,22 +119,18 @@ impl MoQControlCodec {
         self.buffer.push(data);
     }
 
-    /// The next complete message. Call it until it returns `None`: then less
-    /// than one message is buffered.
-    pub(crate) fn poll_raw_frame(&mut self) -> Result<Option<RawFrame>, ParseError> {
+    /// The next complete message, and all its bytes with type and length, to report it. Call it
+    /// until it returns `None`: then less than one message is buffered.
+    pub(crate) fn poll_raw_frame(&mut self) -> Result<Option<(RawFrame, Bytes)>, ParseError> {
         self.buffer.read(parse_raw_frame)
     }
 
-    /// The same, and all its bytes with type and length, to report it.
-    pub(crate) fn poll_encoded_frame(&mut self) -> Result<Option<(RawFrame, Bytes)>, ParseError> {
-        let data = self.buffer.data.clone();
-        Ok(self.poll_raw_frame()?.map(|frame| {
-            let len = data.len() - self.buffer.data.len();
-            (frame, data.slice(..len))
-        }))
+    /// Nobody reads the messages for now, although there may be some.
+    pub(crate) fn compact(&mut self) {
+        self.buffer.compact();
     }
 
-    /// The same as `poll_raw_frame`, decoded. `context` must be up to date for this very message.
+    /// The same, decoded. `context` must be up to date for this very message.
     #[cfg(test)]
     pub(crate) fn poll_frame(
         &mut self,
@@ -102,13 +138,18 @@ impl MoQControlCodec {
         context: StreamContext,
     ) -> Result<Option<Frame>, ParseError> {
         self.poll_raw_frame()?
-            .map(|frame| parse_frame(version, context, &frame))
+            .map(|(frame, _)| parse_frame(version, context, &frame))
             .transpose()
     }
 
     /// Bytes of an incomplete message.
     pub(crate) fn buffered(&self) -> usize {
         self.buffer.data.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check(&self, is_waiting: bool) {
+        self.buffer.check(is_waiting);
     }
 }
 
@@ -207,6 +248,8 @@ pub(crate) struct MoQObjectStreamCodec {
     group_order: GroupOrder,
     /// Bytes of the current object that are still to come.
     payload: u64,
+    /// See `MoQSettings::max_object_properties`.
+    max_properties: usize,
 }
 
 #[derive(Debug)]
@@ -220,9 +263,10 @@ enum DecoderState {
 }
 
 impl MoQObjectStreamCodec {
-    pub(crate) fn new(version: Version) -> Self {
+    pub(crate) fn new(version: Version, max_properties: usize) -> Self {
         Self {
             version,
+            max_properties,
             buffer: ReadBuffer::default(),
             state: DecoderState::Start,
             group_order: GroupOrder::OldestFirst,
@@ -252,17 +296,17 @@ impl MoQObjectStreamCodec {
         match &mut self.state {
             DecoderState::Start => self.parse_header(),
             DecoderState::Padding => {
-                self.buffer.data.clear();
+                self.clear();
                 Ok(None)
             }
             DecoderState::Setup => Ok(None),
             DecoderState::Objects(state) => {
-                let version = self.version;
+                let (version, max_properties) = (self.version, self.max_properties);
                 // Read with a copy of the state, so an underflow changes nothing.
                 let mut next = *state;
                 let item = self
                     .buffer
-                    .read(|cursor| parse_object(cursor, version, &mut next))?;
+                    .read(|cursor| parse_object(cursor, version, max_properties, &mut next))?;
                 if let Some(item) = &item {
                     *state = next;
                     if let ObjectStreamItem::Object { length, .. } = item {
@@ -278,7 +322,10 @@ impl MoQObjectStreamCodec {
         let mut cursor = Cursor::new(&self.buffer.data);
         let header = match parse_stream_header(&mut cursor) {
             Ok(header) => header,
-            Err(ParseError::Underflow) => return Ok(None),
+            Err(ParseError::Underflow) => {
+                self.buffer.compact();
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         };
         let read = cursor.position();
@@ -299,11 +346,15 @@ impl MoQObjectStreamCodec {
     fn take_payload(&mut self) -> Option<ObjectStreamItem> {
         let data = &mut self.buffer.data;
         if data.is_empty() {
+            self.buffer.compact();
             return None;
         }
         let len = usize::try_from(self.payload).map_or(data.len(), |left| left.min(data.len()));
         self.payload -= len as u64;
-        Some(ObjectStreamItem::Payload(data.split_to(len)))
+        // A copy: see `Cursor`.
+        let payload = Bytes::copy_from_slice(&data[..len]);
+        data.advance(len);
+        Some(ObjectStreamItem::Payload(payload))
     }
 
     /// The peer ended the stream, and `poll_item` returned `None`.
@@ -317,9 +368,24 @@ impl MoQObjectStreamCodec {
         }
     }
 
+    /// Nobody reads the objects for now, although there may be some.
+    pub(crate) fn compact(&mut self) {
+        self.buffer.compact();
+    }
+
+    /// Nobody will ever read the rest.
+    pub(crate) fn clear(&mut self) {
+        self.buffer = ReadBuffer::default();
+    }
+
     /// Bytes that are not decoded yet.
     pub(crate) fn buffered(&self) -> usize {
         self.buffer.data.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check(&self, is_waiting: bool) {
+        self.buffer.check(is_waiting);
     }
 
     /// The bytes that were not decoded, to give them to a `MoQControlCodec`.
@@ -331,6 +397,7 @@ impl MoQObjectStreamCodec {
 fn parse_object(
     cursor: &mut Cursor<'_>,
     version: Version,
+    max_properties: usize,
     state: &mut StreamState,
 ) -> Result<ObjectStreamItem, ParseError> {
     match state {
@@ -345,7 +412,7 @@ fn parse_object(
                 Some(prior) => add_id(prior, delta)?,
             };
             let extensions = if header.has_extensions {
-                parse_object_properties(cursor)?
+                parse_object_properties(cursor, max_properties)?
             } else {
                 Extensions::new()
             };
@@ -426,7 +493,7 @@ fn parse_object(
                 prior_priority.ok_or(no_prior)?
             };
             let extensions = if has(fetch_bit::PROPERTIES) {
-                parse_object_properties(cursor)?
+                parse_object_properties(cursor, max_properties)?
             } else {
                 Extensions::new()
             };
@@ -469,9 +536,11 @@ fn next_group(order: GroupOrder, prior: u64, delta: u64) -> Result<u64, ParseErr
     .ok_or(ParseError::violation("a Group ID is out of range"))
 }
 
-fn parse_object_properties(cursor: &mut Cursor<'_>) -> Result<Extensions, ParseError> {
+/// The drafts set no limit for them. They have to be in memory before the object can be used, so
+/// we need one.
+fn parse_object_properties(cursor: &mut Cursor<'_>, max: usize) -> Result<Extensions, ParseError> {
     let len = cursor.varint()?;
-    if len > MAX_OBJECT_PROPERTIES_LENGTH {
+    if len > max as u64 {
         return Err(ParseError::Invalid {
             code: SessionCloseErrorCode::INTERNAL_ERROR,
             reason: "the properties of an object are over our limit",

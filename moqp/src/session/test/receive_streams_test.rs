@@ -8,8 +8,8 @@ use crate::session::receive_streams::{
     DataHeader, Ended, FetchData, ReceiveStreams, Selection, TrackState,
 };
 use crate::{
-    BeginSubgroupOptions, FullTrackName, ObjectHeader, RequestId, ResetStreamErrorCode,
-    SubgroupIdFormat, TrackItem, TrackNamespace,
+    BeginSubgroupOptions, BufferingThresholds, FullTrackName, ObjectHeader, RequestId,
+    ResetStreamErrorCode, SubgroupIdFormat, TrackItem, TrackNamespace,
 };
 
 const A: RequestId = RequestId::Local(0);
@@ -25,7 +25,7 @@ struct Receiver {
 impl Receiver {
     fn new() -> Self {
         let host = Host::new();
-        let receive = ReceiveStreams::new(host.context.now());
+        let receive = ReceiveStreams::new(host.context.now(), &BufferingThresholds::default());
         Self { host, receive }
     }
 
@@ -63,7 +63,7 @@ impl Receiver {
         object.subgroup = Some(0);
         writer.write_object(&mut bytes, &object, 3).unwrap();
         bytes.extend_from_slice(b"abc");
-        let mut codec = MoQObjectStreamCodec::new(version);
+        let mut codec = MoQObjectStreamCodec::new(version, 64 << 10);
         codec.push(bytes.freeze());
         let item = codec.poll_item().unwrap();
         let Some(ObjectStreamItem::Header(StreamHeader::Subgroup(header))) = item else {

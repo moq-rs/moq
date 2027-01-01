@@ -11,17 +11,19 @@
 //!
 //! Many methods return [`Ended`]: the end of a request may have waited for that.
 
+mod data_queues;
 mod data_stream;
 mod expected_fetch;
 mod held_datagrams;
 mod queue;
 mod tracks;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
+use self::data_queues::DataQueues;
 pub(super) use self::data_stream::DataHeader;
 use self::data_stream::DataStream;
 use self::expected_fetch::FetchKind;
@@ -31,15 +33,14 @@ use self::held_datagrams::{HeldDatagram, HeldDatagrams};
 pub(crate) use self::held_datagrams::{
     MAX_HELD_DATAGRAM_ALIASES, MAX_HELD_DATAGRAM_BYTES, MAX_HELD_DATAGRAMS,
 };
-use self::queue::{PausedData, QueuedData};
 use self::tracks::{Destination, ReceivedTrack, TrackAliases};
 pub(super) use self::tracks::{Selection, TrackState};
 use super::context::Context;
 use super::output::Output;
 use crate::timers::TimerId;
 use crate::{
-    AbsoluteLocation, FullTrackName, MoQStatsEvent, ObjectHeader, RequestId, ResetStreamErrorCode,
-    StreamId, TrackItem, TrackProperties, to_fetch_range,
+    AbsoluteLocation, BufferingThresholds, FullTrackName, MoQStatsEvent, ObjectHeader, RequestId,
+    ResetStreamErrorCode, StreamId, TrackItem, TrackProperties, to_fetch_range,
 };
 
 /// Streams with data that nobody can take yet, whether they have ended or not. `BufferingThresholds`
@@ -62,12 +63,14 @@ pub(super) struct ReceiveStreams {
     held_streams: Vec<StreamId>,
     held_datagrams: HeldDatagrams,
 
-    /// What the application can take now.
-    queue: VecDeque<QueuedData>,
-    /// The application does not take their data now. They may have ended.
-    paused_requests: BTreeMap<RequestId, PausedData>,
+    /// What waits for the application, also of requests that have ended.
+    queues: DataQueues,
     /// Not taken by the application yet.
     received_bytes: usize,
+    /// Objects on open streams that have only begun.
+    undecoded_bytes: usize,
+    /// `Event::Buffered` has said so.
+    is_full_of_undecoded: bool,
     /// `Event::Buffered` has said so.
     is_full: bool,
     /// We stopped reading them.
@@ -92,7 +95,7 @@ pub(super) enum Ended {
 }
 
 impl ReceiveStreams {
-    pub(super) fn new(now: Instant) -> Self {
+    pub(super) fn new(now: Instant, limits: &BufferingThresholds) -> Self {
         Self {
             tracks: BTreeMap::new(),
             fetches: BTreeMap::new(),
@@ -102,9 +105,10 @@ impl ReceiveStreams {
             next_data_stream_id: 0,
             held_streams: Vec::new(),
             held_datagrams: HeldDatagrams::default(),
-            queue: VecDeque::new(),
-            paused_requests: BTreeMap::new(),
+            queues: DataQueues::new(limits.per_request_receive),
             received_bytes: 0,
+            undecoded_bytes: 0,
+            is_full_of_undecoded: false,
             is_full: false,
             paused_streams: BTreeSet::new(),
             unread_streams: BTreeSet::new(),
@@ -283,11 +287,7 @@ impl ReceiveStreams {
         request_id: RequestId,
         code: ResetStreamErrorCode,
     ) {
-        // Its end was an event, not data.
-        let paused = self.paused_requests.get(&request_id);
-        if paused.is_some_and(PausedData::is_empty) {
-            self.paused_requests.remove(&request_id);
-        }
+        self.queues.on_request_ended(request_id);
         self.fetches.remove(&request_id);
         let Some(track) = self.tracks.remove(&request_id) else {
             return;
@@ -296,7 +296,14 @@ impl ReceiveStreams {
             return;
         };
         if self.aliases.remove(alias, request_id) {
-            for stream_id in track.open_streams {
+            // Also those that came when it took no more.
+            let mut streams = track.open_streams;
+            for (stream_id, stream) in &self.streams {
+                if stream.alias() == Some(alias) {
+                    streams.insert(*stream_id);
+                }
+            }
+            for stream_id in streams {
                 self.stop_data_stream(context, output, stream_id, code);
             }
             self.end_alias(context, output, alias);
@@ -470,8 +477,7 @@ impl ReceiveStreams {
         for request_id in self.requests_of(Some(alias)) {
             let track = self.tracks.get(&request_id);
             if track.is_some_and(|track| track.takes(&header)) {
-                let paused = self.paused_requests.get(&request_id);
-                if paused.is_some_and(|paused| paused.bytes >= limits.per_stream_receive) {
+                if self.queues.bytes(request_id) >= limits.per_request_receive {
                     // It must not take the room of the others.
                     self.stats(context, output, request_id, MoQStatsEvent::DatagramDropped);
                     continue;
@@ -515,12 +521,12 @@ impl ReceiveStreams {
 
     /// Whether the application has to read before it can know the end of the session.
     pub(super) fn has_data(&self) -> bool {
-        !self.queue.is_empty()
+        !self.queues.is_empty()
     }
 
     /// The application has paused the request, which may have ended since.
     pub(super) fn is_paused(&self, request_id: RequestId) -> bool {
-        self.paused_requests.contains_key(&request_id)
+        self.queues.is_blocked(request_id)
     }
 
     fn add_bytes(&mut self, output: &mut Output, bytes: usize) {
@@ -565,9 +571,10 @@ impl ReceiveStreams {
             ("held streams", self.held_streams.len()),
             ("expected FETCHes", self.expected_fetches.len()),
             ("received bytes", self.received_bytes),
+            ("undecoded bytes", self.undecoded_bytes),
             ("paused streams", self.paused_streams.len()),
             ("unread streams", self.unread_streams.len()),
-            ("paused requests", self.paused_requests.len()),
+            ("queues", self.queues.len()),
         ]
     }
 
@@ -584,22 +591,25 @@ impl ReceiveStreams {
     /// Adds up again what is counted as it goes.
     #[cfg(test)]
     pub(super) fn check(&self) {
-        let mut total = 0;
+        let (mut total, mut undecoded) = (0, 0);
         let mut of_streams: BTreeMap<StreamId, usize> = BTreeMap::new();
         for (stream_id, stream) in &self.streams {
             let waiting = stream.waiting();
             total += waiting;
-            of_streams.insert(*stream_id, waiting);
+            undecoded += stream.undecoded;
+            stream.codec.check(!stream.is_started);
             assert_eq!(stream.paused, self.paused_streams.contains(stream_id));
             if let Some(since) = stream.unread_since {
                 assert!(self.unread_streams.contains(&(since, *stream_id)));
             }
+            // Otherwise nobody would ever read it again.
+            assert!(
+                !stream.paused || stream.bytes > 0 || self.waits_for_requests(stream),
+                "{stream_id:?}"
+            );
         }
-        for paused in self.paused_requests.values() {
-            paused.check();
-        }
-        let paused = self.paused_requests.values().flat_map(|it| &it.queue);
-        for queued in self.queue.iter().chain(paused) {
+        self.queues.check();
+        for queued in self.queues.iter() {
             total += queued.bytes;
             let stream = queued.stream_id.and_then(|id| of_streams.get_mut(&id));
             if let Some(bytes) = stream {
@@ -607,6 +617,7 @@ impl ReceiveStreams {
             }
         }
         assert_eq!(self.received_bytes, total);
+        assert_eq!(self.undecoded_bytes, undecoded);
         for (stream_id, bytes) in of_streams {
             assert_eq!(self.streams[&stream_id].bytes, bytes, "{stream_id:?}");
         }

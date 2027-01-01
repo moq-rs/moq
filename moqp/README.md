@@ -161,8 +161,13 @@ A peer says in its SETUP how many ranges it takes. If it takes none, a request w
 
 - **Whatever the peer sends, there is no panic.** It is no `Err` for the caller either: the session
   answers with an error, or closes with the code that the draft names.
-- **Every buffer has a limit,** in `MoQSettings`. When one is full, the peer has to wait, or the request
-  ends.
+- **Every buffer has a limit,** in `MoQSettings`, whose documentation says how much memory a session can
+  need. When one is full, the peer has to wait, or the request ends.
+- **What comes out has its own memory.** To keep one small object does not keep a large buffer of the
+  transport.
+- **Each request can have an owner.** `poll_ready` says which request has something, and
+  `poll_request_event`, `poll_request_update` and `poll_request_data` give it. So no queues are needed
+  behind the session. `poll_event` and `poll_read` give the same in its order.
 - **One slow subscription does not hold up the others.** The peer may only open so many streams. When
   too many of them wait for a subscription that nobody reads, the oldest ones are given up.
 - **Equal requests get equal shares,** by the number of bytes, whether they have one long stream or many

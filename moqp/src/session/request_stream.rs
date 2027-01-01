@@ -10,9 +10,10 @@ use crate::error::ParseError;
 use crate::framer::RawFrame;
 use crate::{Direction, ResetStreamErrorCode, SendPriority, StreamId, TransportAction};
 
-/// Bytes of messages that wait until we have answered what came before them.
-/// The largest message fits.
-pub(crate) const MAX_UNREAD_REQUEST_BYTES: usize = 128 << 10;
+/// Bytes of messages that wait until we have answered what came before them, or until the
+/// application has read it. Not even one large message has to fit: when they can be read, the
+/// stream goes on.
+pub(crate) const MAX_UNREAD_REQUEST_BYTES: usize = 16 << 10;
 
 /// Bytes of our messages that the transport has not accepted. Above that, we send no update, and
 /// read none that would need an answer.
@@ -198,7 +199,8 @@ impl RequestStream {
     }
 
     #[cfg(test)]
-    pub(super) fn check(&self, context: &Context) {
+    pub(super) fn check(&self, context: &Context, is_waiting: bool) {
+        self.codec.check(is_waiting);
         let max = context.max_unwritten_request_bytes();
         // In between, it depends on what was before.
         let least = if self.is_behind { max / 2 + 1 } else { 0 };
@@ -220,6 +222,11 @@ impl RequestStream {
         self.receiving == Receiving::Ended
     }
 
+    /// Nobody reads the next message for now.
+    pub(super) fn compact(&mut self) {
+        self.codec.compact();
+    }
+
     /// Bytes that are no message yet, or that nobody has read.
     pub(super) fn buffered(&self) -> usize {
         self.codec.buffered()
@@ -230,7 +237,7 @@ impl RequestStream {
         context: &Context,
         output: &mut Output,
     ) -> Result<Option<RawFrame>, ParseError> {
-        let Some((raw, message)) = self.codec.poll_encoded_frame()? else {
+        let Some((raw, message)) = self.codec.poll_raw_frame()? else {
             return Ok(None);
         };
         if let Some(stream_id) = self.stream_id() {
@@ -241,6 +248,9 @@ impl RequestStream {
 
     /// Stops reading if too much waits, and goes on when the messages may be read.
     pub(super) fn limit(&mut self, context: &Context, output: &mut Output, may_read: bool) {
+        if !may_read {
+            self.codec.compact();
+        }
         let is_full = !may_read && self.codec.buffered() >= MAX_UNREAD_REQUEST_BYTES;
         match self.receiving {
             Receiving::Open if is_full => {

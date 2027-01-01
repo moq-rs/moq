@@ -1,6 +1,6 @@
 //! REQUEST_UPDATE and its answers (9.5), for every request but TRACK_STATUS.
 
-use super::bidi_stream_control::{Request, Track, check_our_tokens};
+use super::bidi_stream_control::{Request, Track, check_our_tokens, to_request_error};
 use super::namespaces::check_requested_namespace;
 use super::receive_streams::ExpectedFetch;
 use super::{MoQSession, api_error};
@@ -167,11 +167,8 @@ impl MoQSession {
             self.receive
                 .forget_empty_fill(request_id, update.request_id, ok.largest);
         }
-        if let Some(request_id) = update.request_id {
-            self.emit(Event::Control {
-                request_id,
-                message: ControlMessage::RequestUpdateOk(ok),
-            });
+        if let Some(update_id) = update.request_id {
+            self.emit_update_answer(request_id, update_id, ControlMessage::RequestUpdateOk(ok));
         }
         // A FETCH may have ended before.
         self.check_fetch_received(request_id);
@@ -182,11 +179,8 @@ impl MoQSession {
         let Some(update) = self.next_sent_update(request_id) else {
             return self.violation("a REQUEST_ERROR without a request");
         };
-        if let Some(request_id) = update.request_id {
-            self.emit(Event::Control {
-                request_id,
-                message: ControlMessage::RequestError(error),
-            });
+        if let Some(update_id) = update.request_id {
+            self.emit_update_answer(request_id, update_id, error.into());
         }
         self.end_after_failed_update(request_id);
     }
@@ -195,8 +189,9 @@ impl MoQSession {
     pub(super) fn fail_sent_updates(&mut self, request_id: RequestId) {
         while let Some(update) = self.next_sent_update(request_id) {
             if let Some(update_id) = update.request_id {
-                let reason = "the request has ended";
-                self.emit_request_error(update_id, ResetStreamErrorCode::CANCELLED, reason);
+                let code = to_request_error(ResetStreamErrorCode::CANCELLED);
+                let error = RequestError::new(code, "the request has ended");
+                self.emit_update_answer(request_id, update_id, error.into());
             }
         }
     }

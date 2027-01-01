@@ -13,8 +13,8 @@ use super::context::Context;
 use crate::event_queue::EventQueue;
 use crate::timers::{TimerId, Timers};
 use crate::{
-    DataStreamId, Direction, Event, FlowControlState, MoQStatsEvent, RequestId,
-    SessionCloseErrorCode, StreamId, Timed, TransportAction,
+    ControlMessage, DataStreamId, Direction, Event, FlowControlState, MoQStatsEvent, Ready,
+    RequestId, SessionCloseErrorCode, StreamId, Timed, TransportAction,
 };
 
 #[derive(Debug, Default)]
@@ -27,6 +27,7 @@ pub(super) struct Output {
     /// changed.
     unsent: usize,
     unread: usize,
+    undecoded: usize,
 }
 
 #[derive(Debug, Default)]
@@ -35,13 +36,13 @@ enum State {
     Open,
     /// The transport hears nothing more from us. The application is told how everything ends.
     Ending,
-    /// `Event::Closed` waits for all the others and for the data.
-    Closing {
+    /// In order, `Event::Closed` waits for all the others and for the data.
+    Closed {
         at: Instant,
         code: SessionCloseErrorCode,
         by_peer: bool,
+        is_polled: bool,
     },
-    Closed,
 }
 
 impl Output {
@@ -79,10 +80,31 @@ impl Output {
         self.actions.pop_front()
     }
 
+    pub(super) fn has_actions(&self) -> bool {
+        !self.actions.is_empty()
+    }
+
     // --- To the application
 
     pub(super) fn emit(&mut self, context: &Context, event: Event) {
-        self.events.push(Timed::new(context.now(), event));
+        let owner = match &event {
+            Event::Control {
+                message: ControlMessage::RequestUpdate(update),
+                ..
+            } => Some(update.existing_request_id),
+            Event::Control { request_id, .. }
+            | Event::Cancel { request_id, .. }
+            | Event::FlowControl { request_id, .. }
+            | Event::DeliveryCancelled { request_id, .. } => Some(*request_id),
+            _ => None,
+        };
+        self.events.push(Timed::new(context.now(), event), owner);
+    }
+
+    /// `owner`: the request that the event belongs to, if it names another one.
+    pub(super) fn emit_to(&mut self, context: &Context, owner: RequestId, event: Event) {
+        let event = Timed::new(context.now(), event);
+        self.events.push(event, Some(owner));
     }
 
     /// One that the application can do without. The caller has looked at `EventSettings`.
@@ -154,6 +176,11 @@ impl Output {
         self.unread = bytes;
     }
 
+    /// Bytes of objects that are not complete enough to be read.
+    pub(super) fn set_undecoded(&mut self, bytes: usize) {
+        self.undecoded = bytes;
+    }
+
     #[cfg(test)]
     pub(super) fn buffered(&self) -> (usize, usize) {
         (self.unsent, self.unread)
@@ -165,6 +192,7 @@ impl Output {
             let event = Event::Buffered {
                 send: self.unsent,
                 receive: self.unread,
+                undecoded: self.undecoded,
             };
             self.emit_optional(context, event);
         }
@@ -172,17 +200,113 @@ impl Output {
 
     /// `is_last`: no data waits for the application. `Event::Closed` is the last thing that it
     /// sees.
-    pub(super) fn poll_event(&mut self, is_last: bool) -> Option<Timed<Event>> {
+    ///
+    /// With the request that it belongs to.
+    pub(super) fn poll_event(
+        &mut self,
+        is_last: bool,
+    ) -> Option<(Option<RequestId>, Timed<Event>)> {
         if let Some(event) = self.events.pop() {
             return Some(event);
         }
-        match self.state {
-            State::Closing { at, code, by_peer } if is_last => {
-                self.state = State::Closed;
-                Some(Timed::new(at, Event::Closed { code, by_peer }))
-            }
-            _ => None,
+        if let State::Closed { at, is_polled, .. } = &mut self.state
+            && is_last
+            && !std::mem::replace(is_polled, true)
+        {
+            let at = *at;
+            return self.closed().map(|closed| (None, Timed::new(at, closed)));
         }
+        None
+    }
+
+    /// Whether an event is there, or the end that nobody has seen.
+    pub(super) fn has_output(&self) -> bool {
+        let is_unseen = matches!(
+            self.state,
+            State::Closed {
+                is_polled: false,
+                ..
+            }
+        );
+        is_unseen || !self.events.is_empty()
+    }
+
+    // --- The same by request
+
+    pub(super) fn poll_ready(&mut self) -> Option<Ready> {
+        self.events.pop_ready()
+    }
+
+    /// `Err`: this request is over already.
+    pub(super) fn poll_request(&mut self) -> Option<Result<Timed<Event>, RequestId>> {
+        self.events.pop_opening()
+    }
+
+    pub(super) fn poll_session_event(&mut self) -> Option<Timed<Event>> {
+        self.events.pop_common()
+    }
+
+    pub(super) fn poll_request_event(&mut self, request_id: RequestId) -> Option<Timed<Event>> {
+        self.events.pop_signal(request_id)
+    }
+
+    pub(super) fn poll_request_update(&mut self, request_id: RequestId) -> Option<Timed<Event>> {
+        self.events.pop_update(request_id)
+    }
+
+    /// Returns the events that the application does not see.
+    pub(super) fn discard(&mut self, request_id: RequestId) -> Vec<Timed<Event>> {
+        self.events.discard(request_id)
+    }
+
+    /// `false`: there were none.
+    pub(super) fn drop_dead_updates(&mut self) -> bool {
+        self.events.drop_dead_updates()
+    }
+
+    /// So many events wait that the peer has to wait too.
+    pub(super) fn is_full_of_events(&self) -> bool {
+        self.events.is_full()
+    }
+
+    pub(super) fn has_events(&self, request_id: RequestId) -> bool {
+        self.events.has_events(request_id)
+    }
+
+    /// Whether a request of the peer waits that the application has not seen.
+    pub(super) fn has_new_requests(&self) -> bool {
+        self.events.has_openings()
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiting_events(&self) -> usize {
+        self.events.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_max_events(&mut self, max: usize) {
+        self.events.set_max_events(max);
+    }
+
+    pub(super) fn on_request_ended(&mut self, request_id: RequestId) {
+        self.events.on_request_ended(request_id);
+    }
+
+    pub(super) fn closed(&self) -> Option<Event> {
+        match self.state {
+            State::Closed { code, by_peer, .. } => Some(Event::Closed { code, by_peer }),
+            State::Open | State::Ending => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn leftovers(&self) -> Vec<(&'static str, usize)> {
+        self.events.leftovers()
+    }
+
+    #[cfg(test)]
+    pub(super) fn check(&self) {
+        self.events.check();
     }
 
     // --- To the host
@@ -196,6 +320,11 @@ impl Output {
         if !self.is_closed() {
             self.timers.arm(id, at);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn timers(&self) -> impl Iterator<Item = TimerId> {
+        self.timers.armed()
     }
 
     pub(super) fn cancel(&mut self, id: TimerId) {
@@ -229,10 +358,11 @@ impl Output {
 
     /// The application has been told about everything but this.
     pub(super) fn finish(&mut self, context: &Context, code: SessionCloseErrorCode, by_peer: bool) {
-        self.state = State::Closing {
+        self.state = State::Closed {
             at: context.now(),
             code,
             by_peer,
+            is_polled: false,
         };
     }
 }

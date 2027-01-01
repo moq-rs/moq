@@ -186,7 +186,8 @@ fn a_cancelled_subscription_sends_no_more_data(#[values(Draft18, Draft22)] versi
             let mut header = ObjectHeader::new(0, id);
             header.subgroup = Some(0);
             if let Err(error) = stream.object(header, payload.clone()).await {
-                assert_eq!(track.next_update().await.unwrap().map(drop), None);
+                let mut updates = track.take_updates().unwrap();
+                assert_eq!(updates.next().await.unwrap().map(drop), None);
                 return error;
             }
         }

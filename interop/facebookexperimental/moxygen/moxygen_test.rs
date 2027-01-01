@@ -24,11 +24,11 @@ use tokio::sync::mpsc;
 use moqx::chat::{Chat, ChatEvent, Person};
 use moqx::forwarder::Forwarder;
 use util::{
-    Certificate, Filtered, IS_WEB_TRANSPORT, Mode, Namespaces, Object, Peer, Receiver, RelayServer,
-    Server, connect, connect_with, drafts, ensure_no_filters_go_to, fetch_all, fetch_filtered,
-    fetchable, forward, free_port, in_time, little_room, many_streams, programs, publish,
-    publish_and_pause, publish_to, serve_fetch, serve_next, subscribe_filtered, test_track,
-    track_name, write_range,
+    Certificate, Filtered, IS_WEB_TRANSPORT, Mode, Namespaces, Object, OpenTrack, Peer, Receiver,
+    RelayServer, Server, connect, connect_with, drafts, ensure_no_filters_go_to, fetch_all,
+    fetch_filtered, fetchable, forward, free_port, in_time, little_room, many_streams, programs,
+    publish, publish_and_pause, publish_to, serve_fetch, serve_next, subscribe_filtered,
+    test_track, track_name, write_range,
 };
 
 /// The best one first.
@@ -800,7 +800,7 @@ async fn relay_with_many_subscribers(
         let relay = TheirServer::relay(BOTH)?;
         let publisher = relay.connect(RELAY_PATH).await?;
         let request = PublishRequest::new(track_name());
-        let mut track = publisher.publish(request).await?;
+        let mut track = OpenTrack::from(publisher.publish(request).await?);
         let mut subscriptions = Vec::new();
         let mut clients = Vec::new();
         let subscribe = async {
@@ -816,7 +816,7 @@ async fn relay_with_many_subscribers(
         };
         // Until all of them are there, the publisher has nothing.
         let answer = async {
-            while let Some(update) = track.next_update().await? {
+            while let Some(update) = track.updates.next().await? {
                 update.accept(RequestUpdateOk::default())?;
             }
             anyhow::Ok(())
@@ -2277,7 +2277,8 @@ async fn our_relay_between_us_and_them(
     in_time(async {
         let relay = RelayServer::new(BOTH)?;
         let publisher = relay.connect_with(&[from]).await?;
-        let mut track = publisher.publish(PublishRequest::new(track_name())).await?;
+        let track = publisher.publish(PublishRequest::new(track_name())).await?;
+        let mut track = OpenTrack::from(track);
         let mut clients = Vec::new();
         for (version, is_web_transport) in [
             (Version::Draft18, IS_WEB_TRANSPORT),
@@ -2290,7 +2291,7 @@ async fn our_relay_between_us_and_them(
         // At draft 22, the first one says that nobody wants the track yet.
         let mut is_wanted = false;
         while !is_wanted {
-            let update = track.next_update().await?.context("no update")?;
+            let update = track.updates.next().await?.context("no update")?;
             is_wanted = update.params.forward == Some(true);
             update.accept(RequestUpdateOk::default())?;
         }

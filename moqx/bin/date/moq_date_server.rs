@@ -132,9 +132,10 @@ impl DatePublisher {
 
     /// Until the subscriber has enough.
     async fn run(mut self) -> Result<(), Error> {
+        let mut updates = self.track.take_updates()?;
         loop {
             tokio::select! {
-                update = self.track.next_update() => match update? {
+                update = updates.next() => match update? {
                     Some(update) => self.on_update(update)?,
                     None => return Ok(()),
                 },

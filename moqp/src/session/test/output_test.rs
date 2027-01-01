@@ -18,7 +18,7 @@ fn closed_comes_once_and_behind_everything_else() {
     assert!(host.output.is_closed());
     // Data that waits goes first.
     assert_eq!(host.events(), [cancel]);
-    let closed = host.output.poll_event(true).map(|event| event.message);
+    let closed = host.output.poll_event(true).map(|event| event.1.message);
     let by_peer = true;
     assert_eq!(
         closed,
@@ -37,7 +37,7 @@ fn closed_has_the_time_of_the_end() {
     host.output.end();
     host.output.finish(&host.context, CODE, false);
     host.wait(SECOND);
-    assert_eq!(host.output.poll_event(true).unwrap().now, end);
+    assert_eq!(host.output.poll_event(true).unwrap().1.now, end);
 }
 
 #[test]
@@ -62,10 +62,12 @@ fn reports_are_only_for_those_who_want_them() {
             .publisher_stats(&host.context, request_id, event.clone());
         host.output.set_unsent(3);
         host.output.set_unread(4);
+        host.output.set_undecoded(5);
         host.output.emit_buffered(&host.context);
         let buffered = Event::Buffered {
             send: 3,
             receive: 4,
+            undecoded: 5,
         };
         let event = event.clone();
         let all = [Event::PublisherStats { request_id, event }, buffered];
