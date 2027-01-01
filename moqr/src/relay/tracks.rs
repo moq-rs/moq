@@ -311,7 +311,7 @@ impl MoQRelay {
             && track.is_live()
         {
             for key in std::mem::take(&mut track.waiting_offers) {
-                if let Some(subscriber) = self.tracks_subscribers.get(&key).cloned() {
+                if let Some(subscriber) = self.namespaces.tracks_subscriber(key).cloned() {
                     self.offer(track_id, key, &subscriber);
                 }
             }
@@ -1248,10 +1248,9 @@ impl MoQRelay {
         extensions: &Extensions,
         publisher: SessionId,
     ) -> bool {
-        let mut subscribers = self.tracks_subscribers.iter();
-        subscribers.any(|((session_id, _), subscriber)| {
-            *session_id != publisher && subscriber.forward && subscriber.selects(name, extensions)
-        })
+        let subscribers = self.namespaces.tracks_subscribers_of(name, extensions);
+        let mut subscribers = subscribers.into_iter();
+        subscribers.any(|((session_id, _), it)| session_id != publisher && it.forward)
     }
 
     pub(super) fn subscriber_mut(

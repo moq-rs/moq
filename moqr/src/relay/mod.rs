@@ -16,10 +16,13 @@ mod fetches;
 pub(crate) mod item_queue;
 mod namespaces;
 mod peers;
+mod publish_namespace;
+mod subscribe_namespace;
+mod subscribe_tracks;
 mod tracks;
 
 use fetches::{FetchId, FetchState};
-use namespaces::{NamespaceSubscriber, TracksSubscriber};
+use namespaces::Namespaces;
 use peers::{Next, Peers, Reader, Request, StatusFor, begins_stream};
 use tracks::Track;
 
@@ -159,10 +162,7 @@ pub struct MoQRelay {
     tracks: BTreeMap<TrackId, Track>,
     /// Those that can get subscribers.
     names: HashMap<FullTrackName, TrackId>,
-    /// Who publishes a namespace, the last one behind the others.
-    publishers: BTreeMap<TrackNamespace, Vec<RequestKey>>,
-    namespace_subscribers: BTreeMap<RequestKey, NamespaceSubscriber>,
-    tracks_subscribers: BTreeMap<RequestKey, TracksSubscriber>,
+    namespaces: Namespaces,
 
     cache: Option<MoQCache>,
     fetches: BTreeMap<FetchId, FetchState>,
@@ -198,9 +198,7 @@ impl MoQRelay {
             next_id: 0,
             tracks: BTreeMap::new(),
             names: HashMap::new(),
-            publishers: BTreeMap::new(),
-            namespace_subscribers: BTreeMap::new(),
-            tracks_subscribers: BTreeMap::new(),
+            namespaces: Namespaces::default(),
             cache: settings.cache.map(MoQCache::new),
             fetches: BTreeMap::new(),
             waiting_for_live: BTreeSet::new(),
@@ -245,13 +243,11 @@ impl MoQRelay {
             ("timers", usize::from(self.timers.next().is_some())),
             ("tracks", self.tracks.len()),
             ("names", self.names.len()),
-            ("publishers", self.publishers.len()),
-            ("namespace subscribers", self.namespace_subscribers.len()),
-            ("tracks subscribers", self.tracks_subscribers.len()),
             ("fetches", self.fetches.len()),
             ("waiting fetches", self.waiting_for_live.len()),
         ];
         leftovers.extend(self.peers.leftovers());
+        leftovers.extend(self.namespaces.leftovers());
         leftovers.retain(|(_, count)| *count > 0);
         leftovers
     }
@@ -391,11 +387,9 @@ impl MoQRelay {
             Some(Request::PublishNamespace(namespace)) => {
                 self.remove_namespace(&namespace, key);
             }
-            Some(Request::SubscribeNamespace) => {
-                self.namespace_subscribers.remove(&key);
-            }
+            Some(Request::SubscribeNamespace) => self.namespaces.unsubscribe(key),
             Some(Request::SubscribeTracks) => {
-                self.tracks_subscribers.remove(&key);
+                self.namespaces.unsubscribe_tracks(key);
                 self.remove_offers(key);
             }
             Some(Request::Upstream(track)) => self.on_upstream_lost(track, key, "it has gone"),
