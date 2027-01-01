@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 
 use crate::consumers::ITEM_BYTES;
 use crate::{
@@ -72,10 +72,58 @@ struct Unfinished {
     header: ObjectHeader,
     length: u64,
     at: Instant,
-    pieces: Vec<Bytes>,
+    payload: Payload,
     received: u64,
     /// There is no room, so the rest is thrown away.
     is_skipped: bool,
+}
+
+/// What has come of a payload.
+#[derive(Debug)]
+enum Payload {
+    /// One piece, or nothing. It is not copied.
+    One(Bytes),
+    /// Several. They may be tiny, so each of them kept alone could take much more than its bytes.
+    Joined(Vec<u8>),
+}
+
+impl Payload {
+    fn len(&self) -> usize {
+        match self {
+            Self::One(piece) => piece.len(),
+            Self::Joined(joined) => joined.len(),
+        }
+    }
+
+    /// The peer has only promised the whole `length`. So there is never room for more than twice of
+    /// what has come, and in the end there is exactly enough.
+    fn push(&mut self, piece: Bytes, length: usize) {
+        let len = self.len() + piece.len();
+        if let Self::One(first) = self {
+            if first.is_empty() {
+                *first = piece;
+                return;
+            }
+            let mut joined = Vec::with_capacity(length.min(2 * len));
+            joined.extend_from_slice(first);
+            *self = Self::Joined(joined);
+        }
+        if let Self::Joined(joined) = self {
+            if joined.capacity() < len {
+                joined.reserve_exact(length.min(2 * len) - joined.len());
+            }
+            joined.extend_from_slice(&piece);
+        }
+    }
+}
+
+impl From<Payload> for Bytes {
+    fn from(payload: Payload) -> Self {
+        match payload {
+            Payload::One(piece) => piece,
+            Payload::Joined(joined) => joined.into(),
+        }
+    }
 }
 
 /// Puts the objects of one subscription or one FETCH together.
@@ -194,7 +242,7 @@ impl ObjectReceiver {
 
     fn end(&mut self, data_stream_id: DataStreamId) {
         if let Some(object) = self.streams.remove(&data_stream_id).and_then(|s| s.object) {
-            self.unfinished_bytes -= bytes_in(&object.pieces);
+            self.unfinished_bytes -= object.payload.len();
         }
     }
 
@@ -215,7 +263,7 @@ impl ObjectReceiver {
             header,
             length,
             at,
-            pieces: Vec::new(),
+            payload: Payload::One(Bytes::new()),
             received: 0,
         });
         self.finish_object(data_stream_id);
@@ -234,10 +282,13 @@ impl ObjectReceiver {
         let (mut added, mut removed) = (0, 0);
         if !object.is_skipped && payload.len() <= room {
             added = payload.len();
-            object.pieces.push(payload);
+            // It is at most `max_bytes`, or the object would be skipped.
+            let length = usize::try_from(object.length).unwrap_or(usize::MAX);
+            object.payload.push(payload, length);
         } else if !object.is_skipped {
             object.is_skipped = true;
-            removed = bytes_in(&std::mem::take(&mut object.pieces));
+            removed = object.payload.len();
+            object.payload = Payload::One(Bytes::new());
         }
         self.unfinished_bytes = self.unfinished_bytes + added - removed;
         self.finish_object(id);
@@ -258,7 +309,7 @@ impl ObjectReceiver {
         let Some(object) = stream.object.take_if(is_complete) else {
             return;
         };
-        self.unfinished_bytes -= bytes_in(&object.pieces);
+        self.unfinished_bytes -= object.payload.len();
         self.push(if object.is_skipped {
             ReceivedItem::TooLarge {
                 origin,
@@ -270,27 +321,11 @@ impl ObjectReceiver {
                 origin,
                 data_stream_id: Some(data_stream_id),
                 header: object.header,
-                payload: joined(object.pieces),
+                payload: object.payload.into(),
                 at: object.at,
             })
         });
     }
-}
-
-fn bytes_in(pieces: &[Bytes]) -> usize {
-    pieces.iter().map(Bytes::len).sum()
-}
-
-/// Copies only if there are several.
-fn joined(mut pieces: Vec<Bytes>) -> Bytes {
-    if pieces.len() <= 1 {
-        return pieces.pop().unwrap_or_default();
-    }
-    let mut payload = BytesMut::with_capacity(bytes_in(&pieces));
-    pieces
-        .iter()
-        .for_each(|piece| payload.extend_from_slice(piece));
-    payload.freeze()
 }
 
 fn out_of_order(reason: &'static str) -> Error {

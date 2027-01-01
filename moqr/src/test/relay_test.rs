@@ -1168,6 +1168,80 @@ fn the_status_of_a_track_comes_from_its_publisher(#[values(Draft18, Draft22)] ve
 // ---------------------------------------------------------------------------
 // FETCH and fills
 
+/// Tiny objects out of the cache are many actions. A live object of another session does not wait
+/// for them, and a program does not have to do all of them at once.
+#[test]
+fn a_live_object_does_not_wait_for_large_fetches() {
+    const FETCHES: usize = 8;
+    let mut net = Net::new();
+    let (publisher, track, ..) = net.pair(Draft22, Draft22);
+    let fetchers: Vec<_> = (0..FETCHES).map(|_| net.connect(Draft22)).collect();
+    // It comes last, if they go by their IDs.
+    let live = net.connect(Draft22);
+    net.request(live, M::Subscribe(subscribe("a/live")));
+    let (live_track, _) = net.incoming_subscribe(publisher);
+    net.send(publisher, live_track, subscribe_ok(None));
+    let objects = vec!["x"; 3000];
+    net.group(publisher, track, 0, &objects);
+
+    // All at the same time. From here on, the sessions are only numbers.
+    let (now, mut relay) = (net.now, net.relay);
+    let request_id = RequestId::Peer(0);
+    for link in &fetchers {
+        let message = fetch("a/t", LocationFilter::None);
+        let event = Event::Control {
+            request_id,
+            message,
+        };
+        let event = SessionMessage::new(SessionId(*link as u64), event);
+        relay.handle_event(Timed::new(now, event)).unwrap();
+    }
+    // The streams begin, and then all of them have room.
+    let mut streams = Vec::new();
+    let has_more = relay.flush(now, 100, |session_id, action| {
+        if let RelayAction::Data(data) = action.message {
+            streams.push((session_id, data.item.data_stream_id().unwrap()));
+        }
+        Ok(())
+    });
+    assert!(!has_more && streams.len() == FETCHES);
+    for (session_id, data_stream_id) in streams {
+        let event = Event::FlowControl {
+            request_id,
+            data_stream_id,
+            state: FlowControlState::Unblocked,
+        };
+        let event = SessionMessage::new(session_id, event);
+        relay.handle_event(Timed::new(now, event)).unwrap();
+    }
+    let datagram = TrackItem::Datagram {
+        header: ObjectHeader::new(0, 0),
+        payload: "now".into(),
+        last_in_group: false,
+        at: now,
+    };
+    // The second request of the relay there.
+    let datagram = TrackData::new(RequestId::Local(2), datagram);
+    let datagram = SessionMessage::new(SessionId(publisher as u64), datagram);
+    relay.handle_read(Timed::new(now, datagram)).unwrap();
+    let (mut rounds, mut actions, mut live_at) = (1, 0, None);
+    while relay.flush(now, 100, |session_id, action| {
+        actions += 1;
+        if session_id.0 == live as u64 && matches!(action.message, RelayAction::Data(_)) {
+            live_at.get_or_insert(actions);
+        }
+        Ok(())
+    }) {
+        rounds += 1;
+    }
+    // A header and a payload for each object, the end of each FETCH, and the live object.
+    assert_eq!(actions, FETCHES * 6001 + 1);
+    assert_eq!(rounds, actions / 100 + 1);
+    // At most one turn for each of the others.
+    let live_at = live_at.expect("it comes some time");
+    assert!(live_at <= FETCHES * 64 + 1, "{live_at}");
+}
+
 /// What was live comes from the cache, and the publisher hears nothing of it.
 #[rstest]
 fn a_fetch_is_served_from_the_cache(

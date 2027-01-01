@@ -13,10 +13,14 @@ use crate::transport::{Connected, Connection};
 use crate::{AsyncTimer, Error};
 
 /// So many inputs of the connection come before the timer has its turn.
-pub(crate) const INPUTS: usize = 64;
+///
+/// Each of them can have to wait until `quinn` has sent its packets, so few of them already take
+/// milliseconds under load. `benches/relay.rs` shows that.
+pub(crate) const INPUTS: usize = 16;
 
-/// After so many rounds without a pause, other tasks get their turn.
-pub(crate) const ROUNDS: usize = 8;
+/// After so many rounds without a pause, other tasks get their turn. With two, one input does not
+/// wake the task again, because the second round finds nothing.
+pub(crate) const ROUNDS: usize = 2;
 
 /// When the application has dropped all handles, the rest of its data has this much time.
 const LINGER: Duration = Duration::from_secs(10);

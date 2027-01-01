@@ -2,8 +2,9 @@ use moqp::{RequestId, RequestUpdateOk, SubscribeRequest};
 
 use super::{at, datagram, key, name};
 use crate::ForwarderSettings;
+use crate::relay::RequestKey;
 use crate::relay::TrackId;
-use crate::relay::tracks::{News, Track, Tracks};
+use crate::relay::tracks::{News, Track, Tracks, Waiting};
 
 const ID: TrackId = TrackId(1);
 
@@ -46,15 +47,19 @@ fn a_name_can_go_to_another_track() {
     assert!(tracks.leftovers().iter().all(|(_, left)| *left == 0));
 }
 
+fn keys(waiting: Vec<Waiting>) -> Vec<RequestKey> {
+    waiting.into_iter().map(|waiting| waiting.key).collect()
+}
+
 /// Nobody gets an answer before the publisher has given its own.
 #[test]
 fn who_waits_gets_a_turn_after_the_publisher() {
     let mut tracks = subscribed(true);
     let track = tracks.get_mut(ID).unwrap();
-    assert!(track.take_waiting().is_none());
+    assert!(track.take_waiting().is_empty());
     establish(track);
-    assert_eq!(track.take_waiting().unwrap().key, key(1, 0));
-    assert!(track.take_waiting().is_none());
+    assert_eq!(keys(track.take_waiting()), [key(1, 0)]);
+    assert!(track.take_waiting().is_empty());
 }
 
 #[test]
@@ -78,9 +83,9 @@ fn a_paused_publisher_starts_again() {
     let mut tracks = subscribed(false);
     let track = tracks.get_mut(ID).unwrap();
     establish(track);
-    assert!(track.take_waiting().is_some());
+    assert!(!track.take_waiting().is_empty());
     track.add_waiting(key(3, 0), SubscribeRequest::new(name("a")));
-    assert!(track.take_waiting().is_none());
+    assert!(track.take_waiting().is_empty());
     let Some(News::Update(_, params)) = track.poll_news() else {
         panic!("no update");
     };
@@ -101,7 +106,7 @@ fn a_paused_publisher_starts_again() {
     let released = track.on_updated((key(2, 1).0, update), &ok).unwrap();
     assert_eq!((released.old.len(), released.new.len()), (1, 1));
     assert!(!track.is_holding(key(2, 1)));
-    assert_eq!(track.take_waiting().unwrap().key, key(3, 0));
+    assert_eq!(keys(track.take_waiting()), [key(3, 0)]);
     assert_eq!(tracks.held_bytes(), 0);
 }
 

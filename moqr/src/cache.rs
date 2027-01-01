@@ -4,7 +4,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use moqp::{
     AbsoluteLocation, DataStreamId, Extensions, FullTrackName, GroupOrder, MoQPublishError,
     ObjectHeader, ObjectStatus, Properties, PropertyValue, SubscribeRange, TrackItem,
@@ -37,9 +37,12 @@ pub struct CacheSettings {
     /// default is 16 MiB.
     ///
     /// Each object counts with its payload, its properties, and 256 bytes more. An object that does
-    /// not fit goes to the subscribers all the same. What the cache knows besides objects is not in
-    /// this number: for each track its name, its properties, and up to 2,048 ranges of objects that
-    /// do not exist, with 32 bytes each.
+    /// not fit goes to the subscribers all the same.
+    ///
+    /// Not in this number: the buffer of an object that is still arriving, which can be twice as large as
+    /// what has come of it. And what the cache knows besides objects: about 2 KiB for each group, and for
+    /// each track its name, its properties, and up to 2,048 ranges of objects that do not exist, with 32
+    /// bytes each.
     pub max_cached_bytes: usize,
 }
 
@@ -171,8 +174,25 @@ struct Partial {
     header: ObjectHeader,
     at: Instant,
     missing: u64,
-    pieces: Vec<Bytes>,
+    /// All pieces in one buffer. They may be tiny, so each of them alone could take much more than
+    /// its bytes.
+    payload: Vec<u8>,
     bytes: usize,
+}
+
+impl Partial {
+    /// The publisher has only promised the rest. So there is never room for more than twice of what has
+    /// come, and in the end there is exactly enough.
+    fn push(&mut self, piece: &[u8]) {
+        self.missing = self.missing.saturating_sub(piece.len() as u64);
+        self.bytes += piece.len();
+        let len = self.payload.len() + piece.len();
+        if self.payload.capacity() < len {
+            let missing = usize::try_from(self.missing).unwrap_or(usize::MAX);
+            self.payload.reserve_exact(piece.len() + missing.min(len));
+        }
+        self.payload.extend_from_slice(piece);
+    }
 }
 
 fn malformed(reason: &'static str) -> MoQPublishError {
@@ -223,12 +243,8 @@ fn gaps_of(extensions: &Extensions) -> Result<(Option<u64>, Option<u64>), MoQPub
 }
 
 /// Without the rest of the packets that it has come in, which would stay as well.
-fn compact(pieces: &[Bytes]) -> Bytes {
-    let mut bytes = BytesMut::with_capacity(pieces.iter().map(Bytes::len).sum());
-    for piece in pieces {
-        bytes.extend_from_slice(piece);
-    }
-    bytes.freeze()
+fn compact(bytes: &Bytes) -> Bytes {
+    Bytes::copy_from_slice(bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -711,8 +727,7 @@ impl MoQCache {
                 let track = self.tracks.get_mut(&key);
                 let verdict = track.map_or(Ok(Verdict::Forward), |track| track.check(header))?;
                 if verdict == Verdict::Forward {
-                    let pieces = [payload.clone()];
-                    self.complete(key, header, &pieces, *at, now)?;
+                    self.complete(key, header, compact(payload), *at, now)?;
                 }
                 if *last_in_group && let Some(track) = self.tracks.get_mut(&key) {
                     state_end_of_group(track, header.group, header.id)?;
@@ -822,7 +837,7 @@ impl MoQCache {
             return Ok(verdict);
         }
         if length == 0 {
-            self.complete(key, header, &[], at, now)?;
+            self.complete(key, header, Bytes::new(), at, now)?;
             return Ok(verdict);
         }
         // Otherwise it could not stay. But its length is only a promise, which takes no room yet.
@@ -840,7 +855,7 @@ impl MoQCache {
                 header: header.clone(),
                 at,
                 missing: length,
-                pieces: Vec::new(),
+                payload: Vec::new(),
                 bytes,
             });
             self.partial_bytes += bytes;
@@ -868,13 +883,17 @@ impl MoQCache {
         let Some(partial) = self.partial(key, writer) else {
             return Ok(());
         };
-        partial.missing = partial.missing.saturating_sub(payload.len() as u64);
-        partial.pieces.push(payload.clone());
-        partial.bytes += payload.len();
+        partial.push(payload);
         let is_complete = partial.missing == 0;
         self.partial_bytes += payload.len();
         if is_complete && let Some(partial) = self.take_partial(key, writer) {
-            self.complete(key, &partial.header, &partial.pieces, partial.at, now)?;
+            self.complete(
+                key,
+                &partial.header,
+                partial.payload.into(),
+                partial.at,
+                now,
+            )?;
         }
         Ok(())
     }
@@ -905,7 +924,7 @@ impl MoQCache {
         &mut self,
         key: u64,
         header: &ObjectHeader,
-        pieces: &[Bytes],
+        payload: Bytes,
         at: Instant,
         now: Instant,
     ) -> Result<(), MoQPublishError> {
@@ -921,10 +940,10 @@ impl MoQCache {
         let priority = track.priority_of(header);
         let mut object = CachedObject {
             header: header.clone(),
-            payload: compact(pieces),
+            payload,
             at,
         };
-        object.header.extensions = compact(std::slice::from_ref(&header.extensions));
+        object.header.extensions = compact(&header.extensions);
         let is_expired = track.is_expired(&object, now);
         let known = track.groups.get(&header.group);
         let known = known.and_then(|group| group.objects.get(&header.id));
