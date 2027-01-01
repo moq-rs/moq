@@ -1,13 +1,14 @@
 //! SUBSCRIBE_TRACKS: who wants every track below a prefix, and gets a PUBLISH for each (7.5).
 
 use moqp::{
-    ControlMessage, FullTrackName, PublishBlocked, RangeFilters, RequestError, RequestErrorCode,
-    RequestUpdateOk, RequestUpdateParameters, SubscribeTracks, SubscribeTracksOk,
+    ControlMessage, FullTrackName, PublishBlocked, PublishOk, RangeFilters, RequestError,
+    RequestErrorCode, RequestUpdateOk, RequestUpdateParameters, SubscribeTracks, SubscribeTracksOk,
 };
 
 use super::namespaces::TracksSubscriber;
 use super::peers::Request;
-use super::{MoQRelay, RequestKey, SessionId, TrackId};
+use super::tracks::Track;
+use super::{MoQRelay, RequestKey, SessionId, TrackId, cancelled};
 
 impl MoQRelay {
     pub(super) fn on_subscribe_tracks(&mut self, key: RequestKey, request: SubscribeTracks) {
@@ -77,51 +78,90 @@ impl MoQRelay {
         Ok(filters)
     }
 
-    pub(super) fn selects(&self, subscriber: &TracksSubscriber, track_id: TrackId) -> bool {
-        let Some(track) = self.tracks.get(&track_id) else {
-            return false;
-        };
-        let extensions = track.forwarder.as_ref().map(|it| it.extensions());
-        extensions.is_some_and(|extensions| subscriber.selects(&track.name, extensions))
-    }
-
     /// The tracks that are there already, but not those that were offered before the update: it
     /// may have declined them.
     fn offer_all(&mut self, key: RequestKey, old: Option<&TracksSubscriber>) {
         let Some(subscriber) = self.namespaces.tracks_subscriber(key).cloned() else {
             return;
         };
-        let tracks = self.names.iter().filter(|(_, track)| {
-            self.selects(&subscriber, **track) && old.is_none_or(|old| !self.selects(old, **track))
-        });
-        let mut tracks: Vec<_> = tracks.map(|(_, track)| *track).collect();
-        tracks.sort_unstable();
-        for track in tracks {
-            self.offer(track, key, &subscriber);
-            self.after_track(track);
+        let is_new = |track: &Track| !old.is_some_and(|old| selects(old, track));
+        let tracks = self
+            .tracks
+            .named_where(|it| selects(&subscriber, it) && is_new(it));
+        for track_id in tracks {
+            self.offer(track_id, key, &subscriber);
+            self.after_track(track_id);
         }
     }
 
     /// A new PUBLISH, for all who want it. The caller has to call `after_track`.
     pub(super) fn offer_track(&mut self, track_id: TrackId) {
-        let Some(track) = self.tracks.get(&track_id) else {
+        let Some(track) = self.tracks.get(track_id) else {
             return;
         };
-        let Some(forwarder) = &track.forwarder else {
+        let Some(extensions) = track.extensions() else {
             return;
         };
-        let extensions = forwarder.extensions();
-        let subscribers = self
-            .namespaces
-            .tracks_subscribers_of(&track.name, extensions);
-        for (key, subscriber) in subscribers {
+        let name = track.name();
+        for (key, subscriber) in self.namespaces.tracks_subscribers_of(name, extensions) {
             self.offer(track_id, key, &subscriber);
         }
     }
 
+    pub(super) fn offer(
+        &mut self,
+        track_id: TrackId,
+        for_request: RequestKey,
+        subscriber: &TracksSubscriber,
+    ) {
+        let session_id = for_request.0;
+        let Some(track) = self.tracks.get_mut(track_id) else {
+            return;
+        };
+        if !self.peers.is_usable(session_id) || !selects(subscriber, track) {
+            return;
+        }
+        if let Some((id, request)) = track.offer(for_request, subscriber.forward) {
+            let what = Request::Subscriber(track_id, id);
+            let message = ControlMessage::Publish(request);
+            let request_id = self.peers.send_request(session_id, what, message);
+            track.set_offered(id, (session_id, request_id));
+        }
+    }
+
+    /// Its SUBSCRIBE_TRACKS has ended.
+    pub(super) fn remove_offers(&mut self, key: RequestKey) {
+        for track_id in self.tracks.remove_offers(key) {
+            self.after_track(track_id);
+        }
+    }
+
+    pub(super) fn on_publish_ok(&mut self, key: RequestKey, ok: PublishOk) {
+        let Some(Request::Subscriber(track_id, id)) = self.peers.request(key).cloned() else {
+            return;
+        };
+        let track = self.tracks.get_mut(track_id);
+        let Some(result) = track.and_then(|track| track.publish_ok(id, &ok)) else {
+            return;
+        };
+        if result.is_err() {
+            self.peers.command(key.0, cancelled(key.1));
+            return self.on_request_gone(key.0, key.1);
+        }
+        if let Some(group) = ok.params.new_group_request {
+            self.request_new_group(track_id, group);
+        }
+        self.after_track(track_id);
+    }
+
+    pub(super) fn on_offer_failed(&mut self, key: RequestKey, name: &FullTrackName) {
+        self.on_request_gone(key.0, key.1);
+        self.report_blocked(key.0, name);
+    }
+
     /// Our PUBLISH could not be sent, so the subscriber learns at least that there is such a track
     /// (9.19).
-    pub(super) fn report_blocked(&mut self, session_id: SessionId, name: &FullTrackName) {
+    fn report_blocked(&mut self, session_id: SessionId, name: &FullTrackName) {
         let found = self
             .namespaces
             .suffix_for(session_id, &name.track_namespace);
@@ -131,4 +171,9 @@ impl MoQRelay {
                 .answer(key, ControlMessage::PublishBlocked(blocked));
         }
     }
+}
+
+fn selects(subscriber: &TracksSubscriber, track: &Track) -> bool {
+    let extensions = track.extensions();
+    extensions.is_some_and(|extensions| subscriber.selects(track.name(), extensions))
 }

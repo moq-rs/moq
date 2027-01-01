@@ -21,8 +21,11 @@ impl MoQRelay {
         let params = request.params;
         let filter = params.filter.unwrap_or(LocationFilter::None);
         let order = params.group_order.unwrap_or_default();
-        let live = self.track_named(&name).filter(|(_, track)| track.is_live());
-        let live = live.and_then(|(_, track)| Some(track.forwarder.as_ref()?.largest()));
+        let live = self
+            .tracks
+            .named(&name)
+            .filter(|(_, track)| track.is_live());
+        let live = live.map(|(_, track)| track.largest());
         let selected = match live {
             Some(largest) => match to_fetch_range(filter, largest) {
                 Some(range) => Some(range),
@@ -60,14 +63,13 @@ impl MoQRelay {
         order: GroupOrder,
         timeout: Option<Duration>,
     ) {
-        let Some(name) = self.tracks.get(&track).map(|track| track.name.clone()) else {
+        let Some(state) = self.tracks.get_mut(track) else {
             return;
         };
-        let Some(state) = self.subscriber_mut(track, subscriber) else {
+        let Some(key) = state.begin_fill(subscriber) else {
             return;
         };
-        state.fills += 1;
-        let key = state.key;
+        let name = state.name().clone();
         let id = FetchId(self.next_id());
         let fill = Fill {
             track,
@@ -184,11 +186,11 @@ impl MoQRelay {
         let is_end = ok.is_some_and(|ok| ok.end_of_track && ok.end_location == end)
             || cache.is_some_and(|cache| cache.is_end_of_track(&name, end));
         let mut answer = FetchOk::new(end, is_end);
-        let track = self.track_named(&name);
-        let forwarder = track.and_then(|(_, track)| track.forwarder.as_ref());
-        answer.extensions = match (ok, forwarder) {
+        let track = self.tracks.named(&name);
+        let extensions = track.and_then(|(_, track)| track.extensions());
+        answer.extensions = match (ok, extensions) {
             (Some(ok), _) => ok.extensions.clone(),
-            (None, Some(forwarder)) => forwarder.extensions().clone(),
+            (None, Some(extensions)) => extensions.clone(),
             (None, None) => cache
                 .map(|cache| cache.extensions(&name))
                 .unwrap_or_default(),

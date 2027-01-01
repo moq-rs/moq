@@ -1,12 +1,23 @@
 //! The relay (section 7): it connects those who publish with those who subscribe.
+//!
+//! [`MoQRelay`] consists of parts. Each has its own fields, which nobody else can change, and does
+//! not know the others:
+//!
+//! - `peers`: the sessions, what each of their requests is about, and what goes to them.
+//! - `tracks`: who reads each track, and its one subscription to a publisher.
+//! - `namespaces`: who publishes which namespace, and who wants to hear of namespaces and tracks.
+//! - `fetches`: the FETCHes and fills that are going on.
+//!
+//! A part gets what it needs as arguments, and returns what has to happen elsewhere. The relay
+//! asks one part, and gives the answer to the next. This is in the other modules, which have the
+//! names of the messages that they handle. This one tells them apart.
 
-use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use moqp::{
-    Command, ControlMessage, DataStreamId, Error, Event, FlowControlState, FullTrackName, Goaway,
-    MoQPublishError, PublishDoneStatusCode, RequestError, RequestErrorCode, RequestId,
-    ResetStreamErrorCode, Timed, TrackData, TrackItem, TrackNamespace,
+    Command, ControlMessage, DataStreamId, Error, Event, FlowControlState, Goaway, MoQPublishError,
+    PublishDoneStatusCode, RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, Timed,
+    TrackData, TrackItem, TrackNamespace,
 };
 
 use crate::timers::Timers;
@@ -17,15 +28,18 @@ mod fetches;
 pub(crate) mod item_queue;
 mod namespaces;
 mod peers;
+mod publish;
 mod publish_namespace;
+mod subscribe;
 mod subscribe_namespace;
 mod subscribe_tracks;
+mod track_status;
 mod tracks;
 
 use fetches::{FetchId, Fetches};
 use namespaces::Namespaces;
-use peers::{Next, Peers, Reader, Request, StatusFor, begins_stream};
-use tracks::Track;
+use peers::{Next, Peers, Reader, Request, begins_stream};
+use tracks::Tracks;
 
 /// One of the sessions of a relay. The program that has the sessions gives them their IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -160,9 +174,7 @@ pub struct MoQRelay {
     timers: Timers<TimerId>,
     next_id: u64,
 
-    tracks: BTreeMap<TrackId, Track>,
-    /// Those that can get subscribers.
-    names: HashMap<FullTrackName, TrackId>,
+    tracks: Tracks,
     namespaces: Namespaces,
 
     cache: Option<MoQCache>,
@@ -195,8 +207,7 @@ impl MoQRelay {
             peers: Peers::default(),
             timers: Timers::default(),
             next_id: 0,
-            tracks: BTreeMap::new(),
-            names: HashMap::new(),
+            tracks: Tracks::default(),
             namespaces: Namespaces::default(),
             cache: settings.cache.map(MoQCache::new),
             fetches: Fetches::default(),
@@ -211,39 +222,28 @@ impl MoQRelay {
 
     /// Returns the number of tracks that somebody publishes or waits for.
     pub fn num_tracks(&self) -> usize {
-        self.names.len()
+        self.tracks.num_named()
     }
 
     /// Returns how many bytes wait for subscribers here. Those that wait in their sessions do not
     /// count.
     pub fn buffered_bytes(&self) -> usize {
-        let forwarders = self.tracks.values().flat_map(|track| &track.forwarder);
-        let tracks: usize = forwarders.map(|forwarder| forwarder.buffered_bytes()).sum();
-        let fetches: usize = self.fetches.buffered_bytes();
-        let held: usize = self.tracks.values().map(Track::held_bytes).sum();
-        tracks + fetches + held
+        self.tracks.buffered_bytes() + self.fetches.buffered_bytes()
     }
 
     /// The same, from the items themselves.
     #[cfg(test)]
     pub(crate) fn counted_bytes(&self) -> usize {
-        let forwarders = self.tracks.values().flat_map(|track| &track.forwarder);
-        let tracks: usize = forwarders.map(|forwarder| forwarder.counted_bytes()).sum();
-        let fetches: usize = self.fetches.counted_bytes();
-        let held: usize = self.tracks.values().map(Track::counted_held_bytes).sum();
-        tracks + fetches + held
+        self.tracks.counted_bytes() + self.fetches.counted_bytes()
     }
 
     /// What it still remembers. For tests: nothing may be left when all sessions have gone.
     #[cfg(test)]
     pub(crate) fn leftovers(&self) -> Vec<(&'static str, usize)> {
-        let mut leftovers = vec![
-            ("timers", usize::from(self.timers.next().is_some())),
-            ("tracks", self.tracks.len()),
-            ("names", self.names.len()),
-        ];
+        let mut leftovers = vec![("timers", usize::from(self.timers.next().is_some()))];
         leftovers.extend(self.peers.leftovers());
         leftovers.extend(self.namespaces.leftovers());
+        leftovers.extend(self.tracks.leftovers());
         leftovers.extend(self.fetches.leftovers());
         leftovers.retain(|(_, count)| *count > 0);
         leftovers
@@ -342,11 +342,11 @@ impl MoQRelay {
             ControlMessage::TrackStatusOk(ok) => self.on_track_status_answer(key, Ok(ok)),
             ControlMessage::RequestUpdateOk(ok) => self.on_upstream_updated(key, Some(ok)),
             ControlMessage::PublishStateNotify(notify) => {
-                if let Some(Request::Upstream(track)) = self.peers.request(key).cloned()
-                    && let Some(track) = self.tracks.get_mut(&track)
-                    && let (Some(forwarder), Some(largest)) = (&mut track.forwarder, notify.largest)
+                if let Some(Request::Upstream(track)) = self.peers.request(key)
+                    && let Some(track) = self.tracks.get_mut(*track)
+                    && let Some(largest) = notify.largest
                 {
-                    forwarder.update_largest(largest);
+                    track.update_largest(largest);
                 }
             }
             ControlMessage::RequestError(error) => self.on_request_error(key, error),
@@ -417,8 +417,8 @@ impl MoQRelay {
                 }
             }
             Reader::Subscriber(track, id) => {
-                if let Some(forwarder) = self.forwarder(track) {
-                    forwarder.flow_control(id, stream, state);
+                if let Some(track) = self.tracks.get_mut(track) {
+                    track.flow_control(id, stream, state);
                 }
             }
         }
@@ -435,8 +435,8 @@ impl MoQRelay {
                 self.remove_fetch(fetch);
             }
             Some((Reader::Subscriber(track, id), _)) => {
-                if let Some(forwarder) = self.forwarder(track) {
-                    forwarder.delivery_cancelled(id, stream);
+                if let Some(track) = self.tracks.get_mut(track) {
+                    track.delivery_cancelled(id, stream);
                 }
                 self.after_track(track);
             }
@@ -651,12 +651,12 @@ impl MoQRelay {
                 }
                 TimerId::Refusal(track) => self.on_refusal_timeout(track),
                 TimerId::Fetch(fetch) => self.on_fetch_timeout(fetch),
-                TimerId::Track(track) => {
+                TimerId::Track(track_id) => {
                     let now = self.now();
-                    if let Some(forwarder) = self.forwarder(track) {
-                        forwarder.handle_timeout(now);
+                    if let Some(track) = self.tracks.get_mut(track_id) {
+                        track.handle_timeout(now);
                     }
-                    self.after_track(track);
+                    self.after_track(track_id);
                 }
             }
         }
