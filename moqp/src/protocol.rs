@@ -553,6 +553,26 @@ pub enum Event {
     },
 }
 
+/// What waits for the application, for a host that takes the output of each request apart. See
+/// [`MoQSession::poll_ready`](crate::MoQSession::poll_ready).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Ready {
+    /// A request of the peer, for [`poll_request`](crate::MoQSession::poll_request).
+    Request,
+    /// An event of the session, for
+    /// [`poll_session_event`](crate::MoQSession::poll_session_event).
+    SessionEvent,
+    /// An event of this request, for
+    /// [`poll_request_event`](crate::MoQSession::poll_request_event).
+    Signal(RequestId),
+    /// A REQUEST_UPDATE of this request, for
+    /// [`poll_request_update`](crate::MoQSession::poll_request_update).
+    Update(RequestId),
+    /// Data of this request, for [`poll_request_data`](crate::MoQSession::poll_request_data).
+    Data(RequestId),
+}
+
 /// Which way a message went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]

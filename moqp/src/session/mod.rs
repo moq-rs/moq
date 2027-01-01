@@ -34,6 +34,7 @@ pub(crate) mod joining_fetch;
 mod namespaces;
 mod output;
 pub(crate) mod peer_streams;
+mod polling;
 mod publish;
 mod publish_namespace;
 pub(crate) mod range_filters;
@@ -258,6 +259,9 @@ fn api_error(reason: &'static str) -> Error {
 /// After anything has gone in, call all `poll_` methods until they return `None`. The [crate
 /// documentation](crate#two-sessions-in-memory) has a complete example.
 ///
+/// A host in which each request has an owner can also take the events and the data
+/// [by request](Self#output-by-request).
+///
 /// [`at`](Self::at) gives the requests and the data as methods, so that you need not write a
 /// [`Command`] or a [`TrackData`] yourself.
 ///
@@ -366,6 +370,7 @@ impl MoQSession {
         let mut leftovers = self.requests.leftovers();
         leftovers.extend(self.send.leftovers());
         leftovers.extend(self.receive.leftovers());
+        leftovers.extend(self.output.leftovers());
         leftovers.retain(|(_, count)| *count > 0);
         leftovers
     }
@@ -399,6 +404,7 @@ impl MoQSession {
     pub(crate) fn check_counters(&self) {
         self.send.check();
         self.receive.check();
+        self.output.check();
         for (request_id, request) in self.requests.iter() {
             let selection = self.receive.selection(request_id);
             assert_eq!(selection, request.selection().as_ref(), "{request_id:?}");
@@ -440,6 +446,20 @@ impl MoQSession {
 
     fn emit(&mut self, event: Event) {
         self.output.emit(&self.context, event);
+    }
+
+    /// The answer to an update of ours. It belongs to the request that the update is for.
+    fn emit_update_answer(
+        &mut self,
+        request_id: RequestId,
+        update_id: RequestId,
+        answer: ControlMessage,
+    ) {
+        let event = Event::Control {
+            request_id: update_id,
+            message: answer,
+        };
+        self.output.emit_to(&self.context, request_id, event);
     }
 
     fn emit_frame(&mut self, direction: Direction, stream_id: StreamId, message: &Bytes) {
@@ -652,15 +672,7 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
     /// Control plane, to the application.
     fn poll_event(&mut self) -> Option<Timed<Event>> {
         let event = self.output.poll_event(!self.receive.has_data());
-        if let Some(Event::DeliveryCancelled {
-            request_id,
-            data_stream_id,
-            ..
-        }) = event.as_ref().map(|event| &event.message)
-        {
-            // From now on, the application knows.
-            self.send.on_cancel_polled((*request_id, *data_stream_id));
-        }
+        self.note_polled(event.as_ref());
         event
     }
 

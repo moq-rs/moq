@@ -221,8 +221,8 @@ pub use known_namespaces::KnownNamespaces;
 pub use location::{SubscribeRange, to_fetch_range, to_subscribe_range};
 pub use object_receiver::{ObjectOrigin, ObjectReceiver, ReceivedItem, ReceivedObject};
 pub use protocol::{
-    Command, Direction, Event, FlowControlState, RankInRequest, SendPriority, StreamId, Timed,
-    TrackData, TransportAction, TransportInput,
+    Command, Direction, Event, FlowControlState, RankInRequest, Ready, SendPriority, StreamId,
+    Timed, TrackData, TransportAction, TransportInput,
 };
 pub use publish_error::MoQPublishError;
 pub use publisher::{

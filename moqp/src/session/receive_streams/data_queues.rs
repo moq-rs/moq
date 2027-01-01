@@ -20,6 +20,8 @@ pub(super) struct DataQueues {
     number: u64,
     /// The first item of each request whose data the application takes.
     order: BTreeMap<u64, RequestId>,
+    /// Requests that are to be reported. Maybe there is nothing to take any more.
+    ready: BTreeSet<RequestId>,
 }
 
 #[derive(Debug, Default)]
@@ -31,6 +33,8 @@ struct DataQueue {
     blocked: Option<BlockedStreams>,
     /// The request has ended, so this goes with the last item.
     is_last: bool,
+    /// It is in `ready`.
+    is_listed: bool,
 }
 
 /// What may be thrown away while the application has blocked a request.
@@ -99,6 +103,12 @@ impl DataQueue {
         self.items.front().map(|(number, _)| *number)
     }
 
+    fn list(&mut self, request_id: RequestId, ready: &mut BTreeSet<RequestId>) {
+        if !std::mem::replace(&mut self.is_listed, true) {
+            ready.insert(request_id);
+        }
+    }
+
     /// Throws away what is here of these streams. Returns how many bytes that was. The application
     /// is only told about those that it knows.
     fn give_up(&mut self, streams: &BTreeSet<DataStreamId>) -> usize {
@@ -155,6 +165,7 @@ impl DataQueues {
             Some(blocked) => blocked.push(&queued),
             None if queue.items.is_empty() => {
                 self.order.insert(self.number, request_id);
+                queue.list(request_id, &mut self.ready);
             }
             None => {}
         }
@@ -164,16 +175,49 @@ impl DataQueues {
 
     /// The next item that the application takes, of any request.
     pub(super) fn pop(&mut self) -> Option<QueuedData> {
-        let (_, request_id) = self.order.pop_first()?;
+        let (_, request_id) = self.order.first_key_value()?;
+        self.pop_of(*request_id)
+    }
+
+    /// The next item of one request, unless it is blocked.
+    pub(super) fn pop_of(&mut self, request_id: RequestId) -> Option<QueuedData> {
         let queue = self.queues.get_mut(&request_id)?;
-        let (_, queued) = queue.items.pop_front()?;
+        if queue.blocked.is_some() {
+            return None;
+        }
+        let (number, queued) = queue.items.pop_front()?;
         queue.bytes -= queued.bytes;
+        self.order.remove(&number);
         if let Some(next) = queue.first() {
             self.order.insert(next, request_id);
-        } else if queue.is_last {
-            self.queues.remove(&request_id);
+        } else {
+            self.remove_last(request_id);
         }
         Some(queued)
+    }
+
+    /// Once for each time that a request gets something to take.
+    pub(super) fn pop_ready(&mut self) -> Option<RequestId> {
+        while let Some(request_id) = self.ready.pop_first() {
+            if let Some(queue) = self.queues.get_mut(&request_id) {
+                queue.is_listed = false;
+                if queue.blocked.is_none() && !queue.items.is_empty() {
+                    return Some(request_id);
+                }
+            }
+        }
+        None
+    }
+
+    /// The request has ended, and now there is nothing left of it.
+    fn remove_last(&mut self, request_id: RequestId) {
+        let queue = self.queues.get(&request_id);
+        if let Some(queue) = queue.filter(|queue| queue.is_last && queue.items.is_empty()) {
+            if queue.is_listed {
+                self.ready.remove(&request_id);
+            }
+            self.queues.remove(&request_id);
+        }
     }
 
     /// Whether the application can take something.
@@ -190,10 +234,8 @@ impl DataQueues {
     pub(super) fn on_request_ended(&mut self, request_id: RequestId) {
         if let Some(queue) = self.queues.get_mut(&request_id) {
             queue.is_last = true;
-            // Its end was an event, not data.
-            if queue.items.is_empty() {
-                self.queues.remove(&request_id);
-            }
+            // Maybe its end was an event, not data.
+            self.remove_last(request_id);
         }
     }
 
@@ -208,9 +250,7 @@ impl DataQueues {
         queue.bytes = 0;
         queue.blocked = None;
         let items = std::mem::take(&mut queue.items);
-        if queue.is_last {
-            self.queues.remove(&request_id);
-        }
+        self.remove_last(request_id);
         items.into_iter().map(|(_, queued)| queued).collect()
     }
 
@@ -255,8 +295,9 @@ impl DataQueues {
         }
         if let Some(first) = queue.first() {
             self.order.insert(first, request_id);
-        } else if queue.is_last {
-            self.queues.remove(&request_id);
+            queue.list(request_id, &mut self.ready);
+        } else {
+            self.remove_last(request_id);
         }
     }
 
@@ -322,5 +363,7 @@ impl DataQueues {
             }
         }
         assert_eq!(self.order, order);
+        let listed = self.queues.iter().filter(|(_, queue)| queue.is_listed);
+        assert!(listed.map(|(request_id, _)| request_id).eq(&self.ready));
     }
 }

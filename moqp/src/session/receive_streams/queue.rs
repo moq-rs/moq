@@ -74,6 +74,31 @@ impl ReceiveStreams {
         output: &mut Output,
     ) -> Option<Timed<TrackData>> {
         let queued = self.queues.pop()?;
+        Some(self.on_next_data(context, output, queued))
+    }
+
+    /// The same for one request.
+    pub(in crate::session) fn next_data_of(
+        &mut self,
+        context: &Context,
+        output: &mut Output,
+        request_id: RequestId,
+    ) -> Option<Timed<TrackData>> {
+        let queued = self.queues.pop_of(request_id)?;
+        Some(self.on_next_data(context, output, queued))
+    }
+
+    /// A request whose data can be taken, since the last time that it was asked for.
+    pub(in crate::session) fn poll_ready(&mut self) -> Option<RequestId> {
+        self.queues.pop_ready()
+    }
+
+    fn on_next_data(
+        &mut self,
+        context: &Context,
+        output: &mut Output,
+        queued: QueuedData,
+    ) -> Timed<TrackData> {
         let half = context.settings().buffering_thresholds.per_session_receive / 2;
         let was_over_half = self.received_bytes > half;
         self.on_data_taken(context, output, queued.stream_id, queued.bytes);
@@ -85,7 +110,7 @@ impl ReceiveStreams {
                 self.resume_data_stream(context, output, stream_id);
             }
         }
-        Some(queued.data)
+        queued.data
     }
 
     fn on_data_taken(

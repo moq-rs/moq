@@ -263,7 +263,7 @@ pub(super) fn check_our_tokens(tokens: &[AuthToken]) -> Result<(), Error> {
 }
 
 /// The request error that says the same.
-fn to_request_error(code: ResetStreamErrorCode) -> RequestErrorCode {
+pub(super) fn to_request_error(code: ResetStreamErrorCode) -> RequestErrorCode {
     match code {
         ResetStreamErrorCode::GOING_AWAY => RequestErrorCode::GOING_AWAY,
         ResetStreamErrorCode::EXPIRED_AUTH_TOKEN => RequestErrorCode::EXPIRED_AUTH_TOKEN,
@@ -762,6 +762,7 @@ impl MoQSession {
     /// are still open. The caller has told the application and the peer.
     pub(super) fn remove_request(&mut self, request_id: RequestId, code: ResetStreamErrorCode) {
         self.output.cancel(TimerId::Goaway(Some(request_id)));
+        self.output.on_request_ended(request_id);
         self.fail_sent_updates(request_id);
         self.stop_receiving(request_id, code);
         self.send

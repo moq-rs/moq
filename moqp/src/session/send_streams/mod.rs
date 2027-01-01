@@ -374,6 +374,10 @@ impl SendStreams {
     }
 
     /// Whether streams may be opened now that could not before.
+    pub(super) fn may_open(&self) -> bool {
+        self.room.may_open
+    }
+
     pub(super) fn take_may_open(&mut self) -> bool {
         std::mem::take(&mut self.room.may_open)
     }
