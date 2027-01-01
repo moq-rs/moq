@@ -46,8 +46,10 @@ use moqt::proto::{
 };
 use moqt::transport::quic::quinn::quinn;
 use moqt::{
-    Config, Error, FetchHandle, IncomingRequest, MoQTSession, Request, Runtime, TokioRuntime,
+    Config, Error, FetchHandle, IncomingRequest, MoQTSession, Request, Runtime,
+    SubscribeNamespaceHandle, TokioRuntime,
 };
+use tokio::task::JoinSet;
 
 use relay::Relay;
 use sockets::{Certificate, Kind};
@@ -346,12 +348,7 @@ async fn keep_fetching(
             let item = match fetch.next().await {
                 Ok(Some(item)) => item,
                 Ok(None) => break,
-                Err(Error::Request(error)) => {
-                    // Without FETCHes, the numbers mean nothing.
-                    eprintln!("a FETCH has failed: {error:?}");
-                    std::process::exit(1);
-                }
-                Err(error) => return Err(error), // The measurement is over.
+                Err(error) => return Err(error),
             };
             if let TrackItem::ObjectPayload { payload, .. } = item {
                 fetched.fetch_add(payload.len() as u64, Ordering::Relaxed);
@@ -385,11 +382,20 @@ async fn keep_naming(
     }
 }
 
-async fn watch(session: MoQTSession) -> Result<(), Error> {
-    let request = SubscribeNamespace::new(TrackNamespace::new(["busy"]));
-    let mut namespaces = session.subscribe_namespace(request).await?;
+async fn watch(mut namespaces: SubscribeNamespaceHandle) -> Result<(), Error> {
     while namespaces.next().await?.is_some() {}
     Ok(())
+}
+
+/// Without one of its tasks, a workload is another one, and the numbers mean nothing.
+async fn go_on(tasks: &mut JoinSet<Result<(), Error>>, time: Duration) {
+    tokio::select! {
+        () = tokio::time::sleep(time) => {}
+        Some(ended) = tasks.join_next() => {
+            eprintln!("a task has ended too early: {ended:?}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn measure(name: &str, workload: Workload) {
@@ -401,12 +407,13 @@ fn measure(name: &str, workload: Workload) {
     let net = relay.block_on(async { tokio::spawn(Net::serve()).await.unwrap() });
     clients.block_on(async {
         let start = Instant::now();
+        let mut tasks = JoinSet::new();
         let mut published = Vec::new();
         for name in ["live", "old"] {
             let publisher = net.connect().await;
             let namespace = PublishNamespace::new(TrackNamespace::new([name]));
             published.push(publisher.publish_namespace(namespace).await.unwrap());
-            tokio::spawn(serve(publisher, workload, start));
+            tasks.spawn(serve(publisher, workload, start));
         }
 
         let fetched = Arc::new(AtomicU64::new(0));
@@ -419,10 +426,10 @@ fn measure(name: &str, workload: Workload) {
                         let (session, fetched) = (session.clone(), fetched.clone());
                         let (objects, _) = workload.old_objects;
                         let is_stuck = workload.is_stuck;
-                        tokio::spawn(keep_fetching(session, number, objects, is_stuck, fetched));
+                        tasks.spawn(keep_fetching(session, number, objects, is_stuck, fetched));
                     }
                 }
-                tokio::spawn(subscribe(session, track, start, net.late.clone()));
+                tasks.spawn(subscribe(session, track, start, net.late.clone()));
             }
         }
         while !workload.is_same_session && number < workload.fetches {
@@ -435,23 +442,25 @@ fn measure(name: &str, workload: Workload) {
             };
             let (objects, _) = workload.old_objects;
             let is_stuck = workload.is_stuck;
-            tokio::spawn(keep_fetching(session, track, objects, is_stuck, fetched));
+            tasks.spawn(keep_fetching(session, track, objects, is_stuck, fetched));
             number += 1;
         }
         let named = Arc::new(AtomicU64::new(0));
         for _ in 0..if workload.busy > 0 { WATCHERS } else { 0 } {
-            tokio::spawn(watch(net.connect().await));
+            let request = SubscribeNamespace::new(TrackNamespace::new(["busy"]));
+            let session = net.connect().await;
+            tasks.spawn(watch(session.subscribe_namespace(request).await.unwrap()));
         }
         for number in 0..workload.busy {
-            tokio::spawn(keep_naming(net.connect().await, number, named.clone()));
+            tasks.spawn(keep_naming(net.connect().await, number, named.clone()));
         }
-        tokio::time::sleep(WARM_UP).await;
+        go_on(&mut tasks, WARM_UP).await;
         for times in [&net.late, &net.driver, &net.relay] {
             times.clear();
         }
         fetched.store(0, Ordering::Relaxed);
         named.store(0, Ordering::Relaxed);
-        tokio::time::sleep(MEASURE).await;
+        go_on(&mut tasks, MEASURE).await;
         let objects = net.late.0.lock().unwrap().len();
         let seconds = MEASURE.as_secs_f64();
         let fetched = fetched.load(Ordering::Relaxed) as f64 * 8.0 / seconds / 1e9;
