@@ -5,6 +5,7 @@ Both versions ran on the same day, in turns. The same benchmarks were built with
 | | |
 | --- | --- |
 | Revision | `2f1b714`, which is the code of `962aa95`, with the benchmarks of `77e8a25` |
+| Revision for the relay | `d84adf4`, which joins small pieces. `0e7ef2f` only skips that where there is nothing to join |
 | 0.1.1 | The source of the crates at `c2fe62b`, with the benchmarks of `0db8d38` |
 | Date | 2027-01-01 |
 | Toolchain | Rust 1.101.0 (4fe83d837 2026-12-22) |
@@ -22,7 +23,8 @@ cargo bench -p moqt --bench relay -- --runs 3
 ```
 
 The raw samples of 0.2.0 are next to this file, and those of 0.1.1 from the same day are in [`v0.1.1`](v0.1.1). The relay was
-also measured at two revisions on the way to 0.2.0: [`before-turns`](before-turns) and [`before-limit`](before-limit). In
+also measured at three revisions on the way to 0.2.0: [`before-turns`](before-turns), [`before-limit`](before-limit) and
+[`before-joining`](before-joining), which is `2f1b714`. In
 `relay.txt` of these folders, a panic with `JoinError::Cancelled` is the end of a measurement, and nothing went wrong there.
 
 **Only one computer with macOS was measured, over loopback.** Nothing here says how 0.2.0 does on Linux, or on a
@@ -49,13 +51,19 @@ real network.
 For the relay:
 
 - **Live objects no longer wait for the FETCHes of others.** Next to four FETCHes of 40,000 objects of one byte, the median
-  was 1.8 s, and is 1 ms now. In one of three runs it was 9 ms.
+  was 1.8 s, and is 1 ms now.
 - **A session with much to read lets others run sooner.** With 16 FETCHes in the session of a live subscriber, 1 percent
-  of its objects were 94 ms late or more, and now it is 43 ms.
+  of its objects were 94 ms late or more, and now it is 39 ms.
 - **Namespaces that come and go hold up live objects much less.** With 4 sessions that publish and end them as fast
-  as they can, and 32 that hear of each, the median was 38 ms, and is 4 ms now. With 16 such sessions, it is still 25 ms.
-- **Not solved: very many tiny objects.** With one FETCH of 40,000 objects of one byte, one turn of a driver in the relay takes
-  about 0.1 s. With 16 such FETCHes, live objects are still 0.1 to 0.9 s late in the median.
+  as they can, and 32 that hear of each, the median was 38 ms, and is 5 ms now. With 16 such sessions, it is still 21 ms.
+- **Very many tiny objects no longer block a connection.** With one FETCH of 40,000 objects of one byte, 1 percent of
+  the turns of a driver took 0.1 s or more, and now it is 0.1 ms. With 16 such FETCHes, live objects were 165 ms late in the
+  median, and are 1 ms late now. `quinn` kept a list of up to 50,000 pieces, and went through it from the beginning for each
+  piece that it sent. Small pieces are joined now before `quinn` gets them.
+- **Joining costs large objects nothing that we could measure.** One client and 1 MiB, eight runs in turns: a median of
+  1.16 and 1.17 Gbit/s before, for the same program twice, and 1.20 after. Some earlier runs had 2 to 4 percent less after, but
+  that did not come back. The samples are in [`before-joining/throughput.txt`](before-joining/throughput.txt), where `second` is
+  the code of 0.2.0.
 
 ### Core
 
@@ -186,15 +194,15 @@ Before: `191f35d`, without turns for the sessions and with the longer turns of t
 
 | Workload | Late p50 before, ms | After | Late p99 before, ms | After | Driver p99 before, ms | After |
 | --- | --- | --- | --- | --- | --- | --- |
-| fetch/1 | 3.4 | 5.0 | 24.7 | 23.8 | 2.5 | 2.0 |
-| fetch/4 | 13.9 | 13.6 | 37.5 | 37.8 | 0.1 | 0.1 |
-| fetch/16 | 17.8 | 16.4 | 43.0 | 39.4 | 0.0 | 0.0 |
-| same/1 | 4.6 | 4.7 | 25.3 | 28.4 | 2.5 | 2.1 |
-| same/4 | 9.1 | 8.4 | 32.6 | 32.8 | 9.0 | 3.7 |
-| same/16 | 26.1 | 18.0 | 93.5 | 42.8 | 19.7 | 4.7 |
-| tiny/1 | 0.4 | 0.4 | 5.6 | 4.1 | 131.9 | 103.7 |
-| tiny/4 | 1835.7 | 0.9 | 2362.7 | 16.9 | 2.7 | 0.1 |
-| tiny/16 | 1265.0 | 165.1 | 1610.4 | 1385.1 | 0.2 | 0.5 |
+| fetch/1 | 3.4 | 3.8 | 24.7 | 22.3 | 2.5 | 2.0 |
+| fetch/4 | 13.9 | 14.8 | 37.5 | 34.0 | 0.1 | 0.1 |
+| fetch/16 | 17.8 | 17.5 | 43.0 | 36.2 | 0.0 | 0.0 |
+| same/1 | 4.6 | 3.9 | 25.3 | 13.8 | 2.5 | 2.1 |
+| same/4 | 9.1 | 5.5 | 32.6 | 28.3 | 9.0 | 3.4 |
+| same/16 | 26.1 | 16.7 | 93.5 | 38.5 | 19.7 | 4.4 |
+| tiny/1 | 0.4 | 0.7 | 5.6 | 1.3 | 131.9 | 0.1 |
+| tiny/4 | 1835.7 | 0.9 | 2362.7 | 1.7 | 2.7 | 0.0 |
+| tiny/16 | 1265.0 | 1.0 | 1610.4 | 2.0 | 0.2 | 0.1 |
 
 ### Relay, with namespaces that come and go
 
@@ -202,9 +210,9 @@ Before: `cbcb5d1`, without a limit for the commands.
 
 | Workload | Late p50 before, ms | After | Late p99 before, ms | After | Namespaces/s before | After |
 | --- | --- | --- | --- | --- | --- | --- |
-| names/1 | 1.6 | 0.9 | 8.4 | 5.3 | 10581 | 23312 |
-| names/4 | 38.1 | 4.4 | 144.6 | 7.9 | 17077 | 25994 |
-| names/16 | 34.0 | 24.5 | 119.4 | 33.7 | 17408 | 22486 |
+| names/1 | 1.6 | 0.9 | 8.4 | 3.3 | 10581 | 23477 |
+| names/4 | 38.1 | 4.5 | 144.6 | 7.7 | 17077 | 26251 |
+| names/16 | 34.0 | 20.8 | 119.4 | 31.8 | 17408 | 23616 |
 
 # All numbers of 0.2.0
 
@@ -386,29 +394,29 @@ Before: `cbcb5d1`, without a limit for the commands.
 
 | Workload | Runs | Late p50, ms | p99 | Driver p99, ms | Longest | Relay p99, ms | Namespaces/s | Gbit/s of FETCH |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| video/1/1 | 3 | 1.1 | 1.7 | 0.3 | 1.1 | 0.1 | 0 | 0.000 |
-| video/1/10 | 3 | 2.7 | 4.4 | 0.5 | 3.5 | 0.4 | 0 | 0.000 |
-| video/1/50 | 3 | 5.5 | 9.1 | 0.0 | 0.4 | 0.3 | 0 | 0.000 |
-| video/10/1 | 3 | 0.8 | 1.7 | 0.3 | 2.7 | 0.1 | 0 | 0.000 |
-| video/50/1 | 3 | 1.0 | 16.6 | 0.2 | 1.7 | 0.0 | 0 | 0.000 |
+| video/1/1 | 3 | 1.1 | 2.0 | 0.4 | 1.1 | 0.1 | 0 | 0.000 |
+| video/1/10 | 3 | 2.8 | 6.0 | 0.5 | 3.5 | 0.4 | 0 | 0.000 |
+| video/1/50 | 3 | 6.1 | 9.9 | 0.0 | 0.8 | 0.3 | 0 | 0.000 |
+| video/10/1 | 3 | 0.8 | 1.8 | 0.3 | 1.4 | 0.1 | 0 | 0.000 |
+| video/50/1 | 3 | 1.0 | 5.5 | 0.2 | 7.5 | 0.0 | 0 | 0.000 |
 | audio/1/1 | 3 | 0.5 | 0.8 | 0.0 | 0.1 | 0.1 | 0 | 0.000 |
-| audio/1/100 | 3 | 1.7 | 4.4 | 0.1 | 4.7 | 1.1 | 0 | 0.000 |
-| audio/1/300 | 3 | 2.5 | 6.3 | 0.0 | 1.3 | 1.2 | 0 | 0.000 |
-| audio/1/1000 | 3 | 5.8 | 19.1 | 0.0 | 0.5 | 0.7 | 0 | 0.000 |
-| audio/100/1 | 3 | 0.3 | 0.8 | 0.0 | 0.9 | 0.1 | 0 | 0.000 |
-| audio/300/1 | 3 | 0.7 | 1.7 | 0.1 | 4.6 | 0.3 | 0 | 0.000 |
-| fetch/1 | 3 | 5.0 | 23.8 | 2.0 | 31.2 | 0.0 | 0 | 0.476 |
-| fetch/4 | 3 | 13.6 | 37.8 | 0.1 | 7.3 | 0.0 | 0 | 0.419 |
-| fetch/16 | 3 | 16.4 | 39.4 | 0.0 | 0.5 | 0.0 | 0 | 0.308 |
-| same/1 | 3 | 4.7 | 28.4 | 2.1 | 14.7 | 0.0 | 0 | 0.503 |
-| same/4 | 3 | 8.4 | 32.8 | 3.7 | 19.0 | 0.1 | 0 | 0.491 |
-| same/16 | 3 | 18.0 | 42.8 | 4.7 | 49.8 | 0.1 | 0 | 0.474 |
-| tiny/1 | 3 | 0.4 | 4.1 | 103.7 | 189.5 | 0.2 | 0 | 0.001 |
-| tiny/4 | 3 | 0.9 | 16.9 | 0.1 | 267.3 | 0.7 | 0 | 0.013 |
-| tiny/16 | 3 | 165.1 | 1385.1 | 0.5 | 1036.1 | 0.2 | 0 | 0.002 |
-| stuck/1 | 3 | 1.0 | 1.6 | 0.3 | 0.6 | 0.2 | 0 | 0.000 |
-| stuck/4 | 3 | 1.0 | 1.9 | 0.4 | 0.7 | 0.1 | 0 | 0.000 |
-| stuck/16 | 3 | 1.0 | 2.2 | 0.4 | 1.4 | 0.1 | 0 | 0.000 |
-| names/1 | 6 | 0.9 | 5.3 | 0.1 | 1.0 | 0.7 | 23312 | 0.000 |
-| names/4 | 6 | 4.4 | 7.9 | 0.0 | 0.3 | 2.2 | 25994 | 0.000 |
-| names/16 | 6 | 24.5 | 33.7 | 0.0 | 0.4 | 2.3 | 22486 | 0.000 |
+| audio/1/100 | 3 | 1.5 | 4.3 | 0.0 | 1.8 | 0.9 | 0 | 0.000 |
+| audio/1/300 | 3 | 2.9 | 7.0 | 0.0 | 1.7 | 1.4 | 0 | 0.000 |
+| audio/1/1000 | 3 | 6.3 | 16.5 | 0.0 | 0.4 | 0.8 | 0 | 0.000 |
+| audio/100/1 | 3 | 0.4 | 0.9 | 0.0 | 0.7 | 0.2 | 0 | 0.000 |
+| audio/300/1 | 3 | 0.7 | 1.6 | 0.1 | 1.9 | 0.3 | 0 | 0.000 |
+| fetch/1 | 3 | 3.8 | 22.3 | 2.0 | 17.3 | 0.1 | 0 | 0.524 |
+| fetch/4 | 3 | 14.8 | 34.0 | 0.1 | 4.5 | 0.0 | 0 | 0.431 |
+| fetch/16 | 3 | 17.5 | 36.2 | 0.0 | 1.5 | 0.0 | 0 | 0.323 |
+| same/1 | 3 | 3.9 | 13.8 | 2.1 | 17.0 | 0.1 | 0 | 0.531 |
+| same/4 | 3 | 5.5 | 28.3 | 3.4 | 20.3 | 0.1 | 0 | 0.524 |
+| same/16 | 3 | 16.7 | 38.5 | 4.4 | 20.6 | 0.1 | 0 | 0.505 |
+| tiny/1 | 3 | 0.7 | 1.3 | 0.1 | 4.8 | 0.5 | 0 | 0.014 |
+| tiny/4 | 3 | 0.9 | 1.7 | 0.0 | 1.9 | 0.9 | 0 | 0.013 |
+| tiny/16 | 3 | 1.0 | 2.0 | 0.1 | 1.2 | 0.7 | 0 | 0.013 |
+| stuck/1 | 3 | 1.2 | 1.6 | 0.4 | 0.8 | 0.1 | 0 | 0.000 |
+| stuck/4 | 3 | 1.2 | 1.7 | 0.4 | 0.6 | 0.1 | 0 | 0.000 |
+| stuck/16 | 3 | 1.2 | 1.8 | 0.4 | 0.5 | 0.1 | 0 | 0.000 |
+| names/1 | 3 | 0.9 | 3.3 | 0.1 | 0.6 | 0.8 | 23477 | 0.000 |
+| names/4 | 3 | 4.5 | 7.7 | 0.0 | 0.7 | 2.2 | 26251 | 0.000 |
+| names/16 | 3 | 20.8 | 31.8 | 0.0 | 0.4 | 2.2 | 23616 | 0.000 |
