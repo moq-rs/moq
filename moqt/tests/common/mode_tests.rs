@@ -1,5 +1,6 @@
 //! Sessions in the mode `Relay`, which have no handles. The peer is an endpoint, and cannot tell.
 
+use std::io;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -20,7 +21,7 @@ use rstest::rstest;
 use super::handle_tests::{begin, header, join, subscribed};
 use super::live::full_track_name;
 use super::runtime::timeout;
-use crate::simulation::{Options, Simulation};
+use crate::simulation::{CLIENT, Options, Reason, Simulation, address, reason};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -485,6 +486,59 @@ fn a_relay_session_that_is_dropped_while_it_writes(
         drop(subscription);
     });
     drop(client);
+    simulation.finish();
+}
+
+/// The connection of the relay is lost while a subscription is open and a request is not read yet.
+/// The request can still be read, then comes the end of its own request, and then the reason.
+#[rstest]
+fn a_relay_that_loses_its_connection(#[values(Draft18, Draft22)] version: Version) {
+    let simulation = Simulation::new(&Options::new(version));
+    let (relay, server) = simulation.sessions_as::<Relay, Endpoint>();
+    let runtime = simulation.runtime.clone();
+    runtime.block_on(async {
+        let ask = server.subscribe(wants("a"));
+        let answer = async { accept(&relay, next_subscribe(&relay, "a").await) };
+        let mut subscription = join(ask, answer).await.0.unwrap();
+        let mut waiting = pin!(server.subscribe(wants("b")));
+        let none = timeout(&runtime, SECOND, waiting.as_mut()).await;
+        assert!(none.is_none());
+
+        runtime.world().error = Some((address(CLIENT), io::ErrorKind::PermissionDenied));
+        // Something to send, so that the task looks at its socket.
+        let subscribe = ControlMessage::Subscribe(wants("c"));
+        let command = control(RequestId::Local(0), subscribe);
+        relay.handle_event(command).unwrap();
+        runtime.sleep(SECOND).await;
+        assert!(relay.is_closed());
+        next_subscribe(&relay, "b").await;
+        // Its own request has no answer, and never will.
+        let (request_id, message) = next_message(&relay).await;
+        assert_eq!(request_id, RequestId::Local(0));
+        assert!(
+            matches!(message, ControlMessage::RequestError(_)),
+            "{message:?}"
+        );
+        let error = loop {
+            match relay.next().await {
+                Ok(output) => assert!(output.is_some(), "this is no clean end"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(reason(&error), Reason::SocketFailed);
+        assert!(relay.next().await.is_err());
+        relay.close().await; // Nobody can be told.
+
+        // The peer finds out later, in all of its handles.
+        assert!(matches!(waiting.await, Err(moqt::Error::Transport(_))));
+        let item = subscription.next().await.unwrap();
+        let Some(TrackItem::PublishDone(done)) = item else {
+            panic!("{item:?}");
+        };
+        assert_eq!(done.status_code, PublishDoneStatusCode::INTERNAL_ERROR);
+        assert!(server.next_event().await.is_err());
+    });
+    drop((relay, server));
     simulation.finish();
 }
 

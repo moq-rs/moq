@@ -27,6 +27,7 @@
 subscribes to live media, or to any other data, over QUIC and WebTransport.
 
 - **One type for a session,** `MoQTSession`, for clients and servers. Both sides can publish and subscribe.
+  It has handles for applications, and [a mode without them](#for-a-relay) for relays.
 - **Any runtime.** `tokio` and `smol` are ready to use, and others need one trait.
 - **Four transports:** QUIC and WebTransport, each on `quinn` or on Cloudflare's `quiche`. WebTransport and
   native QUIC can share a port.
@@ -156,9 +157,38 @@ The transport of a server is `QuinnTransport::server` with a `server_config`, or
 | `subscribe_tracks` | the peer offers all tracks of a namespace, also new ones |
 | `next_request` | what the peer wants, to be accepted or rejected |
 | `goaway`, `drain`, `close` | ways to end the session |
+| `is_closed` | whether it has ended |
 
 Whoever drops a handle ends what it stands for: a subscription is cancelled, a request is refused, a
 stream is reset.
+
+## For a relay
+
+A relay passes messages on, and handles would only be in its way. `MoQTSession<Relay>` has none: each message
+and each piece of data comes out of `next`, and goes in with `handle_event` and `handle_write`. The relay picks
+the request IDs of its own requests. All of this does not wait, except `next`:
+
+```rust,no_run
+use std::sync::Arc;
+
+use moqt::mode::Relay;
+use moqt::{Config, Connection, Error, MoQTSession, Runtime, SessionOutput};
+
+async fn relay(runtime: Arc<dyn Runtime>, connection: Box<dyn Connection>) -> Result<(), Error> {
+    let session = MoQTSession::<Relay>::accept(runtime, connection, Config::default()).await?;
+    while let Some(output) = session.next().await? {
+        match output {
+            SessionOutput::Event(event) => println!("{event:?}"), // For example a SUBSCRIBE.
+            SessionOutput::Data(data) => println!("{data:?}"),
+            _ => {} // There is room again.
+        }
+    }
+    Ok(())
+}
+```
+
+The mode is a part of the type, so a method of the other mode does not compile. What a relay does with the
+messages is in [`moqr`](https://crates.io/crates/moqr).
 
 ## Only a part of a track
 

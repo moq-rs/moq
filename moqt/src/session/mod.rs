@@ -77,6 +77,7 @@ pub struct Config {
     /// The limits and timeouts of the session.
     pub settings: MoQSettings,
     /// How many bytes may wait in the handle of a subscription or a FETCH. The default is 256 KiB.
+    /// A session in the mode [`Relay`](crate::mode::Relay) has no handles, so it does not use this.
     ///
     /// What does not fit there waits in the core, which has limits of its own in
     /// [`settings`](Self::settings), and then the peer has to wait. When the session ends, the
