@@ -56,6 +56,12 @@ use crate::{MoQUri, TransportError};
 pub(crate) const MAX_DATA_STREAMS: u32 = 1024;
 
 /// The same for bidirectional streams. Each of them is a request.
+#[cfg(any(
+    feature = "transport-quinn",
+    feature = "transport-quiche",
+    feature = "web-transport-quinn",
+    feature = "web-transport-quiche"
+))]
 pub(crate) const MAX_REQUEST_STREAMS: u32 = 1024;
 
 /// One connection, for one session.
