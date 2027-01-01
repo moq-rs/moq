@@ -2578,6 +2578,13 @@ async fn our_relay_with_a_chat() -> Result<()> {
         carol.wait_for("bob: hello carol").await?;
 
         let mut alice = chat_client(Version::Draft22, port, "alice")?;
+        // Bob cannot tell whether she hears him, since the relay is his only listener. Her first
+        // two requests are about namespaces, and these are for the tracks of bob and carol.
+        for request_id in [4, 6] {
+            alice
+                .wait_for(&format!("onSubscribeOk id={request_id} "))
+                .await?;
+        }
         chat_with_alice(&mut alice, &bob, &mut events).await?;
         carol.wait_for("alice: hello bob").await?;
         carol.say("/leave").await?;
