@@ -51,6 +51,8 @@ pub(super) struct Streams {
     readable: VecDeque<StreamId>,
     /// They have data that the session does not want now.
     paused: BTreeSet<StreamId>,
+    /// Nothing comes any more, so nobody can hold back the peer: what is here is all there is.
+    is_lost: bool,
     /// Streams that the peer has reset, as `quiche` counts them.
     resets: u64,
 
@@ -259,6 +261,7 @@ impl Streams {
             names: HashMap::new(),
             readable: VecDeque::new(),
             paused: BTreeSet::new(),
+            is_lost: false,
             resets: 0,
             writable: SendQueue::default(),
             flight: Flight::new(),
@@ -428,8 +431,10 @@ impl Streams {
         }
     }
 
-    /// The connection is lost. The session still gets what has arrived.
+    /// The connection is lost. The session still gets what has arrived, also of streams that it has
+    /// paused.
     pub(super) fn read_the_rest(&mut self, quiche: &mut Connection) {
+        self.is_lost = true;
         self.update(quiche);
         let mut stream_ids: Vec<_> = self.streams.keys().copied().collect();
         stream_ids.sort_unstable();
@@ -531,7 +536,7 @@ impl Streams {
             receive.is_queued = false;
             // The data can wait, but not the news that there will be no more. An empty read
             // finds that.
-            let is_enabled = receive.is_enabled;
+            let is_enabled = receive.is_enabled || self.is_lost;
             let max_length = if is_enabled {
                 quiche.stream_readable_len(id, CHUNK)
             } else {

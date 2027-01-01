@@ -1,4 +1,4 @@
-//! How much memory an event holds besides itself.
+//! How much memory an event or a command holds.
 //!
 //! This is what the peer has filled it with. A list of many short fields takes more than its bytes,
 //! so each entry counts with its own size.
@@ -6,8 +6,9 @@
 use bytes::Bytes;
 
 use crate::{
-    AuthToken, ControlMessage, Event, FillParameters, FullTrackName, RangeFilter, RequestError,
-    RequestUpdateParameters, Setup, SubscribeParameters, SubscribeTracksParameters, TrackNamespace,
+    AuthToken, Command, ControlMessage, Event, FillParameters, FullTrackName, RangeFilter,
+    RequestError, RequestUpdateParameters, Setup, SubscribeParameters, SubscribeTracksParameters,
+    TrackNamespace,
 };
 
 pub(crate) fn event_bytes(event: &Event) -> usize {
@@ -25,6 +26,34 @@ pub(crate) fn event_bytes(event: &Event) -> usize {
         | Event::Buffered { .. }
         | Event::Lost { .. }
         | Event::Closed { .. } => 0,
+    }
+}
+
+impl Command {
+    /// Returns how many bytes the command counts while it waits somewhere: itself, and the names,
+    /// texts and tokens in it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use moqp::{Command, RequestId};
+    ///
+    /// let request_id = RequestId::Peer(0);
+    /// let cancel = Command::Cancel { request_id, code: None };
+    /// assert_eq!(cancel.buffered_size(), size_of::<Command>());
+    /// ```
+    pub fn buffered_size(&self) -> usize {
+        // Without a wildcard: whoever adds a command has to think about its size.
+        let more = match self {
+            Self::Control { message, .. } => message_bytes(message),
+            Self::Goaway(goaway) => goaway.new_session_uri.len(),
+            Self::Close { reason, .. } => reason.len(),
+            Self::Cancel { .. }
+            | Self::SubgroupComplete { .. }
+            | Self::FlowControl { .. }
+            | Self::Drain => 0,
+        };
+        size_of::<Self>() + more
     }
 }
 

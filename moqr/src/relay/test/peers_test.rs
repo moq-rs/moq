@@ -29,6 +29,8 @@ fn reader(subscriber: u64) -> Reader {
 /// What comes next, in short.
 fn next(peers: &mut Peers) -> Option<(u64, &'static str)> {
     Some(match peers.poll_next()? {
+        Next::Command(command) => (command.session_id.0, "command"),
+        Next::News(key) => (key.0.0, "news"),
         Next::Again(data) => (data.session_id.0, "again"),
         Next::Read(session_id, _) => (session_id.0, "read"),
     })
@@ -52,7 +54,10 @@ fn nothing_is_left_of_a_session() {
         peers.mark_ready(session_id, reader(0));
     }
     peers.remove(one);
-    assert_eq!(peers.poll_command().unwrap().session_id, two);
+    assert_eq!(peers.num_commands(), 1);
+    assert_eq!(next(&mut peers), Some((two.0, "command")));
+    assert!(!peers.has_commands());
+    peers.command(one, cancel());
     assert!(!peers.has_commands());
     assert_eq!(next(&mut peers), Some((two.0, "read")));
     peers.remove(two);
@@ -131,4 +136,38 @@ fn sessions_have_turns() {
     // There is nobody else.
     turn(&mut peers, ids[2]);
     turn(&mut peers, ids[2]);
+}
+
+/// The commands of a session go before its news and its data, but not before those of another one.
+#[test]
+fn commands_wait_for_their_turn() {
+    let mut peers = Peers::default();
+    let (one, two) = (peers.add(), peers.add());
+    for _ in 0..2 * ITEMS_PER_TURN {
+        peers.command(one, cancel());
+    }
+    peers.mark_ready(two, reader(0));
+    peers.command(two, cancel());
+    peers.set_news(key(two.0, 0), true);
+    for _ in 0..ITEMS_PER_TURN {
+        assert_eq!(next(&mut peers), Some((one.0, "command")));
+    }
+    // Data does not need the news, so these two alternate.
+    for what in ["command", "news", "read", "news", "read", "news"] {
+        assert_eq!(next(&mut peers), Some((two.0, what)));
+    }
+    peers.set_news(key(two.0, 0), false);
+    assert_eq!(next(&mut peers), Some((two.0, "read")));
+    peers.mark_read(two, reader(0));
+    for _ in 0..ITEMS_PER_TURN {
+        assert_eq!(next(&mut peers), Some((one.0, "command")));
+    }
+    assert_eq!(next(&mut peers), None);
+    assert!(!peers.has_commands());
+
+    // No room for data is room enough for commands.
+    peers.refuse(key(one.0, 0), S, begin());
+    peers.command(one, cancel());
+    assert_eq!(next(&mut peers), Some((one.0, "command")));
+    assert_eq!(next(&mut peers), None);
 }

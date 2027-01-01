@@ -22,7 +22,7 @@ fn an_early_stream_is_paused_when_it_is_full() {
     let (context, output) = (&host.context, &mut host.output);
     let mut streams = PeerStreams::default();
     assert!(!streams.on_early_data(context, output, THEIRS, 1, false));
-    assert!(streams.add_early(context, output, THEIRS, 9, false));
+    assert!(streams.add_early(context, output, THEIRS, false, 9, false));
     assert!(streams.on_early_data(context, output, THEIRS, 1, false));
     streams.on_early_data(context, output, THEIRS, 1, false);
     streams.check(&host.context, false);
@@ -46,7 +46,7 @@ fn there_are_only_so_many_early_streams() {
     let (context, output) = (&host.context, &mut host.output);
     let mut streams = PeerStreams::default();
     let mut add = |streams: &mut PeerStreams, id| {
-        streams.add_early(context, output, StreamId::Peer(id), 1, false)
+        streams.add_early(context, output, StreamId::Peer(id), false, 1, false)
     };
     for id in 0..MAX_EARLY_STREAMS as u64 {
         assert!(add(&mut streams, id));

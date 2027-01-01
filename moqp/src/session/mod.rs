@@ -133,12 +133,14 @@ pub enum TransportType {
 /// | For | At most | With the defaults |
 /// | --- | --- | --- |
 /// | The session | [`per_session_receive`](BufferingThresholds::per_session_receive) of data to be read, and one item more for each open stream | 16 MiB |
+/// | | When the connection has ended: [`per_session_receive_at_end`](BufferingThresholds::per_session_receive_at_end) instead. The transport had it before | 128 MiB |
 /// | | [`per_session_send`](BufferingThresholds::per_session_send) of data to be sent | 4 MiB |
 /// | | Events that the application has to see: 1,024 or 1 MiB, and then one more for each request | 1 MiB |
 /// | | Optional events: 1,024 or 1 MiB. The oldest ones are dropped | 1 MiB |
 /// | | Datagrams of tracks that are not known yet: 1 MiB | 1 MiB |
 /// | Each data stream of the peer | The beginning of an object: twice [`max_object_properties`](Self::max_object_properties) and `P` | 128 KiB and 2 `P` |
-/// | Each request | Messages that have to wait before they are read: twice 16 KiB and `P` | 32 KiB and 2 `P` |
+/// | Before the setup is complete | Streams that come too early, 100 at most. They take twice `per_session_receive` instead of once, and twice `P` for each | 32 MiB |
+/// | Each request, also a new one that waits because the application is behind with its events | Messages that have to wait before they are read: twice 16 KiB and `P` | 32 KiB and 2 `P` |
 /// | | The one message that is under way: twice 64 KiB and `P`, instead of the above | 128 KiB and 2 `P` |
 /// | | Messages that the peer does not take: 256 KiB, and then one answer for each update that it has sent before | 256 KiB |
 /// | Each SUBSCRIBE_NAMESPACE | [`max_namespace_bytes`](Self::max_namespace_bytes) of namespaces | 4 MiB |
@@ -175,9 +177,13 @@ pub struct MoQSettings {
     /// How long the peer may take to send a request, once it has opened the stream for it. The default
     /// is 30 seconds. After that, the stream is reset, and the session goes on.
     ///
-    /// Otherwise a peer could keep all streams for requests open without ever asking for anything. The
-    /// time does not run while the session does not read the stream: before the setup is complete, and
-    /// while the application is behind with its events.
+    /// Otherwise a peer could keep all streams for requests open without ever asking for anything.
+    ///
+    /// The time begins when the setup is complete. It stops if more of the request comes while the
+    /// application is behind with its events, because the session does not read it then. When the
+    /// session reads it again, **the whole time begins anew,** however much had passed. So a request
+    /// can take longer than this, and only an application that takes its events keeps the peer to
+    /// it.
     pub request_timeout: Duration,
     /// How long data waits for the message that says which track it belongs to. The default is 2
     /// seconds.
@@ -252,6 +258,8 @@ pub struct BufferingThresholds {
     pub per_session_send: usize,
     /// For one stream: bytes that have arrived, and the application has not read yet. The default
     /// is 256 KiB. When it is reached, the transport stops reading the stream.
+    ///
+    /// Streams of requests stop at 16 KiB already, if their messages have to wait.
     pub per_stream_receive: usize,
     /// The same for one request, with all its streams and datagrams. The default is 256 KiB.
     ///
@@ -266,7 +274,26 @@ pub struct BufferingThresholds {
     /// Nobody can hold back a stream that has ended. If the session is full, and a quarter of the
     /// limit or more is from ended streams of requests that are paused or full, the older half of it
     /// is thrown away, for the request that has the most. Its application never sees those streams.
+    ///
+    /// At the end of the connection, [`per_session_receive_at_end`](Self::per_session_receive_at_end)
+    /// counts instead.
     pub per_session_receive: usize,
+    /// The same when the connection has ended. The default is 128 MiB. If `per_session_receive` is
+    /// more, that counts.
+    ///
+    /// Nobody can hold back the peer any more then, and the peer may know already that everything has
+    /// arrived. So the session takes the rest of the objects from the transport, also of streams
+    /// that it has stopped reading. Beyond this limit, it gives up such streams. For the application,
+    /// that is as if the peer had reset them, and it may never see those that it has read nothing of.
+    ///
+    /// The transport has that data in any case, as much as the receive window of the connection
+    /// allows. That is 128 MiB with the settings of `moqt`, so nothing gets lost with both defaults. If
+    /// you choose a larger window, make this larger as well.
+    ///
+    /// This is for objects of subscriptions and FETCHes alone. Messages that have to wait, and
+    /// streams that come before the setup, keep to their own limits at the end, too, and the rest is
+    /// thrown away.
+    pub per_session_receive_at_end: usize,
 }
 
 impl Default for BufferingThresholds {
@@ -277,6 +304,7 @@ impl Default for BufferingThresholds {
             per_stream_receive: 256 << 10,
             per_request_receive: 256 << 10,
             per_session_receive: 16 << 20,
+            per_session_receive_at_end: 128 << 20,
         }
     }
 }

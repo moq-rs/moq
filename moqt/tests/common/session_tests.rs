@@ -166,6 +166,56 @@ fn an_application_that_reads_late(#[values(Draft18, Draft22)] version: Version) 
     assert!(last.made_at + last.latency < 10 * SECOND, "{last:?}");
 }
 
+/// What the peer knows to have arrived is not lost when it closes, however much the application has
+/// left unread by then.
+#[rstest]
+fn an_application_that_reads_after_the_end(#[values(Draft18, Draft22)] version: Version) {
+    const SIZE: usize = 400_000; // The session takes 256 KiB, and then stops reading.
+    let simulation = Simulation::new(&Options::new(version));
+    let (client, server) = simulation.sessions();
+    let runtime = simulation.runtime.clone();
+    let publish = async move {
+        let Ok(Some(Request::Subscribe(request))) = server.next_request().await else {
+            panic!("not the subscription");
+        };
+        let mut track = request.accept(SubscribeOk::default()).unwrap();
+        for group in 0..3 {
+            let options = BeginSubgroupOptions::default();
+            let begin = track.begin_subgroup(group, SubgroupIdFormat::Zero, None, options);
+            let mut stream = begin.await.unwrap();
+            for id in 0..2 {
+                let mut header = ObjectHeader::new(group, id);
+                header.subgroup = Some(0);
+                let payload = Bytes::from(vec![7; SIZE]);
+                stream.object(header, payload).await.unwrap();
+            }
+            stream.end_of_subgroup().unwrap();
+        }
+        let done = PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "");
+        track.publish_done(done).unwrap();
+        runtime.sleep(5 * SECOND).await; // It takes 2 seconds.
+        server.close().await;
+    };
+    simulation.runtime.spawn(Box::pin(publish));
+    simulation.runtime.block_on(async {
+        let request = SubscribeRequest::new(full_track_name("video"));
+        let mut subscription = client.subscribe(request).await.unwrap();
+        simulation.runtime.sleep(8 * SECOND).await;
+        let (mut received, mut ended) = (0, 0);
+        while let Some(item) = subscription.next().await.unwrap() {
+            match item {
+                TrackItem::ObjectPayload { payload, .. } => received += payload.len(),
+                TrackItem::EndOfSubgroup { .. } => ended += 1,
+                TrackItem::Reset { .. } => panic!("{item:?} after {received} bytes"),
+                _ => {}
+            }
+        }
+        assert_eq!((received, ended), (6 * SIZE, 3));
+    });
+    drop(client);
+    simulation.finish();
+}
+
 /// The subscriber has enough of it in the middle of a large object.
 #[rstest]
 fn a_cancelled_subscription_sends_no_more_data(#[values(Draft18, Draft22)] version: Version) {

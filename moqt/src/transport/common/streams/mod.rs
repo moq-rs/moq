@@ -341,7 +341,7 @@ impl<L: Library> Streams<L> {
         }
     }
 
-    /// The session gets what is here before it learns of this.
+    /// The session gets what is here before it learns of this, also of streams that it has paused.
     fn on_lost(&mut self, end: End) {
         if self.is_over || self.end.is_some() {
             return;
@@ -444,6 +444,8 @@ impl<L: Library> Streams<L> {
 
     /// The next piece of data. Every stream gets its turn.
     fn read(&mut self) -> Option<TransportInput> {
+        // Nobody can hold back the peer any more, and all that is left is here already.
+        let is_lost = self.end.is_some();
         while let Some(stream_id) = self.readable.pop_front() {
             let Some(receive) = self.receive_half(stream_id) else {
                 continue;
@@ -451,7 +453,7 @@ impl<L: Library> Streams<L> {
             receive.is_queued = false;
             // The data can wait, but not the news that there will be no more. An empty read
             // finds that.
-            let is_enabled = receive.is_enabled;
+            let is_enabled = receive.is_enabled || is_lost;
             let max_length = if is_enabled { CHUNK } else { 0 };
             let mut cx = Context::from_waker(&receive.waker);
             let (data, fin) = match receive.stream.poll_read(&mut cx, max_length) {

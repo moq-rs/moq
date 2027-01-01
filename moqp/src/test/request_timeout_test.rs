@@ -5,6 +5,7 @@ use std::time::Duration;
 use rstest::rstest;
 use sansio::Protocol;
 
+use super::event_limit_test::subscribe;
 use super::moq_session_test_common::*;
 use crate::*;
 
@@ -125,6 +126,53 @@ fn a_request_that_waits_for_the_application(#[values(Draft18, Draft22)] version:
     server.wait(MOMENT);
     assert!(is_given_up(&mut server, stream(1)));
     assert_eq!(server.end.open().len(), 1);
+    server.assert_open();
+}
+
+/// A part of the request is there, and some of the time has passed. Then the application gets behind,
+/// and more comes, which has to wait. Afterwards, all of the time begins again.
+#[rstest]
+fn a_request_that_is_interrupted(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(false, true)] is_completed: bool,
+) {
+    let mut server = Solo::connected(version, Server);
+    server.end.session.set_max_events(1);
+    let request = subscribe(version, 0);
+    server.bidi(stream(0), &request[..3], false);
+    server.wait(ALMOST);
+    server.set_takes_events(false);
+    server.bidi(stream(1), &subscribe(version, 1), false);
+    server.data(stream(0), &request[3..5], false);
+    server.wait(TIMEOUT * 3);
+    assert!(!is_given_up(&mut server, stream(0)));
+    assert_eq!(server.end.session.poll_timeout(), None);
+
+    server.set_takes_events(true);
+    server.wait(ALMOST);
+    assert!(!is_given_up(&mut server, stream(0)));
+    if is_completed {
+        server.data(stream(0), &request[5..], false);
+    }
+    server.wait(MOMENT);
+    assert_eq!(is_given_up(&mut server, stream(0)), !is_completed);
+    let open = 1 + usize::from(is_completed);
+    assert_eq!(server.end.open().len(), open);
+    server.assert_open();
+}
+
+/// If nothing comes in the meantime, the peer alone is slow, and the time goes on.
+#[rstest]
+fn a_request_that_just_stops(#[values(Draft18, Draft22)] version: Version) {
+    let mut server = Solo::connected(version, Server);
+    server.end.session.set_max_events(1);
+    server.bidi(stream(0), &raw_subscribe(version, 0)[..3], false);
+    server.set_takes_events(false);
+    server.bidi(stream(1), &raw_subscribe(version, 2), false);
+    server.wait(ALMOST);
+    assert!(!is_given_up(&mut server, stream(0)));
+    server.wait(MOMENT);
+    assert!(is_given_up(&mut server, stream(0)));
     server.assert_open();
 }
 

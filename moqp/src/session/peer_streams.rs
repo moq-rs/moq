@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::context::Context;
 use super::output::Output;
-use super::request_stream::RequestStream;
+use super::request_stream::{MAX_UNREAD_REQUEST_BYTES, RequestStream};
 use crate::codec::{MoQControlCodec, MoQObjectStreamCodec};
 use crate::{StreamId, TransportAction};
 
@@ -40,6 +40,8 @@ pub(super) struct PeerStreams {
 #[derive(Debug)]
 pub(super) struct EarlyStream {
     stream_id: StreamId,
+    /// It has messages, and not objects. Nobody needs more than a few of them in advance.
+    is_request: bool,
     bytes: usize,
     fin: bool,
     /// We stopped reading it.
@@ -92,13 +94,14 @@ impl PeerStreams {
         context: &Context,
         output: &mut Output,
         stream_id: StreamId,
+        is_request: bool,
         bytes: usize,
         fin: bool,
     ) -> bool {
         if self.early.len() >= MAX_EARLY_STREAMS {
             return false;
         }
-        self.push_early(context, output, stream_id, bytes, fin);
+        self.push_early(context, output, stream_id, is_request, bytes, fin);
         true
     }
 
@@ -114,7 +117,7 @@ impl PeerStreams {
         if let Some(PeerStream::Request(stream)) = self.streams.get_mut(&stream_id) {
             stream.compact();
             let bytes = stream.buffered();
-            self.push_early(context, output, stream_id, bytes, fin);
+            self.push_early(context, output, stream_id, true, bytes, fin);
         }
     }
 
@@ -123,11 +126,13 @@ impl PeerStreams {
         context: &Context,
         output: &mut Output,
         stream_id: StreamId,
+        is_request: bool,
         bytes: usize,
         fin: bool,
     ) {
         let early = EarlyStream {
             stream_id,
+            is_request,
             bytes: 0,
             fin: false,
             paused: false,
@@ -140,6 +145,13 @@ impl PeerStreams {
 
     pub(super) fn is_early(&self, stream_id: StreamId) -> bool {
         self.early_places.contains_key(&stream_id)
+    }
+
+    /// Nobody reads it, and it has enough already.
+    pub(super) fn is_paused(&self, stream_id: StreamId) -> bool {
+        let place = self.early_places.get(&stream_id);
+        let early = place.and_then(|place| self.early.get(place));
+        early.is_some_and(|early| early.paused)
     }
 
     #[cfg(test)]
@@ -165,8 +177,11 @@ impl PeerStreams {
         early.fin |= fin;
         self.early_bytes += bytes;
         let limits = context.settings().buffering_thresholds;
-        let is_full = self.early_bytes >= limits.per_session_receive
-            || early.bytes >= limits.per_stream_receive;
+        let mut max_bytes = limits.per_stream_receive;
+        if early.is_request {
+            max_bytes = max_bytes.min(MAX_UNREAD_REQUEST_BYTES);
+        }
+        let is_full = self.early_bytes >= limits.per_session_receive || early.bytes >= max_bytes;
         if is_full && !early.paused && !early.fin {
             early.paused = true;
             let enabled = false;

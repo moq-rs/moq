@@ -41,10 +41,14 @@ fn begin_group(solo: &mut Solo, id: u64, alias: u8, group: u8) {
 
 /// The next object of a stream, on which every ID follows the one before.
 fn next_object(solo: &mut Solo, id: u64) {
+    object(solo, id, false);
+}
+
+fn object(solo: &mut Solo, id: u64, fin: bool) {
     let mut data = vec![0];
     data.extend(varint(SIZE as u64));
     data.extend([b'x'; SIZE]);
-    solo.data(StreamId::Peer(id), &data, false);
+    solo.data(StreamId::Peer(id), &data, fin);
 }
 
 /// Whether the transport reads these streams, after what has happened since the last time.
@@ -113,6 +117,68 @@ fn a_request_that_is_full(#[values(Draft18, Draft22)] version: Version) {
     solo.assert_open();
 }
 
+/// The connection has ended, so the transport hands over what it has, although the streams are
+/// stopped. Up to a limit, nothing is lost. Beyond that, the streams are gone, and the application hears
+/// it of the one that it has begun to read.
+#[rstest]
+fn objects_at_the_end(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(false, true)] is_too_much: bool,
+) {
+    const AT_END: usize = 10 * LIMIT;
+    let mut solo = two_tracks(version, |settings| {
+        settings.buffering_thresholds.per_session_receive = LIMIT;
+        settings.buffering_thresholds.per_session_receive_at_end = AT_END;
+    });
+    // The application only sees the beginning of the first stream.
+    solo.end.reads = true;
+    begin_group(&mut solo, 50, 7, 50);
+    solo.end.reads = false;
+    for id in 51..53 {
+        begin_group(&mut solo, id, 7, id as u8);
+    }
+    let mut stopped = Vec::new();
+    while stopped.len() < 3 {
+        for id in 50..53 {
+            if !stopped.contains(&(id, false)) {
+                next_object(&mut solo, id);
+                stopped.extend(readable(&mut solo));
+            }
+        }
+    }
+    let objects = if is_too_much { 50 } else { 20 };
+    let mut most = 0;
+    for id in [50, 51, 52].repeat(objects) {
+        next_object(&mut solo, id);
+        most = most.max(waiting(&solo));
+    }
+    for id in 50..53 {
+        solo.data(StreamId::Peer(id), &[], true);
+        solo.end.session.check_counters();
+    }
+    let code = Some(SessionCloseErrorCode::new(77));
+    solo.input(TransportInput::SessionEnd { code });
+    solo.end.reads = true;
+    solo.actions.extend(solo.end.poll(solo.now));
+    assert_eq!(solo.end.closed(), code.map(|code| (code, true)));
+    let count = |is_it: fn(&TrackItem) -> bool| {
+        let items = solo.end.data.iter().map(|data| &data.item);
+        items.filter(|item| is_it(item)).count()
+    };
+    let resets = count(|item| matches!(item, TrackItem::Reset { .. }));
+    let ends = count(|item| matches!(item, TrackItem::EndOfSubgroup { .. }));
+    if is_too_much {
+        assert!((AT_END..AT_END + SIZE + 200).contains(&most), "{most}");
+        // Without the first two, there is room for the last one.
+        assert_eq!((resets, ends), (1, 1));
+    } else {
+        assert!(most > 5 * LIMIT, "{most}");
+        assert_eq!((resets, ends), (0, 3));
+        let payloads = count(|item| matches!(item, TrackItem::ObjectPayload { .. }));
+        assert!(payloads >= 3 * objects, "{payloads}");
+    }
+}
+
 /// The application can pause it as well, and it goes on when neither of the two holds it back.
 #[rstest]
 fn a_full_request_that_is_paused_too(#[values(Draft18, Draft22)] version: Version) {
@@ -173,13 +239,13 @@ fn room_without_a_reader(#[values(Draft18, Draft22)] version: Version) {
     begin_group(&mut solo, 50, 7, 0);
     while take(&mut solo, 0) {}
     begin_group(&mut solo, 51, 7, 1);
-    while waiting(&solo) < LIMIT {
+    while waiting(&solo) < LIMIT - SIZE {
         next_object(&mut solo, 51);
     }
+    object(&mut solo, 51, true);
     // Nothing of this one waits, but it is for the same request.
     solo.data(StreamId::Peer(50), &[0], false);
-    assert_eq!(readable(&mut solo), [(51, false), (50, false)]);
-    solo.data(StreamId::Peer(51), &[], true);
+    assert_eq!(readable(&mut solo), [(50, false)]);
     for id in 60..63 {
         solo.uni(StreamId::Peer(id), &subgroup_of(7, id as u8, 10), true);
     }

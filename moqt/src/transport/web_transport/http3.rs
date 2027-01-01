@@ -1,6 +1,6 @@
 //! HTTP/3 and WebTransport between a QUIC connection and one session, without I/O.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,10 @@ const MAX_EARLY: usize = 16;
 
 /// The reason for the end has at most so many bytes.
 const MAX_REASON: usize = 1024;
+
+/// How long we take what QUIC still has when the peer has ended the session. It is there already, so
+/// this is for a peer that goes on sending.
+pub(crate) const REST: Duration = Duration::from_secs(5);
 
 /// Up to this size, the first data goes into one piece with the header of its stream.
 const SMALL: usize = 1024;
@@ -77,6 +81,7 @@ pub(crate) struct Http3 {
     now: Instant,
     side: Side,
     pub(crate) state: State,
+    /// When we stop waiting for the peer, in every state but `Open`.
     deadline: Option<Instant>,
     supports_datagrams: bool,
     has_control: bool,
@@ -110,6 +115,11 @@ pub(crate) struct Http3 {
     pub(crate) unsent: HashMap<StreamId, bool>,
     /// Streams of the peer that came before the handshake was through.
     early: Vec<StreamId>,
+    /// Streams that the session has paused.
+    paused: BTreeSet<StreamId>,
+    /// The peer has ended the session, and we read the streams that were paused, whatever the session
+    /// says.
+    reads_rest: bool,
     early_datagrams: usize,
 
     uni_credit: u64,
@@ -309,6 +319,8 @@ impl Http3 {
             others: HashMap::new(),
             unsent: HashMap::new(),
             early: Vec::new(),
+            paused: BTreeSet::new(),
+            reads_rest: false,
             early_datagrams: 0,
             uni_credit: 0,
             bidi_credit: 0,
@@ -335,9 +347,22 @@ impl Http3 {
         let State::Ending(code) = self.state else {
             return false;
         };
+        if !self.reads_rest && !self.paused.is_empty() {
+            // Nobody has to hold back the peer any more.
+            self.reads_rest = true;
+            for stream_id in std::mem::take(&mut self.paused) {
+                self.set_readable(stream_id, true);
+            }
+            return true;
+        }
+        self.end_session(code);
+        true
+    }
+
+    /// The session has everything now.
+    fn end_session(&mut self, code: Option<SessionCloseErrorCode>) {
         self.inputs.push_back(TransportInput::SessionEnd { code });
         self.agree();
-        true
     }
 
     // --- The end
@@ -411,7 +436,10 @@ impl Http3 {
             State::Handshake => {
                 self.break_off(code::REQUEST_INCOMPLETE, "the request ends too early");
             }
-            State::Open => self.state = State::Ending(code),
+            State::Open => {
+                self.state = State::Ending(code);
+                self.deadline = Some(self.now + REST);
+            }
             State::Closing if self.is_known => self.close_quic(NO_ERROR, ""),
             State::Closing | State::Ending(_) | State::Over => {}
         }
@@ -564,6 +592,9 @@ impl Http3 {
     fn on_data(&mut self, stream_id: StreamId, data: Bytes, fin: bool) {
         // Also after its end: the other half of a stream may go on.
         let Some(other) = self.others.get_mut(&stream_id) else {
+            if fin {
+                self.paused.remove(&stream_id);
+            }
             let input = TransportInput::StreamData {
                 stream_id,
                 data,
@@ -760,6 +791,7 @@ impl Http3 {
     fn on_reset(&mut self, stream_id: StreamId, code: ResetStreamErrorCode) {
         match self.others.get(&stream_id) {
             None => {
+                self.paused.remove(&stream_id);
                 let code = from_http3(code);
                 self.inputs
                     .push_back(TransportInput::ResetStream { stream_id, code });
@@ -938,7 +970,19 @@ impl Http3 {
                 let code = to_http3(code);
                 TransportAction::ResetStream { stream_id, code }
             }
+            TransportAction::SetReadable { stream_id, enabled } => {
+                if self.reads_rest {
+                    return;
+                }
+                if enabled {
+                    self.paused.remove(&stream_id);
+                } else {
+                    self.paused.insert(stream_id);
+                }
+                action
+            }
             TransportAction::StopSending { stream_id, code } => {
+                self.paused.remove(&stream_id);
                 let code = to_http3(code);
                 TransportAction::StopSending { stream_id, code }
             }
@@ -963,7 +1007,8 @@ impl Protocol<Timed<TransportInput>, Timed<TransportAction>, Infallible> for Htt
     type Time = Instant;
 
     fn handle_read(&mut self, input: Timed<TransportInput>) -> Result<(), Infallible> {
-        self.now = input.now;
+        // A peer that keeps us busy must not hold up the timer.
+        self.handle_timeout(input.now)?;
         let count = self.inputs.len();
         let is_closing = self.state == State::Closing;
         if !self.is_over() {
@@ -1016,6 +1061,7 @@ impl Protocol<Timed<TransportInput>, Timed<TransportAction>, Infallible> for Htt
         if self.deadline.is_some_and(|deadline| deadline <= now) {
             match self.state {
                 State::Handshake => self.fail(NO_ERROR, WebTransportError::TimedOut),
+                State::Ending(code) => self.end_session(code),
                 _ => self.close_quic(NO_ERROR, ""),
             }
         }

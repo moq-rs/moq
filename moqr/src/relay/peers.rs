@@ -12,8 +12,8 @@ use super::fetches::FetchId;
 use super::{RequestKey, SessionId, SessionMessage, TrackId, control, rejected};
 use crate::SubscriberId;
 
-/// So many items go to one session before the next one has its turn. A FETCH out of the cache could
-/// have many thousands.
+/// So many commands and items go to one session before the next one has its turn. A FETCH out of the
+/// cache could have many thousands.
 pub(super) const ITEMS_PER_TURN: usize = 64;
 
 /// What a request of a session is about.
@@ -52,9 +52,12 @@ pub(super) enum Reader {
     Fetch(FetchId),
 }
 
-/// Where the next data comes from.
+/// What a session gets next.
 #[derive(Debug)]
 pub(super) enum Next {
+    Command(SessionMessage<Command>),
+    /// This SUBSCRIBE_NAMESPACE has something to hear.
+    News(RequestKey),
     /// The session had no room for it before.
     Again(SessionMessage<TrackData>),
     Read(SessionId, Reader),
@@ -69,10 +72,23 @@ struct Peer {
     is_going_away: bool,
     /// It could not take another stream. Any event may change that.
     is_full: bool,
+    /// They go out before its data, because they can be the answer that the data needs.
+    commands: VecDeque<Command>,
+    /// Its SUBSCRIBE_NAMESPACEs that have something to hear. This comes behind the commands, and
+    /// alternates with data, which does not need it.
+    news: BTreeSet<RequestId>,
+    /// News were the last that it got.
+    had_news: bool,
     /// Who may have something to send.
     ready: BTreeSet<Reader>,
     /// Items that the session had no room for, and whether they wait for `Unblocked`.
     refused: BTreeMap<(RequestId, DataStreamId), (TrackItem, bool)>,
+}
+
+impl Peer {
+    fn has_commands(&self) -> bool {
+        !self.commands.is_empty() || !self.news.is_empty()
+    }
 }
 
 /// All sessions.
@@ -80,8 +96,11 @@ struct Peer {
 pub(super) struct Peers {
     peers: BTreeMap<SessionId, Peer>,
     next_session: u64,
-    commands: VecDeque<SessionMessage<Command>>,
-    /// Those that are not full, and have something to read.
+    /// In all sessions.
+    num_commands: usize,
+    /// Those that have commands or news.
+    told: BTreeSet<SessionId>,
+    /// The same ones, and those that are not full and have something to read.
     ready: BTreeSet<SessionId>,
     /// Whose turn it is, and how many items it may still have.
     turn: Option<(SessionId, usize)>,
@@ -97,9 +116,11 @@ impl Peers {
 
     /// The requests have to be gone already.
     pub(super) fn remove(&mut self, session_id: SessionId) {
-        self.peers.remove(&session_id);
+        if let Some(peer) = self.peers.remove(&session_id) {
+            self.num_commands -= peer.commands.len();
+        }
+        self.told.remove(&session_id);
         self.ready.remove(&session_id);
-        self.commands.retain(|c| c.session_id != session_id);
     }
 
     pub(super) fn ids(&self) -> Vec<SessionId> {
@@ -108,10 +129,11 @@ impl Peers {
 
     /// For tests: what is left.
     #[cfg(test)]
-    pub(super) fn leftovers(&self) -> [(&'static str, usize); 3] {
+    pub(super) fn leftovers(&self) -> [(&'static str, usize); 4] {
         [
             ("sessions", self.peers.len()),
-            ("commands", self.commands.len()),
+            ("commands", self.num_commands),
+            ("sessions with commands", self.told.len()),
             ("ready sessions", self.ready.len()),
         ]
     }
@@ -149,7 +171,9 @@ impl Peers {
     pub(super) fn remove_request(&mut self, key: RequestKey) -> Option<Request> {
         let peer = self.peers.get_mut(&key.0)?;
         peer.refused.retain(|(id, _), _| *id != key.1);
-        peer.requests.remove(&key.1)
+        let request = peer.requests.remove(&key.1);
+        self.set_news(key, false);
+        request
     }
 
     /// A request of ours in this session.
@@ -170,8 +194,13 @@ impl Peers {
     // --- Commands
 
     pub(super) fn command(&mut self, session_id: SessionId, command: Command) {
-        self.commands
-            .push_back(SessionMessage::new(session_id, command));
+        // If it is gone, nobody has to know.
+        if let Some(peer) = self.peers.get_mut(&session_id) {
+            peer.commands.push_back(command);
+            self.num_commands += 1;
+            self.told.insert(session_id);
+            self.ready.insert(session_id);
+        }
     }
 
     pub(super) fn answer(&mut self, key: RequestKey, message: ControlMessage) {
@@ -182,12 +211,51 @@ impl Peers {
         self.answer(key, rejected(code, reason));
     }
 
-    pub(super) fn has_commands(&self) -> bool {
-        !self.commands.is_empty()
+    /// Whether this SUBSCRIBE_NAMESPACE has something to hear.
+    pub(super) fn set_news(&mut self, key: RequestKey, has_news: bool) {
+        let Some(peer) = self.peers.get_mut(&key.0) else {
+            return;
+        };
+        if has_news {
+            peer.news.insert(key.1);
+            self.told.insert(key.0);
+            self.ready.insert(key.0);
+        } else if peer.news.remove(&key.1) && !peer.has_commands() {
+            self.told.remove(&key.0);
+        }
     }
 
-    pub(super) fn poll_command(&mut self) -> Option<SessionMessage<Command>> {
-        self.commands.pop_front()
+    /// Without the news.
+    pub(super) fn num_commands(&self) -> usize {
+        self.num_commands
+    }
+
+    pub(super) fn commands(&self) -> impl Iterator<Item = &Command> {
+        self.peers.values().flat_map(|peer| &peer.commands)
+    }
+
+    /// Of any session.
+    pub(super) fn has_commands(&self) -> bool {
+        !self.told.is_empty()
+    }
+
+    /// For a program that asks for commands and data apart.
+    pub(super) fn poll_command(&mut self) -> Option<Next> {
+        self.next_command(*self.told.first()?)
+    }
+
+    fn next_command(&mut self, session_id: SessionId) -> Option<Next> {
+        let peer = self.peers.get_mut(&session_id)?;
+        let Some(command) = peer.commands.pop_front() else {
+            let request_id = *peer.news.first()?;
+            peer.had_news = true;
+            return Some(Next::News((session_id, request_id)));
+        };
+        self.num_commands -= 1;
+        if !peer.has_commands() {
+            self.told.remove(&session_id);
+        }
+        Some(Next::Command(SessionMessage::new(session_id, command)))
     }
 
     // --- Data
@@ -233,26 +301,42 @@ impl Peers {
         Some(next)
     }
 
+    /// Each session gets its commands before its data, and no session waits for the commands of the
+    /// others.
     pub(super) fn poll_next(&mut self) -> Option<Next> {
         while let Some(session_id) = self.next_session() {
-            if let Some(peer) = self.peers.get_mut(&session_id)
-                && !peer.is_full
-            {
-                let mut refused = peer.refused.iter();
-                if let Some((key, _)) = refused.find(|(_, (_, is_blocked))| !is_blocked) {
-                    let key = *key;
-                    if let Some((item, _)) = peer.refused.remove(&key) {
-                        let data = TrackData::new(key.0, item);
-                        return Some(Next::Again(SessionMessage::new(session_id, data)));
-                    }
-                }
-                if let Some(reader) = peer.ready.first() {
-                    return Some(Next::Read(session_id, *reader));
-                }
+            let peer = self.peers.get_mut(&session_id);
+            let is_for_data = peer
+                .is_some_and(|peer| peer.commands.is_empty() && std::mem::take(&mut peer.had_news));
+            let next = if is_for_data {
+                let data = self.next_data(session_id);
+                data.or_else(|| self.next_command(session_id))
+            } else {
+                let command = self.next_command(session_id);
+                command.or_else(|| self.next_data(session_id))
+            };
+            if next.is_some() {
+                return next;
             }
             self.ready.remove(&session_id);
         }
         None
+    }
+
+    fn next_data(&mut self, session_id: SessionId) -> Option<Next> {
+        let peer = self.peers.get_mut(&session_id)?;
+        if peer.is_full {
+            return None;
+        }
+        let mut refused = peer.refused.iter();
+        if let Some((key, _)) = refused.find(|(_, (_, is_blocked))| !is_blocked) {
+            let key = *key;
+            let (item, _) = peer.refused.remove(&key)?;
+            let data = TrackData::new(key.0, item);
+            return Some(Next::Again(SessionMessage::new(session_id, data)));
+        }
+        let reader = peer.ready.first()?;
+        Some(Next::Read(session_id, *reader))
     }
 
     /// The session has had no room for this, so it comes again: a new stream when the session has

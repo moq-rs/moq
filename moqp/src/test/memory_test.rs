@@ -3,13 +3,17 @@
 
 use bytes::{BufMut, Bytes, BytesMut};
 use rstest::rstest;
+use sansio::Protocol;
 
 use super::allocator::Meter;
+use super::event_limit_test::subscribe;
 use super::moq_session_test_common::*;
+use super::request_stream_limits_test::{large_params, updates};
 use crate::codec::{
     MoQControlCodec, MoQObjectStreamCodec, MoQObjectStreamWriter, ObjectStreamItem,
 };
-use crate::framer::{Datagram, SubgroupHeader, parse_datagram};
+use crate::framer::{Datagram, FrameType, SubgroupHeader, parse_datagram};
+use crate::session::request_stream::MAX_UNREAD_REQUEST_BYTES;
 use crate::*;
 
 use RequestId::Local;
@@ -349,6 +353,150 @@ fn a_stream_that_is_something_else_now(#[values(Draft18, Draft22)] version: Vers
     solo.assert_open();
     let each = meter.live() / 10;
     assert!(each < 6 * KIB + request.len(), "{each}");
+}
+
+/// The application is behind with its events, and the peer goes on for as long as the session reads.
+/// That is as much as `MoQSettings` says, also when the requests can be read afterwards. `is_early`:
+/// it is the setup that they wait for. `has_ended`: the connection has, so the transport hands over
+/// what it has, although the session has stopped reading.
+#[rstest]
+fn requests_that_nobody_reads(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(false, true)] is_early: bool,
+    #[values(false, true)] has_ended: bool,
+) {
+    const STREAMS: u64 = 50;
+    const PIECE: usize = 4 * KIB;
+    // And what the session, the events and this test have for each stream.
+    const MOST: usize = 2 * (MAX_UNREAD_REQUEST_BYTES + PIECE) + 6 * KIB;
+    let mut server = if is_early {
+        Solo::new(version, Server)
+    } else {
+        let mut server = Solo::connected(version, Server);
+        server.end.session.set_max_events(1);
+        server.set_takes_events(false);
+        server.bidi(StreamId::Peer(1), &subscribe(version, 0), false);
+        server
+    };
+    server.take_actions();
+    // A request, and more behind it than anybody wants to keep.
+    let meter = Meter::new();
+    for index in 1..=STREAMS {
+        let stream_id = StreamId::Peer(4 * index + 1);
+        server.input(TransportInput::NewBidiStream { stream_id });
+        let first = 2 * (STREAMS + 1) + 20 * index;
+        let more = updates(version, FrameType::Subscribe, first, 10, &large_params());
+        let data = [&subscribe(version, index)[..], &more].concat();
+        let pause = TransportAction::SetReadable {
+            stream_id,
+            enabled: false,
+        };
+        let mut pieces = data.chunks(PIECE);
+        while !server.take_actions().contains(&pause) {
+            let piece = pieces.next().expect("the session has to stop");
+            input(&mut server, stream_id, piece);
+        }
+        if has_ended {
+            // The transport has all of this already.
+            for piece in pieces {
+                input(&mut server, stream_id, piece);
+            }
+            server.data(stream_id, &[], true);
+        }
+    }
+    let each = meter.live() / STREAMS as usize;
+    assert!(each < MOST, "{each}");
+    if has_ended {
+        let code = Some(SessionCloseErrorCode::new(77));
+        server.input(TransportInput::SessionEnd { code });
+        server.set_takes_events(true);
+        assert_eq!(server.end.closed(), code.map(|code| (code, true)));
+        return;
+    }
+    assert!(each > MAX_UNREAD_REQUEST_BYTES, "{each}");
+
+    if is_early {
+        server.end.session.set_max_events(1);
+        server.set_takes_events(false);
+        server.uni(CONTROL, &setup(version, Setup::default()), false);
+    }
+    for _ in 0..STREAMS / 2 {
+        server.end.session.poll_event().unwrap();
+        server.take_actions();
+        let each = meter.live() / STREAMS as usize;
+        assert!(each < MOST, "{each}");
+    }
+    server.assert_open();
+}
+
+/// The same at the end for messages behind a request that the application has, and for streams with
+/// objects that come before the setup. What the peer says first is there, and the end is a clean one.
+#[rstest]
+fn messages_and_early_objects_at_the_end(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(false, true)] is_early: bool,
+) {
+    const PIECE: usize = 4 * KIB;
+    let mut settings = MoQSettings::default();
+    settings.buffering_thresholds.per_stream_receive = MAX_UNREAD_REQUEST_BYTES;
+    let quic = TransportType::Quic;
+    let mut server = Solo::with(version, Server, quic, Setup::default(), settings).unwrap();
+    let payload = vec![7; 200 * KIB];
+    let (stream_id, data) = if is_early {
+        let stream_id = StreamId::Peer(10);
+        server.input(TransportInput::NewUniStream { stream_id });
+        (stream_id, stream(version, &[(0, &payload[..])]))
+    } else {
+        server.uni(CONTROL, &setup(version, Setup::default()), false);
+        let stream_id = StreamId::Peer(1);
+        server.bidi(stream_id, &subscribe(version, 0), false);
+        // Nobody accepts the request, so its updates have to wait.
+        let more = updates(version, FrameType::Subscribe, 2, 20, &large_params());
+        (stream_id, more.to_vec())
+    };
+    let events = server.end.events.len();
+    let meter = Meter::new();
+    for piece in data.chunks(PIECE) {
+        input(&mut server, stream_id, piece);
+    }
+    server.data(stream_id, &[], true);
+    let most = 2 * (MAX_UNREAD_REQUEST_BYTES + PIECE) + 6 * KIB;
+    assert!(meter.live() < most, "{}", meter.live());
+    if is_early {
+        server.uni(CONTROL, &setup(version, Setup::default()), false);
+    }
+    assert!(server.end.events.len() >= events);
+    let code = Some(SessionCloseErrorCode::new(77));
+    server.input(TransportInput::SessionEnd { code });
+    assert_eq!(server.end.closed(), code.map(|code| (code, true)));
+}
+
+/// The same for a message that is under way when the application gets behind.
+#[rstest]
+fn a_large_request_that_nobody_reads(#[values(Draft18, Draft22)] version: Version) {
+    const PIECE: usize = 4 * KIB;
+    let mut server = Solo::connected(version, Server);
+    server.end.session.set_max_events(1);
+    let data = message(0x03, 65_000);
+    let (first, rest) = data.split_at(60_000);
+    let (one, two) = (StreamId::Peer(1), StreamId::Peer(5));
+    let meter = Meter::new();
+    server.input(TransportInput::NewBidiStream { stream_id: one });
+    for piece in first.chunks(PIECE) {
+        input(&mut server, one, piece);
+    }
+    server.set_takes_events(false);
+    server.bidi(two, &raw_subscribe(version, 0), false);
+    server.take_actions();
+    input(&mut server, one, &rest[..PIECE]);
+    let pause = TransportAction::SetReadable {
+        stream_id: one,
+        enabled: false,
+    };
+    assert!(server.take_actions().contains(&pause));
+    let most = 2 * (64 * KIB + PIECE) + 6 * KIB;
+    assert!(meter.live() < most, "{}", meter.live());
+    server.assert_open();
 }
 
 /// Whoever sends an object in tiny pieces must not get more than the limit, or nearly so.

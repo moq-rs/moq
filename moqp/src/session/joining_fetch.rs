@@ -53,8 +53,7 @@ impl MoQSession {
         let Some(joining) = self.requests.joining(stream_id) else {
             return;
         };
-        joining.stream.push(data);
-        if fin {
+        if joining.stream.push(data, fin) {
             joining.stream.on_receive_ended();
         }
         joining.stream.limit(&self.context, &mut self.output, false);

@@ -44,7 +44,7 @@ impl MoQSession {
         self.peer_streams.insert(stream_id, request);
         if self.control.is_setup_complete() {
             self.expect_request(stream_id);
-        } else if !self.add_early_stream(stream_id, 0, false) {
+        } else if !self.add_early_stream(stream_id, true, 0, false) {
             self.cancel_request(stream_id, ResetStreamErrorCode::EXCESSIVE_LOAD);
         }
     }
@@ -58,15 +58,18 @@ impl MoQSession {
     }
 
     pub(super) fn on_stream_data(&mut self, stream_id: StreamId, data: Bytes, fin: bool) {
-        let len = data.len();
+        let (len, mut fin) = (data.len(), fin);
+        if len > 0 && self.peer_streams.is_paused(stream_id) {
+            return self.on_too_much_early_data(stream_id);
+        }
         if let Some(request_id) = self.requests.by_stream(stream_id) {
             if let Some(request) = self.requests.get_mut(request_id) {
-                request.stream.push(data);
+                fin = request.stream.push(data, fin);
             }
             // An answer to us that is faster than the peer's SETUP.
             if !self.control.is_setup_complete()
                 && !self.peer_streams.is_early(stream_id)
-                && !self.add_early_stream(stream_id, 0, false)
+                && !self.add_early_stream(stream_id, true, 0, false)
             {
                 let code = ResetStreamErrorCode::EXCESSIVE_LOAD;
                 return self.on_request_failed(request_id, code, "too many early streams");
@@ -76,7 +79,7 @@ impl MoQSession {
         } else if let Some(stream) = self.peer_streams.get_mut(stream_id) {
             match stream {
                 PeerStream::Control(codec) => codec.push(data),
-                PeerStream::Request(stream) => stream.push(data),
+                PeerStream::Request(stream) => fin = stream.push(data, fin),
                 PeerStream::Unknown(codec) => {
                     codec.push(data);
                     self.receive.on_data(&self.context);
@@ -84,8 +87,13 @@ impl MoQSession {
                 PeerStream::Discard => {}
             }
         } else {
+            let (context, output) = (&self.context, &mut self.output);
+            if !self.receive.has_room_at_end(context, stream_id) && len > 0 {
+                let ended = self.receive.give_up_streams(context, output, &[stream_id]);
+                return self.on_streams_ended(ended);
+            }
             // If it is not there either, it has ended before.
-            self.receive.push(&self.context, stream_id, data);
+            self.receive.push(context, stream_id, data);
         }
         let (context, output) = (&self.context, &mut self.output);
         let is_early = self
@@ -93,6 +101,23 @@ impl MoQSession {
             .on_early_data(context, output, stream_id, len, fin);
         if !is_early {
             self.read_stream(stream_id, fin);
+        }
+    }
+
+    /// It comes although we have stopped reading. The transport does that when the connection has
+    /// ended. Nobody will see this stream any more, so it must not take more memory.
+    fn on_too_much_early_data(&mut self, stream_id: StreamId) {
+        if let Some(request_id) = self.requests.by_stream(stream_id) {
+            if let Some(request) = self.requests.get_mut(request_id) {
+                request.stream.cut();
+            }
+        } else if self.peer_streams.is_request(stream_id) {
+            self.cancel_request(stream_id, ResetStreamErrorCode::EXCESSIVE_LOAD);
+        } else {
+            self.peer_streams.remove_early(stream_id);
+            self.receive.remove_unread(stream_id);
+            let code = ResetStreamErrorCode::EXCESSIVE_LOAD;
+            self.act(TransportAction::StopSending { stream_id, code });
         }
     }
 
@@ -242,7 +267,7 @@ impl MoQSession {
         self.receive.add_stream(stream_id, codec, header);
         if self.control.is_setup_complete() {
             self.read_data_stream(stream_id, fin);
-        } else if !self.add_early_stream(stream_id, bytes, fin) {
+        } else if !self.add_early_stream(stream_id, false, bytes, fin) {
             self.receive.remove_unread(stream_id);
             self.refuse_data_stream(stream_id, fin);
         }
@@ -496,10 +521,16 @@ impl MoQSession {
     // --- Streams that arrive before the setup is complete
 
     /// `false`: there are too many.
-    fn add_early_stream(&mut self, stream_id: StreamId, bytes: usize, fin: bool) -> bool {
+    fn add_early_stream(
+        &mut self,
+        stream_id: StreamId,
+        is_request: bool,
+        bytes: usize,
+        fin: bool,
+    ) -> bool {
         let (context, output) = (&self.context, &mut self.output);
         self.peer_streams
-            .add_early(context, output, stream_id, bytes, fin)
+            .add_early(context, output, stream_id, is_request, bytes, fin)
     }
 
     /// The setup is complete.

@@ -15,6 +15,9 @@ struct NamespaceSubscriber {
     prefix: TrackNamespace,
     /// What it knows of.
     reported: BTreeSet<TrackNamespace>,
+    /// Where that is wrong now. It hears of these when it is its turn, and never of what was there
+    /// for a moment in between. So there is no queue that somebody could fill.
+    changed: BTreeSet<TrackNamespace>,
 }
 
 /// A SUBSCRIBE_TRACKS.
@@ -96,40 +99,55 @@ impl Namespaces {
             .or_insert_with(|| NamespaceSubscriber {
                 prefix: prefix.clone(),
                 reported: BTreeSet::new(),
+                changed: BTreeSet::new(),
             });
         // The others cannot be named any more, so they are gone without a word (9.5.2).
         subscriber.reported.retain(|name| name.starts_with(&prefix));
+        subscriber.changed.retain(|name| name.starts_with(&prefix));
         subscriber.prefix = prefix;
+        // Everything that it does not know yet.
+        let from = self.publishers.range(subscriber.prefix.clone()..);
+        for (namespace, publishers) in from {
+            if !namespace.starts_with(&subscriber.prefix) {
+                break;
+            }
+            subscriber.check(key.0, namespace, publishers);
+        }
     }
 
     pub(super) fn unsubscribe(&mut self, key: RequestKey) {
         self.subscribers.remove(&key);
     }
 
-    /// Everything that this subscriber does not know yet.
-    pub(super) fn news_for(&mut self, key: RequestKey) -> Vec<ControlMessage> {
-        let Some(subscriber) = self.subscribers.get_mut(&key) else {
-            return Vec::new();
-        };
-        let from = self.publishers.range(subscriber.prefix.clone()..);
-        let prefix = subscriber.prefix.clone();
-        let matching = from.take_while(|(namespace, _)| namespace.starts_with(&prefix));
-        matching
-            .filter_map(|(namespace, publishers)| subscriber.news(key.0, namespace, publishers))
-            .collect()
-    }
-
-    /// This one may have come or gone: who wants to hear of it, and what.
-    pub(super) fn news_of(
-        &mut self,
-        namespace: &TrackNamespace,
-    ) -> Vec<(RequestKey, ControlMessage)> {
+    /// This one may have come or gone. Returns all who can have it, and whether there is news for
+    /// them now.
+    pub(super) fn check(&mut self, namespace: &TrackNamespace) -> Vec<(RequestKey, bool)> {
         let publishers = self.publishers.get(namespace);
         let publishers = publishers.map_or(&[][..], |publishers| publishers);
         let subscribers = self.subscribers.iter_mut();
+        let subscribers = subscribers.filter(|(_, it)| namespace.starts_with(&it.prefix));
         subscribers
-            .filter_map(|(key, it)| Some((*key, it.news(key.0, namespace, publishers)?)))
+            .map(|(key, it)| {
+                it.check(key.0, namespace, publishers);
+                (*key, !it.changed.is_empty())
+            })
             .collect()
+    }
+
+    pub(super) fn has_news(&self, key: RequestKey) -> bool {
+        let subscriber = self.subscribers.get(&key);
+        subscriber.is_some_and(|subscriber| !subscriber.changed.is_empty())
+    }
+
+    /// What this subscriber should hear next.
+    pub(super) fn poll_news(&mut self, key: RequestKey) -> Option<ControlMessage> {
+        self.subscribers.get_mut(&key)?.poll_news()
+    }
+
+    /// How many changes the subscribers have not heard of.
+    pub(super) fn num_changed(&self) -> usize {
+        let subscribers = self.subscribers.values();
+        subscribers.map(|it| it.changed.len()).sum()
     }
 
     // --- SUBSCRIBE_TRACKS
@@ -180,22 +198,34 @@ impl Namespaces {
 }
 
 impl NamespaceSubscriber {
-    /// What it has to hear of this namespace.
-    fn news(
+    /// Whether what it knows of this namespace is still right.
+    fn check(
         &mut self,
         session_id: SessionId,
         namespace: &TrackNamespace,
         publishers: &[RequestKey],
-    ) -> Option<ControlMessage> {
+    ) {
         // Its own ones, it knows.
         let is_there = publishers.iter().any(|(id, _)| *id != session_id);
-        let suffix = namespace.strip_prefix(&self.prefix)?;
-        if is_there {
-            let is_new = self.reported.insert(namespace.clone());
-            is_new.then(|| ControlMessage::Namespace(Namespace::new(suffix)))
+        if is_there == self.reported.contains(namespace) {
+            self.changed.remove(namespace);
         } else {
-            let was_there = self.reported.remove(namespace);
-            was_there.then(|| ControlMessage::NamespaceDone(NamespaceDone::new(suffix)))
+            self.changed.insert(namespace.clone());
+        }
+    }
+
+    fn poll_news(&mut self) -> Option<ControlMessage> {
+        loop {
+            let namespace = self.changed.pop_first()?;
+            let Some(suffix) = namespace.strip_prefix(&self.prefix) else {
+                continue;
+            };
+            return Some(if self.reported.remove(&namespace) {
+                ControlMessage::NamespaceDone(NamespaceDone::new(suffix))
+            } else {
+                self.reported.insert(namespace);
+                ControlMessage::Namespace(Namespace::new(suffix))
+            });
         }
     }
 }

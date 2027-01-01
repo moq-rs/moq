@@ -151,7 +151,7 @@ pub enum PublisherPolicy {
 
 /// What a [`MoQRelay`] has in its memory, and why. What waits in the sessions is not in there.
 ///
-/// All bytes but those of the cache are counted as
+/// The bytes of the data are counted as
 /// [`TrackItem::buffered_size`](moqp::TrackItem::buffered_size) does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -178,6 +178,15 @@ pub struct RelayBacklog {
     pub fetch_bytes: usize,
     /// The cache, which is meant to stay. This is [`MoQCache::cached_bytes`].
     pub cache_bytes: usize,
+    /// How many commands wait for [`flush`](MoQRelay::flush). This is
+    /// [`num_commands`](MoQRelay::num_commands).
+    pub commands: usize,
+    /// The bytes of the commands, as
+    /// [`Command::buffered_size`](moqp::Command::buffered_size) counts them.
+    pub command_bytes: usize,
+    /// How many namespaces have come or gone without a word to a subscriber yet. Each counts once for
+    /// each subscriber. One that has come and gone again does not count.
+    pub namespace_changes: usize,
 }
 
 /// Between two instances of the same name, one may still have subscribers that read.
@@ -282,7 +291,17 @@ impl MoQRelay {
         self.tracks.num_named()
     }
 
-    /// Returns how much data is in the relay, and why.
+    /// Returns how many commands wait for [`flush`](Self::flush).
+    ///
+    /// One event can lead to a command for every session, because a PUBLISH goes to everybody with a
+    /// fitting SUBSCRIBE_TRACKS. It can also lead to one for every track, when a new SUBSCRIBE_TRACKS
+    /// fits them all. So a host that does not call `flush` until it returns `false`
+    /// should take no more events while there are many. Data leads to few commands.
+    pub fn num_commands(&self) -> usize {
+        self.peers.num_commands()
+    }
+
+    /// Returns how much is in the relay, and why.
     ///
     /// This goes through all tracks and sessions, so it is not for every packet.
     pub fn backlog(&self) -> RelayBacklog {
@@ -290,6 +309,9 @@ impl MoQRelay {
             cache_bytes: self.cache.as_ref().map_or(0, MoQCache::cached_bytes),
             fetch_bytes: self.fetches.buffered_bytes(),
             held_bytes: self.tracks.held_bytes(),
+            commands: self.peers.num_commands(),
+            command_bytes: self.peers.commands().map(Command::buffered_size).sum(),
+            namespace_changes: self.namespaces.num_changed(),
             ..RelayBacklog::default()
         };
         for forwarder in self.tracks.backlogs() {
@@ -550,37 +572,61 @@ impl MoQRelay {
     /// in the wrong order only loses time then.
     fn poll_data(&mut self) -> Option<SessionMessage<TrackData>> {
         while !self.peers.has_commands() {
-            let (session_id, reader) = match self.peers.poll_next()? {
+            match self.peers.poll_next()? {
                 Next::Again(data) => return Some(data),
-                Next::Read(session_id, reader) => (session_id, reader),
-            };
-            let data = match reader {
-                Reader::Subscriber(track, id) => self.read_subscriber(track, id),
-                Reader::Fetch(fetch) => self.read_fetch(fetch),
-            };
-            match data {
-                Some(data) => return Some(SessionMessage::new(session_id, data)),
-                None => self.peers.mark_read(session_id, reader),
+                Next::Read(session_id, reader) => {
+                    if let Some(data) = self.read(session_id, reader) {
+                        return Some(data);
+                    }
+                }
+                Next::Command(_) | Next::News(_) => unreachable!("there are none"),
             }
         }
         None
     }
 
-    /// Returns what some session has to do next. Commands go first, so that a request has its
-    /// answer before its data.
+    fn poll_command(&mut self) -> Option<SessionMessage<Command>> {
+        loop {
+            match self.peers.poll_command()? {
+                Next::Command(command) => return Some(command),
+                Next::News(key) => {
+                    if let Some(news) = self.poll_news(key) {
+                        return Some(news);
+                    }
+                }
+                Next::Again(_) | Next::Read(..) => unreachable!("only commands"),
+            }
+        }
+    }
+
+    fn read(&mut self, session_id: SessionId, reader: Reader) -> Option<SessionMessage<TrackData>> {
+        let data = match reader {
+            Reader::Subscriber(track, id) => self.read_subscriber(track, id),
+            Reader::Fetch(fetch) => self.read_fetch(fetch),
+        };
+        if data.is_none() {
+            self.peers.mark_read(session_id, reader);
+        }
+        Some(SessionMessage::new(session_id, data?))
+    }
+
+    /// Returns what some session has to do next. Sessions take turns. Each of them gets its
+    /// commands first, so that a request has its answer before its data. News about namespaces and data
+    /// alternate after that.
     ///
     /// If the session refuses it, that goes to [`action_failed`](Self::action_failed).
     pub fn poll_action(&mut self) -> Option<(SessionId, RelayAction)> {
+        let as_command = |it: SessionMessage<_>| (it.session_id, RelayAction::Command(it.message));
+        let as_data = |it: SessionMessage<_>| (it.session_id, RelayAction::Data(it.message));
         loop {
-            if let Some(command) = self.peers.poll_command() {
-                return Some((command.session_id, RelayAction::Command(command.message)));
-            }
-            if let Some(data) = self.poll_data() {
-                return Some((data.session_id, RelayAction::Data(data.message)));
-            }
-            // Where the cache ends, looking for data leads to a FETCH.
-            if !self.peers.has_commands() {
-                return None;
+            let action = match self.peers.poll_next()? {
+                Next::Command(command) => Some(as_command(command)),
+                Next::News(key) => self.poll_news(key).map(as_command),
+                Next::Again(data) => Some(as_data(data)),
+                Next::Read(session_id, reader) => self.read(session_id, reader).map(as_data),
+            };
+            if action.is_some() {
+                return action;
             }
         }
     }
@@ -588,8 +634,12 @@ impl MoQRelay {
     /// Lets the sessions do what there is to do. Call this whenever the relay has got something.
     ///
     /// It stops after `max_actions`, and returns `true` then: there may be more, so call it again
-    /// soon. With zero, it never gets anywhere. In between, a host can let others have the relay. Large FETCHes can have any number of
-    /// actions. Sessions take turns, so nobody waits for all of them.
+    /// soon. With zero, it never gets anywhere. In between, a host can let others have the relay.
+    /// Large FETCHes can have any number of actions. Sessions take turns, so nobody waits for all of
+    /// them.
+    ///
+    /// If a host takes new events before this has returned `false`, it should look at
+    /// [`num_commands`](Self::num_commands), or they may pile up.
     ///
     /// `run` calls `handle_event` or `handle_write` of the session, and returns its result. If the
     /// session is gone, `run` returns [`Error::Closed`].
@@ -797,8 +847,7 @@ impl sansio::Protocol<Timed<SessionMessage<TrackData>>, (), Timed<SessionMessage
     }
 
     fn poll_event(&mut self) -> Option<Self::Eout> {
-        self.peers
-            .poll_command()
+        self.poll_command()
             .map(|command| Timed::new(self.now(), command))
     }
 

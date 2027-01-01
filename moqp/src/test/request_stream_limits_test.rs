@@ -111,7 +111,7 @@ pub(super) fn small_update(version: Version, request: FrameType, request_id: u64
 }
 
 /// One of 10,000 bytes.
-fn large_params() -> RequestUpdateParameters {
+pub(super) fn large_params() -> RequestUpdateParameters {
     let mut params = RequestUpdateParameters::default();
     params.auth_tokens = vec![AuthToken::UseValue {
         token_type: 0,
