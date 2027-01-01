@@ -108,8 +108,8 @@ cargo run -p moqx --bin moq_text_client -- --connect-url moqt://localhost:9668/m
 | `--max-connections` | 1024 | how many clients may be connected at the same time |
 | `--allowed-ns` | everything | only namespaces that begin with these fields: `a/b/c` |
 | `--enable-cache` | `true` | |
-| `--max-cached-tracks` | 100 | |
-| `--max-cached-groups-per-track` | 3 | |
+| `--max-cached-tracks` | 100 | 0: no cache |
+| `--max-cached-groups-per-track` | 3 | 0: no cache |
 
 On Unix, the signal `SIGUSR1` makes it tell all clients to leave. `SIGINT` (Ctrl-C) and `SIGTERM` close all sessions
 and end it. [This guide](../docs/deployment/README-relay.moq.rs.md) shows how to run it on a public host.
