@@ -198,6 +198,7 @@ impl MoQSession {
         stream.unread = unread;
         stream.bytes += new;
         self.received_bytes += new;
+        self.output.set_unread(self.received_bytes);
     }
 
     /// The subscription is accepted.
@@ -216,6 +217,7 @@ impl MoQSession {
             let unread = std::mem::take(&mut stream.unread);
             stream.bytes -= unread;
             self.received_bytes -= unread;
+            self.output.set_unread(self.received_bytes);
             self.begin_fetch_receiver(stream_id, &mut stream, expected);
             self.decode_data_stream(stream_id, stream, None);
         }

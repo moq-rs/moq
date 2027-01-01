@@ -904,6 +904,7 @@ impl MoQSession {
             let bytes = item_bytes(&item);
             stream.bytes += bytes;
             self.received_bytes += bytes;
+            self.output.set_unread(self.received_bytes);
             stream.held.push_back((item, at));
         } else {
             self.deliver_stream_item(stream, stream_id, item, at);
@@ -1016,6 +1017,7 @@ impl MoQSession {
             let bytes = item_bytes(&item);
             stream.bytes -= bytes;
             self.received_bytes -= bytes;
+            self.output.set_unread(self.received_bytes);
             self.deliver_stream_item(&mut stream, stream_id, item, at);
         }
         self.put_back(stream_id, stream);
@@ -1036,6 +1038,7 @@ impl MoQSession {
         self.set_unread(stream_id, stream.unread_since, None);
         let held = stream.held.iter().map(|(item, _)| item_bytes(item));
         self.received_bytes -= held.sum::<usize>() + stream.unread;
+        self.output.set_unread(self.received_bytes);
         if stream.end.is_none() {
             self.act(TransportAction::StopSending { stream_id, code });
         }
@@ -1172,6 +1175,7 @@ impl MoQSession {
             stream_id
         });
         self.received_bytes += bytes;
+        self.output.set_unread(self.received_bytes);
         let queued = QueuedData {
             data: Timed::new(self.context.now(), TrackData::new(request_id, item)),
             stream_id,
@@ -1229,6 +1233,7 @@ impl MoQSession {
 
     fn on_data_taken(&mut self, stream_id: Option<StreamId>, bytes: usize) {
         self.received_bytes -= bytes;
+        self.output.set_unread(self.received_bytes);
         if let Some(stream_id) = stream_id
             && let Some(PeerStream::Data(stream)) = self.peer_streams.get_mut(&stream_id)
         {
@@ -1497,6 +1502,7 @@ impl MoQSession {
     fn forget_data(&mut self, request_id: RequestId, streams: &BTreeSet<DataStreamId>) {
         if let Some(paused) = self.paused_requests.get_mut(&request_id) {
             self.received_bytes -= paused.give_up(streams);
+            self.output.set_unread(self.received_bytes);
             self.note_received();
         }
     }

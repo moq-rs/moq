@@ -136,7 +136,7 @@ impl MoQSession {
         if !self.control.is_draining() || self.output.is_closed() || self.has_open_requests() {
             return;
         }
-        if self.control.has_sent_goaway() || !self.egress.is_idle() {
+        if self.control.has_sent_goaway() || !self.send.is_idle() {
             if !self.output.is_armed(TimerId::DrainFlush) {
                 self.arm(
                     TimerId::DrainFlush,

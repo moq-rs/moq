@@ -4,23 +4,19 @@
 //! the application does not see the difference. That FETCH is in `MoQSession::requests`
 //! like any other, under a name that the application never gets.
 
-use bytes::BytesMut;
-
 use super::bidi_stream_control::{Request, Track, TrackSettings};
 use super::fetch::{FetchData, FetchReceiveState, to_reset_code};
 use super::fetch_stream::ExpectedFetch;
 use super::request_stream::RequestStream;
-use super::stream_publisher::{FetchStream, StreamPublisher};
-use super::track_publisher::MAX_HEADER_BYTES;
+use super::send_streams::FetchStream;
 use super::{MoQSession, api_error};
-use crate::codec::MoQObjectStreamWriter;
 use crate::compat18::{FetchType, JoiningStart, fill_to_18, fills_are_fetches};
 use crate::framer::{Frame, FrameType, StreamContext};
 use crate::timers::TimerId;
 use crate::{
     AbsoluteLocation, DataStreamId, Error, Fetch, FetchParameters, FillParameters, GroupOrder,
-    LocationFilter, MoQPublishError, RangeFilters, RequestError, RequestErrorCode, RequestId,
-    ResetStreamErrorCode, SubscribeRange, SubscribeRequest, TrackItem, to_fetch_range,
+    LocationFilter, RangeFilters, RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode,
+    SubscribeRange, SubscribeRequest, TrackItem, to_fetch_range,
 };
 
 /// The oldest one has waited in vain.
@@ -390,13 +386,12 @@ impl MoQSession {
         data_stream_id: DataStreamId,
         update: Option<RequestId>,
     ) -> Result<(), Error> {
-        let version = self.context.version();
-        let has_room = self.has_room_for(MAX_HEADER_BYTES);
+        let name = (request_id, data_stream_id);
         let request = self.requests.get_mut(request_id).ok_or(Error::UnknownId)?;
         let Track::Publisher(publisher) = &mut request.track else {
             return Err(Error::UnknownId);
         };
-        if publisher.streams.contains_key(&data_stream_id) {
+        if self.send.contains(name) {
             return Err(Error::IdInUse);
         }
         let requested = publisher.requested_fills.iter();
@@ -408,14 +403,10 @@ impl MoQSession {
                 "no fill was asked for, or there is nothing to fill",
             ));
         };
-        if !has_room {
-            return Err(MoQPublishError::TooFarBehind.into());
-        }
+        self.send.check_room_for_stream(&self.context)?;
         let fill = publisher.requested_fills.remove(index);
         let order_of_subscription = publisher.group_order(&request.settings);
         let group_order = fill.group_order.unwrap_or(order_of_subscription);
-        let mut buf = BytesMut::new();
-        let writer = MoQObjectStreamWriter::fetch(&mut buf, version, fill.wire_id, group_order);
         let kind = FetchStream {
             is_fill: true,
             in_other_order: group_order != order_of_subscription,
@@ -424,8 +415,7 @@ impl MoQSession {
             priority: fill.priority,
             reset: None,
         };
-        let stream = StreamPublisher::for_fetch(writer, buf.freeze(), kind, fill.range_filters);
-        self.add_stream(request_id, data_stream_id, stream);
+        self.add_fetch_stream(name, fill.wire_id, kind, fill.range_filters);
         Ok(())
     }
 }

@@ -334,7 +334,7 @@ impl MoQSession {
         let Some(fetch) = &publisher.fetch else {
             return;
         };
-        if !request.accepted || !fetch.has_ended || !publisher.streams.is_empty() {
+        if !request.accepted || !fetch.has_ended || self.send.has_streams(request_id) {
             return;
         }
         if let Some(code) = fetch.reset {

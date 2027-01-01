@@ -7,6 +7,7 @@ use super::Role;
 use super::bidi_stream_control::{Request, Track};
 use super::fetch::FetchReceiveState;
 use super::joining_fetch::JoiningFetch;
+use super::send_streams::SendRules;
 use super::track_publisher::TrackPublisher;
 use super::track_receive_state::SubscribeTrackReceiveState;
 use crate::peer_request_ids::PeerRequestIds;
@@ -222,6 +223,19 @@ impl Requests {
             Track::Fetch(fetch) => Some(fetch),
             _ => None,
         }
+    }
+
+    /// For the data that we send.
+    pub(super) fn send_rules(&self, request_id: RequestId) -> Option<SendRules<'_>> {
+        let request = self.get(request_id)?;
+        let Track::Publisher(publisher) = &request.track else {
+            return None;
+        };
+        Some(SendRules {
+            settings: &request.settings,
+            publisher,
+            accepted: request.accepted,
+        })
     }
 
     /// The subscription, if it is a FETCH that stands in for a fill.

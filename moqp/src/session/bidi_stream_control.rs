@@ -322,6 +322,9 @@ impl MoQSession {
     ) {
         request.is_ours = true;
         request.wire_id = self.requests.use_wire_id();
+        if request.is_publisher() {
+            self.send.add_request(request_id, &request.settings, false);
+        }
         self.requests.add(request_id, request);
         self.queue_on_request(request_id, frame, false);
         self.open_request_streams();
@@ -342,9 +345,7 @@ impl MoQSession {
                 self.remove_request(request_id, ResetStreamErrorCode::CANCELLED);
             }
             // Data does not go before its request.
-            for data_stream_id in self.data_stream_ids(request_id) {
-                self.wait_for_credit(request_id, data_stream_id);
-            }
+            self.send.on_request_opened(request_id);
         }
         self.open_waiting_streams();
         self.check_for_close_on_drain();
@@ -593,7 +594,8 @@ impl MoQSession {
         stream_id: StreamId,
         code: ResetStreamErrorCode,
     ) {
-        self.on_write_complete(stream_id);
+        self.send
+            .on_stop_sending(&self.context, &mut self.output, stream_id, code);
         let Some(request) = self.requests.get_mut(request_id) else {
             return;
         };
@@ -730,7 +732,8 @@ impl MoQSession {
         self.output.cancel(TimerId::Goaway(Some(request_id)));
         self.fail_sent_updates(request_id);
         self.stop_receiving(request_id, code);
-        self.drop_data_streams(request_id, code);
+        self.send
+            .remove_request(&self.context, &mut self.output, request_id, code);
         let Some(request) = self.requests.remove(request_id) else {
             return;
         };

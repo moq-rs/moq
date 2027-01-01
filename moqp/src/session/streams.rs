@@ -192,13 +192,11 @@ impl MoQSession {
         if let Some(request_id) = self.requests.by_stream(stream_id) {
             return self.on_request_stop_sending(request_id, stream_id, code);
         }
-        if let Some(&(request_id, data_stream_id)) = self.data_streams.get(&stream_id) {
-            return self.end_data_stream_early(request_id, data_stream_id, code);
+        if let Some(name) = self.send.by_stream(stream_id) {
+            return self.cancel_data_stream(name, code);
         }
-        // The transport drops what we sent, and will not report that it arrived.
-        if !self.reset_sent_stream(stream_id, code) {
-            self.on_write_complete(stream_id);
-        }
+        self.send
+            .on_stop_sending(&self.context, &mut self.output, stream_id, code);
         self.check_for_close_on_drain();
     }
 
@@ -470,13 +468,6 @@ impl MoQSession {
             // The application does not know a FETCH that stands in for a fill.
             let request_id = self.requests.fill_of(request_id).unwrap_or(request_id);
             self.emit_stats(request_id, is_publisher, event);
-        }
-    }
-
-    /// Of a subscription that we served, and that may have ended.
-    pub(super) fn stats_after_end(&mut self, request_id: RequestId, event: MoQStatsEvent) {
-        if self.context.settings().events.stats {
-            self.emit_stats(request_id, true, event);
         }
     }
 

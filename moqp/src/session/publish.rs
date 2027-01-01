@@ -40,7 +40,7 @@ impl MoQSession {
         if !include_properties {
             publish.extensions = Extensions::new();
         }
-        let track_alias = self.next_track_alias;
+        let track_alias = self.send.next_track_alias();
         let largest = publish.largest;
         let request = Request::new(
             self.context.now(),
@@ -56,7 +56,7 @@ impl MoQSession {
             publish,
         };
         let message = self.encode(StreamContext::None, frame)?;
-        self.next_track_alias += 1;
+        self.send.use_track_alias();
         self.add_our_request(request_id, request, message);
         self.stats(request_id, MoQStatsEvent::Publish);
         Ok(())
@@ -74,7 +74,6 @@ impl MoQSession {
         if publisher.publish_done.is_some() {
             return; // For the application, the request has ended.
         }
-        let old_priority = request.settings.priority;
         apply_publish_ok(
             self.context.version(),
             &mut request.settings,
@@ -87,7 +86,7 @@ impl MoQSession {
             request_id,
             message: ControlMessage::PublishOk(ok),
         });
-        self.on_settings_changed(request_id, old_priority);
+        self.on_settings_changed(request_id);
         self.check_joining_fetches();
     }
 
@@ -125,11 +124,11 @@ impl MoQSession {
         let Some(publish_done) = &publisher.publish_done else {
             return;
         };
-        if !publisher.streams.is_empty() || request.stream.has_send_ended() {
+        if self.send.has_streams(request_id) || request.stream.has_send_ended() {
             return;
         }
         let frame = Frame::PublishDone {
-            stream_count: Some(publisher.stream_count),
+            stream_count: Some(self.send.stream_count(request_id)),
             publish_done: publish_done.clone(),
         };
         self.send_on_request(request_id, frame, true);

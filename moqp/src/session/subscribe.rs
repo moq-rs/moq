@@ -168,6 +168,9 @@ impl MoQSession {
         message: ControlMessage,
     ) -> RequestId {
         let request_id = self.requests.name_peer_request();
+        if request.is_publisher() {
+            self.send.add_request(request_id, &request.settings, true);
+        }
         self.requests.add(request_id, request);
         self.emit(Event::Control {
             request_id,
@@ -184,13 +187,13 @@ impl MoQSession {
         self.check_answer(request_id, FrameType::Subscribe)?;
         let properties = self.answer_properties(request_id, &mut ok.extensions)?;
         let largest = ok.largest;
-        let track_alias = self.next_track_alias;
+        let track_alias = self.send.next_track_alias();
         let frame = Frame::SubscribeOk {
             track_alias,
             subscribe_ok: ok,
         };
         let message = self.encode_on_request(request_id, frame)?;
-        self.next_track_alias += 1;
+        self.send.use_track_alias();
         self.queue_on_request(request_id, message, false);
         if let Some(request) = self.requests.get_mut(request_id) {
             let settings = &mut request.settings;

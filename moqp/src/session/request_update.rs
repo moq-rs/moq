@@ -346,7 +346,6 @@ impl MoQSession {
             self.set_prefix(request_id, prefix);
         }
         if let Some(request) = self.requests.get_mut(request_id) {
-            let old_priority = request.settings.priority;
             let was_paused = !request.settings.forward;
             request.settings.update(params, range_filters, largest);
             if was_paused
@@ -355,7 +354,7 @@ impl MoQSession {
             {
                 publisher.joining_location = largest.or(publisher.largest);
             }
-            self.on_settings_changed(request_id, old_priority);
+            self.on_settings_changed(request_id);
         }
     }
 
