@@ -1,6 +1,6 @@
 //! Subscriptions: many for each track, and one to its publisher (7.2 to 7.5).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use moqp::{
@@ -11,7 +11,7 @@ use moqp::{
     TrackData, TrackItem, TrackStatus, TrackStatusOk,
 };
 
-use super::fetches::bytes_of;
+use super::item_queue::ItemQueue;
 use super::namespaces::TracksSubscriber;
 use super::{
     MoQRelay, Reader, Request, RequestKey, SessionId, StatusFor, TimerId, TrackId, cancelled,
@@ -85,8 +85,7 @@ pub(super) struct Upstream {
     new_group: Option<u64>,
     /// Data that is here before the answer to the update which starts the subscription again. Only
     /// the answer says where the track was then, so who waits for it begins with this data.
-    held: Vec<TrackItem>,
-    held_bytes: usize,
+    held: ItemQueue,
 }
 
 impl Upstream {
@@ -120,7 +119,13 @@ impl Track {
     }
 
     pub(super) fn held_bytes(&self) -> usize {
-        self.upstream.as_ref().map_or(0, |it| it.held_bytes)
+        self.upstream.as_ref().map_or(0, |it| it.held.bytes())
+    }
+
+    #[cfg(test)]
+    pub(super) fn counted_held_bytes(&self) -> usize {
+        let upstream = self.upstream.as_ref();
+        upstream.map_or(0, |it| it.held.counted_bytes())
     }
 
     fn is_wanted(&self) -> bool {
@@ -165,7 +170,7 @@ fn is_final(code: PublishDoneStatusCode) -> bool {
 
 /// The data up to the Largest Object, and what comes after it. Each stream keeps its order.
 fn split_at_largest(
-    items: Vec<TrackItem>,
+    items: VecDeque<TrackItem>,
     largest: Option<AbsoluteLocation>,
 ) -> (Vec<TrackItem>, Vec<TrackItem>) {
     let is_old = |it: &ObjectHeader| Some(AbsoluteLocation::new(it.group, it.id)) <= largest;
@@ -664,8 +669,7 @@ impl MoQRelay {
                 forward,
                 update: None,
                 new_group,
-                held: Vec::new(),
-                held_bytes: 0,
+                held: ItemQueue::default(),
             });
         }
         self.forget_refusal(track_id);
@@ -817,8 +821,7 @@ impl MoQRelay {
             forward,
             update: None,
             new_group: None,
-            held: Vec::new(),
-            held_bytes: 0,
+            held: ItemQueue::default(),
         });
         if let Some(old) = old {
             self.remove_request(old.key);
@@ -978,6 +981,25 @@ impl MoQRelay {
         }
     }
 
+    /// Our own session has refused the update, so the publisher never hears of it, and what we
+    /// want of the track does not count there. That is the end of `request`, too.
+    pub(super) fn on_update_refused(
+        &mut self,
+        update: RequestKey,
+        request: RequestKey,
+        error: &moqp::Error,
+    ) {
+        let Some(Request::UpstreamUpdate(track)) = self.remove_request(update) else {
+            return;
+        };
+        if self.request(request) == Some(&Request::Upstream(track)) {
+            self.remove_request(request);
+            self.command(request.0, cancelled(request.1));
+            let reason = format!("the publisher cannot be asked for more: {error}");
+            self.on_upstream_lost(track, request, &reason);
+        }
+    }
+
     /// `None`: it has failed. That is the end of the subscription, and PUBLISH_DONE follows.
     pub(super) fn on_update_answered(
         &mut self,
@@ -1014,8 +1036,7 @@ impl MoQRelay {
             return false;
         }
         upstream.held.push(item.clone());
-        upstream.held_bytes += bytes_of(item);
-        if upstream.held_bytes > MAX_HELD_BYTES {
+        if upstream.held.bytes() > MAX_HELD_BYTES {
             // Then without the answer. What we know of the track may be old.
             upstream.update = upstream.update.map(|(id, _)| (id, false));
             self.release_held(track_id);
@@ -1026,13 +1047,12 @@ impl MoQRelay {
     /// Whoever has waited becomes a subscriber, with the Largest Object that we know now. What it
     /// covers comes before that: the publisher had sent it before the pause.
     fn release_held(&mut self, track_id: TrackId) {
-        let mut held = Vec::new();
+        let mut held = VecDeque::new();
         let (mut key, mut largest) = (None, None);
         if let Some(track) = self.tracks.get_mut(&track_id)
             && let Some(upstream) = &mut track.upstream
         {
-            held = std::mem::take(&mut upstream.held);
-            upstream.held_bytes = 0;
+            held = upstream.held.take();
             key = Some(upstream.key);
             largest = track.forwarder.as_ref().and_then(|it| it.largest());
         }

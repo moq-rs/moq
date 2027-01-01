@@ -4,6 +4,7 @@
 #![allow(clippy::single_range_in_vec_init)]
 
 mod cache_test;
+mod item_queue_test;
 mod location_ranges_test;
 mod relay_net;
 mod relay_random_test;

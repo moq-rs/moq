@@ -275,6 +275,8 @@ impl Net {
             });
             // Nobody may ever call it again.
             assert_eq!(self.relay.poll_action(), None);
+            // No item is forgotten, and none counts twice.
+            assert_eq!(self.relay.buffered_bytes(), self.relay.counted_bytes());
             if !has_moved {
                 return;
             }

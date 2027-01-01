@@ -11,8 +11,6 @@ use moqp::{
     SubscribeRequest, TrackConsumer, TrackItem, TrackProperties, to_subscribe_range,
 };
 
-/// What an item takes at least, so that empty ones count as well.
-const ITEM_BYTES: usize = 64;
 /// How many subgroups, and how many datagrams, it remembers in case they come again.
 const MAX_REMEMBERED: usize = 256;
 
@@ -224,7 +222,7 @@ impl Subgroup {
         while let Some(entry) = self.items.front()
             && entry.readers == 0
         {
-            freed += bytes_of(&entry.item);
+            freed += entry.item.buffered_size();
             self.items.pop_front();
             self.first_position += 1;
         }
@@ -269,15 +267,6 @@ enum Progress {
     /// It has a header and no object, so it can still be given up without loss.
     Begun,
     HasObjects,
-}
-
-fn bytes_of(item: &TrackItem) -> usize {
-    ITEM_BYTES
-        + match item {
-            TrackItem::BeginObject { header, .. } => header.extensions.len(),
-            TrackItem::ObjectPayload { payload, .. } => payload.len(),
-            _ => 0,
-        }
 }
 
 fn api_error(reason: &'static str) -> Error {
@@ -406,6 +395,13 @@ impl MoQSubscriptionForwarder {
     /// Returns the size of all that waits for some subscriber.
     pub fn buffered_bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// The same, from the items themselves.
+    #[cfg(test)]
+    pub(crate) fn counted_bytes(&self) -> usize {
+        let items = self.subgroups.values().flat_map(|it| &it.items);
+        items.map(|entry| entry.item.buffered_size()).sum()
     }
 
     /// Returns whether there are no subscribers.
@@ -986,7 +982,7 @@ impl MoQSubscriptionForwarder {
         };
         let has_key = |subscriber: &&Subscriber| subscriber.by_subgroup.contains_key(&key);
         let readers = self.subscribers.values().filter(has_key).count();
-        self.bytes += bytes_of(&item);
+        self.bytes += item.buffered_size();
         subgroup.items.push_back(Entry { item, readers });
         for subscriber in self.subscribers.values_mut() {
             if let Some(stream) = subscriber.by_subgroup.get(&key).copied() {

@@ -6,9 +6,10 @@ use sansio::Protocol;
 
 use super::moq_session_test_common::*;
 use super::{hex, is_api_error};
+use crate::consumers::ITEM_BYTES;
 use crate::framer::{Frame, FrameType, StreamContext};
 use crate::session::track_receive_state::{
-    ITEM_BYTES, MAX_HELD_DATAGRAM_ALIASES, MAX_HELD_DATAGRAM_BYTES, MAX_HELD_DATAGRAMS,
+    MAX_HELD_DATAGRAM_ALIASES, MAX_HELD_DATAGRAM_BYTES, MAX_HELD_DATAGRAMS,
 };
 use crate::*;
 

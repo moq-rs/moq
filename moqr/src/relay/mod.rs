@@ -13,6 +13,7 @@ use crate::timers::Timers;
 use crate::{CacheSettings, ForwarderSettings, MoQCache, SubscriberId};
 
 mod fetches;
+pub(crate) mod item_queue;
 mod namespaces;
 mod tracks;
 
@@ -275,8 +276,18 @@ impl MoQRelay {
     pub fn buffered_bytes(&self) -> usize {
         let forwarders = self.tracks.values().flat_map(|track| &track.forwarder);
         let tracks: usize = forwarders.map(|forwarder| forwarder.buffered_bytes()).sum();
-        let fetches: usize = self.fetches.values().map(FetchState::queued_bytes).sum();
+        let fetches: usize = self.fetches.values().map(FetchState::buffered_bytes).sum();
         let held: usize = self.tracks.values().map(Track::held_bytes).sum();
+        tracks + fetches + held
+    }
+
+    /// The same, from the items themselves.
+    #[cfg(test)]
+    pub(crate) fn counted_bytes(&self) -> usize {
+        let forwarders = self.tracks.values().flat_map(|track| &track.forwarder);
+        let tracks: usize = forwarders.map(|forwarder| forwarder.counted_bytes()).sum();
+        let fetches: usize = self.fetches.values().map(FetchState::counted_bytes).sum();
+        let held: usize = self.tracks.values().map(Track::counted_held_bytes).sum();
         tracks + fetches + held
     }
 
@@ -705,8 +716,16 @@ impl MoQRelay {
             ControlMessage::Publish(publish) => self.on_offer_failed(key, &publish.full_track_name),
             ControlMessage::Subscribe(_)
             | ControlMessage::Fetch(_)
-            | ControlMessage::TrackStatus(_)
-            | ControlMessage::RequestUpdate(_) => self.on_request_error(key, error.into()),
+            | ControlMessage::TrackStatus(_) => self.on_request_error(key, error.into()),
+            // It has ended, and its PUBLISH_DONE is on the way, behind the last objects.
+            ControlMessage::RequestUpdate(_)
+                if matches!(error, Error::UnknownId | Error::Closed) =>
+            {
+                self.on_upstream_updated(key, None);
+            }
+            ControlMessage::RequestUpdate(update) => {
+                self.on_update_refused(key, (session_id, update.existing_request_id), &error);
+            }
             // Answers. If the request is gone, an event says so.
             _ if matches!(error, Error::UnknownId | Error::Closed) => {}
             ControlMessage::SubscribeOk(_)

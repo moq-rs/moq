@@ -91,7 +91,10 @@ impl MoQSession {
         if !request.may_be_updated(true) {
             return Err(api_error("only the other side changes this request"));
         }
-        if !request.accepted || request.is_ending() || request.send_ended {
+        if request.is_ending() {
+            return Err(Error::UnknownId); // The last of it is on its way.
+        }
+        if !request.accepted || request.send_ended {
             return Err(api_error("the request is not established"));
         }
         // The peer's SETUP is there: it has sent the OK, or the request.

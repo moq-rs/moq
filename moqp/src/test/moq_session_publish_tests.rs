@@ -68,6 +68,20 @@ fn receive_done(solo: &mut Solo, stream_count: Option<u64>) {
     solo.data(StreamId::Peer(1), &data, true);
 }
 
+/// The publisher has ended the subscription, but a stream is still to come. Whoever updates it
+/// now hears that it has ended, and not that something is wrong with the update.
+#[rstest]
+fn an_update_after_the_end(#[values(Draft18, Draft22)] version: Version) {
+    let mut solo = accepted(version, MoQSettings::default());
+    receive_done(&mut solo, Some(1));
+    solo.take_actions();
+    let mut params = RequestUpdateParameters::default();
+    params.forward = Some(false);
+    let update = Message::RequestUpdate(RequestUpdate::new(Peer(0), params));
+    assert_eq!(solo.control(Local(0), update), Err(Error::UnknownId));
+    assert!(solo.take_actions().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // In every order
 
