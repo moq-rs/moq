@@ -781,6 +781,38 @@ impl MoQSession {
         Some(stream)
     }
 
+    #[cfg(test)]
+    pub(super) fn check_unsent_bytes(&self) {
+        let mut lanes: BTreeMap<Lane, usize> = BTreeMap::new();
+        let mut busy: BTreeMap<Lane, usize> = BTreeMap::new();
+        for (request_id, request) in &self.requests {
+            let Track::Publisher(publisher) = &request.track else {
+                continue;
+            };
+            for (data_stream_id, stream) in &publisher.streams {
+                let unsent = stream.unsent.iter().map(|unsent| unsent.data.len());
+                assert_eq!(stream.unsent_bytes, unsent.sum());
+                let lane = stream.lane(*request_id, *data_stream_id);
+                *lanes.entry(lane).or_default() += stream.buffered();
+                *busy.entry(lane).or_default() += usize::from(stream.is_busy);
+                let names = stream.stream_id.map(|id| self.data_streams.get(&id));
+                let names = names.map(|names| *names.unwrap());
+                assert!(names.is_none_or(|it| it == (*request_id, *data_stream_id)));
+            }
+        }
+        for (_, sent) in self.egress.data_streams() {
+            *lanes.entry(sent.lane()).or_default() += (sent.handed - sent.written) as usize;
+            *busy.entry(sent.lane()).or_default() += usize::from(sent.is_busy());
+        }
+        lanes.retain(|_, bytes| *bytes > 0);
+        busy.retain(|_, count| *count > 0);
+        let counted = self.unsent_bytes.lanes.iter();
+        let counted: BTreeMap<_, _> = counted.map(|(lane, it)| (*lane, it.bytes)).collect();
+        assert_eq!(counted, lanes);
+        assert_eq!(self.unsent_bytes.total, lanes.values().sum());
+        assert_eq!(self.send_room.busy, busy);
+    }
+
     // --- What the transport reports
 
     pub(super) fn on_written(&mut self, stream_id: StreamId, total: u64) {

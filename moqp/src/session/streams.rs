@@ -65,6 +65,11 @@ impl EarlyStreams {
             self.bytes -= self.streams.remove(index).bytes;
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn is_consistent(&self) -> bool {
+        self.bytes == self.streams.iter().map(|stream| stream.bytes).sum()
+    }
 }
 
 impl MoQSession {

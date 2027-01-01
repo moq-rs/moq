@@ -327,7 +327,7 @@ impl PausedData {
 
     /// Throws away what is here of these streams. Returns how many bytes that was. The application
     /// is only told about those that it knows.
-    fn give_up(&mut self, streams: &HashSet<DataStreamId>) -> usize {
+    fn give_up(&mut self, streams: &BTreeSet<DataStreamId>) -> usize {
         let before = self.bytes;
         let mut unseen = HashSet::new();
         let mut bytes = 0;
@@ -368,8 +368,16 @@ impl PausedData {
         before - bytes
     }
 
+    #[cfg(test)]
+    fn check(&self) {
+        let of_queue = self.queue.iter().map(|queued| queued.bytes);
+        assert_eq!(self.bytes, of_queue.sum());
+        let of_ended = self.ended.iter().map(|(_, bytes)| bytes);
+        assert_eq!(self.ended_bytes, of_ended.sum());
+    }
+
     /// The older half of what has ended.
-    fn older_half(&self) -> HashSet<DataStreamId> {
+    fn older_half(&self) -> BTreeSet<DataStreamId> {
         let mut bytes = 0;
         let is_older = |(_, of_stream): &&(DataStreamId, usize)| {
             let is_older = bytes < self.ended_bytes.div_ceil(2);
@@ -1047,6 +1055,51 @@ impl MoQSession {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn check_received_bytes(&self) {
+        let waiting = |stream: &DataStream| {
+            stream.unread
+                + stream
+                    .held
+                    .iter()
+                    .map(|(item, _)| item_bytes(item))
+                    .sum::<usize>()
+        };
+        let mut total = 0;
+        let mut of_streams: BTreeMap<StreamId, usize> = BTreeMap::new();
+        for (stream_id, stream) in &self.peer_streams {
+            if let PeerStream::Data(stream) = stream {
+                total += waiting(stream);
+                of_streams.insert(*stream_id, waiting(stream));
+                assert_eq!(stream.paused, self.paused_streams.contains(stream_id));
+                if let Some(since) = stream.unread_since {
+                    assert!(self.unread_streams.contains(&(since, *stream_id)));
+                }
+            }
+        }
+        for paused in self.paused_requests.values() {
+            paused.check();
+        }
+        let paused = self.paused_requests.values().flat_map(|it| &it.queue);
+        for queued in self.data.iter().chain(paused) {
+            total += queued.bytes;
+            let stream = queued.stream_id.and_then(|id| of_streams.get_mut(&id));
+            if let Some(bytes) = stream {
+                *bytes += queued.bytes;
+            }
+        }
+        assert_eq!(self.received_bytes, total);
+        for (stream_id, bytes) in of_streams {
+            let Some(PeerStream::Data(stream)) = self.peer_streams.get(&stream_id) else {
+                unreachable!();
+            };
+            assert_eq!(stream.bytes, bytes, "{stream_id:?}");
+        }
+        let datagrams = self.held_datagrams.aliases.iter().flat_map(|(_, all)| all);
+        let bytes: usize = datagrams.map(HeldDatagram::bytes).sum();
+        assert_eq!(self.held_datagrams.bytes, bytes);
+    }
+
     // --- Datagrams
 
     pub(super) fn on_object_datagram(
@@ -1394,7 +1447,7 @@ impl MoQSession {
     /// never come, or as if the peer had reset them.
     fn give_up_streams(&mut self, streams: &[StreamId]) {
         let code = ResetStreamErrorCode::CANCELLED;
-        let mut given_up: BTreeMap<RequestId, HashSet<DataStreamId>> = BTreeMap::new();
+        let mut given_up: BTreeMap<RequestId, BTreeSet<DataStreamId>> = BTreeMap::new();
         let mut requests = BTreeSet::new();
         for stream_id in streams {
             let Some(PeerStream::Data(stream)) = self.peer_streams.get_mut(stream_id) else {
@@ -1438,7 +1491,7 @@ impl MoQSession {
         }
     }
 
-    fn forget_data(&mut self, request_id: RequestId, streams: &HashSet<DataStreamId>) {
+    fn forget_data(&mut self, request_id: RequestId, streams: &BTreeSet<DataStreamId>) {
         if let Some(paused) = self.paused_requests.get_mut(&request_id) {
             self.received_bytes -= paused.give_up(streams);
             self.note_received();

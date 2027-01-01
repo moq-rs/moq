@@ -503,6 +503,14 @@ impl MoQSession {
         self.held_datagrams.bytes()
     }
 
+    /// Adds up again what the session counts as it goes.
+    #[cfg(test)]
+    pub(crate) fn check_counters(&self) {
+        self.check_received_bytes();
+        self.check_unsent_bytes();
+        assert!(self.early_streams.is_consistent());
+    }
+
     // --- Output
 
     /// Nothing goes out behind CloseSession.
