@@ -10,9 +10,10 @@ use crate::error::ParseError;
 use crate::framer::RawFrame;
 use crate::{Direction, ResetStreamErrorCode, SendPriority, StreamId, TransportAction};
 
-/// Bytes of messages that wait until we have answered what came before them.
-/// The largest message fits.
-pub(crate) const MAX_UNREAD_REQUEST_BYTES: usize = 128 << 10;
+/// Bytes of messages that wait until we have answered what came before them, or until the
+/// application has read it. Not even one large message has to fit: when they can be read, the
+/// stream goes on.
+pub(crate) const MAX_UNREAD_REQUEST_BYTES: usize = 16 << 10;
 
 /// Bytes of our messages that the transport has not accepted. Above that, we send no update, and
 /// read none that would need an answer.

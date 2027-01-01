@@ -265,7 +265,7 @@ impl ReceiveStreams {
             self.hold_unread(output, &mut stream);
         }
         let undecoded = stream.codec.buffered() - stream.unread;
-        self.set_undecoded(output, &mut stream, undecoded);
+        self.set_undecoded(context, output, &mut stream, undecoded);
         if stream.is_held || end.is_none() {
             self.limit_data_stream(context, output, stream_id, &mut stream);
             self.streams.insert(stream_id, stream);
@@ -275,7 +275,7 @@ impl ReceiveStreams {
                 return self.give_up_streams(context, output, &[self.held_streams[0]]);
             }
         } else if let Some(end) = end {
-            self.set_undecoded(output, &mut stream, 0);
+            self.set_undecoded(context, output, &mut stream, 0);
             return self.end_data_stream(context, output, stream_id, &stream, end);
         }
         Vec::new()
@@ -596,7 +596,7 @@ impl ReceiveStreams {
         let Some(mut stream) = self.streams.remove(&stream_id) else {
             return;
         };
-        self.set_undecoded(output, &mut stream, 0);
+        self.set_undecoded(context, output, &mut stream, 0);
         self.set_unread(context, output, stream_id, stream.unread_since, None);
         let held = stream.held.iter().map(|(item, _)| item_bytes(item));
         self.remove_bytes(output, held.sum::<usize>() + stream.unread);
@@ -722,10 +722,27 @@ impl ReceiveStreams {
     }
 
     /// What no limit counts, because only more data helps.
-    fn set_undecoded(&mut self, output: &mut Output, stream: &mut DataStream, bytes: usize) {
+    fn set_undecoded(
+        &mut self,
+        context: &Context,
+        output: &mut Output,
+        stream: &mut DataStream,
+        bytes: usize,
+    ) {
         self.undecoded_bytes -= std::mem::replace(&mut stream.undecoded, bytes);
         self.undecoded_bytes += bytes;
         output.set_undecoded(self.undecoded_bytes);
+        // All that we can do is to say so.
+        let limit = context.settings().buffering_thresholds.per_session_receive;
+        let has_changed = if self.is_full_of_undecoded {
+            self.undecoded_bytes <= limit / 2
+        } else {
+            self.undecoded_bytes >= limit
+        };
+        if has_changed {
+            self.is_full_of_undecoded = !self.is_full_of_undecoded;
+            output.emit_buffered(context);
+        }
     }
 
     /// Fills that wait until this subscription is accepted.

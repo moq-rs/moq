@@ -521,7 +521,7 @@ pub enum Event {
         /// Bytes that the application has not read yet.
         receive: usize,
         /// Bytes at the end of a stream that are only the beginning of an object, which comes from
-        /// its properties. No limit counts them: see
+        /// its properties. They hold nothing back, because only more data helps: see
         /// [`MoQSettings::max_object_properties`](crate::MoQSettings::max_object_properties).
         undecoded: usize,
     },

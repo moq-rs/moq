@@ -70,6 +70,8 @@ pub(super) struct ReceiveStreams {
     /// Objects on open streams that have only begun.
     undecoded_bytes: usize,
     /// `Event::Buffered` has said so.
+    is_full_of_undecoded: bool,
+    /// `Event::Buffered` has said so.
     is_full: bool,
     /// We stopped reading them.
     paused_streams: BTreeSet<StreamId>,
@@ -106,6 +108,7 @@ impl ReceiveStreams {
             queues: DataQueues::new(limits.per_request_receive),
             received_bytes: 0,
             undecoded_bytes: 0,
+            is_full_of_undecoded: false,
             is_full: false,
             paused_streams: BTreeSet::new(),
             unread_streams: BTreeSet::new(),
