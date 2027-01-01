@@ -2,8 +2,11 @@
 
 use std::time::Instant;
 
+use bytes::{Bytes, BytesMut};
+
 use super::{MoQSettings, Role, TransportType};
-use crate::Version;
+use crate::framer::{Frame, StreamContext, write_frame};
+use crate::{Error, Version};
 
 /// Every part reads it. Only the session itself changes it, and only the time.
 #[derive(Debug)]
@@ -56,5 +59,12 @@ impl Context {
 
     pub(super) fn settings(&self) -> &MoQSettings {
         &self.settings
+    }
+
+    /// In our version. `context`: where the message goes.
+    pub(super) fn encode(&self, context: StreamContext, frame: Frame) -> Result<Bytes, Error> {
+        let mut message = BytesMut::new();
+        write_frame(&mut message, self.version, context, frame)?;
+        Ok(message.freeze())
     }
 }

@@ -340,7 +340,7 @@ impl MoQSession {
     }
 
     pub(super) fn check_new_request(&self, request_id: RequestId) -> Result<(), Error> {
-        if self.draining || self.goaway_received {
+        if self.control.is_draining() || self.control.has_received_goaway() {
             return Err(Error::Draining);
         }
         self.check_new_id(request_id)
@@ -368,18 +368,19 @@ impl MoQSession {
 
     /// As far as there is credit. The control stream goes first.
     pub(super) fn open_request_streams(&mut self) {
-        while self.control_stream.is_some() && self.bidi_credit > 0 {
-            let Some(request_id) = self.waiting_requests.pop_front() else {
+        while self.control.is_open()
+            && !self.waiting_requests.is_empty()
+            && let Some(stream_id) = self.credit.open_bidi()
+        {
+            let request_id = self.waiting_requests.pop_front();
+            let Some(request_id) = request_id else {
                 break;
             };
-            let stream_id = StreamId::Local(self.next_stream_id);
             let Some(request) = self.requests.get_mut(&request_id) else {
                 continue;
             };
             request.stream_id = Some(stream_id);
             let unsent = std::mem::take(&mut request.unsent);
-            self.next_stream_id += 1;
-            self.bidi_credit -= 1;
             self.request_streams.insert(stream_id, request_id);
             self.act(TransportAction::CreateBidiStream {
                 stream_id,

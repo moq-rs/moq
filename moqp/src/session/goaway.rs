@@ -10,7 +10,7 @@ use crate::{
 
 impl MoQSession {
     pub(super) fn goaway(&mut self, goaway: Goaway) -> Result<(), Error> {
-        if self.goaway_sent {
+        if self.control.has_sent_goaway() {
             return Err(api_error("a second GOAWAY is not allowed"));
         }
         if self.context.role() == Role::Client && !goaway.new_session_uri.is_empty() {
@@ -20,11 +20,8 @@ impl MoQSession {
         let request_id = goaway_request_id(self.context.version(), self.peer_request_ids.next());
         let frame = Frame::Goaway { goaway, request_id };
         let message = self.encode(StreamContext::None, frame)?;
-        match self.control_stream {
-            Some(stream_id) => self.send_message(stream_id, message, false),
-            None => self.control_messages.push(message),
-        }
-        self.goaway_sent = true;
+        self.control
+            .send_goaway(&self.context, &mut self.output, message);
         if let Some(timeout) = timeout {
             self.arm(TimerId::Goaway(None), timeout);
         }
@@ -33,7 +30,7 @@ impl MoQSession {
     }
 
     pub(super) fn on_goaway(&mut self, goaway: Goaway, request_id: Option<u64>) {
-        if self.goaway_received {
+        if self.control.has_received_goaway() {
             return self.violation("a second GOAWAY on the control stream");
         }
         if self.context.role() == Role::Server && !goaway.new_session_uri.is_empty() {
@@ -46,7 +43,7 @@ impl MoQSession {
                 "the Request ID in GOAWAY is not one of ours",
             );
         }
-        self.goaway_received = true;
+        self.control.on_goaway();
         self.emit(Event::Goaway(goaway));
     }
 
@@ -128,7 +125,7 @@ impl MoQSession {
     // --- Draining
 
     pub(super) fn drain(&mut self) {
-        self.draining = true;
+        self.control.drain();
         self.check_for_close_on_drain();
     }
 
@@ -136,10 +133,10 @@ impl MoQSession {
     /// some time. A GOAWAY always gets all of it: its stream does not end, so
     /// nobody tells us when it has arrived.
     pub(super) fn check_for_close_on_drain(&mut self) {
-        if !self.draining || self.output.is_closed() || self.has_open_requests() {
+        if !self.control.is_draining() || self.output.is_closed() || self.has_open_requests() {
             return;
         }
-        if self.goaway_sent || !self.egress.is_idle() {
+        if self.control.has_sent_goaway() || !self.egress.is_idle() {
             if !self.output.is_armed(TimerId::DrainFlush) {
                 self.arm(
                     TimerId::DrainFlush,

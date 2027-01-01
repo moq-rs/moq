@@ -533,12 +533,12 @@ impl MoQSession {
     /// The most important ones first, as far as there is credit. The control
     /// stream goes before all of them.
     pub(super) fn open_waiting_streams(&mut self) {
-        while self.control_stream.is_some()
-            && self.uni_credit > 0
+        while self.control.is_open()
+            && self.credit.uni() > 0
             && let Some((request_id, data_stream_id)) = {
                 // Streams that are open and wait for the network use up the credit, so others
                 // could not begin any. Who has more of them than there is credit has enough.
-                let limit = usize::try_from(self.uni_credit).unwrap_or(usize::MAX);
+                let limit = usize::try_from(self.credit.uni()).unwrap_or(usize::MAX);
                 let limit = limit.max(MIN_BUSY_STREAMS);
                 let busy = &self.send_room.busy;
                 self.waiting_streams
@@ -553,8 +553,13 @@ impl MoQSession {
     }
 
     fn open_data_stream(&mut self, request_id: RequestId, data_stream_id: DataStreamId) {
-        let stream_id = StreamId::Local(self.next_stream_id);
         let (_, subscriber) = self.lane_of(request_id, data_stream_id);
+        if self.stream(request_id, data_stream_id).is_none() {
+            return;
+        }
+        let Some(stream_id) = self.credit.open_uni() else {
+            return;
+        };
         let Some(publisher) = self.publisher(request_id) else {
             return;
         };
@@ -566,8 +571,6 @@ impl MoQSession {
         let priority = to_send_priority(request_id, subscriber, stream.rank);
         let fetch = stream.fetch;
         publisher.stream_count += 1;
-        self.next_stream_id += 1;
-        self.uni_credit -= 1;
         self.data_streams
             .insert(stream_id, (request_id, data_stream_id));
         self.act(TransportAction::CreateUniStream {

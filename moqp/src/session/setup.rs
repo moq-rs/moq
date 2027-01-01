@@ -6,9 +6,7 @@ use super::range_filters::DEFAULT_MAX_FILTER_RANGES;
 use super::{MoQSession, Role, TransportType, api_error};
 use crate::error::ParseError;
 use crate::timers::TimerId;
-use crate::{
-    AuthToken, Error, Event, SendPriority, SessionCloseErrorCode, Setup, StreamId, TransportAction,
-};
+use crate::{AuthToken, Error, Event, SessionCloseErrorCode, Setup};
 
 const MOQT_IMPLEMENTATION: &str = concat!("moqp/", env!("CARGO_PKG_VERSION"));
 
@@ -110,26 +108,20 @@ fn check_peer_setup(
 impl MoQSession {
     /// As soon as there is credit, and before any other stream.
     pub(super) fn open_control_stream(&mut self) {
-        if self.control_stream.is_some() || self.uni_credit == 0 {
+        if self.control.is_open() {
             return;
         }
-        self.uni_credit -= 1;
-        let stream_id = StreamId::Local(self.next_stream_id);
-        self.next_stream_id += 1;
-        self.control_stream = Some(stream_id);
-        self.act(TransportAction::CreateUniStream {
-            stream_id,
-            priority: SendPriority::Control,
-        });
-        for message in std::mem::take(&mut self.control_messages) {
-            self.send_message(stream_id, message, false);
-        }
+        let Some(stream_id) = self.credit.open_uni() else {
+            return;
+        };
+        self.control
+            .open(&self.context, &mut self.output, stream_id);
         self.open_request_streams();
         self.check_setup_complete();
     }
 
     pub(super) fn on_setup(&mut self, setup: Setup) {
-        if self.peer_setup_received {
+        if self.control.has_peer_setup() {
             return self.violation("a second SETUP");
         }
         match check_peer_setup(
@@ -138,7 +130,7 @@ impl MoQSession {
             setup,
         ) {
             Ok(setup) => {
-                self.peer_setup_received = true;
+                self.control.on_peer_setup();
                 self.peer_max_request_updates = setup.max_request_updates.unwrap_or(0);
                 self.peer_max_filter_ranges = setup.max_filter_ranges.unwrap_or(0);
                 self.emit(Event::Setup(setup));
@@ -148,12 +140,8 @@ impl MoQSession {
         }
     }
 
-    pub(super) fn is_setup_complete(&self) -> bool {
-        self.peer_setup_received && self.control_stream.is_some()
-    }
-
     fn check_setup_complete(&mut self) {
-        if self.is_setup_complete() {
+        if self.control.is_setup_complete() {
             self.output.cancel(TimerId::Setup);
             self.release_early_streams();
         }

@@ -770,7 +770,7 @@ impl MoQSession {
         let alias = publisher.track_alias;
         write_datagram(&mut buf, alias, header, last_in_group, payload)?;
         self.on_object_sent(request_id, header);
-        let fits = self.max_datagram_size.is_some_and(|size| buf.len() <= size);
+        let fits = self.credit.fits_datagram(buf.len());
         if is_on_wire && fits && !is_late {
             self.act(TransportAction::SendDatagram(buf.freeze()));
         } else {

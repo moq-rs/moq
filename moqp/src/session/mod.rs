@@ -12,6 +12,7 @@
 
 pub(crate) mod bidi_stream_control;
 mod context;
+mod control_streams;
 mod fetch;
 mod fetch_stream;
 mod fill;
@@ -24,6 +25,7 @@ mod publish_namespace;
 pub(crate) mod range_filters;
 mod request_update;
 pub(crate) mod setup;
+mod stream_credit;
 pub(crate) mod stream_publisher;
 pub(crate) mod streams;
 mod subscribe;
@@ -36,19 +38,21 @@ mod track_status;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 
 use self::bidi_stream_control::Request;
 pub(crate) use self::bidi_stream_control::TrackSettings;
 use self::context::Context;
+use self::control_streams::ControlStreams;
 use self::fetch_stream::ExpectedFetch;
 use self::output::Output;
+use self::stream_credit::StreamCredit;
 use self::stream_publisher::{SendRoom, UnsentBytes};
 use self::streams::{EarlyStreams, PeerStream};
 use self::track_receive_state::{HeldDatagrams, PausedData, QueuedData, TrackAliases};
 use crate::egress_ack_tracker::EgressAckTracker;
 use crate::error::ParseError;
-use crate::framer::{Frame, StreamContext, write_frame};
+use crate::framer::{Frame, StreamContext};
 use crate::peer_request_ids::PeerRequestIds;
 use crate::timers::TimerId;
 use crate::uni_stream_queue::UniStreamQueue;
@@ -258,17 +262,8 @@ pub struct MoQSession {
     output: Output,
     data: VecDeque<QueuedData>,
 
-    /// Of the streams that we open.
-    next_stream_id: u64,
-    uni_credit: u64,
-    bidi_credit: u64,
-    max_datagram_size: Option<usize>,
-    /// `None`: it waits for credit, and `control_messages` with it.
-    control_stream: Option<StreamId>,
-    /// Our SETUP, and maybe a GOAWAY.
-    control_messages: Vec<Bytes>,
-    peer_control_stream: Option<StreamId>,
-    peer_setup_received: bool,
+    credit: StreamCredit,
+    control: ControlStreams,
 
     peer_streams: HashMap<StreamId, PeerStream>,
     early_streams: EarlyStreams,
@@ -328,10 +323,6 @@ pub struct MoQSession {
     paused_requests: BTreeMap<RequestId, PausedData>,
     /// `Event::Buffered` has said so.
     receive_is_full: bool,
-
-    draining: bool,
-    goaway_sent: bool,
-    goaway_received: bool,
 }
 
 /// Fails to compile if `MoQSession` cannot move to another thread.
@@ -369,18 +360,14 @@ impl MoQSession {
         let setup = setup::check_our_setup(role, transport_type, setup)?;
         let max_request_updates = setup.max_request_updates.unwrap_or(u64::MAX);
         let max_filter_ranges = setup.max_filter_ranges.unwrap_or(0);
+        let context = Context::new(now, version, role, transport_type, settings);
+        let setup = context.encode(StreamContext::None, Frame::Setup(setup))?;
         let mut session = Self {
-            context: Context::new(now, version, role, transport_type, settings),
+            context,
             output: Output::default(),
             data: VecDeque::new(),
-            next_stream_id: 0,
-            uni_credit: 0,
-            bidi_credit: 0,
-            max_datagram_size: None,
-            control_stream: None,
-            control_messages: Vec::new(),
-            peer_control_stream: None,
-            peer_setup_received: false,
+            credit: StreamCredit::default(),
+            control: ControlStreams::new(setup),
             peer_streams: HashMap::new(),
             early_streams: EarlyStreams::default(),
             egress: EgressAckTracker::default(),
@@ -413,12 +400,7 @@ impl MoQSession {
             unread_streams: BTreeSet::new(),
             paused_requests: BTreeMap::new(),
             receive_is_full: false,
-            draining: false,
-            goaway_sent: false,
-            goaway_received: false,
         };
-        let setup = session.encode(StreamContext::None, Frame::Setup(setup))?;
-        session.control_messages.push(setup);
         session.arm(TimerId::Setup, settings.setup_timeout);
         Ok(session)
     }
@@ -517,9 +499,7 @@ impl MoQSession {
     }
 
     fn encode(&self, context: StreamContext, frame: Frame) -> Result<Bytes, Error> {
-        let mut message = BytesMut::new();
-        write_frame(&mut message, self.context.version(), context, frame)?;
-        Ok(message.freeze())
+        self.context.encode(context, frame)
     }
 
     /// Sends one control message, on the control stream or a request stream.
@@ -586,7 +566,6 @@ impl MoQSession {
             self.on_request_failed(request_id, code, "the session has ended");
         }
         self.resume_all_requests();
-        self.control_messages.clear();
         self.joining_fetches.clear();
         self.drop_held_streams();
         self.peer_streams.clear();
@@ -678,15 +657,15 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
                 self.on_datagram(&data);
             }
             TransportInput::UniStreamCredit { additional } => {
-                self.uni_credit = self.uni_credit.saturating_add(additional);
+                self.credit.add_uni(additional);
                 self.open_control_stream();
                 self.open_waiting_streams();
             }
             TransportInput::BidiStreamCredit { additional } => {
-                self.bidi_credit = self.bidi_credit.saturating_add(additional);
+                self.credit.add_bidi(additional);
                 self.open_request_streams();
             }
-            TransportInput::MaxDatagramSize(size) => self.max_datagram_size = size,
+            TransportInput::MaxDatagramSize(size) => self.credit.set_max_datagram_size(size),
             TransportInput::Finished { stream_id } => {
                 self.on_finished(stream_id);
                 self.check_for_close_on_drain();

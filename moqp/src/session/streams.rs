@@ -87,7 +87,7 @@ impl MoQSession {
         let codec = MoQControlCodec::new();
         self.peer_streams
             .insert(stream_id, PeerStream::Request(codec));
-        if !self.is_setup_complete() && !self.keep_early_stream(stream_id, 0, false) {
+        if !self.control.is_setup_complete() && !self.keep_early_stream(stream_id, 0, false) {
             self.cancel_request(stream_id, ResetStreamErrorCode::EXCESSIVE_LOAD);
         }
     }
@@ -99,7 +99,7 @@ impl MoQSession {
                 request.codec.push(data);
             }
             // An answer to us that is faster than the peer's SETUP.
-            if !self.is_setup_complete()
+            if !self.control.is_setup_complete()
                 && self.early_streams.get_mut(stream_id).is_none()
                 && !self.keep_early_stream(stream_id, 0, false)
             {
@@ -174,7 +174,7 @@ impl MoQSession {
     }
 
     pub(super) fn on_stop_sending(&mut self, stream_id: StreamId, code: ResetStreamErrorCode) {
-        if self.control_stream == Some(stream_id) {
+        if self.control.is_ours(stream_id) {
             return self.violation("the peer does not read our control stream");
         }
         if let Some(PeerStream::Request(_) | PeerStream::JoiningFetch(_)) =
@@ -226,10 +226,9 @@ impl MoQSession {
         };
         match header {
             StreamHeader::Setup => {
-                if self.peer_control_stream.is_some() {
+                if !self.control.on_peer_stream() {
                     return self.violation("a second control stream");
                 }
-                self.peer_control_stream = Some(stream_id);
                 let mut control = MoQControlCodec::new();
                 control.push(codec.into_buffered());
                 self.peer_streams
@@ -266,7 +265,7 @@ impl MoQSession {
         let stream = Box::new(DataStream::new(codec, header, data_stream_id));
         self.peer_streams
             .insert(stream_id, PeerStream::Data(stream));
-        if self.is_setup_complete() {
+        if self.control.is_setup_complete() {
             self.read_data_stream(stream_id, fin);
         } else if !self.keep_early_stream(stream_id, bytes, fin) {
             self.refuse_data_stream(stream_id, fin);
@@ -297,7 +296,7 @@ impl MoQSession {
     pub(super) fn refuse_data_stream(&mut self, stream_id: StreamId, fin: bool) {
         self.peer_streams.remove(&stream_id);
         if !fin {
-            let code = if self.is_setup_complete() {
+            let code = if self.control.is_setup_complete() {
                 ResetStreamErrorCode::CANCELLED
             } else {
                 ResetStreamErrorCode::EXCESSIVE_LOAD
@@ -340,7 +339,7 @@ impl MoQSession {
         if !self.check_peer_request_id(wire_id) {
             return;
         }
-        if self.draining {
+        if self.control.is_draining() {
             let error = RequestError::new(RequestErrorCode::GOING_AWAY, "the session is ending");
             return self.reject_request(stream_id, request, error, fin);
         }
