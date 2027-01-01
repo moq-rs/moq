@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::pin::pin;
 
 use anyhow::{Context, Result, bail};
-use clap::{ArgAction, Parser};
-use moqr::{CacheSettings, RelaySettings};
+use clap::{ArgAction, Parser, ValueEnum};
+use moqr::{CacheSettings, PublisherPolicy, RelaySettings};
 use moqt::proto::{Goaway, SessionCloseErrorCode, TrackNamespace, Version};
 use moqt::transport::quic::quinn::transport_config;
 use moqt::transport::web_transport::quinn::{QuinnWebTransport, server_config};
@@ -21,6 +21,15 @@ use moqt::{Config, Connection, MoQTSession, Transport, mode};
 use moqx::relay::Relay;
 use moqx::util;
 use tokio::task::JoinSet;
+
+/// Who has a track that two clients publish
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Policy {
+    /// The new one. A client that has lost its connection can return at once
+    LastWins,
+    /// The old one, until it has gone. Nobody can take its track away
+    FirstWins,
+}
 
 #[derive(Parser)]
 struct Args {
@@ -45,6 +54,9 @@ struct Args {
     /// Only namespaces that begin with these fields: a/b/c
     #[arg(long, value_delimiter = '/')]
     allowed_ns: Vec<String>,
+    /// Who has a track that two clients publish with PUBLISH
+    #[arg(long, value_enum, default_value = "last-wins")]
+    publisher_policy: Policy,
     /// Keep objects, for those who fetch them
     #[arg(long, default_value_t = true, action = ArgAction::Set)]
     enable_cache: bool,
@@ -63,6 +75,10 @@ impl Args {
         cache.max_cached_groups_per_track = self.max_cached_groups_per_track;
         let mut settings = RelaySettings::default();
         settings.cache = self.enable_cache.then_some(cache);
+        settings.publisher_policy = match self.publisher_policy {
+            Policy::LastWins => PublisherPolicy::LastWins,
+            Policy::FirstWins => PublisherPolicy::FirstWins,
+        };
         settings.allowed_namespace_prefix = TrackNamespace::new(self.allowed_ns.clone());
         settings
     }

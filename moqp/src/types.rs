@@ -555,10 +555,10 @@ impl ControlMessage {
     /// use moqp::{FullTrackName, RequestUpdateOk};
     ///
     /// let name = FullTrackName::new(TrackNamespace::new(["live"]), "video");
-    /// assert!(ControlMessage::from(TrackStatus::new(name)).is_request());
+    /// assert!(ControlMessage::TrackStatus(TrackStatus::new(name)).is_request());
     /// assert!(!ControlMessage::RequestUpdateOk(RequestUpdateOk::default()).is_request());
     /// let error = RequestError::new(RequestErrorCode::UNAUTHORIZED, "no");
-    /// assert!(!ControlMessage::from(error).is_request());
+    /// assert!(!ControlMessage::RequestError(error).is_request());
     /// ```
     pub fn is_request(&self) -> bool {
         self.starts_request() || matches!(self, Self::RequestUpdate(_))

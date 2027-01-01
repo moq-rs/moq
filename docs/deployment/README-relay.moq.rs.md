@@ -214,7 +214,7 @@ Type=simple
 Environment=RUST_LOG=info
 LoadCredential=cert.pem:/etc/letsencrypt/live/relay.moq.rs/fullchain.pem
 LoadCredential=key.pem:/etc/letsencrypt/live/relay.moq.rs/privkey.pem
-ExecStart=/usr/local/bin/moq_relay_server --cert %d/cert.pem --key %d/key.pem --listen 0.0.0.0:443 --endpoint / --max-connections 256
+ExecStart=/usr/local/bin/moq_relay_server --cert %d/cert.pem --key %d/key.pem --listen 0.0.0.0:443 --endpoint / --max-connections 256 --publisher-policy first-wins
 Restart=always
 RestartSec=5
 TimeoutStopSec=30
@@ -370,6 +370,10 @@ A client with both drafts gets draft 22. To test draft 18, it has to offer only 
 Everybody should know the rules of such a relay:
 
 * It is for tests only. There is no authorization: everybody can see all namespaces and subscribe to all tracks.
+* Who publishes a track with PUBLISH keeps it. Another client that publishes the same track gets a REQUEST_ERROR with
+  `UNINTERESTED`, until the first one has gone. If a publisher loses its connection without closing it, that takes up
+  to 30 seconds, and only then can it publish the track again. This reserves no names: several clients may publish the
+  same namespace, and the relay asks the last one.
 * It may restart at any time.
 * The log keeps the addresses of the clients.
 
