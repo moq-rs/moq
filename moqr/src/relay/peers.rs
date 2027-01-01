@@ -226,9 +226,9 @@ impl Peers {
             *left -= 1;
             return Some(*session_id);
         }
-        let last = self.turn.map(|(session_id, _)| session_id);
-        let mut behind = last.and_then(|last| self.ready.range((Excluded(last), Unbounded)).next());
-        let next = behind.take().or_else(|| self.ready.first()).copied()?;
+        let after = self.turn.map_or(Unbounded, |(last, _)| Excluded(last));
+        let mut behind = self.ready.range((after, Unbounded));
+        let next = *behind.next().or_else(|| self.ready.first())?;
         self.turn = Some((next, ITEMS_PER_TURN - 1));
         Some(next)
     }

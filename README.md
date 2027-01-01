@@ -174,9 +174,10 @@ cargo test -p moqt --features transport-quiche,web-transport-quiche,runtime-smol
 The [interop tests](interop) need the programs of the others, which their scripts build. CI does all of this for
 every pull request.
 
-Two benchmarks show what it costs: the core by itself, and all transports over loopback next to plain
-`quinn`. Both measure drafts 18 and 22, and take a filter, for example `draft22/quinn/4` for four clients,
-and `--runs N` for several runs. The second one also measures the latency at a fixed rate, see its source.
+Three benchmarks show what it costs. The first two are the core by itself, and all transports over loopback next to
+plain `quinn`. Both measure drafts 18 and 22, and take a filter, for example `draft22/quinn/4` for four clients,
+and `--runs N` for several runs. The second one also measures the latency at a fixed rate, see its source. The third
+one is a relay with live tracks and large FETCHes: how late the live objects are, and how long it keeps a thread.
 The results that later versions are compared with are in [`docs/benchmarks`](docs/benchmarks).
 
 ```bash
@@ -185,6 +186,10 @@ cargo bench -p moqp --bench session
 
 ```bash
 cargo bench -p moqt --all-features --bench throughput
+```
+
+```bash
+cargo bench -p moqt --bench relay
 ```
 
 To read the documentation of all crates on your computer:

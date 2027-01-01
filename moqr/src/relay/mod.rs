@@ -588,7 +588,7 @@ impl MoQRelay {
     /// Lets the sessions do what there is to do. Call this whenever the relay has got something.
     ///
     /// It stops after `max_actions`, and returns `true` then: there may be more, so call it again
-    /// soon. In between, a host can let others have the relay. Large FETCHes can have any number of
+    /// soon. With zero, it never gets anywhere. In between, a host can let others have the relay. Large FETCHes can have any number of
     /// actions. Sessions take turns, so nobody waits for all of them.
     ///
     /// `run` calls `handle_event` or `handle_write` of the session, and returns its result. If the
