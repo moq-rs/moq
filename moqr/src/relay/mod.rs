@@ -13,6 +13,7 @@ use crate::timers::Timers;
 use crate::{CacheSettings, ForwarderSettings, MoQCache, SubscriberId};
 
 mod fetches;
+pub(crate) mod item_queue;
 mod namespaces;
 mod tracks;
 
