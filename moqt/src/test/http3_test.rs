@@ -703,6 +703,84 @@ fn paused_streams_are_read_at_the_end(#[values(true, false)] goes_on: bool) {
     assert!(!server.http3.handle_quiet());
 }
 
+/// The peer has ended the session, and something of any kind comes again and again, so QUIC is never
+/// quiet and no timer runs. That does not keep the session, nor the connection after it. With
+/// `None`, it is the timer that ends both.
+#[rstest]
+#[case::datagrams(Some(TransportInput::Datagram(Bytes::from_static(b"\x00abc"))))]
+#[case::streams(Some(TransportInput::NewUniStream { stream_id: StreamId::Peer(14) }))]
+#[case::data(Some(data_of(StreamId::Peer(6), b"c", false)))]
+#[case::resets(Some(TransportInput::ResetStream {
+    stream_id: StreamId::Peer(6),
+    code: ResetStreamErrorCode::new(0x52e4a40fa8db),
+}))]
+#[case::stops(Some(TransportInput::StopSending {
+    stream_id: StreamId::Peer(4),
+    code: ResetStreamErrorCode::new(0x52e4a40fa8db),
+}))]
+#[case::credit(Some(TransportInput::UniStreamCredit { additional: 1 }))]
+#[case::datagram_size(Some(TransportInput::MaxDatagramSize(Some(1300))))]
+#[case::written(Some(TransportInput::Written { stream_id: StreamId::Peer(0), total: 1 }))]
+#[case::nothing(None)]
+fn a_peer_that_goes_on_after_the_end(#[case] input: Option<TransportInput>) {
+    const STEP: Duration = Duration::from_millis(1);
+    let (mut client, mut server) = open(100);
+    server.feed(6, b"\x40\x54\x00a", 100);
+    let code = SessionCloseErrorCode::new(3);
+    client.write(TransportAction::CloseSession {
+        code,
+        reason: String::new(),
+    });
+    one_way(&mut client, &mut server, 100);
+    server.inputs();
+    server.actions();
+    let wait = |server: &mut End, time| {
+        let Some(input) = &input else {
+            server.now += time;
+            if server
+                .http3
+                .poll_timeout()
+                .is_some_and(|at| at <= server.now)
+            {
+                server.wait(Duration::ZERO);
+            }
+            return;
+        };
+        server.now += time;
+        server.read(input.clone());
+    };
+    let is_end = |input: &TransportInput| matches!(input, TransportInput::SessionEnd { .. });
+
+    wait(&mut server, REST - STEP);
+    assert!(!server.inputs().iter().any(is_end));
+    wait(&mut server, STEP);
+    let code = Some(code);
+    assert_eq!(server.inputs(), [TransportInput::SessionEnd { code }]);
+    assert!(!server.http3.is_over());
+
+    // We have said that we know, and the client should end QUIC now.
+    wait(&mut server, FAREWELL - STEP);
+    assert!(!server.http3.is_over());
+    wait(&mut server, STEP);
+    assert!(server.http3.is_over());
+    assert_eq!(server.inputs(), []);
+    assert_eq!(server.http3.poll_timeout(), None);
+}
+
+/// A client that never asks for a session cannot hold up the end of the handshake either.
+#[test]
+fn a_handshake_with_much_input() {
+    let mut server = End::server(Version::ALL).with_credit();
+    let input = TransportInput::BidiStreamCredit { additional: 1 };
+    server.now += HANDSHAKE - Duration::from_millis(1);
+    server.read(input.clone());
+    assert_eq!(server.event(), None);
+    server.now += Duration::from_millis(1);
+    server.read(input);
+    assert_eq!(server.event(), Some(Err(WebTransportError::TimedOut)));
+    assert!(server.http3.is_over());
+}
+
 /// Neither gives up before the other one has its capsule. The end of QUIC would overtake it.
 #[test]
 fn both_end_the_session() {

@@ -81,6 +81,7 @@ pub(crate) struct Http3 {
     now: Instant,
     side: Side,
     pub(crate) state: State,
+    /// When we stop waiting for the peer, in every state but `Open`.
     deadline: Option<Instant>,
     supports_datagrams: bool,
     has_control: bool,
@@ -116,9 +117,8 @@ pub(crate) struct Http3 {
     early: Vec<StreamId>,
     /// Streams that the session has paused.
     paused: BTreeSet<StreamId>,
-    /// The peer has ended the session. After this, we take nothing more of it.
-    rest_ends_at: Option<Instant>,
-    /// Since then, we read the streams that were paused, whatever the session says.
+    /// The peer has ended the session, and we read the streams that were paused, whatever the session
+    /// says.
     reads_rest: bool,
     early_datagrams: usize,
 
@@ -320,7 +320,6 @@ impl Http3 {
             unsent: HashMap::new(),
             early: Vec::new(),
             paused: BTreeSet::new(),
-            rest_ends_at: None,
             reads_rest: false,
             early_datagrams: 0,
             uni_credit: 0,
@@ -439,7 +438,7 @@ impl Http3 {
             }
             State::Open => {
                 self.state = State::Ending(code);
-                self.rest_ends_at = Some(self.now + REST);
+                self.deadline = Some(self.now + REST);
             }
             State::Closing if self.is_known => self.close_quic(NO_ERROR, ""),
             State::Closing | State::Ending(_) | State::Over => {}
@@ -593,11 +592,6 @@ impl Http3 {
     fn on_data(&mut self, stream_id: StreamId, data: Bytes, fin: bool) {
         // Also after its end: the other half of a stream may go on.
         let Some(other) = self.others.get_mut(&stream_id) else {
-            if let State::Ending(code) = self.state
-                && self.rest_ends_at.is_some_and(|end| self.now >= end)
-            {
-                return self.end_session(code);
-            }
             if fin {
                 self.paused.remove(&stream_id);
             }
@@ -1013,7 +1007,8 @@ impl Protocol<Timed<TransportInput>, Timed<TransportAction>, Infallible> for Htt
     type Time = Instant;
 
     fn handle_read(&mut self, input: Timed<TransportInput>) -> Result<(), Infallible> {
-        self.now = input.now;
+        // A peer that keeps us busy must not hold up the timer.
+        self.handle_timeout(input.now)?;
         let count = self.inputs.len();
         let is_closing = self.state == State::Closing;
         if !self.is_over() {
@@ -1066,6 +1061,7 @@ impl Protocol<Timed<TransportInput>, Timed<TransportAction>, Infallible> for Htt
         if self.deadline.is_some_and(|deadline| deadline <= now) {
             match self.state {
                 State::Handshake => self.fail(NO_ERROR, WebTransportError::TimedOut),
+                State::Ending(code) => self.end_session(code),
                 _ => self.close_quic(NO_ERROR, ""),
             }
         }
