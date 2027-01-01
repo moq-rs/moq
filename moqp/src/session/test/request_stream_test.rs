@@ -2,7 +2,9 @@ use bytes::Bytes;
 
 use super::*;
 use crate::ResetStreamErrorCode;
-use crate::session::request_stream::{MAX_UNREAD_REQUEST_BYTES, RequestStream};
+use crate::session::request_stream::{
+    MAX_UNREAD_REQUEST_BYTES, MAX_UNWRITTEN_REQUEST_BYTES, RequestStream,
+};
 
 const CODE: ResetStreamErrorCode = ResetStreamErrorCode::CANCELLED;
 
@@ -25,6 +27,7 @@ fn messages_wait_for_credit_in_their_order() {
 
     assert_eq!(stream.open(context, output, OURS), Some(OURS));
     let actions = host.actions();
+    let context = &host.context;
     assert!(matches!(
         actions[0],
         TransportAction::CreateBidiStream { .. }
@@ -36,9 +39,38 @@ fn messages_wait_for_credit_in_their_order() {
     };
     assert_eq!(actions[1..], [write("one", false), write("two", true)]);
     assert_eq!(stream.unwritten(), 6);
-    stream.on_written(4);
-    stream.on_written(2);
+    stream.on_written(context, 4);
+    stream.on_written(context, 2);
     assert_eq!(stream.unwritten(), 2);
+}
+
+#[test]
+fn a_stream_is_behind_until_half_is_written() {
+    const MAX: u64 = MAX_UNWRITTEN_REQUEST_BYTES;
+    let mut host = Host::new();
+    let (context, output) = (&host.context, &mut host.output);
+    let mut stream = RequestStream::of_peer(THEIRS);
+    let bytes = |count| Bytes::from(vec![0; count as usize]);
+    assert!(stream.has_room_for(context, &bytes(MAX)));
+    assert!(!stream.has_room_for(context, &bytes(MAX + 1)));
+    let _ = stream.send(context, output, bytes(MAX), false);
+    assert!(!stream.is_behind() && !stream.is_too_far_behind(context));
+    assert!(!stream.has_room_for(context, &bytes(1)));
+    let _ = stream.send(context, output, bytes(1), false);
+    assert!(stream.is_behind() && stream.is_too_far_behind(context));
+    stream.on_written(context, 1);
+    assert!(stream.is_behind() && !stream.is_too_far_behind(context));
+    stream.on_written(context, MAX / 2);
+    assert!(stream.is_behind());
+    stream.on_written(context, MAX / 2 + 1);
+    assert!(!stream.is_behind());
+
+    // After a reset, nothing waits.
+    let _ = stream.send(context, output, bytes(MAX), false);
+    assert!(stream.is_behind());
+    stream.reset(context, output, CODE);
+    assert!(!stream.is_behind());
+    assert_eq!(stream.unwritten(), 0);
 }
 
 #[test]

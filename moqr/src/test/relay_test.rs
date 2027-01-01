@@ -1013,6 +1013,30 @@ fn namespaces_come_and_go(#[values(Draft18, Draft22)] version: Version) {
     net.finish();
 }
 
+/// So many that the relay has to wait for the subscriber. It gets all of them nevertheless.
+#[rstest]
+fn a_long_list_of_namespaces(#[values(Draft18, Draft22)] version: Version) {
+    let mut net = Net::new();
+    let publisher = net.connect(version);
+    let names = (0..150).map(|index| format!("{index}{}", "x".repeat(4_000)));
+    let mut names: Vec<_> = names.collect();
+    for name in &names {
+        net.publish_namespace(publisher, &format!("a/{name}"));
+    }
+    let watcher = net.connect(version);
+    net.stop_reading_answers(watcher, true);
+    let request = SubscribeNamespace::new(namespace("a"));
+    net.request(watcher, M::SubscribeNamespace(request));
+    assert_eq!(net.messages(watcher), []);
+    net.stop_reading_answers(watcher, false);
+    let mut reported = suffixes(&net.messages(watcher));
+    reported.sort();
+    names.iter_mut().for_each(|name| name.insert(0, '+'));
+    names.sort();
+    assert!(reported == names, "{} of them", reported.len());
+    net.finish();
+}
+
 /// It takes no new requests, but goes on with the old ones.
 #[test]
 fn a_publisher_that_goes_away_gets_no_new_subscriptions() {

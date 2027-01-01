@@ -14,12 +14,18 @@ use crate::{Direction, ResetStreamErrorCode, SendPriority, StreamId, TransportAc
 /// The largest message fits.
 pub(crate) const MAX_UNREAD_REQUEST_BYTES: usize = 128 << 10;
 
+/// Bytes of our messages that the transport has not accepted. Above that, we send no update, and
+/// read none that would need an answer.
+pub(crate) const MAX_UNWRITTEN_REQUEST_BYTES: u64 = 256 << 10;
+
 #[derive(Debug)]
 pub(super) struct RequestStream {
     place: Place,
     /// Bytes of our messages, and how many of them the transport has accepted.
     handed: u64,
     written: u64,
+    /// Too many of them were waiting, and it is still more than half as many.
+    is_behind: bool,
     /// Our half has ended, by FIN or by a reset.
     send_ended: bool,
     codec: MoQControlCodec,
@@ -52,6 +58,7 @@ impl RequestStream {
             place,
             handed: 0,
             written: 0,
+            is_behind: false,
             send_ended: false,
             codec: MoQControlCodec::new(),
             receiving: Receiving::Open,
@@ -120,6 +127,7 @@ impl RequestStream {
         }
         self.send_ended = fin;
         self.handed += message.len() as u64;
+        self.is_behind |= self.is_too_far_behind(context);
         match &mut self.place {
             Place::Waits(messages) => {
                 messages.push((message, fin));
@@ -157,16 +165,45 @@ impl RequestStream {
             && !std::mem::replace(&mut self.send_ended, true)
         {
             output.act(context, TransportAction::ResetStream { stream_id, code });
+            // The transport throws the rest away.
+            self.handed = self.written;
+            self.is_behind = false;
         }
     }
 
-    pub(super) fn on_written(&mut self, total: u64) {
+    pub(super) fn on_written(&mut self, context: &Context, total: u64) {
         self.written = self.written.max(total);
+        self.is_behind &= self.unwritten() > context.max_unwritten_request_bytes() / 2;
     }
 
     /// Bytes that the transport has not accepted.
     pub(super) fn unwritten(&self) -> u64 {
         self.handed.saturating_sub(self.written)
+    }
+
+    /// The peer does not read what we send, so we should not make it more. Ends when half of it
+    /// is written.
+    pub(super) fn is_behind(&self) -> bool {
+        self.is_behind
+    }
+
+    /// More waits than may.
+    pub(super) fn is_too_far_behind(&self, context: &Context) -> bool {
+        self.unwritten() > context.max_unwritten_request_bytes()
+    }
+
+    /// Whether a message may wait too, which we could do without.
+    pub(super) fn has_room_for(&self, context: &Context, message: &Bytes) -> bool {
+        self.unwritten() + message.len() as u64 <= context.max_unwritten_request_bytes()
+    }
+
+    #[cfg(test)]
+    pub(super) fn check(&self, context: &Context) {
+        let max = context.max_unwritten_request_bytes();
+        // In between, it depends on what was before.
+        let least = if self.is_behind { max / 2 + 1 } else { 0 };
+        let most = if self.is_behind { u64::MAX } else { max };
+        assert!((least..=most).contains(&self.unwritten()), "{self:?}");
     }
 
     // --- The half of the peer

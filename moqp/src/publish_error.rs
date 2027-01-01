@@ -14,6 +14,9 @@ pub enum MoQPublishError {
     ApiError(&'static str),
     /// Too much is waiting already, so the item was not taken. It may come again when there is
     /// room: see [`Event::FlowControl`](crate::Event::FlowControl).
+    ///
+    /// A REQUEST_UPDATE or a PUBLISH_STATE_NOTIFY can fail in the same way, if the peer does not
+    /// read the messages of this request. No event says when there is room for them.
     #[error("too far behind")]
     TooFarBehind,
     /// The objects contradict what the track has said before, or their properties cannot be read.

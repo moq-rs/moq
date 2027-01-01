@@ -567,8 +567,15 @@ pub struct Setup {
     /// no such filters. In our own SETUP, `None` allows 64. Left out at draft 18.
     pub max_filter_ranges: Option<u64>,
     /// How many REQUEST_UPDATEs of one request may wait for an answer at a time. From the peer,
-    /// `None` and 0 set no limit. In our own SETUP, `None` allows 16, and 0 is an error. Left out
-    /// at draft 18.
+    /// `None` and 0 set no limit. In our own SETUP, `None` allows 16, and 0 is an error.
+    ///
+    /// The session sends no more updates than our own number either, whatever the peer allows.
+    /// Draft 18 does not have the option. There the session stops reading the request while that
+    /// many updates wait.
+    ///
+    /// Each update that waits can become a long answer. So with a high number, the answers to a
+    /// slow subscriber can end a PUBLISH of ours with
+    /// [`TOO_FAR_BEHIND`](ResetStreamErrorCode::TOO_FAR_BEHIND), which happens above 256 KiB.
     pub max_request_updates: Option<u64>,
     /// Tokens that authorize the session. Our own can only be [`AuthToken::UseValue`].
     pub auth_tokens: Vec<AuthToken>,
@@ -671,6 +678,10 @@ pub struct SubscribeTracks {
 }
 
 /// Changes a request that is open: REQUEST_UPDATE (section 9.5).
+///
+/// Only so many may wait for an answer: see [`Setup::max_request_updates`]. If the peer does not
+/// read them, the session takes no more above 256 KiB, and says
+/// [`TooFarBehind`](crate::MoQPublishError::TooFarBehind).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RequestUpdate {
@@ -791,6 +802,10 @@ pub struct PublishBlocked {
 /// 9.10).
 ///
 /// `None` means that nothing has changed.
+///
+/// The session does not take it if more than 256 KiB of messages would wait for the peer, and says
+/// [`TooFarBehind`](crate::MoQPublishError::TooFarBehind). The message only informs, so it can be
+/// left out, or a later one can say the same.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PublishStateNotify {

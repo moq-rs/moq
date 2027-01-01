@@ -18,6 +18,8 @@ use Version::{Draft18, Draft22};
 
 const PER_STREAM: usize = 1_500;
 const PER_SESSION: usize = 4_000;
+/// Of messages on a request stream. They are small here.
+const PER_REQUEST: [u64; 2] = [60, 10];
 /// The transport hands over this much at once, at most.
 const MAX_PIECE: usize = 60;
 
@@ -45,6 +47,7 @@ struct Counts {
     blocked_tracks: usize,
     finished: usize,
     given_up: usize,
+    behind: usize,
 }
 
 pub(super) struct Random {
@@ -59,6 +62,8 @@ pub(super) struct Random {
     /// Updates of the peer that ask for a fill, and their subscriptions.
     fills: [Vec<(RequestId, RequestId)>; 2],
     seen: [usize; 2],
+    /// Steps after which the messages of a request were above the lower limit.
+    behind: usize,
 }
 
 impl Random {
@@ -102,6 +107,7 @@ impl Random {
             streams: BTreeMap::new(),
             fills: Default::default(),
             seen: [0; 2],
+            behind: 0,
         }
     }
 
@@ -581,6 +587,7 @@ impl Random {
             }
             *seen = self.pair.ends[index(role)].events.len();
         }
+        self.behind += usize::from(self.pair.check_unwritten() > PER_REQUEST[1]);
         for end in &self.pair.ends {
             let (unsent, received) = end.session.buffered_bytes();
             assert!(unsent <= PER_SESSION, "{unsent}");
@@ -699,6 +706,9 @@ fn random_applications(
     let mut counts = Counts::default();
     for round in 0..rounds {
         let mut random = Random::new(version, 4 * round + part + 1);
+        if let Some(max) = PER_REQUEST.get(round as usize % 4) {
+            random.pair.limit_unwritten(*max);
+        }
         for _ in 0..1_000 {
             random.step();
         }
@@ -725,6 +735,7 @@ fn random_applications(
         }
         random.count(&mut counts);
         counts.paused += random.pair.pauses;
+        counts.behind += random.behind;
     }
     // The test is worth something only if all of it has happened.
     let Counts {
@@ -750,6 +761,7 @@ fn random_applications(
         blocked_tracks,
         finished,
         given_up,
+        behind,
     } = counts;
     let rounds = rounds as usize;
     let all = [
@@ -774,6 +786,7 @@ fn random_applications(
         blocked_tracks,
         finished,
         given_up,
+        behind,
     ];
     assert_eq!(notifications > rounds / 20, version == Draft22);
     assert!(all.iter().all(|count| *count > rounds / 20), "{all:?}");

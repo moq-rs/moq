@@ -21,7 +21,7 @@ struct Direction {
     paused: BTreeSet<StreamId>,
     /// Nobody reads data streams.
     is_stalled: bool,
-    /// Everything else overtakes the messages of the requests.
+    /// Everything else overtakes the messages of the requests. They wait.
     is_late: bool,
     is_closed: bool,
 }
@@ -474,6 +474,12 @@ impl Net {
     /// Nobody reads the data streams that the relay sends to this client.
     pub(super) fn stall(&mut self, link: usize, is_stalled: bool) {
         self.links[link].to_client.is_stalled = is_stalled;
+        self.run();
+    }
+
+    /// The client does not read what the relay says about its requests.
+    pub(super) fn stop_reading_answers(&mut self, link: usize, is_stopped: bool) {
+        self.links[link].to_client.is_late = is_stopped;
         self.run();
     }
 

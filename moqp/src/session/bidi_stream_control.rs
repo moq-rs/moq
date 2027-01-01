@@ -406,11 +406,32 @@ impl MoQSession {
 
     // --- Messages from the peer
 
-    /// What follows a request waits until we have accepted it, and at draft 18
-    /// also while too many updates have no answer yet.
+    /// The transport has accepted bytes of our messages.
+    pub(super) fn on_request_written(
+        &mut self,
+        request_id: RequestId,
+        stream_id: StreamId,
+        total: u64,
+    ) {
+        let Some(request) = self.requests.get_mut(request_id) else {
+            return;
+        };
+        let was_behind = request.stream.is_behind();
+        request.stream.on_written(&self.context, total);
+        if was_behind && !request.stream.is_behind() {
+            self.read_request_stream(stream_id, false);
+        }
+    }
+
+    /// What follows a request waits
+    ///
+    /// - until we have accepted it;
+    /// - at draft 18, while too many updates have no answer yet;
+    /// - while the peer does not read our answers. That is only for its own requests: if both
+    ///   sides stopped reading, nothing would go on. See `send_update_answers` for ours.
     fn may_read(&self, request: &Request) -> bool {
         let has_room = || self.requests.has_room_for_update(request);
-        (request.is_ours || request.accepted)
+        (request.is_ours || (request.accepted && !request.stream.is_behind()))
             && (has_max_request_updates(self.context.version()) || has_room())
     }
 
@@ -606,12 +627,14 @@ impl MoQSession {
         let Some(request) = self.requests.get_mut(request_id) else {
             return;
         };
+        let was_behind = request.stream.is_behind();
         request.stream.reset(&self.context, &mut self.output, code);
-        if let Some(request) = self.requests.get(request_id)
-            && request.is_served_by_us()
-        {
+        if request.is_served_by_us() {
             self.stats_ended(request_id, false);
             self.on_request_failed(request_id, code, "the peer cancelled the request");
+        } else if was_behind {
+            // Nobody waits for our answers any more, but the last message of the peer may come.
+            self.read_request_stream(stream_id, false);
         }
     }
 

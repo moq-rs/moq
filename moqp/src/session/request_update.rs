@@ -7,9 +7,10 @@ use super::{MoQSession, api_error};
 use crate::compat18::{fills_are_fetches, has_max_request_updates};
 use crate::framer::Frame;
 use crate::{
-    AbsoluteLocation, ControlMessage, Error, Event, LocationFilter, MoQStatsEvent, PublishDone,
-    PublishDoneStatusCode, RangeFilters, RequestError, RequestId, RequestUpdate, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode, TrackNamespace,
+    AbsoluteLocation, ControlMessage, Error, Event, LocationFilter, MoQPublishError, MoQStatsEvent,
+    PublishDone, PublishDoneStatusCode, RangeFilters, RequestError, RequestId, RequestUpdate,
+    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode,
+    TrackNamespace,
 };
 
 /// We wait for the answer.
@@ -114,6 +115,10 @@ impl MoQSession {
             params: params.clone(),
         };
         let message = self.encode_on_request(request_id, frame)?;
+        // One of the session itself is a part of its answer, and comes once.
+        if update_id.is_some() && !request.stream.has_room_for(&self.context, &message) {
+            return Err(MoQPublishError::TooFarBehind.into());
+        }
         self.requests.use_wire_id();
         if let Some(fill) = &params.fill {
             self.receive
@@ -319,6 +324,15 @@ impl MoQSession {
             };
             self.requests.remove_update(update_id);
             self.send_on_request(request_id, frame, false);
+            // We read on, because the peer may wait for that too. So it has to read our answers.
+            if let Some(request) = self.requests.get(request_id)
+                && request.is_ours
+                && request.stream.is_too_far_behind(&self.context)
+            {
+                let code = ResetStreamErrorCode::TOO_FAR_BEHIND;
+                self.on_request_failed(request_id, code, "the peer does not read our answers");
+                break;
+            }
             if let Some((params, range_filters, largest)) = accepted {
                 self.update_settings(request_id, &params, &range_filters, largest);
                 if let Some(fill) = &params.fill {

@@ -380,6 +380,20 @@ impl MoQSession {
         self.receive.held_datagram_bytes()
     }
 
+    /// Of our messages on this request stream. `None`: it belongs to no request.
+    #[cfg(test)]
+    pub(crate) fn unwritten_request_bytes(&self, stream_id: StreamId) -> Option<u64> {
+        let request_id = self.requests.by_stream(stream_id)?;
+        let request = self.requests.get(request_id)?;
+        Some(request.stream.unwritten())
+    }
+
+    /// A low limit, which is reached often.
+    #[cfg(test)]
+    pub(crate) fn set_max_unwritten_request_bytes(&mut self, max: u64) {
+        self.context.set_max_unwritten_request_bytes(max);
+    }
+
     /// Adds up again what the session counts as it goes.
     #[cfg(test)]
     pub(crate) fn check_counters(&self) {
@@ -388,6 +402,7 @@ impl MoQSession {
         for (request_id, request) in self.requests.iter() {
             let selection = self.receive.selection(request_id);
             assert_eq!(selection, request.selection().as_ref(), "{request_id:?}");
+            request.stream.check(&self.context);
         }
         self.peer_streams.check();
         // What `Event::Buffered` says.
@@ -406,10 +421,7 @@ impl MoQSession {
 
     fn on_written(&mut self, stream_id: StreamId, total: u64) {
         if let Some(request_id) = self.requests.by_stream(stream_id) {
-            if let Some(request) = self.requests.get_mut(request_id) {
-                request.stream.on_written(total);
-            }
-            return;
+            return self.on_request_written(request_id, stream_id, total);
         }
         let (context, output) = (&self.context, &mut self.output);
         let ended = self.send.on_written(context, output, stream_id, total);
