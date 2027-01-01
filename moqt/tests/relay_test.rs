@@ -12,9 +12,10 @@ mod sockets;
 #[path = "common/stock.rs"]
 mod stock;
 
+use std::collections::BTreeSet;
 use std::future::poll_fn;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use moqr::{CacheSettings, RelaySettings};
@@ -30,6 +31,7 @@ use moqt::{
     Config, Error, MoQRelaySession, MoQSession, NamespaceEvent, PublishNamespaceHandle, Request,
     Runtime, SubscriptionHandle, TokioRuntime, TrackPublisher, Transport,
 };
+use tokio::sync::Semaphore;
 use tokio::time::{sleep, timeout};
 
 use Version::{Draft18, Draft22};
@@ -119,8 +121,12 @@ async fn publish_live(session: &MoQSession) -> PublishNamespaceHandle {
 
 /// With each version for the publisher.
 async fn with_versions(test: impl AsyncFn(Version)) {
+    with_versions_within(LIMIT, test).await;
+}
+
+async fn with_versions_within(limit: Duration, test: impl AsyncFn(Version)) {
     for version in [Draft18, Draft22] {
-        let test = timeout(LIMIT, test(version));
+        let test = timeout(limit, test(version));
         test.await.expect("this takes too long");
     }
 }
@@ -132,6 +138,7 @@ on_all_transports! {
     each_subscriber_gets_what_passes_its_filters,
     only_tracks_that_pass_are_offered,
     a_slow_subscriber_does_not_delay_the_others,
+    a_stalled_subscriber_costs_the_others_nothing,
     a_subscriber_waits_for_its_publisher,
     a_publisher_that_goes_away,
     everybody_hears_a_goaway,
@@ -506,6 +513,83 @@ async fn a_slow_subscriber_does_not_delay_the_others(client: Kind, server: Kind)
         assert_eq!(objects.last(), Some(&1), "{objects:?}");
         for session in [fast, slow, publisher] {
             session.close().await;
+        }
+        net.finish().await;
+    })
+    .await;
+}
+
+/// Each group is one stream, and one subscriber never reads. With fewer groups than the 1,024
+/// streams that a peer may have open, the buffers would hide it if the relay waited for that one.
+///
+/// It prints what it measured, for comparisons: run it with `--release` and `--nocapture`.
+async fn a_stalled_subscriber_costs_the_others_nothing(client: Kind, server: Kind) {
+    const GROUPS: u64 = 3000;
+    const SIZE: usize = 20_000;
+    /// What the publisher may be ahead of the one that reads, far below what the relay keeps
+    /// for a subscriber. So on a slow computer, the relay does not give up on that one either.
+    const AHEAD: usize = 200;
+    // It moves much more data than the others.
+    with_versions_within(4 * LIMIT, async |version| {
+        let max_bytes = RelaySettings::default().forwarder.max_bytes;
+        assert!(AHEAD * SIZE < max_bytes / 2);
+        let net = Net::new(client, server);
+        let publisher = net.connect(version).await;
+        let _namespace = publish_live(&publisher).await;
+        let (fast, stalled) = (net.connect(version).await, net.connect(version).await);
+        let request = || SubscribeRequest::new(full_track_name("a"));
+        let accept = async {
+            match publisher.next_request().await.unwrap().unwrap() {
+                Request::Subscribe(request) => request.accept(SubscribeOk::default()).unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (mut track, reading) = tokio::join!(accept, fast.subscribe(request()));
+        let mut reading = reading.unwrap();
+        let unread = stalled.subscribe(request()).await.unwrap();
+
+        let ahead = Semaphore::new(AHEAD);
+        let start = Instant::now();
+        let publish = async {
+            for group in 0..GROUPS {
+                ahead.acquire().await.unwrap().forget();
+                publish_object(&mut track, group, SIZE).await.unwrap();
+            }
+            track.publish_done(track_ended()).unwrap();
+        };
+        let read = async {
+            let (mut groups, mut most) = (BTreeSet::new(), 0);
+            while let Some(item) = reading.next_object().await.unwrap() {
+                if let ReceivedItem::Object(object) = item {
+                    let group = object.header.group;
+                    assert_eq!(object.payload, vec![group as u8; SIZE]);
+                    assert!(groups.insert(group), "group {group} came twice");
+                    ahead.add_permits(1);
+                    most = most.max(net.relay.with(|relay| relay.buffered_bytes()));
+                }
+            }
+            (groups, most)
+        };
+        let ((), (groups, most)) = tokio::join!(publish, read);
+        let time = start.elapsed();
+        println!(
+            "{} {client:?} to {server:?}: {} of {GROUPS} groups in {} ms, at most {most} bytes \
+             in the relay",
+            version.alpn(),
+            groups.len(),
+            time.as_millis(),
+        );
+        assert!(groups.into_iter().eq(0..GROUPS));
+        // An object of each of the others may be on its way in.
+        assert!(most <= max_bytes + 2 * SIZE, "{most}");
+
+        drop(unread);
+        for session in [fast, stalled, publisher] {
+            session.close().await;
+        }
+        // The relay hears last of the one that did not read.
+        while net.relay.with(|relay| relay.buffered_bytes()) > 0 {
+            sleep(Duration::from_millis(5)).await;
         }
         net.finish().await;
     })
