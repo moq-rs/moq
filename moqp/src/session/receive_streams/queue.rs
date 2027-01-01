@@ -208,6 +208,32 @@ impl ReceiveStreams {
         }
     }
 
+    /// Something comes on this stream. If we have stopped reading it, the connection has ended, and the
+    /// transport hands over what it has. `false`: even for that, it is too much.
+    pub(in crate::session) fn has_room_at_end(
+        &mut self,
+        context: &Context,
+        stream_id: StreamId,
+    ) -> bool {
+        if !self.paused_streams.contains(&stream_id) {
+            return true;
+        }
+        self.is_at_end = true;
+        self.received_bytes < self.max_received_bytes(context)
+    }
+
+    /// What nobody can hold back may take so much.
+    fn max_received_bytes(&self, context: &Context) -> usize {
+        let limits = context.settings().buffering_thresholds;
+        if self.is_at_end {
+            limits
+                .per_session_receive_at_end
+                .max(limits.per_session_receive)
+        } else {
+            limits.per_session_receive
+        }
+    }
+
     /// At half the limit, so that it does not go back and forth.
     pub(in crate::session) fn resume_data_streams(
         &mut self,
@@ -329,7 +355,7 @@ impl ReceiveStreams {
     /// The peer can stop sending them, and open others. For the application, it is as if they had
     /// never come, or as if the peer had reset them.
     #[must_use]
-    pub(super) fn give_up_streams(
+    pub(in crate::session) fn give_up_streams(
         &mut self,
         context: &Context,
         output: &mut Output,
@@ -402,7 +428,7 @@ impl ReceiveStreams {
     /// request, or be slow with it. If the session is full, and a good part of that is such data,
     /// the older half of it goes, for the request that has the most.
     pub(super) fn limit_ended_streams(&mut self, context: &Context, output: &mut Output) {
-        let limit = context.settings().buffering_thresholds.per_session_receive;
+        let limit = self.max_received_bytes(context);
         while self.received_bytes >= limit {
             let (bytes, most) = self.queues.ended();
             let Some(request_id) = most.filter(|_| bytes >= limit / 4) else {

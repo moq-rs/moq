@@ -357,11 +357,13 @@ fn a_stream_that_is_something_else_now(#[values(Draft18, Draft22)] version: Vers
 
 /// The application is behind with its events, and the peer goes on for as long as the session reads.
 /// That is as much as `MoQSettings` says, also when the requests can be read afterwards. `is_early`:
-/// it is the setup that they wait for.
+/// it is the setup that they wait for. `has_ended`: the connection has, so the transport hands over
+/// what it has, although the session has stopped reading.
 #[rstest]
 fn requests_that_nobody_reads(
     #[values(Draft18, Draft22)] version: Version,
     #[values(false, true)] is_early: bool,
+    #[values(false, true)] has_ended: bool,
 ) {
     const STREAMS: u64 = 50;
     const PIECE: usize = 4 * KIB;
@@ -394,9 +396,24 @@ fn requests_that_nobody_reads(
             let piece = pieces.next().expect("the session has to stop");
             input(&mut server, stream_id, piece);
         }
+        if has_ended {
+            // The transport has all of this already.
+            for piece in pieces {
+                input(&mut server, stream_id, piece);
+            }
+            server.data(stream_id, &[], true);
+        }
     }
     let each = meter.live() / STREAMS as usize;
-    assert!(each > MAX_UNREAD_REQUEST_BYTES && each < MOST, "{each}");
+    assert!(each < MOST, "{each}");
+    if has_ended {
+        let code = Some(SessionCloseErrorCode::new(77));
+        server.input(TransportInput::SessionEnd { code });
+        server.set_takes_events(true);
+        assert_eq!(server.end.closed(), code.map(|code| (code, true)));
+        return;
+    }
+    assert!(each > MAX_UNREAD_REQUEST_BYTES, "{each}");
 
     if is_early {
         server.end.session.set_max_events(1);
@@ -410,6 +427,48 @@ fn requests_that_nobody_reads(
         assert!(each < MOST, "{each}");
     }
     server.assert_open();
+}
+
+/// The same at the end for messages behind a request that the application has, and for streams with
+/// objects that come before the setup. What the peer says first is there, and the end is a clean one.
+#[rstest]
+fn messages_and_early_objects_at_the_end(
+    #[values(Draft18, Draft22)] version: Version,
+    #[values(false, true)] is_early: bool,
+) {
+    const PIECE: usize = 4 * KIB;
+    let mut settings = MoQSettings::default();
+    settings.buffering_thresholds.per_stream_receive = MAX_UNREAD_REQUEST_BYTES;
+    let quic = TransportType::Quic;
+    let mut server = Solo::with(version, Server, quic, Setup::default(), settings).unwrap();
+    let payload = vec![7; 200 * KIB];
+    let (stream_id, data) = if is_early {
+        let stream_id = StreamId::Peer(10);
+        server.input(TransportInput::NewUniStream { stream_id });
+        (stream_id, stream(version, &[(0, &payload[..])]))
+    } else {
+        server.uni(CONTROL, &setup(version, Setup::default()), false);
+        let stream_id = StreamId::Peer(1);
+        server.bidi(stream_id, &subscribe(version, 0), false);
+        // Nobody accepts the request, so its updates have to wait.
+        let more = updates(version, FrameType::Subscribe, 2, 20, &large_params());
+        (stream_id, more.to_vec())
+    };
+    let events = server.end.events.len();
+    let meter = Meter::new();
+    for piece in data.chunks(PIECE) {
+        input(&mut server, stream_id, piece);
+    }
+    server.data(stream_id, &[], true);
+    let most = 2 * (MAX_UNREAD_REQUEST_BYTES + PIECE) + 6 * KIB;
+    assert!(meter.live() < most, "{}", meter.live());
+    if is_early {
+        server.uni(CONTROL, &setup(version, Setup::default()), false);
+    }
+    assert!(server.end.events.len() >= events);
+    let code = Some(SessionCloseErrorCode::new(77));
+    server.input(TransportInput::SessionEnd { code });
+    assert_eq!(server.end.closed(), code.map(|code| (code, true)));
 }
 
 /// The same for a message that is under way when the application gets behind.

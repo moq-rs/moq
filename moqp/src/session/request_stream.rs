@@ -31,6 +31,8 @@ pub(super) struct RequestStream {
     send_ended: bool,
     codec: MoQControlCodec,
     receiving: Receiving,
+    /// Something is missing behind what the codec has, so nothing that comes later counts.
+    is_cut: bool,
 }
 
 #[derive(Debug)]
@@ -63,6 +65,7 @@ impl RequestStream {
             send_ended: false,
             codec: MoQControlCodec::new(),
             receiving: Receiving::Open,
+            is_cut: false,
         }
     }
 
@@ -210,8 +213,21 @@ impl RequestStream {
 
     // --- The half of the peer
 
-    pub(super) fn push(&mut self, data: Bytes) {
-        self.codec.push(data);
+    /// Keeps nothing of a stream that we have stopped reading, and nothing behind that. This only
+    /// happens when the connection has ended: the transport hands over what it has, and the peer
+    /// cannot be held back. Returns whether `fin` counts.
+    #[must_use]
+    pub(super) fn push(&mut self, data: Bytes, fin: bool) -> bool {
+        self.is_cut |= self.receiving == Receiving::Paused && !data.is_empty();
+        if !self.is_cut {
+            self.codec.push(data);
+        }
+        fin && !self.is_cut
+    }
+
+    /// The same for one that somebody else has stopped reading.
+    pub(super) fn cut(&mut self) {
+        self.is_cut = true;
     }
 
     pub(super) fn on_receive_ended(&mut self) {

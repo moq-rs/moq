@@ -114,10 +114,10 @@ fn reading_stops_when_too_much_waits() {
         stream_id: THEIRS,
         enabled,
     };
-    stream.push(vec![0; MAX_UNREAD_REQUEST_BYTES - 1].into());
+    assert!(!stream.push(vec![0; MAX_UNREAD_REQUEST_BYTES - 1].into(), false));
     stream.limit(&host.context, &mut host.output, false);
     assert_eq!(host.actions(), []);
-    stream.push(vec![0; 1].into());
+    assert!(stream.push(vec![0; 1].into(), true));
     stream.limit(&host.context, &mut host.output, false);
     stream.limit(&host.context, &mut host.output, false);
     assert_eq!(host.actions(), [readable(false)]);

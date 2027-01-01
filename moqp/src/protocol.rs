@@ -210,6 +210,13 @@ pub enum TransportAction {
     /// peer.
     ///
     /// This action can also follow a `poll_read`, which makes room, and not only an input.
+    ///
+    /// Do this before the next input. When the connection has ended, nobody can hold up the peer
+    /// any more: then hand over what has arrived on all streams, also on those that are stopped, and
+    /// [`SessionEnd`](TransportInput::SessionEnd) after it. Nothing else may come on a stream that is
+    /// stopped, because the session keeps objects then, up to
+    /// [`per_session_receive_at_end`](crate::BufferingThresholds::per_session_receive_at_end), and
+    /// throws away all the rest.
     SetReadable {
         /// The stream.
         stream_id: StreamId,

@@ -75,6 +75,8 @@ pub(super) struct ReceiveStreams {
     is_full: bool,
     /// We stopped reading them.
     paused_streams: BTreeSet<StreamId>,
+    /// Something has come on one of them, so the connection has ended.
+    is_at_end: bool,
     /// Open streams with data that nobody takes now, and since when.
     unread_streams: BTreeSet<(Instant, StreamId)>,
     /// When the last data came, on a stream or in a datagram.
@@ -111,6 +113,7 @@ impl ReceiveStreams {
             is_full_of_undecoded: false,
             is_full: false,
             paused_streams: BTreeSet::new(),
+            is_at_end: false,
             unread_streams: BTreeSet::new(),
             last_data: now,
         }

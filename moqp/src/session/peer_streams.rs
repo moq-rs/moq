@@ -147,6 +147,13 @@ impl PeerStreams {
         self.early_places.contains_key(&stream_id)
     }
 
+    /// Nobody reads it, and it has enough already.
+    pub(super) fn is_paused(&self, stream_id: StreamId) -> bool {
+        let place = self.early_places.get(&stream_id);
+        let early = place.and_then(|place| self.early.get(place));
+        early.is_some_and(|early| early.paused)
+    }
+
     #[cfg(test)]
     pub(super) fn has_early(&self) -> bool {
         !self.early.is_empty()
