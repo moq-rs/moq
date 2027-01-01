@@ -2,6 +2,7 @@
 //! tasks come from the [`Runtime`] alone, so this works with every runtime that `moqt` knows.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -10,7 +11,7 @@ use std::time::Instant;
 
 use event_listener::Event as Signal;
 use moqr::{MoQRelay, RelayAction, RelaySettings, SessionId, SessionMessage};
-use moqt::proto::{Goaway, Timed};
+use moqt::proto::{Command, ControlMessage, Event, Goaway, RequestError, Timed};
 use moqt::{Error, MoQTSession, Runtime, SessionOutput, mode};
 use sansio::Protocol;
 
@@ -24,9 +25,22 @@ pub struct Relay(Arc<Shared>);
 #[derive(Debug)]
 struct Shared {
     runtime: Arc<dyn Runtime>,
+    authorize: Authorize,
     inner: Mutex<Inner>,
     /// The next timeout is earlier now, or there is none any more.
     changed: Arc<Signal>,
+}
+
+type Check =
+    dyn Fn(&MoQTSession<mode::Relay>, &ControlMessage) -> Result<(), RequestError> + Send + Sync;
+
+/// What a peer may do.
+struct Authorize(Box<Check>);
+
+impl fmt::Debug for Authorize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Authorize")
+    }
 }
 
 #[derive(Debug)]
@@ -57,7 +71,25 @@ impl Drop for Guest<'_> {
 }
 
 impl Relay {
+    /// Everybody may do everything that the settings allow.
     pub fn new(runtime: Arc<dyn Runtime>, settings: RelaySettings) -> Self {
+        Self::with_authorization(runtime, settings, |_, _| Ok(()))
+    }
+
+    /// `authorize` decides about each request of a peer, before the relay knows of it. The peer
+    /// gets the error.
+    ///
+    /// It sees the request with its tokens, and the session with the SETUP of the peer. It also
+    /// gets every REQUEST_UPDATE, which ends its request if it is refused. All tasks of the relay
+    /// call it, so it must not block.
+    pub fn with_authorization(
+        runtime: Arc<dyn Runtime>,
+        settings: RelaySettings,
+        authorize: impl Fn(&MoQTSession<mode::Relay>, &ControlMessage) -> Result<(), RequestError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         let inner = Inner {
             relay: MoQRelay::new(runtime.now(), settings),
             sessions: HashMap::new(),
@@ -66,6 +98,7 @@ impl Relay {
         let changed = Arc::new(Signal::new());
         let shared = Arc::new(Shared {
             runtime: runtime.clone(),
+            authorize: Authorize(Box::new(authorize)),
             inner: Mutex::new(inner),
             changed: changed.clone(),
         });
@@ -85,9 +118,12 @@ impl Relay {
         let _guest = Guest(&self.0, id);
         while let Some(output) = session.next().await? {
             let more = std::iter::from_fn(|| session.try_next());
-            let outputs = std::iter::once(output).chain(more);
+            let outputs = std::iter::once(output).chain(more).take(MAX_OUTPUTS);
+            let outputs = outputs.filter(|output| self.0.is_allowed(&session, output));
+            // `authorize` runs here, without the lock.
+            let outputs: Vec<_> = outputs.collect();
             self.0.with(|inner, now| {
-                for output in outputs.take(MAX_OUTPUTS) {
+                for output in outputs {
                     inner.handle_output(now, id, output);
                 }
             });
@@ -120,6 +156,33 @@ impl Shared {
     /// The relay comes first, and then the session: never the other way round.
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Answers a request that is not allowed. The relay never hears of it: if the peer cancels it
+    /// later, it is a request that the relay does not know.
+    fn is_allowed(&self, session: &MoQTSession<mode::Relay>, output: &SessionOutput) -> bool {
+        let SessionOutput::Event(Event::Control {
+            request_id,
+            message,
+        }) = output
+        else {
+            return true;
+        };
+        if !message.is_request() {
+            return true;
+        }
+        let Err(error) = (self.authorize.0)(session, message) else {
+            return true;
+        };
+        let refusal = Command::Control {
+            request_id: *request_id,
+            message: error.into(),
+        };
+        if let Err(error) = session.handle_event(refusal) {
+            // The request or the session has ended already.
+            log::debug!("{request_id:?}: {error}");
+        }
+        false
     }
 
     /// Whatever happens here, the sessions learn of it at once.

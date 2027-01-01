@@ -545,6 +545,25 @@ pub enum ControlMessage {
 }
 
 impl ControlMessage {
+    /// Returns whether this asks for something, so that whoever gets it owes an answer.
+    ///
+    /// A relay or a server can use this to decide about each request of a peer before it does
+    /// anything else with it.
+    ///
+    /// ```
+    /// use moqp::{ControlMessage, RequestError, RequestErrorCode, TrackNamespace, TrackStatus};
+    /// use moqp::{FullTrackName, RequestUpdateOk};
+    ///
+    /// let name = FullTrackName::new(TrackNamespace::new(["live"]), "video");
+    /// assert!(ControlMessage::from(TrackStatus::new(name)).is_request());
+    /// assert!(!ControlMessage::RequestUpdateOk(RequestUpdateOk::default()).is_request());
+    /// let error = RequestError::new(RequestErrorCode::UNAUTHORIZED, "no");
+    /// assert!(!ControlMessage::from(error).is_request());
+    /// ```
+    pub fn is_request(&self) -> bool {
+        self.starts_request() || matches!(self, Self::RequestUpdate(_))
+    }
+
     /// Whether it is the first message of its stream.
     pub(crate) fn starts_request(&self) -> bool {
         matches!(

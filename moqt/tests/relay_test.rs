@@ -20,12 +20,12 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use moqr::{CacheSettings, RelaySettings};
 use moqt::proto::{
-    AbsoluteLocation, BeginSubgroupOptions, Event, Fetch, FullTrackName, Goaway, LocationFilter,
-    ObjectHeader, PropertyValue, PublishDone, PublishDoneStatusCode, PublishNamespace, PublishOk,
-    PublishRequest, RangeFilter, ReceivedItem, RequestErrorCode, RequestUpdateOk,
-    ResetStreamErrorCode, SessionCloseErrorCode, SubgroupIdFormat, SubscribeNamespace, SubscribeOk,
-    SubscribeRequest, SubscribeTracks, TrackItem, TrackNamespace, TrackStatus, Version,
-    encode_properties,
+    AbsoluteLocation, AuthToken, BeginSubgroupOptions, ControlMessage, Event, Fetch, FullTrackName,
+    Goaway, LocationFilter, ObjectHeader, PropertyValue, PublishDone, PublishDoneStatusCode,
+    PublishNamespace, PublishOk, PublishRequest, RangeFilter, ReceivedItem, RequestError,
+    RequestErrorCode, RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode,
+    SessionCloseErrorCode, SubgroupIdFormat, SubscribeNamespace, SubscribeOk, SubscribeRequest,
+    SubscribeTracks, TrackItem, TrackNamespace, TrackStatus, Version, encode_properties,
 };
 use moqt::{
     Config, Error, MoQTSession, NamespaceEvent, PublishNamespaceHandle, Request, Runtime,
@@ -72,9 +72,12 @@ impl Net {
     }
 
     fn with(client: Kind, server: Kind, settings: RelaySettings, config: Config) -> Self {
+        Self::with_relay(client, server, Relay::new(runtime(), settings), config)
+    }
+
+    fn with_relay(client: Kind, server: Kind, relay: Relay, config: Config) -> Self {
         let certificate = Certificate::new();
         let server = certificate.server(server, runtime());
-        let relay = Relay::new(runtime(), settings);
         let (transport, everybody) = (server.clone(), relay.clone());
         let tasks = Arc::new(Mutex::new(Vec::new()));
         let running = tasks.clone();
@@ -160,6 +163,7 @@ on_all_transports! {
     a_publisher_that_goes_away,
     a_session_whose_task_is_aborted,
     everybody_hears_a_goaway,
+    the_program_says_who_may_do_what,
     a_client_that_is_turned_away,
 }
 
@@ -732,6 +736,99 @@ async fn a_session_whose_task_is_aborted(client: Kind, server: Kind) {
         }
         // It does not wait for the one that is gone.
         timeout(SECOND, net.relay.close()).await.unwrap();
+        net.finish().await;
+    })
+    .await;
+}
+
+/// To publish needs a token, one track is secret, and priorities may not change.
+fn authorize(message: &ControlMessage) -> Result<(), RequestError> {
+    let token = AuthToken::UseValue {
+        token_type: 0,
+        token_value: "publisher".into(),
+    };
+    let reason = match message {
+        ControlMessage::PublishNamespace(it) if !it.auth_tokens.contains(&token) => "no token",
+        ControlMessage::Publish(it) if !it.params.auth_tokens.contains(&token) => "no token",
+        ControlMessage::Subscribe(it) if it.full_track_name == full_track_name("secret") => {
+            "it is secret"
+        }
+        ControlMessage::RequestUpdate(it) if it.params.priority.is_some() => "no priorities",
+        _ => return Ok(()),
+    };
+    Err(RequestError::new(RequestErrorCode::UNAUTHORIZED, reason))
+}
+
+/// The relay never hears of a request that is refused, and not of its end either.
+async fn the_program_says_who_may_do_what(client: Kind, server: Kind) {
+    with_versions(async |version| {
+        let settings = RelaySettings::default();
+        let relay = Relay::with_authorization(runtime(), settings, move |session, message| {
+            assert_eq!(session.version(), version);
+            authorize(message)
+        });
+        let net = Net::with_relay(client, server, relay, Config::default());
+        #[track_caller]
+        fn refused<T: std::fmt::Debug>(result: Result<T, Error>, reason: &str) {
+            match result {
+                Err(Error::Request(error)) => {
+                    assert_eq!(error.error_code, RequestErrorCode::UNAUTHORIZED);
+                    assert_eq!(error.reason_phrase, reason);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        let publisher = net.connect(version).await;
+        let mut namespace = PublishNamespace::new(live());
+        let request = PublishRequest::new(full_track_name("a"));
+        refused(
+            publisher.publish_namespace(namespace.clone()).await,
+            "no token",
+        );
+        refused(publisher.publish(request).await, "no token");
+        namespace.auth_tokens.push(AuthToken::UseValue {
+            token_type: 0,
+            token_value: "publisher".into(),
+        });
+        let _namespace = publisher.publish_namespace(namespace).await.unwrap();
+        let stock = Arc::new(Stock::default());
+        tokio::spawn(stock.clone().serve(runtime(), publisher.clone()));
+
+        let subscriber = net.connect(version).await;
+        let secret = SubscribeRequest::new(full_track_name("secret"));
+        refused(subscriber.subscribe(secret.clone()).await, "it is secret");
+        // This one is cancelled, before or after the relay has refused it.
+        for wait in [0, 1, 5] {
+            let request = subscriber.subscribe(secret.clone());
+            let _ = timeout(Duration::from_millis(wait), request).await;
+        }
+        assert_eq!(net.relay.with(|relay| relay.num_tracks()), 0);
+
+        let request = SubscribeRequest::new(full_track_name("a"));
+        let mut subscription = subscriber.subscribe(request).await.unwrap();
+        stock.push(0, 0, "hello");
+        let object = loop {
+            match subscription.next_object().await.unwrap() {
+                Some(ReceivedItem::Object(object)) => break object,
+                Some(_) => {}
+                None => panic!("no object"),
+            }
+        };
+        assert_eq!(object.payload, "hello");
+        // A refused update ends its subscription, and the relay learns of that.
+        let mut params = RequestUpdateParameters::default();
+        params.priority = Some(1);
+        refused(subscription.request_update(params).await, "no priorities");
+        let received = collect(&mut subscription).await.unwrap();
+        let is_failed = |item: &TrackItem| matches!(item, TrackItem::PublishDone(done) if done.status_code == PublishDoneStatusCode::UPDATE_FAILED);
+        assert!(received.others.iter().any(is_failed), "{received:?}");
+        while net.relay.with(|relay| relay.num_tracks()) > 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        for session in [subscriber, publisher] {
+            session.close().await;
+        }
         net.finish().await;
     })
     .await;
