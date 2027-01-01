@@ -114,8 +114,8 @@ impl SubscribeNamespaceHandle {
         self.request.request_update(params).await
     }
 
-    /// Returns where the peer says something about this request itself, for example that it should be made again
-    /// somewhere else.
+    /// Returns where the peer says something about this request itself, for example that it should
+    /// be made again somewhere else.
     ///
     /// # Errors
     ///
@@ -199,8 +199,8 @@ impl NamespacePublishHandle {
         self.request.take_updates()
     }
 
-    /// Returns where the peer says something about this request itself, for example that it should be made again
-    /// somewhere else.
+    /// Returns where the peer says something about this request itself, for example that it should
+    /// be made again somewhere else.
     ///
     /// # Errors
     ///

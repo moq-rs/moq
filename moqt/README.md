@@ -163,6 +163,17 @@ The transport of a server is `QuinnTransport::server` with a `server_config`, or
 Whoever drops a handle ends what it stands for: a subscription is cancelled, a request is refused, a
 stream is reset.
 
+Two things can come from the peer while a request is open, and each has a receiver of its own. So one task
+can wait for them beside the data, in a `select!`, or another task can have them:
+
+| Method of a handle | What its receiver gives |
+| --- | --- |
+| `take_updates` | changes that the peer asks for, each to be accepted or rejected |
+| `take_notices` | that the request should move somewhere else, and that the publisher has changed it |
+
+Keep the receiver of the updates as long as the handle, and read from it: without it, the session refuses
+all updates, and one that waits can hold up the rest of its request.
+
 ## For a relay
 
 A relay passes messages on, and handles would only be in its way. `MoQTSession<Relay>` has none: each message
