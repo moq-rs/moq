@@ -24,7 +24,7 @@
 //! | a session has data of a track | [`handle_read`](sansio::Protocol::handle_read) |
 //! | a session has room for more streams | [`session_ready`](MoQRelay::session_ready) |
 //! | the time of [`poll_timeout`](sansio::Protocol::poll_timeout) has come | [`handle_timeout`](sansio::Protocol::handle_timeout) |
-//! | after any of these | [`flush`](MoQRelay::flush), which passes on commands and data |
+//! | after any of these | [`flush`](MoQRelay::flush), which passes on commands and data, until it returns `false` |
 //! | a session has ended | [`remove_session`](MoQRelay::remove_session) |
 //!
 //! Most of these are the methods of [`sansio::Protocol`], with the ID of the session in front of
@@ -66,12 +66,14 @@
 //!     // What they have to do now. A real program calls `handle_event` or `handle_write` of the
 //!     // session here, and returns its error.
 //!     let mut commands = Vec::new();
-//!     relay.flush(now, |session, action| {
+//!     while relay.flush(now, 100, |session, action| {
 //!         if let RelayAction::Command(Command::Control { message, .. }) = action.message {
 //!             commands.push((session, message));
 //!         }
 //!         Ok(())
-//!     });
+//!     }) {
+//!         // There may be more. A program with threads lets others have the relay here.
+//!     }
 //!     assert!(matches!(
 //!         &commands[..],
 //!         [

@@ -74,7 +74,8 @@ fn on_event(
     let now = event.now;
     relay.handle_event(Timed::new(now, SessionMessage::new(session_id, event.message)))?;
     // `run` calls `handle_event` or `handle_write` of the session, and returns its error.
-    relay.flush(now, |session_id, action| run(session_id, action.message));
+    // 500 at a time. With threads, let others have the relay in between.
+    while relay.flush(now, 500, |session_id, action| run(session_id, action.message)) {}
     Ok(())
 }
 ```

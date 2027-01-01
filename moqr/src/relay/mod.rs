@@ -585,22 +585,31 @@ impl MoQRelay {
         }
     }
 
-    /// Lets the sessions do all that there is to do. Call this whenever the relay has got
-    /// something.
+    /// Lets the sessions do what there is to do. Call this whenever the relay has got something.
+    ///
+    /// It stops after `max_actions`, and returns `true` then: there may be more, so call it again
+    /// soon. In between, a host can let others have the relay. Large FETCHes can have any number of
+    /// actions. Sessions take turns, so nobody waits for all of them.
     ///
     /// `run` calls `handle_event` or `handle_write` of the session, and returns its result. If the
     /// session is gone, `run` returns [`Error::Closed`].
+    #[must_use = "there may be more to do"]
     pub fn flush(
         &mut self,
         now: Instant,
+        max_actions: usize,
         mut run: impl FnMut(SessionId, Timed<RelayAction>) -> Result<(), Error>,
-    ) {
+    ) -> bool {
         self.advance(now);
-        while let Some((session_id, action)) = self.poll_action() {
+        for _ in 0..max_actions {
+            let Some((session_id, action)) = self.poll_action() else {
+                return false;
+            };
             if let Err(error) = run(session_id, Timed::new(now, action.clone())) {
                 self.action_failed(session_id, action, error);
             }
         }
+        true
     }
 
     /// Says that a session has refused an action. Only programs that do not use

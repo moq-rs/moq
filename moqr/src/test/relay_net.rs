@@ -356,7 +356,8 @@ impl Net {
                     self.relay.action_failed(session_id, message, error);
                 }
             }
-            self.relay.flush(self.now, run);
+            // However few at a time, all of them come.
+            while self.relay.flush(self.now, 7, &mut run) {}
             // Nobody may ever call it again.
             assert_eq!(self.relay.poll_action(), None);
             let cached = self.relay.cache().map_or(0, |cache| cache.cached_bytes());

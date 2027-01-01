@@ -2,7 +2,7 @@ use moqp::{BeginSubgroupOptions, Command, RequestId, SubgroupIdFormat, TrackItem
 
 use super::{S, datagram, key};
 use crate::SubscriberId;
-use crate::relay::peers::{Next, Peers, Reader, Request};
+use crate::relay::peers::{ITEMS_PER_TURN, Next, Peers, Reader, Request};
 use crate::relay::{SessionId, TrackId};
 
 fn begin() -> TrackItem {
@@ -105,4 +105,30 @@ fn a_refused_item_waits_for_its_stream() {
     peers.refuse(key, S, datagram(0));
     peers.remove_request(key);
     assert_eq!(peers.refused().count(), 0);
+}
+
+/// Each of them may have any amount, so they take turns. Whoever has little does not lose its turn.
+#[test]
+fn sessions_have_turns() {
+    let mut peers = Peers::default();
+    let ids: Vec<_> = (0..3).map(|_| peers.add()).collect();
+    for id in &ids {
+        peers.mark_ready(*id, reader(0));
+    }
+    let turn = |peers: &mut Peers, id: SessionId| {
+        for _ in 0..ITEMS_PER_TURN {
+            assert_eq!(next(peers), Some((id.0, "read")));
+        }
+    };
+    for id in [0, 1, 2, 0] {
+        turn(&mut peers, ids[id]);
+    }
+    // The second one has only one item.
+    assert_eq!(next(&mut peers), Some((1, "read")));
+    peers.mark_read(ids[1], reader(0));
+    turn(&mut peers, ids[2]);
+    peers.remove(ids[0]);
+    // There is nobody else.
+    turn(&mut peers, ids[2]);
+    turn(&mut peers, ids[2]);
 }

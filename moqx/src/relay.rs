@@ -18,6 +18,10 @@ use sansio::Protocol;
 /// What a session may say before it is somebody else's turn.
 const MAX_OUTPUTS: usize = 64;
 
+/// What all sessions are told before others can have the relay. An action takes 2 to 4 µs, so this
+/// is about a millisecond.
+const MAX_ACTIONS: usize = 512;
+
 /// Its clones are the same relay.
 #[derive(Debug, Clone)]
 pub struct Relay(Arc<Shared>);
@@ -27,7 +31,8 @@ struct Shared {
     runtime: Arc<dyn Runtime>,
     authorize: Authorize,
     inner: Mutex<Inner>,
-    /// The next timeout is earlier now, or there is none any more.
+    /// The task in the background has something to do: the next timeout is earlier now, or there
+    /// are more actions, or there is no relay any more.
     changed: Arc<Signal>,
 }
 
@@ -47,7 +52,7 @@ impl fmt::Debug for Authorize {
 struct Inner {
     relay: MoQRelay,
     sessions: HashMap<SessionId, Arc<MoQTSession<mode::Relay>>>,
-    /// When the task for the timeouts looks again.
+    /// When the task in the background looks again.
     wakes_at: Option<Instant>,
 }
 
@@ -102,8 +107,8 @@ impl Relay {
             inner: Mutex::new(inner),
             changed: changed.clone(),
         });
-        let timeouts = run_timeouts(runtime.clone(), Arc::downgrade(&shared), changed);
-        runtime.spawn(Box::pin(timeouts));
+        let task = run_in_background(runtime.clone(), Arc::downgrade(&shared), changed);
+        runtime.spawn(Box::pin(task));
         Self(shared)
     }
 
@@ -185,15 +190,19 @@ impl Shared {
         false
     }
 
-    /// Whatever happens here, the sessions learn of it at once.
+    /// Whatever happens here, the sessions learn of it at once. If it is very much, the task in the
+    /// background goes on with it.
     fn with<T>(&self, action: impl FnOnce(&mut Inner, Instant) -> T) -> T {
         let mut inner = self.lock();
         let now = self.runtime.now();
         let result = action(&mut inner, now);
-        inner.flush(now);
+        let has_more = inner.flush(now);
         let next = inner.relay.poll_timeout();
-        if next.is_some_and(|next| inner.wakes_at.is_none_or(|at| next < at)) {
+        let is_earlier = next.is_some_and(|next| inner.wakes_at.is_none_or(|at| next < at));
+        if is_earlier {
             inner.wakes_at = next;
+        }
+        if is_earlier || has_more {
             self.changed.notify(1);
         }
         result
@@ -222,11 +231,12 @@ impl Inner {
         }
     }
 
-    fn flush(&mut self, now: Instant) {
+    /// `true`: there may be more.
+    fn flush(&mut self, now: Instant) -> bool {
         let Self {
             relay, sessions, ..
         } = self;
-        relay.flush(now, |id, action| {
+        relay.flush(now, MAX_ACTIONS, |id, action| {
             let Some(session) = sessions.get(&id) else {
                 return Err(moqt::proto::Error::Closed);
             };
@@ -235,12 +245,12 @@ impl Inner {
                 RelayAction::Data(data) => session.handle_write(data),
                 _ => Ok(()),
             }
-        });
+        })
     }
 }
 
-/// Until the last `Relay` is gone.
-async fn run_timeouts(runtime: Arc<dyn Runtime>, relay: Weak<Shared>, changed: Arc<Signal>) {
+/// The timeouts, and the actions that were too many at once. Until the last `Relay` is gone.
+async fn run_in_background(runtime: Arc<dyn Runtime>, relay: Weak<Shared>, changed: Arc<Signal>) {
     let mut timer = runtime.new_timer(runtime.now());
     loop {
         // Before the look at the relay, so that no change in between is lost.
@@ -248,15 +258,22 @@ async fn run_timeouts(runtime: Arc<dyn Runtime>, relay: Weak<Shared>, changed: A
         let Some(shared) = relay.upgrade() else {
             return;
         };
-        let next = shared.with(|inner, now| {
+        let (next, has_more) = {
+            let mut inner = shared.lock();
+            let now = runtime.now();
             if let Err(error) = inner.relay.handle_timeout(now) {
                 log::error!("{error}");
             }
-            inner.flush(now);
+            let has_more = inner.flush(now);
             inner.wakes_at = inner.relay.poll_timeout();
-            inner.wakes_at
-        });
+            (inner.wakes_at, has_more)
+        };
         drop(shared);
+        if has_more {
+            // Those who wait for the relay come first.
+            yield_now().await;
+            continue;
+        }
         if let Some(next) = next {
             timer.as_mut().reset(next);
         }

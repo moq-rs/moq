@@ -1,6 +1,7 @@
 //! The sessions of the relay: what their requests are about, and what goes to them.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound::{Excluded, Unbounded};
 
 use moqp::{
     Command, ControlMessage, DataStreamId, RequestErrorCode, RequestId, TrackData, TrackItem,
@@ -10,6 +11,10 @@ use moqp::{
 use super::fetches::FetchId;
 use super::{RequestKey, SessionId, SessionMessage, TrackId, control, rejected};
 use crate::SubscriberId;
+
+/// So many items go to one session before the next one has its turn. A FETCH out of the cache could
+/// have many thousands.
+pub(super) const ITEMS_PER_TURN: usize = 64;
 
 /// What a request of a session is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +83,8 @@ pub(super) struct Peers {
     commands: VecDeque<SessionMessage<Command>>,
     /// Those that are not full, and have something to read.
     ready: BTreeSet<SessionId>,
+    /// Whose turn it is, and how many items it may still have.
+    turn: Option<(SessionId, usize)>,
 }
 
 impl Peers {
@@ -210,8 +217,24 @@ impl Peers {
         }
     }
 
+    /// The sessions that are ready have their turns in a circle.
+    fn next_session(&mut self) -> Option<SessionId> {
+        if let Some((session_id, left)) = &mut self.turn
+            && *left > 0
+            && self.ready.contains(session_id)
+        {
+            *left -= 1;
+            return Some(*session_id);
+        }
+        let last = self.turn.map(|(session_id, _)| session_id);
+        let mut behind = last.and_then(|last| self.ready.range((Excluded(last), Unbounded)).next());
+        let next = behind.take().or_else(|| self.ready.first()).copied()?;
+        self.turn = Some((next, ITEMS_PER_TURN - 1));
+        Some(next)
+    }
+
     pub(super) fn poll_next(&mut self) -> Option<Next> {
-        while let Some(session_id) = self.ready.first().copied() {
+        while let Some(session_id) = self.next_session() {
             if let Some(peer) = self.peers.get_mut(&session_id)
                 && !peer.is_full
             {
