@@ -147,6 +147,16 @@ impl<T> SessionMessage<T> {
     }
 }
 
+/// The bytes of everything that waits, which is all but the cache.
+pub(super) fn waiting_bytes(relay: &MoQRelay) -> usize {
+    let backlog = relay.backlog();
+    backlog.subgroup_bytes
+        + backlog.datagram_bytes
+        + backlog.refused_bytes
+        + backlog.held_bytes
+        + backlog.fetch_bytes
+}
+
 /// A hash over all that the relay tells its sessions, to compare two builds of it.
 pub(super) struct Record {
     start: Instant,
@@ -352,7 +362,9 @@ impl Net {
             let cached = self.relay.cache().map_or(0, |cache| cache.cached_bytes());
             assert!(cached <= self.max_cached_bytes, "{cached}");
             // No item is forgotten, and none counts twice.
-            assert_eq!(self.relay.buffered_bytes(), self.relay.counted_bytes());
+            let refused = self.relay.backlog().refused_bytes;
+            let waiting = waiting_bytes(&self.relay) - refused;
+            assert_eq!(waiting, self.relay.counted_bytes());
             if !has_moved {
                 return;
             }
@@ -439,7 +451,7 @@ impl Net {
             }
         }
         assert_eq!(self.relay.num_tracks(), 0);
-        assert_eq!(self.relay.buffered_bytes(), 0);
+        assert_eq!(waiting_bytes(&self.relay), 0);
         let left = self.relay.leftovers();
         assert!(left.is_empty(), "{left:?}");
     }

@@ -13,7 +13,9 @@ use moqp::{
 };
 use rstest::rstest;
 
-use crate::{ForwarderEvent, ForwarderSettings, MoQSubscriptionForwarder, SubscriberId};
+use crate::{
+    ForwarderBacklog, ForwarderEvent, ForwarderSettings, MoQSubscriptionForwarder, SubscriberId,
+};
 
 const SOURCE: RequestId = RequestId::Local(0);
 const A: DataStreamId = DataStreamId::new(100);
@@ -238,7 +240,7 @@ fn every_subscriber_gets_every_object() {
         assert_eq!(test.others(id), ["done"]);
     }
     assert!(test.forwarder.is_empty());
-    assert_eq!(test.forwarder.buffered_bytes(), 0);
+    assert_eq!(test.forwarder.backlog().subgroup_bytes, 0);
 }
 
 #[test]
@@ -251,17 +253,17 @@ fn an_item_is_there_once_until_the_last_one_has_read_it() {
         test.object(A, 0, id, &payload);
         test.read(fast);
     }
-    let all = test.forwarder.buffered_bytes();
+    let all = test.forwarder.backlog().subgroup_bytes;
     assert!((10_000..12_000).contains(&all), "{all}");
     // The header of the stream, and one object of two items.
     assert!(test.step(slow));
     let stream = *test.received.keys().last().unwrap();
     test.unblock(slow, stream.1);
     assert!(test.step(slow) && test.step(slow));
-    let rest = test.forwarder.buffered_bytes();
+    let rest = test.forwarder.backlog().subgroup_bytes;
     assert_eq!(rest, all / 10 * 9);
     test.forwarder.remove_subscriber(slow);
-    assert_eq!(test.forwarder.buffered_bytes(), 0);
+    assert_eq!(test.forwarder.backlog().subgroup_bytes, 0);
     // The other one goes on.
     test.object(A, 0, 10, "z");
     test.read(fast);
@@ -466,7 +468,7 @@ fn a_reset_of_the_source_reaches_those_who_know_the_stream() {
     test.read(sleeper);
     assert_eq!(test.streams(reader), ["group 0: 0 a reset 2"]);
     assert!(test.streams(sleeper).is_empty());
-    assert_eq!(test.forwarder.buffered_bytes(), 0);
+    assert_eq!(test.forwarder.backlog().subgroup_bytes, 0);
     // The same stream ID may come again.
     test.begin(A, 1);
 }
@@ -491,7 +493,7 @@ fn who_is_too_far_behind_loses_the_oldest_subgroup() {
         }
         test.end(A);
         test.read(fast);
-        assert!(test.forwarder.buffered_bytes() <= 5_000);
+        assert!(test.forwarder.backlog().subgroup_bytes <= 5_000);
     }
     test.read(slow);
     test.read(stuck);
@@ -504,7 +506,7 @@ fn who_is_too_far_behind_loses_the_oldest_subgroup() {
     let stuck_ones = test.streams(stuck);
     assert_eq!(stuck_ones[0], "group 0: reset 5");
     assert_eq!(stuck_ones[1..], slow_ones);
-    assert_eq!(test.forwarder.buffered_bytes(), 0);
+    assert_eq!(test.forwarder.backlog().subgroup_bytes, 0);
 }
 
 fn with_timeout(property: u64, timeout: Duration) -> Test {
@@ -815,7 +817,7 @@ fn another_source_can_take_over() {
         panic!("{:?}", test.begins);
     };
     assert!(!options.begins_with_first_object);
-    assert_eq!(test.forwarder.buffered_bytes(), 0);
+    assert_eq!(test.forwarder.backlog().subgroup_bytes, 0);
 }
 
 /// Only the ID of the first object says which subgroup it is, and that object is left out.
@@ -952,7 +954,7 @@ fn random_steps_leave_nothing_behind() {
                     test.forwarder.handle_timeout(test.now);
                 }
             }
-            assert!(test.forwarder.buffered_bytes() <= 2_000);
+            assert!(test.forwarder.backlog().subgroup_bytes <= 2_000);
         }
         test.done();
         for id in subscribers {
@@ -968,8 +970,35 @@ fn random_steps_leave_nothing_behind() {
                 assert!(ids.windows(2).all(|pair| pair[1] == pair[0] + 1), "{text}");
             }
         }
-        assert_eq!(test.forwarder.buffered_bytes(), 0);
+        assert_eq!(test.forwarder.backlog().subgroup_bytes, 0);
         assert_eq!(test.forwarder.poll_timeout(), None);
         assert!(test.forwarder.is_empty());
     }
+}
+
+/// Datagrams wait for each subscriber apart, so each counts as often as it is read.
+#[test]
+fn datagrams_are_in_the_backlog() {
+    let mut test = Test::new();
+    let ids = [test.subscriber(), test.subscriber()];
+    let datagram = TrackItem::Datagram {
+        header: header(0, 0),
+        payload: Bytes::from_static(b"d"),
+        last_in_group: false,
+        at: test.now,
+    };
+    let size = datagram.buffered_size();
+    test.give(datagram);
+    for (index, id) in ids.into_iter().enumerate() {
+        let backlog = test.forwarder.backlog();
+        let left = 2 - index;
+        assert_eq!(backlog.subgroup_bytes, 0);
+        assert_eq!(
+            (backlog.datagrams, backlog.datagram_bytes),
+            (left, left * size)
+        );
+        test.read(id);
+        assert_eq!(test.others(id), ["0.0"]);
+    }
+    assert_eq!(test.forwarder.backlog(), ForwarderBacklog::default());
 }

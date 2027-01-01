@@ -11,6 +11,8 @@ use moqp::{
     SubscribeRequest, TrackConsumer, TrackItem, TrackProperties, to_subscribe_range,
 };
 
+use crate::item_queue::ItemQueue;
+
 /// How many subgroups, and how many datagrams, it remembers in case they come again.
 const MAX_REMEMBERED: usize = 256;
 
@@ -41,6 +43,21 @@ impl Default for ForwarderSettings {
             max_datagrams: 64,
         }
     }
+}
+
+/// What waits in a [`MoQSubscriptionForwarder`], as
+/// [`TrackItem::buffered_size`](moqp::TrackItem::buffered_size) counts it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ForwarderBacklog {
+    /// The bytes of the subgroups. Each item counts once, however many subscribers wait for it.
+    /// This is what [`ForwarderSettings::max_bytes`] limits.
+    pub subgroup_bytes: usize,
+    /// How many datagrams wait. Each counts once for each subscriber.
+    pub datagrams: usize,
+    /// The bytes of the datagrams. Each counts once for each subscriber, although they share the
+    /// payload.
+    pub datagram_bytes: usize,
 }
 
 /// What a [`MoQSubscriptionForwarder`] tells its source.
@@ -244,7 +261,7 @@ struct Subscriber {
     ready: BTreeSet<DataStreamId>,
     /// Streams that end early.
     resets: VecDeque<(DataStreamId, ResetStreamErrorCode)>,
-    datagrams: VecDeque<TrackItem>,
+    datagrams: ItemQueue,
     /// Comes when all the rest has been read.
     done: Option<PublishDone>,
 }
@@ -392,16 +409,23 @@ impl MoQSubscriptionForwarder {
         true
     }
 
-    /// Returns the size of all that waits for some subscriber.
-    pub fn buffered_bytes(&self) -> usize {
-        self.bytes
+    /// Returns what waits for some subscriber.
+    pub fn backlog(&self) -> ForwarderBacklog {
+        let datagrams = self.subscribers.values().map(|it| &it.datagrams);
+        ForwarderBacklog {
+            subgroup_bytes: self.bytes,
+            datagrams: datagrams.clone().map(ItemQueue::len).sum(),
+            datagram_bytes: datagrams.map(ItemQueue::bytes).sum(),
+        }
     }
 
-    /// The same, from the items themselves.
+    /// The bytes of both, from the items themselves.
     #[cfg(test)]
     pub(crate) fn counted_bytes(&self) -> usize {
         let items = self.subgroups.values().flat_map(|it| &it.items);
-        items.map(|entry| entry.item.buffered_size()).sum()
+        let subgroups: usize = items.map(|entry| entry.item.buffered_size()).sum();
+        let datagrams = self.subscribers.values().map(|it| &it.datagrams);
+        subgroups + datagrams.map(ItemQueue::counted_bytes).sum::<usize>()
     }
 
     /// Returns whether there are no subscribers.
@@ -519,7 +543,7 @@ impl MoQSubscriptionForwarder {
             declined: BTreeSet::new(),
             ready: BTreeSet::new(),
             resets: VecDeque::new(),
-            datagrams: VecDeque::new(),
+            datagrams: ItemQueue::default(),
             done: None,
         }
     }
@@ -589,7 +613,7 @@ impl MoQSubscriptionForwarder {
             }
         }
         if is_paused && let Some(subscriber) = self.subscribers.get_mut(&id) {
-            subscriber.datagrams.clear();
+            subscriber.datagrams.take();
         }
         let mut ok = RequestUpdateOk::default();
         ok.largest = self.largest;
@@ -677,7 +701,7 @@ impl MoQSubscriptionForwarder {
                 code,
             });
         }
-        if let Some(datagram) = subscriber.datagrams.pop_front() {
+        if let Some(datagram) = subscriber.datagrams.pop() {
             return Some(datagram);
         }
         if let Some(stream) = subscriber.ready.first().copied() {
@@ -1093,9 +1117,9 @@ impl MoQSubscriptionForwarder {
         let max = self.settings.max_datagrams;
         for subscriber in self.subscribers.values_mut() {
             if subscriber.wants(location) {
-                subscriber.datagrams.push_back(item.clone());
+                subscriber.datagrams.push(item.clone());
                 if subscriber.datagrams.len() > max {
-                    subscriber.datagrams.pop_front();
+                    subscriber.datagrams.pop();
                 }
             }
         }

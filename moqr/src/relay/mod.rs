@@ -25,7 +25,6 @@ use crate::{CacheSettings, ForwarderSettings, MoQCache};
 
 mod fetch;
 mod fetches;
-pub(crate) mod item_queue;
 mod namespaces;
 mod peers;
 mod publish;
@@ -116,6 +115,34 @@ impl Default for RelaySettings {
             max_tracks_filter_ranges: 4_096,
         }
     }
+}
+
+/// What a [`MoQRelay`] has in its memory, and why. What waits in the sessions is not in there.
+///
+/// All bytes but those of the cache are counted as
+/// [`TrackItem::buffered_size`](moqp::TrackItem::buffered_size) does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RelayBacklog {
+    /// Subgroups of subscriptions, for subscribers that are behind. Each item counts once, however
+    /// many of them wait for it.
+    pub subgroup_bytes: usize,
+    /// How many datagrams wait. Each counts once for each subscriber.
+    pub datagrams: usize,
+    /// The bytes of the datagrams. Each counts once for each subscriber, although they share the
+    /// payload.
+    pub datagram_bytes: usize,
+    /// How many items were refused by a session that had no room. They come again.
+    pub refused_items: usize,
+    /// The bytes of the refused items.
+    pub refused_bytes: usize,
+    /// Objects of publishers that have not answered an update yet.
+    pub held_bytes: usize,
+    /// What FETCHes and fills have for subscribers that are behind, and what has come before the
+    /// answer to it.
+    pub fetch_bytes: usize,
+    /// The cache, which is meant to stay. This is [`MoQCache::cached_bytes`].
+    pub cache_bytes: usize,
 }
 
 /// Between two instances of the same name, one may still have subscribers that read.
@@ -220,13 +247,29 @@ impl MoQRelay {
         self.tracks.num_named()
     }
 
-    /// Returns how many bytes wait for subscribers here. Those that wait in their sessions do not
-    /// count.
-    pub fn buffered_bytes(&self) -> usize {
-        self.tracks.buffered_bytes() + self.fetches.buffered_bytes()
+    /// Returns how much data is in the relay, and why.
+    ///
+    /// This goes through all tracks and sessions, so it is not for every packet.
+    pub fn backlog(&self) -> RelayBacklog {
+        let mut backlog = RelayBacklog {
+            cache_bytes: self.cache.as_ref().map_or(0, MoQCache::cached_bytes),
+            fetch_bytes: self.fetches.buffered_bytes(),
+            held_bytes: self.tracks.held_bytes(),
+            ..RelayBacklog::default()
+        };
+        for forwarder in self.tracks.backlogs() {
+            backlog.subgroup_bytes += forwarder.subgroup_bytes;
+            backlog.datagrams += forwarder.datagrams;
+            backlog.datagram_bytes += forwarder.datagram_bytes;
+        }
+        for item in self.peers.refused() {
+            backlog.refused_items += 1;
+            backlog.refused_bytes += item.buffered_size();
+        }
+        backlog
     }
 
-    /// The same, from the items themselves.
+    /// The bytes of all queues, from the items themselves.
     #[cfg(test)]
     pub(crate) fn counted_bytes(&self) -> usize {
         self.tracks.counted_bytes() + self.fetches.counted_bytes()

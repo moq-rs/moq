@@ -10,8 +10,10 @@ use moqp::*;
 use rstest::rstest;
 use sansio::Protocol;
 
-use super::relay_net::Net;
-use crate::{CacheSettings, MoQRelay, RelayAction, RelaySettings, SessionId, SessionMessage};
+use super::relay_net::{Net, waiting_bytes};
+use crate::{
+    CacheSettings, MoQRelay, RelayAction, RelayBacklog, RelaySettings, SessionId, SessionMessage,
+};
 
 const TRACK_ENDED: PublishDoneStatusCode = PublishDoneStatusCode::TRACK_ENDED;
 const DUPLICATE: RequestErrorCode = RequestErrorCode::DUPLICATE_SUBSCRIPTION;
@@ -1543,7 +1545,7 @@ fn a_slow_subscriber_does_not_hold_up_the_others(#[values(Draft18, Draft22)] ver
     let text = "x".repeat(5_000);
     for group in 0..100 {
         net.group(publisher, track, group, &[&text, &text]);
-        assert!(net.relay.buffered_bytes() <= 100_000);
+        assert!(waiting_bytes(&net.relay) <= 100_000);
         assert_eq!(net.received(fast, one).len(), group as usize + 1);
     }
     let complete = |received: Vec<String>| received.iter().all(|text| text.ends_with("… 1=… end"));
@@ -1615,7 +1617,7 @@ fn a_slow_fetch_holds_up_its_publisher(#[values(Draft18, Draft22)] version: Vers
     let mut items = long_objects(0..100, net.now);
     let is_done = net.write_what_fits(publisher, id, &mut items);
     assert!(!is_done, "nothing holds it up");
-    assert!(net.relay.buffered_bytes() < 70_000);
+    assert!(waiting_bytes(&net.relay) < 70_000);
     net.stall(subscriber, false);
     while !net.write_what_fits(publisher, id, &mut items) {}
     net.write(publisher, id, end_of_fetch());
@@ -1777,7 +1779,7 @@ impl EarlyData {
 
     #[track_caller]
     fn finish(self) {
-        assert_eq!(self.net.relay.buffered_bytes(), 0);
+        assert_eq!(waiting_bytes(&self.net.relay), 0);
         self.net.finish();
     }
 }
@@ -1793,7 +1795,7 @@ fn a_fetch_goes_on_when_its_data_came_before_its_answer(
     let rest = test.write_early(early);
     let publisher = test.publishers[0];
     test.net.delay_answers(publisher, false);
-    assert_eq!(test.net.relay.buffered_bytes(), 0);
+    assert_eq!(waiting_bytes(&test.net.relay), 0);
     test.write_rest(publisher, test.fetch, rest);
     assert!(test.groups().into_iter().eq(0..100));
     test.finish();
@@ -2029,9 +2031,9 @@ fn early_data_for_nobody_does_not_hold_up_its_publisher(#[case] end: AbsoluteLoc
         state,
     };
     assert_eq!(alone.commands(), [(1, flow(FlowControlState::Blocked))]);
-    assert!(alone.relay.buffered_bytes() > 50_000);
+    assert!(waiting_bytes(&alone.relay) > 50_000);
     alone.says(1, id, M::FetchOk(FetchOk::new(end, false)));
-    assert_eq!(alone.relay.buffered_bytes(), 0);
+    assert_eq!(waiting_bytes(&alone.relay), 0);
     let commands = alone.commands();
     let of_publisher = commands.iter().filter(|(session, _)| *session == 1);
     let of_publisher: Vec<_> = of_publisher.map(|(_, command)| command).collect();
@@ -2055,12 +2057,12 @@ fn an_update_that_the_session_refuses_ends_the_subscription(
     let mut alone = Alone::new(if has_another { 2 } else { 1 });
     let (track, update, command) = alone.resuming();
     let publisher = if has_another { 2 } else { 1 };
-    assert!(alone.relay.buffered_bytes() > 0);
+    assert!(waiting_bytes(&alone.relay) > 0);
     let too_far_behind = Error::MoQPublishError(MoQPublishError::TooFarBehind);
     alone
         .relay
         .action_failed(SessionId(publisher), command, too_far_behind);
-    assert_eq!(alone.relay.buffered_bytes(), 0);
+    assert_eq!(waiting_bytes(&alone.relay), 0);
     let commands = alone.commands();
     let code = Some(ResetStreamErrorCode::CANCELLED);
     let cancel = Command::Cancel {
@@ -2100,7 +2102,7 @@ fn an_update_that_the_session_refuses_ends_the_subscription(
     // What still comes from there is for nobody.
     alone.sends(publisher, track, begin_group(S, 1));
     assert!(alone.commands().is_empty());
-    assert_eq!(alone.relay.buffered_bytes(), 0);
+    assert_eq!(waiting_bytes(&alone.relay), 0);
 }
 
 /// The publisher has ended the track, and the session knows that already. So nothing is wrong, and
@@ -2117,7 +2119,7 @@ fn an_update_that_comes_too_late_changes_nothing() {
     alone.sends(2, track, TrackItem::PublishDone(done));
     assert!(matches!(alone.message(), (0, _, M::RequestUpdateOk(_))));
     assert_eq!(alone.done, [TRACK_ENDED]);
-    assert_eq!(alone.relay.buffered_bytes(), 0);
+    assert_eq!(waiting_bytes(&alone.relay), 0);
 }
 
 /// What waits for the answer to an update has a limit of 64 KiB, whatever it is.
@@ -2169,7 +2171,7 @@ fn held_data_keeps_to_its_limit(
             net.write(publisher, track, datagram);
         }
         let held = (group as usize + 1) * SIZE - received(&net);
-        let counted = net.relay.buffered_bytes();
+        let counted = waiting_bytes(&net.relay);
         assert!(held <= counted && counted <= 64 << 10, "{held} {counted}");
         most = most.max(held);
     }
@@ -2180,7 +2182,7 @@ fn held_data_keeps_to_its_limit(
         "it has gone on without the answer"
     );
     net.delay_answers(publisher, false);
-    assert_eq!(net.relay.buffered_bytes(), 0);
+    assert_eq!(waiting_bytes(&net.relay), 0);
     net.finish();
 }
 
@@ -2437,4 +2439,128 @@ fn no_data_overtakes_a_command() {
     assert!(matches!(message, M::FetchOk(_)), "{message:?}");
     let data = alone.relay.poll_write().unwrap().message.message;
     assert!(matches!(data.item, TrackItem::BeginFetch { .. }));
+}
+
+/// A kind of data that waits in the relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Subgroup,
+    Datagram,
+    Held,
+    Fetch,
+}
+
+impl Alone {
+    /// Something of this kind waits, and nothing else. Returns how many bytes that are.
+    fn with_waiting(kind: Kind) -> (Self, usize) {
+        let mut alone = Self::new(1);
+        let now = alone.now;
+        let mut bytes = 0;
+        if kind == Kind::Held {
+            // There are two streams without objects.
+            let (track, _, _) = alone.resuming();
+            bytes = 2 * begin_group(S, 0).buffered_size();
+            assert_eq!(alone.relay.backlog().held_bytes, bytes, "{track:?}");
+            return (alone, bytes);
+        }
+        let filter = LocationFilter::AbsoluteStart(at(0, 0));
+        let request = match kind {
+            Kind::Fetch => fetch("a/t", filter),
+            _ => M::Subscribe(subscribe("a/t")),
+        };
+        alone.says(0, RequestId::Peer(0), request);
+        let (_, track, _) = alone.message();
+        let mut items = Vec::new();
+        match kind {
+            Kind::Subgroup => {
+                alone.says(1, track, subscribe_ok(None));
+                let mut header = ObjectHeader::new(0, 0);
+                header.subgroup = Some(0);
+                alone.sends(1, track, begin_group(S, 0));
+                items.push(TrackItem::BeginObject {
+                    data_stream_id: S,
+                    header,
+                    length: 5,
+                    at: now,
+                });
+            }
+            Kind::Datagram => {
+                alone.says(1, track, subscribe_ok(None));
+                items.push(TrackItem::Datagram {
+                    header: ObjectHeader::new(0, 0),
+                    payload: "abcde".into(),
+                    last_in_group: false,
+                    at: now,
+                });
+            }
+            _ => {
+                alone.sends(1, track, begin_fetch());
+                let ok = FetchOk::new(at(9, 9), false);
+                alone.says(1, track, M::FetchOk(ok));
+                items.extend(long_objects(0..1, now));
+            }
+        }
+        for item in items {
+            bytes += item.buffered_size();
+            alone.sends(1, track, item);
+        }
+        (alone, bytes)
+    }
+}
+
+/// Whatever waits is in the backlog, where it belongs, and is gone with its subscriber.
+#[rstest]
+fn everything_that_waits_is_in_the_backlog(
+    #[values(Kind::Subgroup, Kind::Datagram, Kind::Held, Kind::Fetch)] kind: Kind,
+) {
+    let (mut alone, bytes) = Alone::with_waiting(kind);
+    let cache_bytes = alone.relay.cache().unwrap().cached_bytes();
+    let backlog = alone.relay.backlog();
+    let mut expected = RelayBacklog {
+        cache_bytes,
+        ..RelayBacklog::default()
+    };
+    match kind {
+        Kind::Subgroup => expected.subgroup_bytes = bytes,
+        Kind::Datagram => (expected.datagrams, expected.datagram_bytes) = (1, bytes),
+        Kind::Held => expected.held_bytes = bytes,
+        Kind::Fetch => expected.fetch_bytes = bytes,
+    }
+    assert!(bytes > 0);
+    assert_eq!(backlog, expected);
+    alone.relay.remove_session(SessionId(0));
+    alone.relay.remove_session(SessionId(1));
+    expected = RelayBacklog {
+        cache_bytes: alone.relay.cache().unwrap().cached_bytes(),
+        ..RelayBacklog::default()
+    };
+    assert_eq!(alone.relay.backlog(), expected);
+}
+
+/// What a session refuses waits in the relay, until the session has room.
+#[test]
+fn what_a_session_refuses_is_in_the_backlog() {
+    let (mut alone, bytes) = Alone::with_waiting(Kind::Datagram);
+    let too_far_behind = || Error::MoQPublishError(MoQPublishError::TooFarBehind);
+    assert_eq!(alone.relay.backlog().datagram_bytes, bytes);
+    alone.messages();
+    assert_eq!(waiting_bytes(&alone.relay), 0);
+
+    let (mut alone, _) = Alone::with_waiting(Kind::Subgroup);
+    let action = std::iter::from_fn(|| alone.relay.poll_action());
+    let begin = action.into_iter().find(|(_, action)| match action {
+        RelayAction::Data(data) => matches!(data.item, TrackItem::BeginSubgroup { .. }),
+        _ => false,
+    });
+    let (session_id, begin) = begin.unwrap();
+    alone
+        .relay
+        .action_failed(session_id, begin.clone(), too_far_behind());
+    let backlog = alone.relay.backlog();
+    let size = begin_group(S, 0).buffered_size();
+    assert_eq!((backlog.refused_items, backlog.refused_bytes), (1, size));
+    assert_eq!(alone.relay.poll_action(), None);
+    alone.relay.session_ready(session_id);
+    assert_eq!(alone.relay.poll_action(), Some((session_id, begin)));
+    assert_eq!(alone.relay.backlog().refused_items, 0);
 }

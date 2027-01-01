@@ -257,6 +257,12 @@ impl Peers {
         }
     }
 
+    /// All that comes again.
+    pub(super) fn refused(&self) -> impl Iterator<Item = &TrackItem> {
+        let refused = self.peers.values().flat_map(|peer| peer.refused.values());
+        refused.map(|(item, _)| item)
+    }
+
     /// Before anything else for this request.
     pub(super) fn write_first(&mut self, key: RequestKey, item: TrackItem) {
         // Items without a stream need a name here, too.

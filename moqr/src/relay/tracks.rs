@@ -12,10 +12,10 @@ use moqp::{
     TrackItem, TrackNamespace, TrackProperties,
 };
 
-use super::item_queue::ItemQueue;
 use super::{RequestKey, SessionId, TrackId};
 use crate::cache::Verdict;
-use crate::{ForwarderSettings, MoQSubscriptionForwarder, SubscriberId};
+use crate::item_queue::ItemQueue;
+use crate::{ForwarderBacklog, ForwarderSettings, MoQSubscriptionForwarder, SubscriberId};
 
 /// Of the data that waits until the publisher has answered.
 const MAX_HELD_BYTES: usize = 64 << 10;
@@ -196,15 +196,19 @@ impl Tracks {
             .collect()
     }
 
-    /// What waits for subscribers, and for answers of the publishers.
-    pub(super) fn buffered_bytes(&self) -> usize {
+    /// What waits for the subscribers of each track.
+    pub(super) fn backlogs(&self) -> impl Iterator<Item = ForwarderBacklog> + '_ {
         let forwarders = self.tracks.values().flat_map(|track| &track.forwarder);
-        let tracks: usize = forwarders.map(|forwarder| forwarder.buffered_bytes()).sum();
-        let held = self.tracks.values().flat_map(|track| &track.upstream);
-        tracks + held.map(|upstream| upstream.held.bytes()).sum::<usize>()
+        forwarders.map(MoQSubscriptionForwarder::backlog)
     }
 
-    /// The same, from the items themselves.
+    /// What waits for answers of the publishers.
+    pub(super) fn held_bytes(&self) -> usize {
+        let upstreams = self.tracks.values().flat_map(|track| &track.upstream);
+        upstreams.map(|upstream| upstream.held.bytes()).sum()
+    }
+
+    /// Both, from the items themselves.
     #[cfg(test)]
     pub(super) fn counted_bytes(&self) -> usize {
         let forwarders = self.tracks.values().flat_map(|track| &track.forwarder);

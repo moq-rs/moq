@@ -107,6 +107,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 mod cache;
+mod item_queue;
 mod location_ranges;
 mod relay;
 mod subscription_forwarder;
@@ -115,9 +116,10 @@ mod test;
 mod timers;
 
 pub use cache::{CacheSettings, CachedObject, MoQCache};
-pub use relay::{MoQRelay, RelayAction, RelaySettings, SessionId, SessionMessage};
+pub use relay::{MoQRelay, RelayAction, RelayBacklog, RelaySettings, SessionId, SessionMessage};
 pub use subscription_forwarder::{
-    ForwarderAt, ForwarderEvent, ForwarderSettings, MoQSubscriptionForwarder, SubscriberId,
+    ForwarderAt, ForwarderBacklog, ForwarderEvent, ForwarderSettings, MoQSubscriptionForwarder,
+    SubscriberId,
 };
 
 /// The examples in the README have to work, too.

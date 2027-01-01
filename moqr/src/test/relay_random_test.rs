@@ -12,7 +12,7 @@ use moqp::Version::{Draft18, Draft22};
 use moqp::*;
 
 use super::Random;
-use super::relay_net::{Net, Record};
+use super::relay_net::{Net, Record, waiting_bytes};
 use crate::location_ranges::range;
 use crate::{CacheSettings, RelaySettings};
 
@@ -1002,7 +1002,7 @@ fn whatever_happens_the_right_objects_arrive() {
             }
             world.settle();
             world.check();
-            assert_eq!(world.net.relay.buffered_bytes(), 0, "nobody waits");
+            assert_eq!(waiting_bytes(&world.net.relay), 0, "nobody waits");
             world.net.finish();
         };
         if let Err(panic) = std::panic::catch_unwind(run) {

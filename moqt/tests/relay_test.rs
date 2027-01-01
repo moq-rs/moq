@@ -111,13 +111,23 @@ impl Net {
         session
     }
 
+    /// Of everything in the relay but its cache.
+    fn waiting_bytes(&self) -> usize {
+        let backlog = self.relay.with(|relay| relay.backlog());
+        backlog.subgroup_bytes
+            + backlog.datagram_bytes
+            + backlog.refused_bytes
+            + backlog.held_bytes
+            + backlog.fetch_bytes
+    }
+
     /// Everybody has gone, and then the relay keeps nothing but its cache.
     async fn finish(self) {
         self.server.close();
         while self.relay.with(|relay| relay.num_tracks()) > 0 {
             sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(self.relay.with(|relay| relay.buffered_bytes()), 0);
+        assert_eq!(self.waiting_bytes(), 0);
     }
 }
 
@@ -490,7 +500,7 @@ async fn a_slow_subscriber_does_not_delay_the_others(client: Kind, server: Kind)
                         _ => {}
                     }
                 }
-                let buffered = net.relay.with(|relay| relay.buffered_bytes());
+                let buffered = net.waiting_bytes();
                 assert!(buffered <= MAX_BYTES, "{buffered}");
             }
             stream.end_of_subgroup().unwrap();
@@ -575,7 +585,7 @@ async fn a_stalled_subscriber_costs_the_others_nothing(client: Kind, server: Kin
                     assert_eq!(object.payload, vec![group as u8; SIZE]);
                     assert!(groups.insert(group), "group {group} came twice");
                     ahead.add_permits(1);
-                    most = most.max(net.relay.with(|relay| relay.buffered_bytes()));
+                    most = most.max(net.waiting_bytes());
                 }
             }
             (groups, most)
@@ -598,7 +608,7 @@ async fn a_stalled_subscriber_costs_the_others_nothing(client: Kind, server: Kin
             session.close().await;
         }
         // The relay hears last of the one that did not read.
-        while net.relay.with(|relay| relay.buffered_bytes()) > 0 {
+        while net.waiting_bytes() > 0 {
             sleep(Duration::from_millis(5)).await;
         }
         net.finish().await;
