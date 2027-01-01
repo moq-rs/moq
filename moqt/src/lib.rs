@@ -113,7 +113,11 @@
 //! # Tasks and cancellation
 //!
 //! A session and its handles can go to other tasks, so that each track, and even each stream, can
-//! have its own. Any future can be dropped without losing anything, for example in a `select!`.
+//! have its own.
+//!
+//! Any future can be dropped, for example in a `select!`. Nothing that has come from the peer is
+//! lost then. A write that was dropped before it was ready has written nothing, and one that has
+//! returned `Ok` is accepted. [`MoQSession`] has the rules for the rest.
 //!
 //! Handles end what they stand for when they are dropped:
 //!
