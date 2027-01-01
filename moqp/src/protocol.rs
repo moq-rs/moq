@@ -520,6 +520,10 @@ pub enum Event {
         send: usize,
         /// Bytes that the application has not read yet.
         receive: usize,
+        /// Bytes at the end of a stream that are only the beginning of an object, which comes from
+        /// its properties. No limit counts them: see
+        /// [`MoQSettings::max_object_properties`](crate::MoQSettings::max_object_properties).
+        undecoded: usize,
     },
     /// A control message has gone out or come in, as bytes. It may hold authorization tokens, so
     /// take care where you log it.

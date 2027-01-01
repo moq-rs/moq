@@ -151,7 +151,7 @@ fn later_frames(solo: &Solo, stream_id: StreamId, request: FrameType) -> Vec<Fra
     };
     let mut frames = Vec::new();
     while cursor.position() < data.len() {
-        let raw = parse_raw_frame(&mut cursor).unwrap();
+        let (raw, _) = parse_raw_frame(&mut cursor).unwrap();
         frames.push(parse_frame(solo.version, context, &raw).unwrap());
     }
     frames

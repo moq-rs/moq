@@ -475,7 +475,7 @@ fn the_ids_of_our_updates(#[values(Draft18, Draft22)] version: Version) {
             update: true,
         };
         let data = pair.last_written(Client);
-        let raw = crate::framer::parse_raw_frame(&mut Cursor::new(&data)).unwrap();
+        let (raw, _) = crate::framer::parse_raw_frame(&mut Cursor::new(&data)).unwrap();
         match crate::framer::parse_frame(version, context, &raw).unwrap() {
             Frame::RequestUpdate { request_id, .. } | Frame::Subscribe { request_id, .. } => {
                 pair.run(&mut Choices::default());

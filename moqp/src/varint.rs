@@ -29,6 +29,9 @@ pub(crate) fn write_length_prefixed(buf: &mut BytesMut, bytes: &[u8]) {
 
 /// Reads fields without taking them from the buffer, so that nothing has
 /// changed if the last one turns out to be incomplete.
+///
+/// Bytes come out as copies of exactly their length. A slice of a few bytes would keep the whole
+/// buffer alive, and nobody could tell from a `Bytes` how large that is.
 #[derive(Debug)]
 pub(crate) struct Cursor<'a> {
     data: &'a Bytes,
@@ -78,14 +81,23 @@ impl<'a> Cursor<'a> {
             .fold(start, |value, byte| value << 8 | u64::from(*byte)))
     }
 
-    pub(crate) fn bytes(&mut self, len: u64) -> Result<Bytes, ParseError> {
+    /// To look at them here.
+    pub(crate) fn slice(&mut self, len: u64) -> Result<&'a [u8], ParseError> {
         if len > self.remaining() as u64 {
             return Err(ParseError::Underflow);
         }
-        let end = self.pos + len as usize;
-        let bytes = self.data.slice(self.pos..end);
-        self.pos = end;
-        Ok(bytes)
+        let start = self.pos;
+        self.pos += len as usize;
+        Ok(&self.data[start..self.pos])
+    }
+
+    pub(crate) fn bytes(&mut self, len: u64) -> Result<Bytes, ParseError> {
+        self.slice(len).map(Bytes::copy_from_slice)
+    }
+
+    /// This one keeps the buffer. Only for a buffer that stays anyway.
+    pub(crate) fn shared(&mut self, len: u64) -> Result<Bytes, ParseError> {
+        self.slice(len).map(|slice| self.data.slice_ref(slice))
     }
 
     pub(crate) fn length_prefixed(&mut self) -> Result<Bytes, ParseError> {
@@ -95,8 +107,13 @@ impl<'a> Cursor<'a> {
 
     /// Everything up to the end.
     pub(crate) fn rest(&mut self) -> Bytes {
-        let bytes = self.data.slice(self.pos..);
+        let bytes = Bytes::copy_from_slice(&self.data[self.pos..]);
         self.pos = self.data.len();
         bytes
+    }
+
+    /// What was read since this position.
+    pub(crate) fn bytes_since(&self, start: usize) -> Bytes {
+        Bytes::copy_from_slice(&self.data[start..self.pos])
     }
 }

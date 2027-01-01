@@ -25,7 +25,7 @@ fn an_early_stream_is_paused_when_it_is_full() {
     assert!(streams.add_early(context, output, THEIRS, 9, false));
     assert!(streams.on_early_data(context, output, THEIRS, 1, false));
     streams.on_early_data(context, output, THEIRS, 1, false);
-    streams.check();
+    streams.check(&host.context, false);
     let readable = |enabled| TransportAction::SetReadable {
         stream_id: THEIRS,
         enabled,
@@ -37,7 +37,7 @@ fn an_early_stream_is_paused_when_it_is_full() {
     assert_eq!(released, (THEIRS, false));
     assert_eq!(host.actions(), [readable(true)]);
     assert!(!streams.is_early(THEIRS));
-    streams.check();
+    streams.check(&host.context, false);
 }
 
 #[test]
@@ -53,6 +53,6 @@ fn there_are_only_so_many_early_streams() {
     }
     assert!(!add(&mut streams, 1000));
     streams.remove_early(THEIRS);
-    streams.check();
+    streams.check(&host.context, false);
     assert!(add(&mut streams, 1000));
 }

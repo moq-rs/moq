@@ -62,10 +62,12 @@ fn reports_are_only_for_those_who_want_them() {
             .publisher_stats(&host.context, request_id, event.clone());
         host.output.set_unsent(3);
         host.output.set_unread(4);
+        host.output.set_undecoded(5);
         host.output.emit_buffered(&host.context);
         let buffered = Event::Buffered {
             send: 3,
             receive: 4,
+            undecoded: 5,
         };
         let event = event.clone();
         let all = [Event::PublisherStats { request_id, event }, buffered];

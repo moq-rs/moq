@@ -9,6 +9,8 @@ use crate::framer::*;
 use crate::*;
 
 const VIOLATION: SessionCloseErrorCode = SessionCloseErrorCode::PROTOCOL_VIOLATION;
+/// For one object.
+const MAX_PROPERTIES: usize = 64 << 10;
 use Version::{Draft18, Draft22};
 
 /// Everything on the stream, with the pieces of a payload joined.
@@ -17,7 +19,7 @@ pub(super) fn decode(
     order: GroupOrder,
     parts: impl IntoIterator<Item = Bytes>,
 ) -> Result<Vec<ObjectStreamItem>, ParseError> {
-    let mut codec = MoQObjectStreamCodec::new(version);
+    let mut codec = MoQObjectStreamCodec::new(version, MAX_PROPERTIES);
     let mut items = Vec::new();
     for part in parts {
         codec.push(part);
@@ -178,7 +180,7 @@ fn stream_types() {
         let mut stream = BytesMut::new();
         crate::varint::write_varint(&mut stream, stream_type);
         stream.extend_from_slice(&hex(enough));
-        let mut codec = MoQObjectStreamCodec::new(Draft22);
+        let mut codec = MoQObjectStreamCodec::new(Draft22, MAX_PROPERTIES);
         codec.push(stream.freeze());
         // 0b0XX1XXXX, and the subgroup ID mode is not 3.
         let subgroup = stream_type & 0x90 == 0x10 && stream_type & 0x06 != 0x06;
@@ -196,7 +198,7 @@ fn stream_types() {
     }
 
     // SETUP is left as it is, for the control codec.
-    let mut codec = MoQObjectStreamCodec::new(Draft22);
+    let mut codec = MoQObjectStreamCodec::new(Draft22, MAX_PROPERTIES);
     codec.push(hex("AF00 0000"));
     let setup = ObjectStreamItem::Header(StreamHeader::Setup);
     assert_eq!(codec.poll_item(), Ok(Some(setup)));
@@ -282,7 +284,7 @@ fn bad_subgroup_objects() {
 #[test]
 fn properties_of_an_object_have_a_limit() {
     // The announced length is enough to refuse it.
-    let mut codec = MoQObjectStreamCodec::new(Draft22);
+    let mut codec = MoQObjectStreamCodec::new(Draft22, MAX_PROPERTIES);
     codec.push(hex("11 01 00 00  00 C10001"));
     assert!(codec.poll_item().is_ok());
     let error = codec.poll_item().unwrap_err();
@@ -349,7 +351,7 @@ fn fetch_response_in_descending_order() {
         check(version, GroupOrder::NewestFirst, stream, &items);
 
         // The order may also be set before the header arrives.
-        let mut codec = MoQObjectStreamCodec::new(version);
+        let mut codec = MoQObjectStreamCodec::new(version, MAX_PROPERTIES);
         codec.set_group_order(GroupOrder::NewestFirst);
         codec.push(hex(stream));
         for item in &items {

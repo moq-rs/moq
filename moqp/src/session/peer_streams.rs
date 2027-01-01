@@ -103,7 +103,8 @@ impl PeerStreams {
         stream_id: StreamId,
         fin: bool,
     ) {
-        if let Some(PeerStream::Request(stream)) = self.streams.get(&stream_id) {
+        if let Some(PeerStream::Request(stream)) = self.streams.get_mut(&stream_id) {
+            stream.compact();
             let bytes = stream.buffered();
             self.push_early(context, output, stream_id, bytes, fin);
         }
@@ -189,7 +190,22 @@ impl PeerStreams {
     }
 
     #[cfg(test)]
-    pub(super) fn check(&self) {
+    /// `is_waiting`: nobody reads requests, because the setup is not complete, or the session is
+    /// over.
+    pub(super) fn check(&self, context: &Context, is_waiting: bool) {
+        for (stream_id, stream) in &self.streams {
+            match stream {
+                PeerStream::Unknown(codec) => codec.check(false),
+                PeerStream::Control(codec) => codec.check(false),
+                PeerStream::Request(stream) => {
+                    // Only a host that is wrong says that the peer has opened one of ours.
+                    let is_ours = matches!(stream_id, StreamId::Local(_));
+                    let is_waiting = is_waiting || is_ours || self.is_early(*stream_id);
+                    stream.check(context, is_waiting);
+                }
+                PeerStream::Discard => {}
+            }
+        }
         let bytes = self.early.values().map(|early| early.bytes);
         assert_eq!(self.early_bytes, bytes.sum());
         let places = self.early.iter().map(|(place, it)| (it.stream_id, *place));

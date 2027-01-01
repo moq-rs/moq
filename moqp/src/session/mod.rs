@@ -176,6 +176,12 @@ pub struct MoQSettings {
     /// has reported and the reports that the peer has not read yet. The default is 4 MiB. If there
     /// are more, the request ends.
     pub max_namespace_bytes: usize,
+    /// How many bytes the properties of one object may have, on a stream. The default is 64 KiB. If
+    /// there are more, the session closes: the drafts set no limit, and have no other answer.
+    ///
+    /// They have to be complete before the object can go to the application. Until then, they wait
+    /// beyond all other limits, on each open stream of the peer.
+    pub max_object_properties: usize,
 }
 
 impl Default for MoQSettings {
@@ -192,6 +198,7 @@ impl Default for MoQSettings {
             max_publish_done_timeout: Duration::from_secs(30),
             joining_fetch_timeout: Duration::from_secs(2),
             max_namespace_bytes: 4 << 20,
+            max_object_properties: 64 << 10,
         }
     }
 }
@@ -428,11 +435,14 @@ impl MoQSession {
         for (request_id, request) in self.requests.iter() {
             let selection = self.receive.selection(request_id);
             assert_eq!(selection, request.selection().as_ref(), "{request_id:?}");
-            request.stream.check(&self.context);
+            let stream_id = request.stream.stream_id();
+            let is_early = stream_id.is_some_and(|id| self.peer_streams.is_early(id));
+            request.stream.check(&self.context, is_early);
         }
-        self.peer_streams.check();
+        let reads_requests = self.control.is_setup_complete() && !self.output.is_closed();
+        self.peer_streams.check(&self.context, !reads_requests);
         // Everything goes on that can.
-        if self.control.is_setup_complete() && !self.output.is_closed() {
+        if reads_requests {
             assert!(!self.may_admit_request() || !self.peer_streams.has_early());
             for request_id in self.requests.held() {
                 assert!(self.must_wait_for_events(*request_id), "{request_id:?}");

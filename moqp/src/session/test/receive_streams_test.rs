@@ -63,7 +63,7 @@ impl Receiver {
         object.subgroup = Some(0);
         writer.write_object(&mut bytes, &object, 3).unwrap();
         bytes.extend_from_slice(b"abc");
-        let mut codec = MoQObjectStreamCodec::new(version);
+        let mut codec = MoQObjectStreamCodec::new(version, 64 << 10);
         codec.push(bytes.freeze());
         let item = codec.poll_item().unwrap();
         let Some(ObjectStreamItem::Header(StreamHeader::Subgroup(header))) = item else {

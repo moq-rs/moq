@@ -67,6 +67,8 @@ pub(super) struct ReceiveStreams {
     queues: DataQueues,
     /// Not taken by the application yet.
     received_bytes: usize,
+    /// Objects on open streams that have only begun.
+    undecoded_bytes: usize,
     /// `Event::Buffered` has said so.
     is_full: bool,
     /// We stopped reading them.
@@ -103,6 +105,7 @@ impl ReceiveStreams {
             held_datagrams: HeldDatagrams::default(),
             queues: DataQueues::new(limits.per_request_receive),
             received_bytes: 0,
+            undecoded_bytes: 0,
             is_full: false,
             paused_streams: BTreeSet::new(),
             unread_streams: BTreeSet::new(),
@@ -565,6 +568,7 @@ impl ReceiveStreams {
             ("held streams", self.held_streams.len()),
             ("expected FETCHes", self.expected_fetches.len()),
             ("received bytes", self.received_bytes),
+            ("undecoded bytes", self.undecoded_bytes),
             ("paused streams", self.paused_streams.len()),
             ("unread streams", self.unread_streams.len()),
             ("queues", self.queues.len()),
@@ -584,12 +588,13 @@ impl ReceiveStreams {
     /// Adds up again what is counted as it goes.
     #[cfg(test)]
     pub(super) fn check(&self) {
-        let mut total = 0;
+        let (mut total, mut undecoded) = (0, 0);
         let mut of_streams: BTreeMap<StreamId, usize> = BTreeMap::new();
         for (stream_id, stream) in &self.streams {
             let waiting = stream.waiting();
             total += waiting;
-            of_streams.insert(*stream_id, waiting);
+            undecoded += stream.undecoded;
+            stream.codec.check(!stream.is_started);
             assert_eq!(stream.paused, self.paused_streams.contains(stream_id));
             if let Some(since) = stream.unread_since {
                 assert!(self.unread_streams.contains(&(since, *stream_id)));
@@ -609,6 +614,7 @@ impl ReceiveStreams {
             }
         }
         assert_eq!(self.received_bytes, total);
+        assert_eq!(self.undecoded_bytes, undecoded);
         for (stream_id, bytes) in of_streams {
             assert_eq!(self.streams[&stream_id].bytes, bytes, "{stream_id:?}");
         }

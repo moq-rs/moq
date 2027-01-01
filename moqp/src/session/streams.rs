@@ -28,7 +28,8 @@ impl MoQSession {
 
     pub(super) fn on_new_uni_stream(&mut self, stream_id: StreamId) {
         if !self.is_known(stream_id) {
-            let codec = MoQObjectStreamCodec::new(self.context.version());
+            let max_properties = self.context.settings().max_object_properties;
+            let codec = MoQObjectStreamCodec::new(self.context.version(), max_properties);
             self.peer_streams
                 .insert(stream_id, PeerStream::Unknown(codec));
         }
@@ -238,7 +239,7 @@ impl MoQSession {
     fn read_control_stream(&mut self, stream_id: StreamId, fin: bool) {
         // Closing the session removes the stream, and so ends the loop.
         while let Some(PeerStream::Control(codec)) = self.peer_streams.get_mut(stream_id) {
-            let (raw, message) = match codec.poll_encoded_frame() {
+            let (raw, message) = match codec.poll_raw_frame() {
                 Ok(Some(frame)) => frame,
                 Ok(None) if fin => return self.violation("the control stream has ended"),
                 Ok(None) => return,
@@ -296,6 +297,8 @@ impl MoQSession {
             }
             Err(error) => return self.close_on(error),
         };
+        // The application may take its time with this one before anybody reads the next message.
+        stream.compact();
         let frame = match parse_frame(self.context.version(), StreamContext::None, &raw) {
             Ok(frame) => frame,
             Err(error) => return self.close_on(error),

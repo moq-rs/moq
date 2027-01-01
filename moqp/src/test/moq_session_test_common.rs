@@ -1173,7 +1173,7 @@ impl Solo {
         let mut frames = Vec::new();
         while !data.is_empty() {
             let mut cursor = Cursor::new(&data);
-            let raw = parse_raw_frame(&mut cursor).unwrap();
+            let (raw, _) = parse_raw_frame(&mut cursor).unwrap();
             let len = cursor.position();
             frames.push(parse_frame(self.version, context, &raw).unwrap());
             drop(data.split_to(len));

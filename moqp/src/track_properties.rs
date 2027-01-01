@@ -66,9 +66,10 @@ pub enum PropertyValue {
 const MAX_VALUE_LENGTH: usize = u16::MAX as usize;
 
 /// One Key-Value-Pair. `previous` is the type before it, 0 at the start.
-pub(crate) fn parse_key_value(
-    cursor: &mut Cursor<'_>,
+pub(crate) fn parse_key_value<'a>(
+    cursor: &mut Cursor<'a>,
     previous: &mut u64,
+    bytes: impl FnOnce(&mut Cursor<'a>, u64) -> Result<Bytes, ParseError>,
 ) -> Result<(u64, PropertyValue), ParseError> {
     let key = previous
         .checked_add(cursor.varint()?)
@@ -80,7 +81,7 @@ pub(crate) fn parse_key_value(
         if len > MAX_VALUE_LENGTH as u64 {
             return Err(ParseError::violation("a value is over 65,535 bytes"));
         }
-        PropertyValue::Bytes(cursor.bytes(len)?)
+        PropertyValue::Bytes(bytes(cursor, len)?)
     };
     *previous = key;
     Ok((key, value))
@@ -159,7 +160,7 @@ impl Properties {
             return Ok(None);
         }
         let mut cursor = Cursor::new(&self.rest);
-        let result = parse_key_value(&mut cursor, &mut self.previous);
+        let result = parse_key_value(&mut cursor, &mut self.previous, Cursor::shared);
         let read = cursor.position();
         // After an error nothing else can be read.
         self.rest = match result {
@@ -185,7 +186,8 @@ pub(crate) fn check_properties(extensions: &Extensions) -> Result<(), ParseError
     let mut cursor = Cursor::new(extensions);
     let mut previous = 0;
     while !cursor.is_empty() {
-        parse_key_value(&mut cursor, &mut previous).map_err(ParseError::or_too_short)?;
+        parse_key_value(&mut cursor, &mut previous, Cursor::shared)
+            .map_err(ParseError::or_too_short)?;
     }
     Ok(())
 }

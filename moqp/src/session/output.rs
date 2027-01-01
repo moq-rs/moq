@@ -27,6 +27,7 @@ pub(super) struct Output {
     /// changed.
     unsent: usize,
     unread: usize,
+    undecoded: usize,
 }
 
 #[derive(Debug, Default)]
@@ -175,6 +176,11 @@ impl Output {
         self.unread = bytes;
     }
 
+    /// Bytes of objects that are not complete enough to be read.
+    pub(super) fn set_undecoded(&mut self, bytes: usize) {
+        self.undecoded = bytes;
+    }
+
     #[cfg(test)]
     pub(super) fn buffered(&self) -> (usize, usize) {
         (self.unsent, self.unread)
@@ -186,6 +192,7 @@ impl Output {
             let event = Event::Buffered {
                 send: self.unsent,
                 receive: self.unread,
+                undecoded: self.undecoded,
             };
             self.emit_optional(context, event);
         }
