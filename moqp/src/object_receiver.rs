@@ -150,10 +150,16 @@ impl ObjectReceiver {
     /// The limit of [`ObjectReceiver::default`]: 64 MiB.
     pub const DEFAULT_MAX_BYTES: usize = 64 << 20;
 
-    /// Creates a receiver that holds about `max_bytes` at most.
+    /// Creates a receiver for objects with at most `max_bytes` of payload, in streams and in
+    /// datagrams.
     ///
-    /// An object that is larger is left out, and reported as [`ReceivedItem::TooLarge`]. So is one
-    /// that finds no room, because too many others are incomplete at the same time.
+    /// A larger one is left out, and reported as [`ReceivedItem::TooLarge`]. So is one that finds no
+    /// room, because too many others are incomplete at the same time. With a limit of zero, only
+    /// objects without a payload arrive.
+    ///
+    /// The same limit counts twice: once for the objects that are ready to be read, and once for the
+    /// pieces of those that are not complete. So up to twice as much can wait, and the last item
+    /// that was taken.
     pub fn new(max_bytes: usize) -> Self {
         Self {
             streams: BTreeMap::new(),
@@ -295,7 +301,8 @@ fn out_of_order(reason: &'static str) -> Error {
 /// take something first. The item was not taken.
 impl TrackConsumer for ObjectReceiver {
     fn consume(&mut self, _: RequestId, item: TrackItem) -> Result<(), Error> {
-        if self.ready_bytes >= self.max_bytes {
+        // Something has to be there to read, or the caller would wait for ever.
+        if !self.ready.is_empty() && self.ready_bytes >= self.max_bytes {
             return Err(MoQPublishError::TooFarBehind.into());
         }
         match item {
@@ -323,13 +330,24 @@ impl TrackConsumer for ObjectReceiver {
                 payload,
                 at,
                 ..
-            } => self.push(ReceivedItem::Object(ReceivedObject {
-                origin: ObjectOrigin::Live,
-                data_stream_id: None,
-                header,
-                payload,
-                at,
-            })),
+            } => {
+                let origin = ObjectOrigin::Live;
+                self.push(if payload.len() > self.max_bytes {
+                    ReceivedItem::TooLarge {
+                        origin,
+                        header,
+                        length: payload.len() as u64,
+                    }
+                } else {
+                    ReceivedItem::Object(ReceivedObject {
+                        origin,
+                        data_stream_id: None,
+                        header,
+                        payload,
+                        at,
+                    })
+                });
+            }
             TrackItem::EndOfSubgroup { data_stream_id }
             | TrackItem::EndOfFetch { data_stream_id }
             | TrackItem::Reset { data_stream_id, .. } => {
