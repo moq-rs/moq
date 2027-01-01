@@ -2679,8 +2679,13 @@ fn everything_that_waits_is_in_the_backlog(
     let backlog = alone.relay.backlog();
     let mut expected = RelayBacklog {
         cache_bytes,
+        commands: backlog.commands,
+        command_bytes: backlog.command_bytes,
         ..RelayBacklog::default()
     };
+    // An answer goes before the data, or an update.
+    assert_eq!(backlog.commands, usize::from(kind != Kind::Held));
+    assert_eq!(backlog.command_bytes > 0, backlog.commands > 0);
     match kind {
         Kind::Subgroup => expected.subgroup_bytes = bytes,
         Kind::Datagram => (expected.datagrams, expected.datagram_bytes) = (1, bytes),
@@ -2696,6 +2701,110 @@ fn everything_that_waits_is_in_the_backlog(
         ..RelayBacklog::default()
     };
     assert_eq!(alone.relay.backlog(), expected);
+}
+
+fn datagram(group: u64, at: Instant) -> TrackItem {
+    TrackItem::Datagram {
+        header: ObjectHeader::new(group, 0),
+        payload: "abcde".into(),
+        last_in_group: false,
+        at,
+    }
+}
+
+/// Each event here is for many sessions, and the host does not do all that follows from it at once. So
+/// it takes no more events while many commands wait. Nothing piles up then, and the objects of others
+/// come in time.
+#[test]
+fn many_commands_do_not_pile_up() {
+    const WATCHERS: u64 = 32;
+    const MAX_COMMANDS: usize = 200;
+    let mut alone = Alone::new(1);
+    let (subscription, now) = (RequestId::Peer(0), alone.now);
+    alone.says(0, subscription, M::Subscribe(subscribe("a/t")));
+    let (publisher, track, _) = alone.message();
+    alone.says(publisher, track, subscribe_ok(None));
+    for _ in 0..WATCHERS {
+        let watcher = alone.relay.add_session().0;
+        let prefix = || namespace("b");
+        let request = SubscribeNamespace::new(prefix());
+        alone.says(watcher, RequestId::Peer(0), M::SubscribeNamespace(request));
+        let request = SubscribeTracks::new(prefix());
+        alone.says(watcher, RequestId::Peer(2), M::SubscribeTracks(request));
+    }
+    let busy = alone.relay.add_session().0;
+    alone.messages();
+
+    let (mut next, mut most, mut arrived) = (0, 0, 0);
+    for round in 0..200 {
+        let mut taken = 0;
+        while taken < 64 && alone.relay.num_commands() < MAX_COMMANDS {
+            // A namespace and a track, which are gone at once.
+            let (request_id, is_over) = (RequestId::Peer(next / 2), next % 2 == 1);
+            let name = name(&format!("b/{}/t", next / 4));
+            (next, taken) = (next + 1, taken + 1);
+            if is_over {
+                let code = Some(ResetStreamErrorCode::CANCELLED);
+                let event = Event::Cancel { request_id, code };
+                let event = SessionMessage::new(SessionId(busy), event);
+                alone.relay.handle_event(Timed::new(now, event)).unwrap();
+            } else if next % 4 == 3 {
+                let request = PublishNamespace::new(name.track_namespace);
+                alone.says(busy, request_id, M::PublishNamespace(request));
+            } else {
+                alone.says(busy, request_id, M::Publish(PublishRequest::new(name)));
+            }
+        }
+        alone.sends(publisher, track, datagram(round, now));
+        let backlog = alone.relay.backlog();
+        assert_eq!(backlog.commands, alone.relay.num_commands());
+        most = most.max(backlog.commands);
+        let _ = alone.relay.flush(now, 100, |session_id, action| {
+            let is_data = matches!(action.message, RelayAction::Data(_));
+            arrived += u64::from(session_id == SessionId(0) && is_data);
+            Ok(())
+        });
+        // The other sessions may have a turn first, with what waits for them.
+        assert!(round < arrived + 10, "only {arrived} in round {round}");
+    }
+    assert!(next > 300, "the publisher has its turns too: {next}");
+    // One event more, for everybody: an offer, and its end.
+    let limit = MAX_COMMANDS + 2 * WATCHERS as usize;
+    assert!((MAX_COMMANDS..=limit).contains(&most), "{most}");
+    while alone.relay.flush(now, 100, |_, _| Ok(())) {}
+    let backlog = alone.relay.backlog();
+    assert_eq!((backlog.commands, backlog.command_bytes), (0, 0));
+    assert_eq!(backlog.namespace_changes, 0);
+}
+
+/// A namespace that comes and goes before anybody has heard of it leaves nothing behind, however
+/// little the host does.
+#[test]
+fn namespaces_that_come_and_go_do_not_pile_up() {
+    let mut alone = Alone::new(0);
+    for _ in 0..32 {
+        let watcher = alone.relay.add_session().0;
+        let request = SubscribeNamespace::new(namespace("a"));
+        alone.says(watcher, RequestId::Peer(0), M::SubscribeNamespace(request));
+    }
+    alone.messages();
+    for id in 0..1000 {
+        let request_id = RequestId::Peer(2 * id);
+        let request = PublishNamespace::new(namespace(&format!("a/{id}")));
+        alone.says(0, request_id, M::PublishNamespace(request));
+        assert_eq!(alone.relay.backlog().namespace_changes, 32);
+        let event = Event::Cancel {
+            request_id,
+            code: None,
+        };
+        let event = SessionMessage::new(SessionId(0), event);
+        let event = Timed::new(alone.now, event);
+        alone.relay.handle_event(event).unwrap();
+    }
+    let backlog = alone.relay.backlog();
+    // Its own answers.
+    assert_eq!((backlog.commands, backlog.namespace_changes), (1000, 0));
+    assert_eq!(alone.messages().len(), 1000);
 }
 
 /// What a session refuses waits in the relay, until the session has room.

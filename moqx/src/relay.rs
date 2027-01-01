@@ -1,7 +1,7 @@
 //! `MoQRelay` with tasks: each session has one, and there is one more for the timeouts. Timers and
 //! tasks come from the [`Runtime`] alone, so this works with every runtime that `moqt` knows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
@@ -21,6 +21,10 @@ const MAX_OUTPUTS: usize = 64;
 /// What all sessions are told before others can have the relay. An action takes 2 to 4 µs, so this
 /// is about a millisecond.
 const MAX_ACTIONS: usize = 512;
+
+/// While so many commands wait in the relay, it takes no more events from the sessions. One event can
+/// lead to a command for every session.
+const MAX_COMMANDS: usize = 512;
 
 /// Its clones are the same relay.
 #[derive(Debug, Clone)]
@@ -126,13 +130,14 @@ impl Relay {
             let outputs = std::iter::once(output).chain(more).take(MAX_OUTPUTS);
             let outputs = outputs.filter(|output| self.0.is_allowed(&session, output));
             // `authorize` runs here, without the lock.
-            let outputs: Vec<_> = outputs.collect();
-            self.0.with(|inner, now| {
-                for output in outputs {
-                    inner.handle_output(now, id, output);
-                }
-            });
-            yield_now().await;
+            let mut outputs: VecDeque<_> = outputs.collect();
+            while !outputs.is_empty() {
+                // If it takes only some of them, it still does a part of what waits, so there is room
+                // soon.
+                self.0
+                    .with(|inner, now| inner.handle_outputs(now, id, &mut outputs));
+                yield_now().await;
+            }
         }
         Ok(())
     }
@@ -210,6 +215,24 @@ impl Shared {
 }
 
 impl Inner {
+    /// Leaves the rest if the relay has too much to tell its sessions already. This session has to
+    /// wait then, and its peer with it.
+    fn handle_outputs(
+        &mut self,
+        now: Instant,
+        id: SessionId,
+        outputs: &mut VecDeque<SessionOutput>,
+    ) {
+        while let Some(output) = outputs.pop_front() {
+            let is_event = matches!(output, SessionOutput::Event(_));
+            if is_event && self.relay.num_commands() >= MAX_COMMANDS {
+                outputs.push_front(output);
+                return;
+            }
+            self.handle_output(now, id, output);
+        }
+    }
+
     fn handle_output(&mut self, now: Instant, id: SessionId, output: SessionOutput) {
         let result = match output {
             SessionOutput::Event(event) => {

@@ -131,7 +131,9 @@ assert!(relay.poll_event().is_none(), "nobody has asked for anything");
 | `max_tracks_filter_ranges` | 4,096 | in the filters of all SUBSCRIBE_TRACKS together |
 
 `MoQRelay::backlog()` says how much of all this is in use: what waits for slow subscribers, what waits for an
-answer, and what the cache has.
+answer, what the cache has, and how many commands wait for `flush`. One event can lead to a command for every session.
+So a program that takes new events before `flush` has returned `false` should take no more while `num_commands()` is
+large.
 
 The relay does not decide who may do what, apart from `allowed_namespace_prefix` and `publisher_policy`. A program
 can look at each request before the relay gets it, and answer it itself. The

@@ -36,8 +36,8 @@ impl MoQRelay {
 
     /// It may have come or gone. Everybody hears of it who wants to.
     fn report_namespace(&mut self, namespace: &TrackNamespace) {
-        for (key, message) in self.namespaces.news_of(namespace) {
-            self.peers.answer(key, message);
+        for (key, has_news) in self.namespaces.check(namespace) {
+            self.peers.set_news(key, has_news);
         }
     }
 

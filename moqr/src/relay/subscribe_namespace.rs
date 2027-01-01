@@ -1,12 +1,12 @@
 //! SUBSCRIBE_NAMESPACE: who wants to know which namespaces there are (7.4).
 
 use moqp::{
-    ControlMessage, RequestUpdateOk, RequestUpdateParameters, SubscribeNamespace,
+    Command, ControlMessage, RequestUpdateOk, RequestUpdateParameters, SubscribeNamespace,
     SubscribeNamespaceOk,
 };
 
 use super::peers::Request;
-use super::{MoQRelay, RequestKey};
+use super::{MoQRelay, RequestKey, SessionMessage, control};
 
 impl MoQRelay {
     pub(super) fn on_subscribe_namespace(&mut self, key: RequestKey, request: SubscribeNamespace) {
@@ -15,7 +15,7 @@ impl MoQRelay {
         self.peers.set_request(key, Request::SubscribeNamespace);
         let prefix = request.track_namespace_prefix;
         self.namespaces.subscribe(key, prefix);
-        self.report_all(key);
+        self.peers.set_news(key, self.namespaces.has_news(key));
     }
 
     pub(super) fn on_namespace_update(
@@ -28,13 +28,14 @@ impl MoQRelay {
         self.peers.answer(update, ok);
         if let Some(prefix) = params.track_namespace_prefix {
             self.namespaces.subscribe(key, prefix);
-            self.report_all(key);
+            self.peers.set_news(key, self.namespaces.has_news(key));
         }
     }
 
-    fn report_all(&mut self, key: RequestKey) {
-        for message in self.namespaces.news_for(key) {
-            self.peers.answer(key, message);
-        }
+    /// What comes next for this subscriber, if there is something.
+    pub(super) fn poll_news(&mut self, key: RequestKey) -> Option<SessionMessage<Command>> {
+        let message = self.namespaces.poll_news(key);
+        self.peers.set_news(key, self.namespaces.has_news(key));
+        Some(SessionMessage::new(key.0, control(key.1, message?)))
     }
 }

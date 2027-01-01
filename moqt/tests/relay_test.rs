@@ -165,6 +165,7 @@ on_all_transports! {
     only_tracks_that_pass_are_offered,
     a_slow_subscriber_does_not_delay_the_others,
     a_stalled_subscriber_costs_the_others_nothing,
+    namespaces_that_come_and_go_cost_the_others_nothing,
     a_subscriber_waits_for_its_publisher,
     a_publisher_that_goes_away,
     a_session_whose_task_is_aborted,
@@ -619,6 +620,96 @@ async fn a_stalled_subscriber_costs_the_others_nothing(client: Kind, server: Kin
         // The relay hears last of the one that did not read.
         while net.waiting_bytes() > 0 {
             sleep(Duration::from_millis(5)).await;
+        }
+        net.finish().await;
+    })
+    .await;
+}
+
+/// Several sessions begin and end namespaces as fast as they can, and everybody hears of each. What
+/// the relay has to tell them does not pile up, and the objects of another track come all the time.
+async fn namespaces_that_come_and_go_cost_the_others_nothing(client: Kind, server: Kind) {
+    const WATCHERS: usize = 16;
+    const BUSY: usize = 4;
+    const OBJECTS: u64 = 300;
+    /// What the relay takes, and what one event more can lead to for each session.
+    const MOST: usize = 512 + 2 * (WATCHERS + BUSY + 2);
+    with_versions(async |version| {
+        let net = Net::new(client, server);
+        let publisher = net.connect(version).await;
+        let _namespace = publish_live(&publisher).await;
+        let subscriber = net.connect(version).await;
+        let request = SubscribeRequest::new(full_track_name("a"));
+        let accept = async {
+            match publisher.next_request().await.unwrap().unwrap() {
+                Request::Subscribe(request) => request.accept(SubscribeOk::default()).unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (mut track, reading) = tokio::join!(accept, subscriber.subscribe(request));
+        let mut reading = reading.unwrap();
+
+        let mut tasks = Vec::new();
+        for _ in 0..WATCHERS {
+            let session = net.connect(version).await;
+            let request = SubscribeNamespace::new(TrackNamespace::new(["busy"]));
+            let mut namespaces = session.subscribe_namespace(request).await.unwrap();
+            tasks.push(tokio::spawn(async move {
+                let mut count = 0;
+                while let Ok(Some(_)) = namespaces.next().await {
+                    count += 1;
+                }
+                (session, count)
+            }));
+        }
+        let is_over = Arc::new(Semaphore::new(0));
+        let mut busy = Vec::new();
+        for one in 0..BUSY {
+            let (session, is_over) = (net.connect(version).await, is_over.clone());
+            busy.push(tokio::spawn(async move {
+                let mut count = 0;
+                while is_over.available_permits() == 0 {
+                    let names = (0..50).map(|name| {
+                        let name = TrackNamespace::new(["busy".into(), format!("{one}/{name}")]);
+                        session.publish_namespace(PublishNamespace::new(name))
+                    });
+                    let mut handles = Vec::new();
+                    for handle in names {
+                        handles.push(handle.await.unwrap());
+                    }
+                    count += handles.len();
+                }
+                (session, count)
+            }));
+        }
+
+        let mut most = 0;
+        for group in 0..OBJECTS {
+            publish_object(&mut track, group, 1000).await.unwrap();
+            let next = async {
+                while !matches!(
+                    reading.next_object().await.unwrap().unwrap(),
+                    ReceivedItem::Object(_)
+                ) {}
+            };
+            timeout(SECOND * 5, next).await.expect("it has to wait");
+            most = most.max(net.relay.with(|relay| relay.num_commands()));
+        }
+        assert!(most <= MOST, "{most}");
+
+        is_over.add_permits(1);
+        for task in busy {
+            let (session, count) = task.await.unwrap();
+            assert!(count > 0);
+            session.close().await;
+        }
+        for session in [subscriber, publisher] {
+            session.close().await;
+        }
+        net.relay.close().await;
+        for task in tasks {
+            let (_, count) = task.await.unwrap();
+            assert!(count > 0, "nobody told it");
         }
         net.finish().await;
     })

@@ -1,8 +1,8 @@
 use moqp::{ControlMessage, TrackNamespace};
 
 use super::{key, name};
-use crate::relay::SessionId;
 use crate::relay::namespaces::Namespaces;
+use crate::relay::{RequestKey, SessionId};
 
 fn namespace(fields: &[&'static str]) -> TrackNamespace {
     TrackNamespace::new(fields.iter().copied())
@@ -34,6 +34,14 @@ fn the_best_publisher_comes_first() {
     assert_eq!(publishers, [1, 2, 3].map(SessionId));
 }
 
+/// All that this subscriber has to hear.
+fn hear(namespaces: &mut Namespaces, subscriber: RequestKey) -> String {
+    let news = std::iter::from_fn(|| namespaces.poll_news(subscriber));
+    let news: Vec<_> = news.map(|message| show(&message)).collect();
+    assert!(!namespaces.has_news(subscriber));
+    news.join(" ")
+}
+
 /// However many publishers there are, a subscriber hears of a namespace once when it comes, and
 /// once when it goes.
 #[test]
@@ -41,25 +49,53 @@ fn news_come_once() {
     let mut namespaces = Namespaces::default();
     let (subscriber, room) = (key(9, 0), namespace(&["live", "room"]));
     namespaces.subscribe(subscriber, namespace(&["live"]));
-    let mut news = Vec::new();
-    let mut hear = |namespaces: &mut Namespaces| {
-        news.clear();
-        news.extend(namespaces.news_of(&room).iter().map(|(_, it)| show(it)));
-        news.join(" ")
+    let mut after = |change: fn(&mut Namespaces, TrackNamespace, RequestKey), publisher| {
+        change(&mut namespaces, room.clone(), publisher);
+        let has_news = namespaces.has_news(subscriber);
+        assert_eq!(namespaces.check(&room), [(subscriber, has_news)]);
+        hear(&mut namespaces, subscriber)
     };
+    fn come(namespaces: &mut Namespaces, name: TrackNamespace, key: RequestKey) {
+        namespaces.add_publisher(name.clone(), key);
+        namespaces.check(&name);
+    }
+    fn go(namespaces: &mut Namespaces, name: TrackNamespace, key: RequestKey) {
+        namespaces.remove_publisher(&name, key);
+        namespaces.check(&name);
+    }
     // Its own ones, it knows.
-    namespaces.add_publisher(room.clone(), key(9, 2));
-    assert_eq!(hear(&mut namespaces), "");
-    namespaces.add_publisher(room.clone(), key(1, 0));
-    let come = hear(&mut namespaces);
-    assert!(come.starts_with('+'), "{come}");
-    namespaces.add_publisher(room.clone(), key(2, 0));
-    assert_eq!(hear(&mut namespaces), "");
-    namespaces.remove_publisher(&room, key(1, 0));
-    assert_eq!(hear(&mut namespaces), "");
-    namespaces.remove_publisher(&room, key(2, 0));
-    assert_eq!(hear(&mut namespaces), come.replace('+', "-"));
-    assert_eq!(namespaces.news_for(subscriber), []);
+    assert_eq!(after(come, key(9, 2)), "");
+    let news = after(come, key(1, 0));
+    assert!(news.starts_with('+'), "{news}");
+    assert_eq!(after(come, key(2, 0)), "");
+    assert_eq!(after(go, key(1, 0)), "");
+    assert_eq!(after(go, key(2, 0)), news.replace('+', "-"));
+}
+
+/// Nobody hears of what has gone again in the meantime, so a publisher cannot fill a queue.
+#[test]
+fn news_that_are_old_do_not_count() {
+    let mut namespaces = Namespaces::default();
+    let (subscriber, publisher) = (key(9, 0), key(1, 0));
+    namespaces.subscribe(subscriber, namespace(&["live"]));
+    let (one, two) = (namespace(&["live", "1"]), namespace(&["live", "2"]));
+    namespaces.add_publisher(one.clone(), publisher);
+    assert_eq!(namespaces.check(&one), [(subscriber, true)]);
+    hear(&mut namespaces, subscriber);
+
+    for _ in 0..3 {
+        namespaces.remove_publisher(&one, publisher);
+        assert_eq!(namespaces.check(&one), [(subscriber, true)]);
+        namespaces.add_publisher(two.clone(), publisher);
+        namespaces.check(&two);
+        assert_eq!(namespaces.num_changed(), 2);
+        namespaces.add_publisher(one.clone(), publisher);
+        namespaces.check(&one);
+        namespaces.remove_publisher(&two, publisher);
+        assert_eq!(namespaces.check(&two), [(subscriber, false)]);
+        assert_eq!(namespaces.num_changed(), 0);
+    }
+    assert_eq!(hear(&mut namespaces, subscriber), "");
 }
 
 /// What a new prefix leaves out is gone without a word.
@@ -70,12 +106,18 @@ fn another_prefix_is_an_update() {
         namespaces.add_publisher(namespace(&["live", room]), key(1, 0));
     }
     let subscriber = key(9, 0);
+    let mut after = |fields| {
+        namespaces.subscribe(subscriber, namespace(fields));
+        hear(&mut namespaces, subscriber).matches('+').count()
+    };
+    assert_eq!(after(&["live"]), 2);
+    assert_eq!(after(&["live", "a"]), 0);
+    assert_eq!(after(&["live"]), 1);
+    // Also if it has not heard of the old one yet.
+    namespaces.subscribe(subscriber, namespace(&["other"]));
     namespaces.subscribe(subscriber, namespace(&["live"]));
-    assert_eq!(namespaces.news_for(subscriber).len(), 2);
-    namespaces.subscribe(subscriber, namespace(&["live", "a"]));
-    assert_eq!(namespaces.news_for(subscriber), []);
-    namespaces.subscribe(subscriber, namespace(&["live"]));
-    assert_eq!(namespaces.news_for(subscriber).len(), 1);
+    namespaces.subscribe(subscriber, namespace(&["live", "b"]));
+    assert_eq!(namespaces.num_changed(), 1);
     namespaces.unsubscribe(subscriber);
-    assert_eq!(namespaces.news_for(subscriber), []);
+    assert_eq!(hear(&mut namespaces, subscriber), "");
 }
