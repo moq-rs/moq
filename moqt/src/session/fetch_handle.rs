@@ -41,6 +41,27 @@ use crate::Error;
 ///     Ok(())
 /// }
 /// ```
+///
+/// If the answer matters, read the objects first. Whoever waits for the answer does not read, and a
+/// publisher that sends the objects first would wait for the reader:
+///
+/// ```no_run
+/// # use moqt::proto::{Fetch, ReceivedItem, ReceivedObject};
+/// # use moqt::{Error, MoQTSession};
+/// /// The objects, and whether the track has ended with them.
+/// async fn rest(session: &MoQTSession, request: Fetch) -> Result<(Vec<ReceivedObject>, bool), Error> {
+///     let mut fetch = session.fetch(request)?;
+///     let mut objects = Vec::new();
+///     while let Some(item) = fetch.next_object().await? {
+///         if let ReceivedItem::Object(object) = item {
+///             objects.push(object);
+///         }
+///     }
+///     // It is here by now, or nothing holds it up any more.
+///     let ok = fetch.fetch_ok().await?;
+///     Ok((objects, ok.end_of_track))
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "a FETCH that is dropped is cancelled"]
 pub struct FetchHandle {
@@ -87,8 +108,9 @@ impl FetchHandle {
     ///
     /// The publisher may send the objects first. If they are too many for
     /// [`per_request_receive`](moqp::BufferingThresholds::per_request_receive), it cannot go on
-    /// before [`next`](Self::next) has taken some. So wait for this only after the last object, or
-    /// if it is known that the publisher answers first.
+    /// before [`next`](Self::next) has taken some, and both sides wait for ever. So call this after
+    /// the last object, as in the [example](Self#examples), or if it is known that the publisher
+    /// answers first.
     ///
     /// # Errors
     ///

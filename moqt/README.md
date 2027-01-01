@@ -174,6 +174,10 @@ can wait for them beside the data, in a `select!`, or another task can have them
 Keep the receiver of the updates as long as the handle, and read from it: without it, the session refuses
 all updates, and one that waits can hold up the rest of its request.
 
+No method has a time limit of its own. Put a deadline of your runtime around the future, such as
+`tokio::time::timeout`: a `connect` that is dropped ends its connection, and a request is cancelled. The
+[documentation](https://docs.rs/moqt/latest/moqt/#deadlines) says how long each of them can take.
+
 ## For a relay
 
 A relay passes messages on, and handles would only be in its way. `MoQTSession<Relay>` has none: each message
