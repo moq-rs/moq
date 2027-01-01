@@ -1,6 +1,6 @@
 //! The relay (section 7): it connects those who publish with those who subscribe.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use moqp::{
@@ -10,15 +10,17 @@ use moqp::{
 };
 
 use crate::timers::Timers;
-use crate::{CacheSettings, ForwarderSettings, MoQCache, SubscriberId};
+use crate::{CacheSettings, ForwarderSettings, MoQCache};
 
 mod fetches;
 pub(crate) mod item_queue;
 mod namespaces;
+mod peers;
 mod tracks;
 
 use fetches::{FetchId, FetchState};
 use namespaces::{NamespaceSubscriber, TracksSubscriber};
+use peers::{Next, Peers, Reader, Request, StatusFor, begins_stream};
 use tracks::Track;
 
 /// One of the sessions of a relay. The program that has the sessions gives them their IDs.
@@ -113,57 +115,6 @@ struct TrackId(u64);
 /// A request, and in which session.
 type RequestKey = (SessionId, RequestId);
 
-/// What a request of a session is about.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Request {
-    // Made by the peer, or an offer that we made.
-    /// A SUBSCRIBE without an answer.
-    Waiting(TrackId),
-    Subscriber(TrackId, SubscriberId),
-    Fetch(FetchId),
-    /// It waits for the publisher's answer.
-    TrackStatus,
-    PublishNamespace(TrackNamespace),
-    SubscribeNamespace,
-    SubscribeTracks,
-
-    // To or from a publisher.
-    /// Our SUBSCRIBE, or a PUBLISH.
-    Upstream(TrackId),
-    UpstreamUpdate(TrackId),
-    UpstreamFetch(FetchId),
-    /// A TRACK_STATUS that we pass on, or that a FETCH needs.
-    UpstreamStatus(StatusFor),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum StatusFor {
-    Request(RequestKey),
-    Fetch(FetchId),
-}
-
-/// Whose data goes to a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Reader {
-    Subscriber(TrackId, SubscriberId),
-    Fetch(FetchId),
-}
-
-/// A session, with what the relay knows of it.
-#[derive(Debug, Default)]
-struct Peer {
-    requests: BTreeMap<RequestId, Request>,
-    next_request: u64,
-    /// It has sent GOAWAY, so it gets no new requests.
-    is_going_away: bool,
-    /// It could not take another stream. Any event may change that.
-    is_full: bool,
-    /// Who may have something to send.
-    ready: BTreeSet<Reader>,
-    /// Items that the session had no room for, and whether they wait for `Unblocked`.
-    refused: BTreeMap<(RequestId, DataStreamId), (TrackItem, bool)>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum TimerId {
     /// Nobody has published the track in time.
@@ -201,10 +152,7 @@ enum TimerId {
 pub struct MoQRelay {
     settings: RelaySettings,
     now: Instant,
-    peers: BTreeMap<SessionId, Peer>,
-    commands: VecDeque<SessionMessage<Command>>,
-    /// Those that are not full, and have something to read.
-    ready: BTreeSet<SessionId>,
+    peers: Peers,
     timers: Timers<TimerId>,
     next_id: u64,
 
@@ -245,9 +193,7 @@ impl MoQRelay {
     pub fn new(now: Instant, settings: RelaySettings) -> Self {
         Self {
             now,
-            peers: BTreeMap::new(),
-            commands: VecDeque::new(),
-            ready: BTreeSet::new(),
+            peers: Peers::default(),
             timers: Timers::default(),
             next_id: 0,
             tracks: BTreeMap::new(),
@@ -296,9 +242,6 @@ impl MoQRelay {
     #[cfg(test)]
     pub(crate) fn leftovers(&self) -> Vec<(&'static str, usize)> {
         let mut leftovers = vec![
-            ("sessions", self.peers.len()),
-            ("commands", self.commands.len()),
-            ("ready sessions", self.ready.len()),
             ("timers", usize::from(self.timers.next().is_some())),
             ("tracks", self.tracks.len()),
             ("names", self.names.len()),
@@ -308,6 +251,7 @@ impl MoQRelay {
             ("fetches", self.fetches.len()),
             ("waiting fetches", self.waiting_for_live.len()),
         ];
+        leftovers.extend(self.peers.leftovers());
         leftovers.retain(|(_, count)| *count > 0);
         leftovers
     }
@@ -316,7 +260,7 @@ impl MoQRelay {
 
     /// Adds a session. This comes before anything else about it, and only once.
     pub fn add_session(&mut self, session_id: SessionId) {
-        self.peers.entry(session_id).or_default();
+        self.peers.add(session_id);
     }
 
     /// Removes a session that is gone. `Event::Closed` does the same.
@@ -324,87 +268,17 @@ impl MoQRelay {
     /// Its subscriptions end, and other publishers take over its tracks if there are any.
     pub fn remove_session(&mut self, session_id: SessionId) {
         // The rest must not choose it any more.
-        if let Some(session) = self.peers.get_mut(&session_id) {
-            session.is_going_away = true;
-        }
-        while let Some(session) = self.peers.get(&session_id)
-            && let Some((request_id, _)) = session.requests.first_key_value()
-        {
-            let request_id = *request_id;
+        self.peers.set_going_away(session_id);
+        while let Some(request_id) = self.peers.first_request(session_id) {
             self.on_request_gone(session_id, request_id);
         }
-        self.peers.remove(&session_id);
-        self.ready.remove(&session_id);
-        self.commands.retain(|c| c.session_id != session_id);
+        self.peers.remove(session_id);
     }
 
     /// Says that there may be room for more streams in a session, after it has refused to begin
     /// one.
     pub fn session_ready(&mut self, session_id: SessionId) {
-        if let Some(session) = self.peers.get_mut(&session_id) {
-            session.is_full = false;
-            self.ready.insert(session_id);
-        }
-    }
-
-    fn request(&self, key: RequestKey) -> Option<&Request> {
-        self.peers.get(&key.0)?.requests.get(&key.1)
-    }
-
-    fn set_request(&mut self, key: RequestKey, request: Request) {
-        if let Some(session) = self.peers.get_mut(&key.0) {
-            session.requests.insert(key.1, request);
-        }
-    }
-
-    /// Nothing more goes there, and nothing that comes from there counts.
-    fn remove_request(&mut self, key: RequestKey) -> Option<Request> {
-        let session = self.peers.get_mut(&key.0)?;
-        session.refused.retain(|(id, _), _| *id != key.1);
-        session.requests.remove(&key.1)
-    }
-
-    fn command(&mut self, session_id: SessionId, command: Command) {
-        self.commands
-            .push_back(SessionMessage::new(session_id, command));
-    }
-
-    fn answer(&mut self, key: RequestKey, message: ControlMessage) {
-        self.command(key.0, control(key.1, message));
-    }
-
-    fn reject(&mut self, key: RequestKey, code: RequestErrorCode, reason: &str) {
-        self.answer(key, rejected(code, reason));
-    }
-
-    /// A request of ours in this session.
-    fn send_request(
-        &mut self,
-        session_id: SessionId,
-        what: Request,
-        message: ControlMessage,
-    ) -> RequestId {
-        let session = self.peers.entry(session_id).or_default();
-        session.next_request += 1;
-        let request_id = RequestId::Local(session.next_request);
-        session.requests.insert(request_id, what);
-        self.command(session_id, control(request_id, message));
-        request_id
-    }
-
-    /// If it takes new requests.
-    fn is_usable(&self, session_id: SessionId) -> bool {
-        let session = self.peers.get(&session_id);
-        session.is_some_and(|session| !session.is_going_away)
-    }
-
-    fn mark_ready(&mut self, session_id: SessionId, reader: Reader) {
-        if let Some(session) = self.peers.get_mut(&session_id) {
-            session.ready.insert(reader);
-            if !session.is_full {
-                self.ready.insert(session_id);
-            }
-        }
+        self.peers.has_room(session_id);
     }
 
     fn next_id(&mut self) -> u64 {
@@ -432,11 +306,7 @@ impl MoQRelay {
                 data_stream_id,
                 ..
             } => self.on_delivery_cancelled((session_id, request_id), data_stream_id),
-            Event::Goaway(_) => {
-                if let Some(session) = self.peers.get_mut(&session_id) {
-                    session.is_going_away = true;
-                }
-            }
+            Event::Goaway(_) => self.peers.set_going_away(session_id),
             Event::Closed { .. } => self.remove_session(session_id),
             // About this session only, or a report.
             _ => {}
@@ -456,7 +326,7 @@ impl MoQRelay {
             ControlMessage::SubscribeTracks(request) => self.on_subscribe_tracks(key, request),
             ControlMessage::RequestUpdate(update) => {
                 let request = (key.0, update.existing_request_id);
-                match self.request(request).cloned() {
+                match self.peers.request(request).cloned() {
                     Some(Request::Subscriber(track, id)) => {
                         self.on_subscription_update(key, track, id, update.params);
                     }
@@ -468,7 +338,9 @@ impl MoQRelay {
                     }
                     // The priority of a FETCH is for its session, and the rest has nothing that
                     // could change here.
-                    _ => self.answer(key, ControlMessage::RequestUpdateOk(Default::default())),
+                    _ => self
+                        .peers
+                        .answer(key, ControlMessage::RequestUpdateOk(Default::default())),
                 }
             }
             ControlMessage::SubscribeOk(ok) => self.on_subscribe_ok(key, ok),
@@ -477,7 +349,7 @@ impl MoQRelay {
             ControlMessage::TrackStatusOk(ok) => self.on_track_status_answer(key, Ok(ok)),
             ControlMessage::RequestUpdateOk(ok) => self.on_upstream_updated(key, Some(ok)),
             ControlMessage::PublishStateNotify(notify) => {
-                if let Some(Request::Upstream(track)) = self.request(key).cloned()
+                if let Some(Request::Upstream(track)) = self.peers.request(key).cloned()
                     && let Some(track) = self.tracks.get_mut(&track)
                     && let (Some(forwarder), Some(largest)) = (&mut track.forwarder, notify.largest)
                 {
@@ -492,14 +364,14 @@ impl MoQRelay {
     }
 
     fn on_request_error(&mut self, key: RequestKey, error: RequestError) {
-        match self.request(key).cloned() {
+        match self.peers.request(key).cloned() {
             Some(Request::Upstream(track)) => {
-                self.remove_request(key);
+                self.peers.remove_request(key);
                 self.on_upstream_refused(track, key, error);
             }
             Some(Request::UpstreamUpdate(_)) => self.on_upstream_updated(key, None),
             Some(Request::UpstreamFetch(fetch)) => {
-                self.remove_request(key);
+                self.peers.remove_request(key);
                 self.on_upstream_fetch_failed(fetch, error);
             }
             Some(Request::UpstreamStatus(_)) => self.on_track_status_answer(key, Err(error)),
@@ -512,7 +384,7 @@ impl MoQRelay {
     /// The request has ended, and the peer knows.
     fn on_request_gone(&mut self, session_id: SessionId, request_id: RequestId) {
         let key = (session_id, request_id);
-        match self.remove_request(key) {
+        match self.peers.remove_request(key) {
             Some(Request::Waiting(track)) => self.on_waiting_gone(track, key),
             Some(Request::Subscriber(track, id)) => self.on_subscriber_gone(track, id),
             Some(Request::Fetch(fetch)) => self.remove_fetch(fetch),
@@ -541,11 +413,8 @@ impl MoQRelay {
     }
 
     fn on_flow_control(&mut self, key: RequestKey, stream: DataStreamId, state: FlowControlState) {
-        if state == FlowControlState::Unblocked
-            && let Some(session) = self.peers.get_mut(&key.0)
-            && let Some((_, is_blocked)) = session.refused.get_mut(&(key.1, stream))
-        {
-            *is_blocked = false;
+        if state == FlowControlState::Unblocked {
+            self.peers.unblock(key, stream);
         }
         let Some((reader, _)) = self.reader(key, stream) else {
             return;
@@ -562,17 +431,15 @@ impl MoQRelay {
                 }
             }
         }
-        self.mark_ready(key.0, reader);
+        self.peers.mark_ready(key.0, reader);
     }
 
     fn on_delivery_cancelled(&mut self, key: RequestKey, stream: DataStreamId) {
-        if let Some(session) = self.peers.get_mut(&key.0) {
-            session.refused.remove(&(key.1, stream));
-        }
+        self.peers.forget_refused(key, stream);
         match self.reader(key, stream) {
             Some((Reader::Fetch(fetch), is_fill)) => {
                 if !is_fill {
-                    self.remove_request(key);
+                    self.peers.remove_request(key);
                 }
                 self.remove_fetch(fetch);
             }
@@ -588,7 +455,7 @@ impl MoQRelay {
 
     /// Who writes to this stream, and whether it is a fill.
     fn reader(&self, key: RequestKey, stream: DataStreamId) -> Option<(Reader, bool)> {
-        match self.request(key)? {
+        match self.peers.request(key)? {
             Request::Fetch(fetch) => Some((Reader::Fetch(*fetch), false)),
             Request::Subscriber(track, id) => match FetchId::of_stream(stream) {
                 Some(fetch) => Some((Reader::Fetch(fetch), true)),
@@ -599,7 +466,7 @@ impl MoQRelay {
     }
 
     fn on_data(&mut self, key: RequestKey, item: TrackItem) {
-        match self.request(key) {
+        match self.peers.request(key) {
             Some(Request::Upstream(track)) => {
                 let track = *track;
                 self.on_live_item(track, key, item);
@@ -615,29 +482,11 @@ impl MoQRelay {
 
     // --- What goes to the sessions
 
-    fn poll_command(&mut self) -> Option<SessionMessage<Command>> {
-        self.commands.pop_front()
-    }
-
     fn poll_data(&mut self) -> Option<SessionMessage<TrackData>> {
         loop {
-            let session_id = *self.ready.first()?;
-            let session = self.peers.get_mut(&session_id);
-            let Some(session) = session.filter(|session| !session.is_full) else {
-                self.ready.remove(&session_id);
-                continue;
-            };
-            let mut refused = session.refused.iter();
-            if let Some((key, _)) = refused.find(|(_, (_, is_blocked))| !is_blocked) {
-                let key = *key;
-                if let Some((item, _)) = session.refused.remove(&key) {
-                    let data = TrackData::new(key.0, item);
-                    return Some(SessionMessage::new(session_id, data));
-                }
-            }
-            let Some(reader) = session.ready.first().copied() else {
-                self.ready.remove(&session_id);
-                continue;
+            let (session_id, reader) = match self.peers.poll_next()? {
+                Next::Again(data) => return Some(data),
+                Next::Read(session_id, reader) => (session_id, reader),
             };
             let data = match reader {
                 Reader::Subscriber(track, id) => self.read_subscriber(track, id),
@@ -645,11 +494,7 @@ impl MoQRelay {
             };
             match data {
                 Some(data) => return Some(SessionMessage::new(session_id, data)),
-                None => {
-                    if let Some(session) = self.peers.get_mut(&session_id) {
-                        session.ready.remove(&reader);
-                    }
-                }
+                None => self.peers.mark_read(session_id, reader),
             }
         }
     }
@@ -660,14 +505,14 @@ impl MoQRelay {
     /// If the session refuses it, that goes to [`action_failed`](Self::action_failed).
     pub fn poll_action(&mut self) -> Option<(SessionId, RelayAction)> {
         loop {
-            if let Some(command) = self.poll_command() {
+            if let Some(command) = self.peers.poll_command() {
                 return Some((command.session_id, RelayAction::Command(command.message)));
             }
             if let Some(data) = self.poll_data() {
                 return Some((data.session_id, RelayAction::Data(data.message)));
             }
             // Where the cache ends, looking for data leads to a FETCH.
-            if self.commands.is_empty() {
+            if !self.peers.has_commands() {
                 return None;
             }
         }
@@ -734,7 +579,8 @@ impl MoQRelay {
             | ControlMessage::PublishOk(_)
             | ControlMessage::TrackStatusOk(_)
             | ControlMessage::RequestUpdateOk(_) => {
-                self.answer(key, ControlMessage::RequestError(error.into()));
+                self.peers
+                    .answer(key, ControlMessage::RequestError(error.into()));
                 self.on_request_gone(session_id, request_id);
             }
             _ => {}
@@ -747,20 +593,9 @@ impl MoQRelay {
         let too_far_behind = Error::MoQPublishError(MoQPublishError::TooFarBehind);
         if error == too_far_behind
             && let Some(stream) = stream
-            && let Some(session) = self.peers.get_mut(&session_id)
         {
-            let is_begin = matches!(
-                data.item,
-                TrackItem::BeginSubgroup { .. }
-                    | TrackItem::BeginFill { .. }
-                    | TrackItem::BeginFetch { .. }
-            );
-            // It comes again: a new stream when the session has room, the rest when the stream
-            // has.
-            session.is_full |= is_begin;
-            session
-                .refused
-                .insert((data.request_id, stream), (data.item, !is_begin));
+            let is_begin = begins_stream(&data.item);
+            self.peers.refuse(key, stream, data.item);
             if !is_begin {
                 self.on_flow_control(key, stream, FlowControlState::Blocked);
             }
@@ -775,7 +610,7 @@ impl MoQRelay {
                     end,
                 },
                 Error::NotSupported(_),
-            ) => self.write_first(
+            ) => self.peers.write_first(
                 key,
                 TrackItem::EndOfUnknownRange {
                     data_stream_id,
@@ -785,7 +620,7 @@ impl MoQRelay {
             // And what draft 22 cannot.
             (TrackItem::PublishDone(mut done), Error::NotSupported(_)) => {
                 done.status_code = PublishDoneStatusCode::TRACK_ENDED;
-                self.write_first(key, TrackItem::PublishDone(done));
+                self.peers.write_first(key, TrackItem::PublishDone(done));
             }
             (item, _) => {
                 if let Some(data_stream_id) = stream {
@@ -793,7 +628,7 @@ impl MoQRelay {
                     self.on_delivery_cancelled(key, data_stream_id);
                     if !matches!(item, TrackItem::Reset { .. }) {
                         let code = ResetStreamErrorCode::INTERNAL_ERROR;
-                        self.write_first(
+                        self.peers.write_first(
                             key,
                             TrackItem::Reset {
                                 data_stream_id,
@@ -803,16 +638,6 @@ impl MoQRelay {
                     }
                 }
             }
-        }
-    }
-
-    /// Before anything else for this request.
-    fn write_first(&mut self, key: RequestKey, item: TrackItem) {
-        // Items without a stream need a name here, too.
-        let stream = item.data_stream_id().unwrap_or(DataStreamId::new(u64::MAX));
-        if let Some(session) = self.peers.get_mut(&key.0) {
-            session.refused.insert((key.1, stream), (item, false));
-            self.ready.insert(key.0);
         }
     }
 
@@ -849,10 +674,9 @@ impl MoQRelay {
     /// Asks the peers of all sessions to go. The sessions end when their requests have ended, or
     /// after the timeout.
     pub fn goaway(&mut self, goaway: &Goaway) {
-        for session_id in self.peers.keys() {
-            let command = Command::Goaway(goaway.clone());
-            self.commands
-                .push_back(SessionMessage::new(*session_id, command));
+        for session_id in self.peers.ids() {
+            self.peers
+                .command(session_id, Command::Goaway(goaway.clone()));
         }
     }
 }
@@ -897,7 +721,8 @@ impl sansio::Protocol<Timed<SessionMessage<TrackData>>, (), Timed<SessionMessage
     }
 
     fn poll_event(&mut self) -> Option<Self::Eout> {
-        self.poll_command()
+        self.peers
+            .poll_command()
             .map(|command| Timed::new(self.now(), command))
     }
 
@@ -913,7 +738,7 @@ impl sansio::Protocol<Timed<SessionMessage<TrackData>>, (), Timed<SessionMessage
 
     fn close(&mut self, now: Instant) -> Result<(), Error> {
         self.advance(now);
-        for session_id in self.peers.keys().copied().collect::<Vec<_>>() {
+        for session_id in self.peers.ids() {
             self.remove_session(session_id);
         }
         Ok(())

@@ -169,7 +169,9 @@ impl MoQRelay {
                 Some(range) => Some(range),
                 None => {
                     let reason = "nothing is published there";
-                    return self.reject(key, RequestErrorCode::INVALID_RANGE, reason);
+                    return self
+                        .peers
+                        .reject(key, RequestErrorCode::INVALID_RANGE, reason);
                 }
             },
             None => self.cached_range(&name, filter),
@@ -191,7 +193,7 @@ impl MoQRelay {
             is_done: false,
         };
         let id = FetchId(self.next_id());
-        self.set_request(key, Request::Fetch(id));
+        self.peers.set_request(key, Request::Fetch(id));
         self.start(id, state, params.fill_timeout);
     }
 
@@ -273,8 +275,9 @@ impl MoQRelay {
             cache.end_fetched(&state.name, id.0);
         }
         if let Some(upstream) = state.upstream {
-            self.remove_request(upstream.key);
-            self.command(upstream.key.0, cancelled(upstream.key.1));
+            self.peers.remove_request(upstream.key);
+            self.peers
+                .command(upstream.key.0, cancelled(upstream.key.1));
         }
         if let Target::Fill {
             track, subscriber, ..
@@ -328,7 +331,7 @@ impl MoQRelay {
         if let TrackItem::EndOfFetch { .. } | TrackItem::Reset { .. } = &item {
             let target = self.fetches.get(&id).map(|state| state.target);
             if let Some(Target::Fetch) = target {
-                self.remove_request(key);
+                self.peers.remove_request(key);
             }
             self.remove_fetch(id);
         }
@@ -410,7 +413,7 @@ impl MoQRelay {
 
     fn mark_fetch(&mut self, id: FetchId) {
         if let Some(state) = self.fetches.get(&id) {
-            self.mark_ready(state.key.0, Reader::Fetch(id));
+            self.peers.mark_ready(state.key.0, Reader::Fetch(id));
         }
     }
 
@@ -440,7 +443,7 @@ impl MoQRelay {
                 .map(|cache| cache.extensions(&name))
                 .unwrap_or_default(),
         };
-        self.answer(key, ControlMessage::FetchOk(answer));
+        self.peers.answer(key, ControlMessage::FetchOk(answer));
         self.mark_fetch(id);
     }
 
@@ -451,9 +454,9 @@ impl MoQRelay {
         };
         if !state.is_answered {
             let key = state.key;
-            self.remove_request(key);
+            self.peers.remove_request(key);
             self.remove_fetch(id);
-            return self.answer(key, ControlMessage::RequestError(error));
+            return self.peers.answer(key, ControlMessage::RequestError(error));
         }
         let code = match error.error_code {
             RequestErrorCode::MALFORMED_TRACK => ResetStreamErrorCode::MALFORMED_TRACK,
@@ -482,8 +485,9 @@ impl MoQRelay {
 
     fn drop_upstream(&mut self, upstream: Option<Upstream>) {
         if let Some(upstream) = upstream {
-            self.remove_request(upstream.key);
-            self.command(upstream.key.0, cancelled(upstream.key.1));
+            self.peers.remove_request(upstream.key);
+            self.peers
+                .command(upstream.key.0, cancelled(upstream.key.1));
         }
     }
 
@@ -524,7 +528,9 @@ impl MoQRelay {
         request.params.group_order = Some(state.order);
         let order = state.order;
         let what = Request::UpstreamFetch(id);
-        let request_id = self.send_request(publisher, what, ControlMessage::Fetch(request));
+        let request_id = self
+            .peers
+            .send_request(publisher, what, ControlMessage::Fetch(request));
         if let Some(state) = self.fetches.get_mut(&id) {
             state.upstream = Some(Upstream {
                 key: (publisher, request_id),
@@ -596,7 +602,7 @@ impl MoQRelay {
 
     /// Draft 18 can only ask for a range, so we first have to know where the track is.
     pub(super) fn on_fetch_not_supported(&mut self, key: RequestKey, error: Error) {
-        let Some(Request::UpstreamFetch(id)) = self.remove_request(key) else {
+        let Some(Request::UpstreamFetch(id)) = self.peers.remove_request(key) else {
             return;
         };
         let Some(state) = self.fetches.get_mut(&id) else {
@@ -640,7 +646,7 @@ impl MoQRelay {
     // --- From the publisher
 
     pub(super) fn on_fetch_ok(&mut self, key: RequestKey, ok: FetchOk) {
-        let Some(Request::UpstreamFetch(id)) = self.request(key).cloned() else {
+        let Some(Request::UpstreamFetch(id)) = self.peers.request(key).cloned() else {
             return;
         };
         let Some(state) = self.fetches.get_mut(&id) else {
@@ -657,8 +663,8 @@ impl MoQRelay {
             let Some(selected) = to_fetch_range(state.filter, Some(ok.end_location)) else {
                 let error = RequestError::new(RequestErrorCode::INVALID_RANGE, "nothing is there");
                 // Its data may be on the way, or even have to wait.
-                self.remove_request(key);
-                self.command(key.0, cancelled(key.1));
+                self.peers.remove_request(key);
+                self.peers.command(key.0, cancelled(key.1));
                 return self.on_upstream_fetch_failed(id, error);
             };
             let cursor = FetchCursor::new(selected, state.order);
@@ -791,7 +797,7 @@ impl MoQRelay {
                     _ => RequestErrorCode::INTERNAL_ERROR,
                 };
                 let error = RequestError::new(error_code, "the publisher has reset its stream");
-                self.remove_request(key);
+                self.peers.remove_request(key);
                 return self.on_upstream_fetch_failed(id, error);
             }
             _ => return,
@@ -835,7 +841,8 @@ impl MoQRelay {
                 true => FlowControlState::Blocked,
                 false => FlowControlState::Unblocked,
             };
-            self.command(session_id, Command::FlowControl { request_id, state });
+            self.peers
+                .command(session_id, Command::FlowControl { request_id, state });
         }
     }
 
@@ -844,7 +851,7 @@ impl MoQRelay {
             && let Some(upstream) = state.upstream.take()
         {
             // If FETCH_OK is still to come, nobody needs it.
-            self.remove_request(upstream.key);
+            self.peers.remove_request(upstream.key);
             if let Some(cache) = &mut self.cache
                 && let Some(state) = self.fetches.get(&id)
             {

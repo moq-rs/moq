@@ -47,13 +47,16 @@ impl MoQRelay {
         let namespace = request.track_namespace;
         if !self.is_allowed(&namespace) {
             let reason = "this namespace may not be published here";
-            return self.reject(key, RequestErrorCode::UNAUTHORIZED, reason);
+            return self
+                .peers
+                .reject(key, RequestErrorCode::UNAUTHORIZED, reason);
         }
-        self.answer(
+        self.peers.answer(
             key,
             ControlMessage::PublishNamespaceOk(PublishNamespaceOk::default()),
         );
-        self.set_request(key, Request::PublishNamespace(namespace.clone()));
+        self.peers
+            .set_request(key, Request::PublishNamespace(namespace.clone()));
         let publishers = self.publishers.entry(namespace.clone()).or_default();
         publishers.push(key);
         self.report_namespace(&namespace);
@@ -79,7 +82,9 @@ impl MoQRelay {
         for prefix in prefixes.map(|len| TrackNamespace::new(fields[..len].iter().cloned())) {
             let publishers = self.publishers.get(&prefix).into_iter().flatten().rev();
             for (session_id, _) in publishers {
-                if *session_id != asks && !found.contains(session_id) && self.is_usable(*session_id)
+                if *session_id != asks
+                    && !found.contains(session_id)
+                    && self.peers.is_usable(*session_id)
                 {
                     found.push(*session_id);
                 }
@@ -95,11 +100,11 @@ impl MoQRelay {
             prefix: request.track_namespace_prefix,
             reported: BTreeSet::new(),
         };
-        self.answer(
+        self.peers.answer(
             key,
             ControlMessage::SubscribeNamespaceOk(SubscribeNamespaceOk::default()),
         );
-        self.set_request(key, Request::SubscribeNamespace);
+        self.peers.set_request(key, Request::SubscribeNamespace);
         self.namespace_subscribers.insert(key, subscriber);
         self.report_all(key);
     }
@@ -110,7 +115,7 @@ impl MoQRelay {
         key: RequestKey,
         params: RequestUpdateParameters,
     ) {
-        self.answer(
+        self.peers.answer(
             update,
             ControlMessage::RequestUpdateOk(RequestUpdateOk::default()),
         );
@@ -171,7 +176,7 @@ impl MoQRelay {
             }
             ControlMessage::NamespaceDone(NamespaceDone::new(suffix))
         };
-        self.answer(key, message);
+        self.peers.answer(key, message);
     }
 
     // --- SUBSCRIBE_TRACKS
@@ -181,18 +186,18 @@ impl MoQRelay {
         let filters = filters.map_err(RequestError::from);
         let range_filters = match filters.and_then(|filters| self.check_filters(key, filters)) {
             Ok(range_filters) => range_filters,
-            Err(error) => return self.answer(key, ControlMessage::RequestError(error)),
+            Err(error) => return self.peers.answer(key, ControlMessage::RequestError(error)),
         };
         let subscriber = TracksSubscriber {
             prefix: request.track_namespace_prefix,
             forward: request.params.forward.unwrap_or(true),
             range_filters,
         };
-        self.answer(
+        self.peers.answer(
             key,
             ControlMessage::SubscribeTracksOk(SubscribeTracksOk::default()),
         );
-        self.set_request(key, Request::SubscribeTracks);
+        self.peers.set_request(key, Request::SubscribeTracks);
         self.tracks_subscribers.insert(key, subscriber);
         self.offer_all(key, None);
     }
@@ -212,9 +217,13 @@ impl MoQRelay {
         let range_filters = match updated.and_then(|()| self.check_filters(key, range_filters)) {
             Ok(range_filters) => range_filters,
             // The session ends the request then.
-            Err(error) => return self.answer(update, ControlMessage::RequestError(error)),
+            Err(error) => {
+                return self
+                    .peers
+                    .answer(update, ControlMessage::RequestError(error));
+            }
         };
-        self.answer(
+        self.peers.answer(
             update,
             ControlMessage::RequestUpdateOk(RequestUpdateOk::default()),
         );
@@ -295,7 +304,8 @@ impl MoQRelay {
         });
         if let Some((key, suffix)) = found {
             let blocked = PublishBlocked::new(suffix, name.track_name.clone());
-            self.answer(key, ControlMessage::PublishBlocked(blocked));
+            self.peers
+                .answer(key, ControlMessage::PublishBlocked(blocked));
         }
     }
 }

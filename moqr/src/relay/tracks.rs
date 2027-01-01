@@ -229,7 +229,7 @@ impl MoQRelay {
         let track_id = self.open_track(&request.full_track_name);
         let timeout = request.params.rendezvous_timeout.unwrap_or_default();
         let timeout = timeout.min(self.settings.max_rendezvous_timeout);
-        self.set_request(key, Request::Waiting(track_id));
+        self.peers.set_request(key, Request::Waiting(track_id));
         if let Some(track) = self.tracks.get_mut(&track_id) {
             track.waiting.push(Waiting { key, request });
             if track.upstream.is_none() && !self.subscribe_upstream(track_id) {
@@ -246,10 +246,12 @@ impl MoQRelay {
             if track_state.is_some_and(|track| track.refusal.is_some()) {
                 return; // There is a publisher, as for those who came before.
             }
-            self.remove_request(key);
+            self.peers.remove_request(key);
             self.on_waiting_gone(track, key);
             let reason = "nobody publishes this track";
-            return self.reject(key, RequestErrorCode::DOES_NOT_EXIST, reason);
+            return self
+                .peers
+                .reject(key, RequestErrorCode::DOES_NOT_EXIST, reason);
         }
         let at = self.now().checked_add(timeout);
         self.timers
@@ -258,13 +260,13 @@ impl MoQRelay {
 
     pub(super) fn on_rendezvous_timeout(&mut self, track: TrackId, key: RequestKey) {
         let is_waiting = |track: &Track| track.upstream.is_none();
-        if self.request(key) == Some(&Request::Waiting(track))
+        if self.peers.request(key) == Some(&Request::Waiting(track))
             && self.tracks.get(&track).is_some_and(is_waiting)
         {
-            self.remove_request(key);
+            self.peers.remove_request(key);
             self.on_waiting_gone(track, key);
             let reason = "nobody has published this track in time";
-            self.reject(key, RequestErrorCode::TIMEOUT, reason);
+            self.peers.reject(key, RequestErrorCode::TIMEOUT, reason);
         }
     }
 
@@ -337,8 +339,8 @@ impl MoQRelay {
         let (id, ok) = match forwarder.add_subscriber(request) {
             Ok(added) => added,
             Err(error) => {
-                self.remove_request(key);
-                return self.answer(key, ControlMessage::RequestError(error));
+                self.peers.remove_request(key);
+                return self.peers.answer(key, ControlMessage::RequestError(error));
             }
         };
         let largest = ok.largest;
@@ -350,8 +352,9 @@ impl MoQRelay {
             filter: params.filter.unwrap_or(LocationFilter::None),
         };
         track.subscribers.insert(id, subscriber);
-        self.set_request(key, Request::Subscriber(track_id, id));
-        self.answer(key, ControlMessage::SubscribeOk(ok));
+        self.peers
+            .set_request(key, Request::Subscriber(track_id, id));
+        self.peers.answer(key, ControlMessage::SubscribeOk(ok));
         if let Some(group) = params.new_group_request {
             self.request_new_group(track_id, group);
         }
@@ -415,13 +418,13 @@ impl MoQRelay {
         let ok = match forwarder.request_update(id, params) {
             Ok(ok) => ok,
             // The session ends the subscription then, and says so.
-            Err(error) => return self.answer(key, ControlMessage::RequestError(error)),
+            Err(error) => return self.peers.answer(key, ControlMessage::RequestError(error)),
         };
         if let (Some(filter), Some(subscriber)) = (params.filter, track.subscribers.get_mut(&id)) {
             subscriber.filter = filter;
         }
         let largest = ok.largest;
-        self.answer(key, ControlMessage::RequestUpdateOk(ok));
+        self.peers.answer(key, ControlMessage::RequestUpdateOk(ok));
         if let Some(group) = params.new_group_request {
             self.request_new_group(track_id, group);
         }
@@ -476,7 +479,7 @@ impl MoQRelay {
         subscriber: &TracksSubscriber,
     ) {
         let session_id = for_request.0;
-        let is_usable = self.is_usable(session_id) && self.selects(subscriber, track_id);
+        let is_usable = self.peers.is_usable(session_id) && self.selects(subscriber, track_id);
         let Some(track) = self.tracks.get_mut(&track_id) else {
             return;
         };
@@ -506,7 +509,9 @@ impl MoQRelay {
             request.params.forward = Some(false);
         }
         let what = Request::Subscriber(track_id, id);
-        let request_id = self.send_request(session_id, what, ControlMessage::Publish(request));
+        let request_id =
+            self.peers
+                .send_request(session_id, what, ControlMessage::Publish(request));
         if let Some(track) = self.tracks.get_mut(&track_id) {
             let subscriber = Subscriber {
                 key: (session_id, request_id),
@@ -525,14 +530,14 @@ impl MoQRelay {
     }
 
     pub(super) fn on_publish_ok(&mut self, key: RequestKey, ok: PublishOk) {
-        let Some(Request::Subscriber(track_id, id)) = self.request(key).cloned() else {
+        let Some(Request::Subscriber(track_id, id)) = self.peers.request(key).cloned() else {
             return;
         };
         let Some(forwarder) = self.forwarder(track_id) else {
             return;
         };
         if forwarder.publish_ok(id, &ok).is_err() {
-            self.command(key.0, cancelled(key.1));
+            self.peers.command(key.0, cancelled(key.1));
             return self.on_request_gone(key.0, key.1);
         }
         if let Some(group) = ok.params.new_group_request {
@@ -564,7 +569,7 @@ impl MoQRelay {
                         data_stream_id: *data_stream_id,
                         at,
                     };
-                    self.command(key.0, command);
+                    self.peers.command(key.0, command);
                 }
                 self.arm_track(track_id);
                 return Some(TrackData::new(key.1, item));
@@ -576,7 +581,7 @@ impl MoQRelay {
             return None;
         }
         track.subscribers.remove(&id);
-        self.remove_request(key);
+        self.peers.remove_request(key);
         self.after_track(track_id);
         Some(TrackData::new(key.1, TrackItem::PublishDone(done)))
     }
@@ -611,13 +616,8 @@ impl MoQRelay {
             return;
         };
         for (id, subscriber) in &track.subscribers {
-            let session_id = subscriber.key.0;
-            if let Some(session) = self.peers.get_mut(&session_id) {
-                session.ready.insert(Reader::Subscriber(track_id, *id));
-                if !session.is_full {
-                    self.ready.insert(session_id);
-                }
-            }
+            let reader = Reader::Subscriber(track_id, *id);
+            self.peers.mark_ready(subscriber.key.0, reader);
         }
     }
 
@@ -660,7 +660,9 @@ impl MoQRelay {
             .max();
         request.params.new_group_request = new_group;
         let what = Request::Upstream(track_id);
-        let request_id = self.send_request(publisher, what, ControlMessage::Subscribe(request));
+        let request_id =
+            self.peers
+                .send_request(publisher, what, ControlMessage::Subscribe(request));
         if let Some(track) = self.tracks.get_mut(&track_id) {
             track.upstream = Some(Upstream {
                 key: (publisher, request_id),
@@ -726,7 +728,7 @@ impl MoQRelay {
     }
 
     pub(super) fn on_subscribe_ok(&mut self, key: RequestKey, ok: SubscribeOk) {
-        let Some(Request::Upstream(track_id)) = self.request(key).cloned() else {
+        let Some(Request::Upstream(track_id)) = self.peers.request(key).cloned() else {
             return;
         };
         self.establish(track_id, ok.largest, ok.extensions);
@@ -802,7 +804,9 @@ impl MoQRelay {
         let name = request.full_track_name.clone();
         if !self.is_allowed(&name.track_namespace) {
             let reason = "this namespace may not be published here";
-            return self.reject(key, RequestErrorCode::UNAUTHORIZED, reason);
+            return self
+                .peers
+                .reject(key, RequestErrorCode::UNAUTHORIZED, reason);
         }
         let track_id = self.open_track(&name);
         let proposed = request.params.forward.unwrap_or(true);
@@ -824,16 +828,16 @@ impl MoQRelay {
             held: ItemQueue::default(),
         });
         if let Some(old) = old {
-            self.remove_request(old.key);
-            self.command(old.key.0, cancelled(old.key.1));
+            self.peers.remove_request(old.key);
+            self.peers.command(old.key.0, cancelled(old.key.1));
         }
         let mut ok = PublishOk::default();
         if proposed && !forward {
             ok.params.forward = Some(false);
         }
         self.forget_refusal(track_id);
-        self.set_request(key, Request::Upstream(track_id));
-        self.answer(key, ControlMessage::PublishOk(ok));
+        self.peers.set_request(key, Request::Upstream(track_id));
+        self.peers.answer(key, ControlMessage::PublishOk(ok));
         self.establish(track_id, request.largest, request.extensions);
         // First those who have asked for this track, so that they do not get it twice.
         self.serve_waiting(track_id);
@@ -894,13 +898,14 @@ impl MoQRelay {
         for Waiting { key, .. } in waiting {
             self.timers
                 .arm(TimerId::Rendezvous(track_id, key.0, key.1), None);
-            self.remove_request(key);
-            self.answer(key, ControlMessage::RequestError(error.clone()));
+            self.peers.remove_request(key);
+            self.peers
+                .answer(key, ControlMessage::RequestError(error.clone()));
         }
         for update in updates {
             // It changes nothing any more.
             let ok = ControlMessage::RequestUpdateOk(RequestUpdateOk::default());
-            self.answer(update.key, ok);
+            self.peers.answer(update.key, ok);
         }
         self.after_track(track_id);
         self.retry_live_fetches(&name);
@@ -921,8 +926,8 @@ impl MoQRelay {
                 request_id,
                 code: Some(ResetStreamErrorCode::MALFORMED_TRACK),
             };
-            self.remove_request((session_id, request_id));
-            self.command(session_id, command);
+            self.peers.remove_request((session_id, request_id));
+            self.peers.command(session_id, command);
         }
         if let Some(track) = self.tracks.get_mut(&track_id) {
             track.upstream = None;
@@ -952,8 +957,8 @@ impl MoQRelay {
             if let Some(cache) = &mut self.cache {
                 cache.end_live(&track.name);
             }
-            self.remove_request(key);
-            return self.command(key.0, cancelled(key.1));
+            self.peers.remove_request(key);
+            return self.peers.command(key.0, cancelled(key.1));
         }
         let new_group = upstream.new_group;
         let is_changed = upstream.forward != is_wanted || new_group.is_some();
@@ -967,7 +972,9 @@ impl MoQRelay {
         upstream.forward = is_wanted;
         let is_resuming = params.forward == Some(true);
         let update = ControlMessage::RequestUpdate(RequestUpdate::new(key.1, params));
-        let update_id = self.send_request(key.0, Request::UpstreamUpdate(track_id), update);
+        let update_id = self
+            .peers
+            .send_request(key.0, Request::UpstreamUpdate(track_id), update);
         if let Some(track) = self.tracks.get_mut(&track_id)
             && let Some(upstream) = &mut track.upstream
         {
@@ -976,7 +983,7 @@ impl MoQRelay {
     }
 
     pub(super) fn on_upstream_updated(&mut self, key: RequestKey, ok: Option<RequestUpdateOk>) {
-        if let Some(Request::UpstreamUpdate(track)) = self.remove_request(key) {
+        if let Some(Request::UpstreamUpdate(track)) = self.peers.remove_request(key) {
             self.on_update_answered(track, key, ok);
         }
     }
@@ -989,12 +996,12 @@ impl MoQRelay {
         request: RequestKey,
         error: &moqp::Error,
     ) {
-        let Some(Request::UpstreamUpdate(track)) = self.remove_request(update) else {
+        let Some(Request::UpstreamUpdate(track)) = self.peers.remove_request(update) else {
             return;
         };
-        if self.request(request) == Some(&Request::Upstream(track)) {
-            self.remove_request(request);
-            self.command(request.0, cancelled(request.1));
+        if self.peers.request(request) == Some(&Request::Upstream(track)) {
+            self.peers.remove_request(request);
+            self.peers.command(request.0, cancelled(request.1));
             let reason = format!("the publisher cannot be asked for more: {error}");
             self.on_upstream_lost(track, request, &reason);
         }
@@ -1066,7 +1073,7 @@ impl MoQRelay {
         for item in items {
             // It ends if the track turns out to be malformed.
             if let Some(key) = key
-                && self.request(key) == Some(&Request::Upstream(track_id))
+                && self.peers.request(key) == Some(&Request::Upstream(track_id))
             {
                 self.on_live_item(track_id, key, item);
             }
@@ -1076,7 +1083,7 @@ impl MoQRelay {
     pub(super) fn on_live_item(&mut self, track_id: TrackId, key: RequestKey, item: TrackItem) {
         let now = self.now();
         if let TrackItem::PublishDone(done) = item {
-            self.remove_request(key);
+            self.peers.remove_request(key);
             return self.on_upstream_done(track_id, key, done);
         }
         if self.hold(track_id, key, &item) {
@@ -1138,8 +1145,7 @@ impl MoQRelay {
                     data_stream_id,
                     at: now,
                 };
-                self.commands
-                    .push_back(super::SessionMessage::new(session_id, command));
+                self.peers.command(session_id, command);
             }
         }
         self.mark_readers(track_id);
@@ -1162,14 +1168,15 @@ impl MoQRelay {
             let mut ok = TrackStatusOk::default();
             ok.largest = forwarder.largest();
             ok.track_properties = forwarder.extensions().clone();
-            return self.answer(key, ControlMessage::TrackStatusOk(ok));
+            return self.peers.answer(key, ControlMessage::TrackStatusOk(ok));
         }
-        self.set_request(key, Request::TrackStatus);
+        self.peers.set_request(key, Request::TrackStatus);
         let status = StatusFor::Request(key);
         if !self.ask_status(&request.full_track_name, key.0, status) {
-            self.remove_request(key);
+            self.peers.remove_request(key);
             let reason = "nobody publishes this track";
-            self.reject(key, RequestErrorCode::DOES_NOT_EXIST, reason);
+            self.peers
+                .reject(key, RequestErrorCode::DOES_NOT_EXIST, reason);
         }
     }
 
@@ -1185,7 +1192,8 @@ impl MoQRelay {
         };
         let request = TrackStatus::new(name.clone());
         let what = Request::UpstreamStatus(status);
-        self.send_request(*publisher, what, ControlMessage::TrackStatus(request));
+        self.peers
+            .send_request(*publisher, what, ControlMessage::TrackStatus(request));
         true
     }
 
@@ -1198,7 +1206,7 @@ impl MoQRelay {
         let track = self.track_named(name);
         let upstream = track.and_then(|(_, track)| track.upstream.as_ref());
         let first = upstream.map(|upstream| upstream.key.0);
-        let first = first.filter(|id| *id != asks && self.is_usable(*id));
+        let first = first.filter(|id| *id != asks && self.peers.is_usable(*id));
         let mut publishers = self.publishers_of(name, asks);
         publishers.retain(|id| Some(*id) != first);
         first.into_iter().chain(publishers).collect()
@@ -1209,7 +1217,7 @@ impl MoQRelay {
         key: RequestKey,
         answer: Result<TrackStatusOk, RequestError>,
     ) {
-        if let Some(Request::UpstreamStatus(status)) = self.remove_request(key) {
+        if let Some(Request::UpstreamStatus(status)) = self.peers.remove_request(key) {
             self.on_status(status, key.0, answer);
         }
     }
@@ -1222,12 +1230,12 @@ impl MoQRelay {
     ) {
         match status {
             StatusFor::Request(request) => {
-                if self.remove_request(request) != Some(Request::TrackStatus) {
+                if self.peers.remove_request(request) != Some(Request::TrackStatus) {
                     return; // It has gone.
                 }
                 let answer =
                     answer.map_or_else(ControlMessage::RequestError, ControlMessage::TrackStatusOk);
-                self.answer(request, answer);
+                self.peers.answer(request, answer);
             }
             StatusFor::Fetch(fetch) => self.on_fetch_status(fetch, publisher, answer),
         }
@@ -1259,7 +1267,8 @@ impl MoQRelay {
         if let Some(subscriber) = self.subscriber_mut(track, id) {
             subscriber.fills = subscriber.fills.saturating_sub(1);
             let session_id = subscriber.key.0;
-            self.mark_ready(session_id, Reader::Subscriber(track, id));
+            self.peers
+                .mark_ready(session_id, Reader::Subscriber(track, id));
         }
     }
 }
