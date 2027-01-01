@@ -122,6 +122,12 @@ impl Track {
         self.upstream.as_ref().map_or(0, |it| it.held.bytes())
     }
 
+    #[cfg(test)]
+    pub(super) fn counted_held_bytes(&self) -> usize {
+        let upstream = self.upstream.as_ref();
+        upstream.map_or(0, |it| it.held.counted_bytes())
+    }
+
     fn is_wanted(&self) -> bool {
         self.waiting.iter().any(|w| wants_data(&w.request))
             || !self.waiting_updates.is_empty()

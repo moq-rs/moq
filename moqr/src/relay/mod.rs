@@ -281,6 +281,16 @@ impl MoQRelay {
         tracks + fetches + held
     }
 
+    /// The same, from the items themselves.
+    #[cfg(test)]
+    pub(crate) fn counted_bytes(&self) -> usize {
+        let forwarders = self.tracks.values().flat_map(|track| &track.forwarder);
+        let tracks: usize = forwarders.map(|forwarder| forwarder.counted_bytes()).sum();
+        let fetches: usize = self.fetches.values().map(FetchState::counted_bytes).sum();
+        let held: usize = self.tracks.values().map(Track::counted_held_bytes).sum();
+        tracks + fetches + held
+    }
+
     /// What it still remembers. For tests: nothing may be left when all sessions have gone.
     #[cfg(test)]
     pub(crate) fn leftovers(&self) -> Vec<(&'static str, usize)> {

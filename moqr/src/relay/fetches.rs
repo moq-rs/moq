@@ -101,6 +101,12 @@ impl FetchState {
         self.queue.bytes() + early.map_or(0, ItemQueue::bytes)
     }
 
+    #[cfg(test)]
+    pub(super) fn counted_bytes(&self) -> usize {
+        let early = self.upstream.as_ref().map(|upstream| &upstream.early);
+        self.queue.counted_bytes() + early.map_or(0, ItemQueue::counted_bytes)
+    }
+
     /// Nobody can tell about these.
     fn give_up_range(&mut self, id: FetchId, part: SubscribeRange, why: GivenUp) {
         let data_stream_id = id.stream();

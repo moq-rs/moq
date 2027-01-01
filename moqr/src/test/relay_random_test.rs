@@ -339,10 +339,14 @@ impl World {
                     }
                     Some(range) => {
                         let ok = FetchOk::new(range.end, false);
+                        let early = self.random.below(40).saturating_sub(20);
+                        self.net.delay_answers(link, early > 0);
                         let sent = self.net.try_send(link, id, M::FetchOk(ok));
                         if sent.is_ok() {
                             self.begin_fetch(link, id, track, range, order);
+                            self.write_early(link, id, early);
                         }
+                        self.net.delay_answers(link, false);
                         sent
                     }
                 }
@@ -388,6 +392,29 @@ impl World {
             });
         }
         self.clients[link].writing.push((id, items));
+    }
+
+    /// Data of the last FETCH that overtakes its answer. The answer may also come too late, or
+    /// never.
+    fn write_early(&mut self, link: usize, id: RequestId, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let last = self.clients[link].writing.len() - 1;
+        self.write_fetch(link, last, count);
+        if self.is_calm {
+            return;
+        }
+        match self.random.below(6) {
+            0 => {
+                let _ = self.net.try_cancel(link, id);
+                self.clients[link]
+                    .writing
+                    .retain(|(writing, _)| *writing != id);
+            }
+            1 => self.net.wait(Duration::from_millis(200)),
+            _ => {}
+        }
     }
 
     /// Goes on with one FETCH. `true`: something has moved.
@@ -931,6 +958,7 @@ fn whatever_happens_the_right_objects_arrive() {
             }
             world.settle();
             world.check();
+            assert_eq!(world.net.relay.buffered_bytes(), 0, "nobody waits");
             world.net.finish();
         };
         if let Err(panic) = std::panic::catch_unwind(run) {

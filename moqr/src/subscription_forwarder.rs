@@ -397,6 +397,13 @@ impl MoQSubscriptionForwarder {
         self.bytes
     }
 
+    /// The same, from the items themselves.
+    #[cfg(test)]
+    pub(crate) fn counted_bytes(&self) -> usize {
+        let items = self.subgroups.values().flat_map(|it| &it.items);
+        items.map(|entry| entry.item.buffered_size()).sum()
+    }
+
     /// Returns whether there are no subscribers.
     pub fn is_empty(&self) -> bool {
         self.subscribers.is_empty()
