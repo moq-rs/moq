@@ -14,7 +14,7 @@ use moqt::proto::{
     BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, SubgroupIdFormat,
     SubscribeOk, SubscribeRequest, TrackItem, Version,
 };
-use moqt::{Config, Error, MoQSession, Request, Runtime, SubscriptionHandle, Transport};
+use moqt::{Config, Error, MoQTSession, Request, Runtime, SubscriptionHandle, Transport};
 use rstest::rstest;
 
 use super::handle_tests::join;
@@ -33,7 +33,7 @@ const fn ms(ms: u64) -> Duration {
 }
 
 /// Answers each subscription with one large object.
-pub async fn publish(session: MoQSession) {
+pub async fn publish(session: MoQTSession) {
     while let Ok(Some(request)) = session.next_request().await {
         let Request::Subscribe(request) = request else {
             panic!("{request:?}");
@@ -67,7 +67,7 @@ async fn receive(mut subscription: SubscriptionHandle) {
 }
 
 /// The simulation, and the session of the client. The one of the server publishes.
-fn start(options: &Options) -> (Simulation, MoQSession) {
+fn start(options: &Options) -> (Simulation, MoQTSession) {
     let simulation = Simulation::new(options);
     let (client, server) = simulation.sessions();
     simulation.runtime.spawn(Box::pin(publish(server)));
@@ -356,7 +356,7 @@ fn several_tasks_accept() {
         runtime.spawn(Box::pin(async move {
             while let Some(connection) = server.accept().await {
                 accepted.fetch_add(1, Ordering::Relaxed);
-                let session = MoQSession::accept(same.clone(), connection, Config::default());
+                let session = MoQTSession::accept(same.clone(), connection, Config::default());
                 publish(session.await.unwrap()).await;
             }
         }));

@@ -1,4 +1,4 @@
-//! `MoQRelaySession` under a real relay, on `tokio`, with real sockets and the real clock. The
+//! `MoQTSession<Relay>` under a real relay, on `tokio`, with real sockets and the real clock. The
 //! clients are sessions as any application has them.
 
 // One range is not the numbers in it.
@@ -28,8 +28,8 @@ use moqt::proto::{
     encode_properties,
 };
 use moqt::{
-    Config, Error, MoQRelaySession, MoQSession, NamespaceEvent, PublishNamespaceHandle, Request,
-    Runtime, SubscriptionHandle, TokioRuntime, TrackPublisher, Transport,
+    Config, Error, MoQTSession, NamespaceEvent, PublishNamespaceHandle, Request, Runtime,
+    SubscriptionHandle, TokioRuntime, TrackPublisher, Transport, mode,
 };
 use tokio::sync::Semaphore;
 use tokio::time::{sleep, timeout};
@@ -77,7 +77,8 @@ impl Net {
             while let Some(connection) = poll_fn(|cx| transport.poll_accept(cx)).await {
                 let (relay, config) = (everybody.clone(), config.clone());
                 tokio::spawn(async move {
-                    let session = MoQRelaySession::accept(runtime(), connection, config).await?;
+                    let session =
+                        MoQTSession::<mode::Relay>::accept(runtime(), connection, config).await?;
                     relay.run(session).await
                 });
             }
@@ -90,15 +91,15 @@ impl Net {
         }
     }
 
-    async fn connect(&self, version: Version) -> MoQSession {
+    async fn connect(&self, version: Version) -> MoQTSession {
         self.connect_with(version, Config::default()).await
     }
 
-    async fn connect_with(&self, version: Version, config: Config) -> MoQSession {
+    async fn connect_with(&self, version: Version, config: Config) -> MoQTSession {
         let client = self.certificate.client(self.client, runtime(), version);
         let addr = self.server.local_addr().unwrap();
         let uri = format!("moqt://{addr}");
-        let session = MoQSession::connect(runtime(), &*client, addr, &uri, config).await;
+        let session = MoQTSession::connect(runtime(), &*client, addr, &uri, config).await;
         let session = session.unwrap();
         assert_eq!(session.version(), version);
         session
@@ -114,7 +115,7 @@ impl Net {
     }
 }
 
-async fn publish_live(session: &MoQSession) -> PublishNamespaceHandle {
+async fn publish_live(session: &MoQTSession) -> PublishNamespaceHandle {
     let request = PublishNamespace::new(live());
     session.publish_namespace(request).await.unwrap()
 }
@@ -199,7 +200,7 @@ async fn late_subscribers_miss_nothing(client: Kind, server: Kind) {
     .await;
 }
 
-async fn fetch(session: &MoQSession, filter: LocationFilter) -> Collector {
+async fn fetch(session: &MoQTSession, filter: LocationFilter) -> Collector {
     let mut fetch = Fetch::new(full_track_name("a"));
     fetch.params.filter = Some(filter);
     let mut fetch = session.fetch(fetch).unwrap();
@@ -249,7 +250,7 @@ async fn old_objects_come_from_the_cache_or_the_publisher(client: Kind, server: 
     .await;
 }
 
-async fn next_publish(session: &MoQSession) -> SubscriptionHandle {
+async fn next_publish(session: &MoQTSession) -> SubscriptionHandle {
     match session.next_request().await.unwrap().unwrap() {
         Request::Publish(request) => {
             assert_eq!(request.full_track_name, full_track_name("a"));
@@ -711,7 +712,8 @@ async fn a_client_that_is_turned_away(client: Kind, server: Kind) {
             let turn_away = async {
                 let connection = poll_fn(|cx| server.poll_accept(cx)).await.unwrap();
                 let config = Config::default();
-                let session = MoQRelaySession::accept(runtime(), connection, config).await;
+                let session =
+                    MoQTSession::<mode::Relay>::accept(runtime(), connection, config).await;
                 let session = session.unwrap();
                 sleep(Duration::from_millis(100)).await;
                 let code = SessionCloseErrorCode::INVALID_PATH;
@@ -720,7 +722,7 @@ async fn a_client_that_is_turned_away(client: Kind, server: Kind) {
             let ask = async {
                 let uri = format!("moqt://{addr}");
                 let config = Config::default();
-                let session = MoQSession::connect(runtime(), &*client, addr, &uri, config).await;
+                let session = MoQTSession::connect(runtime(), &*client, addr, &uri, config).await;
                 let request = SubscribeNamespace::new(live());
                 session.unwrap().subscribe_namespace(request).await
             };

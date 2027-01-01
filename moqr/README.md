@@ -48,7 +48,7 @@ sansio = "2"
 ## In a program
 
 The sessions come from [`moqp`](https://crates.io/crates/moqp), or from
-[`moqt`](https://crates.io/crates/moqt) as `MoQRelaySession`. The relay takes what all of them have to say,
+[`moqt`](https://crates.io/crates/moqt) as `MoQTSession<Relay>`. The relay takes what all of them have to say,
 and tells them what to do. Each message has the ID of its session in front:
 
 | Method | What for |

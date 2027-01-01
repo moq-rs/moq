@@ -24,7 +24,7 @@ use moqt::proto::{
     SubscribeOk, SubscribeRequest, SubscribeTracks, TrackNamespace, TrackStatus, TrackStatusOk,
     Version, encode_properties, property, to_fetch_range,
 };
-use moqt::{Error, MoQSession, NamespaceEvent, NamespacePublishHandle, Request, TrackPublisher};
+use moqt::{Error, MoQTSession, NamespaceEvent, NamespacePublishHandle, Request, TrackPublisher};
 use rstest::rstest;
 use tokio::sync::mpsc;
 
@@ -72,7 +72,7 @@ fn start_with(
 }
 
 /// QUICHE as the server.
-async fn serve(version: Version, mode: Mode, args: &[&str]) -> Result<(Peer, MoQSession)> {
+async fn serve(version: Version, mode: Mode, args: &[&str]) -> Result<(Peer, MoQTSession)> {
     let (peer, session) = serve_with(&[version], &[version], mode, args).await?;
     Ok((peer, session?))
 }
@@ -82,7 +82,7 @@ async fn serve_with(
     ours: &[Version],
     mode: Mode,
     args: &[&str],
-) -> Result<(Peer, Result<MoQSession>)> {
+) -> Result<(Peer, Result<MoQTSession>)> {
     let (port, certificate) = (free_port()?, Certificate::new()?);
     let cert = format!("--certificate_file={}", certificate.cert.display());
     let key = format!("--key_file={}", certificate.key.display());
@@ -102,7 +102,7 @@ fn subscribe_request(version: Version) -> SubscribeRequest {
     request
 }
 
-async fn accept_subscribe(session: &MoQSession) -> Result<TrackPublisher> {
+async fn accept_subscribe(session: &MoQTSession) -> Result<TrackPublisher> {
     let request = session.next_request().await?;
     let Some(Request::Subscribe(request)) = request else {
         anyhow::bail!("not a SUBSCRIBE: {request:?}");
@@ -1426,7 +1426,7 @@ async fn quiche_subscribes_to_namespaces(
     .await
 }
 
-async fn accept_subscribe_namespace(session: &MoQSession) -> Result<NamespacePublishHandle> {
+async fn accept_subscribe_namespace(session: &MoQTSession) -> Result<NamespacePublishHandle> {
     let request = session.next_request().await?;
     let Some(Request::SubscribeNamespace(request)) = request else {
         anyhow::bail!("not a SUBSCRIBE_NAMESPACE: {request:?}");

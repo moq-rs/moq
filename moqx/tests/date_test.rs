@@ -14,7 +14,7 @@ use moqt::proto::{
 };
 use moqt::transport::quic::quinn::rustls::{self, pki_types};
 use moqt::transport::quic::quinn::{QuinnTransport, server_config, transport_config};
-use moqt::{Config, MoQSession, Request, SubscriptionHandle, Transport, default_runtime};
+use moqt::{Config, MoQTSession, Request, SubscriptionHandle, Transport, default_runtime};
 use pki_types::pem::PemObject;
 use pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -220,7 +220,7 @@ async fn next_object(subscription: &mut SubscriptionHandle) -> AbsoluteLocation 
 async fn relay(transport: QuinnTransport, version: Version) {
     let connection = transport.accept().await.unwrap();
     let runtime = default_runtime().unwrap();
-    let session = MoQSession::accept(runtime, connection, Config::default());
+    let session = MoQTSession::accept(runtime, connection, Config::default());
     let session = session.await.unwrap();
     assert_eq!(session.peer_setup().path.as_deref(), Some("/live"));
     assert_eq!(session.version(), version);

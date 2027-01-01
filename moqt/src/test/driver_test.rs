@@ -14,7 +14,7 @@ use moqp::{
 use super::mock_test::{MockRuntime, Wakes};
 use crate::driver::{INPUTS, MoQDriver, ROUNDS};
 use crate::session::Config;
-use crate::session::state::{Handle, MoQSessionRef};
+use crate::session::state::{FrontEnd, Handle, MoQTSessionRef};
 use crate::{Connected, Connection, TransportError};
 
 #[derive(Debug, Default)]
@@ -72,7 +72,10 @@ impl Connection for ScriptedConnection {
 
 fn start(script: Script) -> (Arc<Mutex<Script>>, MoQDriver, Handle) {
     let script = Arc::new(Mutex::new(script));
-    let inner = Arc::new(MoQSessionRef::new(MockRuntime::new(), 1000));
+    let inner = Arc::new(MoQTSessionRef::new(
+        MockRuntime::new(),
+        FrontEnd::handles(1000),
+    ));
     let handle = Handle::new(inner.clone());
     let connection = Box::new(ScriptedConnection(script.clone()));
     let driver = MoQDriver::new(inner, connection, Role::Client, Config::default());

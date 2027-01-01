@@ -20,12 +20,12 @@ use rstest::rstest;
 use sansio::Protocol;
 
 use super::mock_test::{MockRuntime, Wakes, now_or_never};
+use crate::mode::{self, Mode};
 use crate::session::handles::Handles;
-use crate::session::state::{Handle, MoQSessionRef, SessionState};
+use crate::session::state::{FrontEnd, Handle, MoQTSessionRef, SessionState};
 use crate::session::{
-    Config, IncomingRequest, MoQRelaySession, MoQSession, NamespaceEvent, NamespacePublishHandle,
-    Request, SessionOutput, StreamPublisher, SubscribeNamespaceHandle, SubscriptionHandle,
-    TrackPublisher,
+    Config, IncomingRequest, MoQTSession, NamespaceEvent, NamespacePublishHandle, Request,
+    SessionOutput, StreamPublisher, SubscribeNamespaceHandle, SubscriptionHandle, TrackPublisher,
 };
 use crate::{Error, Runtime};
 
@@ -36,7 +36,7 @@ const REQUEST_ERROR: u8 = 0x05;
 const CANCELLED: ResetStreamErrorCode = ResetStreamErrorCode::CANCELLED;
 
 struct Side {
-    inner: Arc<MoQSessionRef>,
+    inner: Arc<MoQTSessionRef>,
     /// By stream: how much the transport has got, and whether that was all.
     written: BTreeMap<StreamId, (u64, bool)>,
     closed: Option<SessionCloseErrorCode>,
@@ -60,13 +60,25 @@ fn other(stream_id: StreamId) -> StreamId {
 }
 
 impl Pair {
-    fn new(version: Version, config: &Config) -> (Self, MoQSession, MoQSession) {
+    fn new(version: Version, config: &Config) -> (Self, MoQTSession, MoQTSession) {
+        Self::with_modes(version, config)
+    }
+
+    /// Those of the client and of the server.
+    fn with_modes<C: Mode, S: Mode>(
+        version: Version,
+        config: &Config,
+    ) -> (Self, MoQTSession<C>, MoQTSession<S>) {
         let runtime = MockRuntime::new();
-        let sides = [Role::Client, Role::Server].map(|role| {
+        let sides = [(Role::Client, C::IS_RAW), (Role::Server, S::IS_RAW)].map(|(role, is_raw)| {
             let quic = TransportType::Quic;
             let core = config.begin(runtime.now(), version, role, quic).unwrap();
-            let max_items = config.subscription_receive;
-            let inner = Arc::new(MoQSessionRef::new(runtime.clone(), max_items));
+            let front = if is_raw {
+                FrontEnd::raw()
+            } else {
+                FrontEnd::handles(config.subscription_receive)
+            };
+            let inner = Arc::new(MoQTSessionRef::new(runtime.clone(), front));
             let handle = Handle::new(inner.clone());
             inner.with(|state| state.begin(core, None));
             let side = Side {
@@ -88,16 +100,13 @@ impl Pair {
             pair.input(side, TransportInput::BidiStreamCredit { additional });
         }
         pair.run();
-        let [client, server] = [client_handle, server_handle].map(|handle| {
+        let begun = |handle: Handle| {
             let begun = std::future::poll_fn(|_| handle.with(|state| state.poll_begun()));
             let (setup, version) = now_or_never(begun).unwrap();
-            MoQSession {
-                handle,
-                setup,
-                version,
-            }
-        });
-        (pair, client, server)
+            (handle, setup, version)
+        };
+        let client = MoQTSession::new(begun(client_handle));
+        (pair, client, MoQTSession::new(begun(server_handle)))
     }
 
     fn input(&self, side: usize, input: TransportInput) {
@@ -201,7 +210,7 @@ fn wants(name: &'static str) -> SubscribeRequest {
     SubscribeRequest::new(FullTrackName::new(TrackNamespace::new(["test"]), name))
 }
 
-fn next_subscribe(session: &MoQSession) -> IncomingRequest<SubscribeRequest> {
+fn next_subscribe(session: &MoQTSession) -> IncomingRequest<SubscribeRequest> {
     match now_or_never(session.next_request()).unwrap().unwrap() {
         Request::Subscribe(request) => request,
         request => panic!("{request:?}"),
@@ -211,8 +220,8 @@ fn next_subscribe(session: &MoQSession) -> IncomingRequest<SubscribeRequest> {
 /// The server publishes.
 fn subscribed(
     pair: &mut Pair,
-    client: &MoQSession,
-    server: &MoQSession,
+    client: &MoQTSession,
+    server: &MoQTSession,
 ) -> (SubscriptionHandle, TrackPublisher) {
     let wakes = Arc::new(Wakes::default());
     let mut subscribe = pin!(client.subscribe(wants("a")));
@@ -305,7 +314,10 @@ fn the_last_handle_closes_the_session_at_once(
 #[test]
 fn a_session_that_nobody_wants_closes_at_once() {
     let runtime = MockRuntime::new();
-    let inner = Arc::new(MoQSessionRef::new(runtime.clone(), 1000));
+    let inner = Arc::new(MoQTSessionRef::new(
+        runtime.clone(),
+        FrontEnd::handles(1000),
+    ));
     drop(Handle::new(inner.clone()));
     let config = Config::default();
     let (version, quic) = (Version::Draft22, TransportType::Quic);
@@ -763,8 +775,8 @@ fn name(fields: &[&'static str]) -> TrackNamespace {
 /// The client has asked for the namespaces with the prefix `a`.
 fn namespaces(
     pair: &mut Pair,
-    client: &MoQSession,
-    server: &MoQSession,
+    client: &MoQTSession,
+    server: &MoQTSession,
 ) -> (SubscribeNamespaceHandle, NamespacePublishHandle) {
     let wakes = Arc::new(Wakes::default());
     let mut subscribe = pin!(client.subscribe_namespace(SubscribeNamespace::new(name(&["a"]))));
@@ -860,13 +872,11 @@ fn a_prefix_that_changes(
     pair.assert_empty();
 }
 
-// --- `MoQRelaySession`
+// --- `MoQTSession<Relay>`
 
 /// The server is one.
-fn raw_pair(version: Version, config: &Config) -> (Pair, MoQSession, MoQRelaySession) {
-    let (pair, client, session) = Pair::new(version, config);
-    pair.sides[SERVER].inner.with(SessionState::set_raw);
-    (pair, client, MoQRelaySession { session })
+fn raw_pair(version: Version, config: &Config) -> (Pair, MoQTSession, MoQTSession<mode::Relay>) {
+    Pair::with_modes(version, config)
 }
 
 fn control(request_id: RequestId, message: ControlMessage) -> Command {
@@ -1254,7 +1264,7 @@ fn a_relay_session_that_is_dropped_with_data(
 
 /// The waker of a task that looks at the session, as the code of a runtime may.
 struct Careful {
-    inner: Arc<MoQSessionRef>,
+    inner: Arc<MoQTSessionRef>,
     was_locked: Arc<AtomicBool>,
 }
 

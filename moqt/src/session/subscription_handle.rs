@@ -12,7 +12,7 @@ use super::IncomingRequest;
 use super::state::Handle;
 use crate::Error;
 
-/// A track that we receive, from [`MoQSession::subscribe`](super::MoQSession::subscribe), or
+/// A track that we receive, from [`MoQTSession::subscribe`](super::MoQTSession::subscribe), or
 /// because we have accepted a PUBLISH.
 ///
 /// Dropping it cancels the subscription.
@@ -36,9 +36,9 @@ use crate::Error;
 ///
 /// ```no_run
 /// use moqt::proto::{FullTrackName, ReceivedItem, SubscribeRequest, TrackNamespace};
-/// use moqt::{Error, MoQSession};
+/// use moqt::{Error, MoQTSession};
 ///
-/// async fn watch(session: &MoQSession) -> Result<(), Error> {
+/// async fn watch(session: &MoQTSession) -> Result<(), Error> {
 ///     let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
 ///     let mut subscription = session.subscribe(SubscribeRequest::new(track)).await?;
 ///     while let Some(item) = subscription.next_object().await? {
@@ -82,7 +82,7 @@ impl SubscriptionHandle {
     }
 
     /// Returns the ID that this request has in the events of
-    /// [`MoQSession::next_event`](super::MoQSession::next_event).
+    /// [`MoQTSession::next_event`](super::MoQTSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }

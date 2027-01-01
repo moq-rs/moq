@@ -16,7 +16,7 @@ use super::{FetchStreamPublisher, IncomingRequest, StreamPublisher};
 use crate::Error;
 
 /// A track that we send to one subscriber, from
-/// [`MoQSession::publish`](super::MoQSession::publish), or because we have accepted a SUBSCRIBE.
+/// [`MoQTSession::publish`](super::MoQTSession::publish), or because we have accepted a SUBSCRIBE.
 ///
 /// End it with [`publish_done`](Self::publish_done): dropping it before that ends the subscription
 /// with an error.
@@ -93,7 +93,7 @@ impl TrackPublisher {
     }
 
     /// Returns the ID that this request has in the events of
-    /// [`MoQSession::next_event`](super::MoQSession::next_event).
+    /// [`MoQTSession::next_event`](super::MoQTSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }

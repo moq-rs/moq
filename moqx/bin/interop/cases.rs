@@ -8,7 +8,7 @@ use moqt::proto::{
     SubscribeRequest, TrackNamespace,
 };
 use moqt::{
-    Error, MoQSession, NamespaceEvent, PublishNamespaceHandle, Request, SubscribeNamespaceHandle,
+    Error, MoQTSession, NamespaceEvent, PublishNamespaceHandle, Request, SubscribeNamespaceHandle,
     TrackPublisher,
 };
 use tokio::time::sleep;
@@ -147,7 +147,7 @@ fn subscription(namespace: TrackNamespace) -> SubscribeRequest {
 }
 
 async fn announce(
-    session: &MoQSession,
+    session: &MoQTSession,
     namespace: &TrackNamespace,
 ) -> Result<PublishNamespaceHandle> {
     let request = PublishNamespace::new(namespace.clone());
@@ -159,7 +159,7 @@ async fn announce(
     .await??)
 }
 
-async fn accept(session: &MoQSession, name: &FullTrackName) -> Result<TrackPublisher> {
+async fn accept(session: &MoQTSession, name: &FullTrackName) -> Result<TrackPublisher> {
     let Some(Request::Subscribe(request)) =
         wait_for(RESPONSE, "upstream SUBSCRIBE", session.next_request()).await??
     else {

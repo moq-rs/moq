@@ -24,7 +24,7 @@ use moqt::transport::quic::quinn::{
     QuinnTransport, client_config, server_config, transport_config,
 };
 use moqt::transport::web_transport::quinn::{self as web_transport, QuinnWebTransport};
-use moqt::{Config, Error, MoQSession, MoQUri, Request, Runtime, Transport, default_runtime};
+use moqt::{Config, Error, MoQTSession, MoQUri, Request, Runtime, Transport, default_runtime};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -79,7 +79,7 @@ impl Server {
     }
 
     /// The sessions of a client and of the server.
-    async fn sessions(&self, version: Version, is_slow: bool) -> (MoQSession, MoQSession) {
+    async fn sessions(&self, version: Version, is_slow: bool) -> (MoQTSession, MoQTSession) {
         // What nobody has read yet waits in three places.
         let mut settings = MoQSettings::default();
         let mut quic_settings = transport_config();
@@ -97,14 +97,14 @@ impl Server {
         let uri = format!("moqt://{address}");
         let accept = async {
             let connection = self.transport.accept().await.unwrap();
-            MoQSession::accept(runtime(), connection, config.clone()).await
+            MoQTSession::accept(runtime(), connection, config.clone()).await
         };
-        let connect = MoQSession::connect(runtime(), &transport, address, &uri, config.clone());
+        let connect = MoQTSession::connect(runtime(), &transport, address, &uri, config.clone());
         let (client, server) = tokio::join!(connect, accept);
         (client.unwrap(), server.unwrap())
     }
 
-    async fn pair(&self, version: Version) -> (MoQSession, MoQSession) {
+    async fn pair(&self, version: Version) -> (MoQTSession, MoQTSession) {
         self.sessions(version, false).await
     }
 }
@@ -159,7 +159,7 @@ impl Participant {
         }
     }
 
-    fn join(&mut self, session: MoQSession) {
+    fn join(&mut self, session: MoQTSession) {
         let chat = self.chat.clone();
         let run = async move { chat.run(session).await };
         self.sessions.push(tokio::spawn(run));
@@ -772,7 +772,7 @@ fn the_relay_has_only_one_endpoint() {
 }
 
 /// A session with a program at `uri`, over WebTransport or over native QUIC.
-async fn session_with(pem: &Pem, uri: &str, is_web: bool) -> Result<MoQSession, Error> {
+async fn session_with(pem: &Pem, uri: &str, is_web: bool) -> Result<MoQTSession, Error> {
     let certificate = CertificateDer::from_pem_file(&pem.0).unwrap();
     let tls = client_tls(certificate);
     let address = uri.parse::<MoQUri>().unwrap();
@@ -787,12 +787,12 @@ async fn session_with(pem: &Pem, uri: &str, is_web: bool) -> Result<MoQSession, 
         Box::new(QuinnTransport::client(runtime(), local, quic).unwrap())
     };
     let address = address.parse().unwrap();
-    MoQSession::connect(runtime(), &*transport, address, uri, Config::default()).await
+    MoQTSession::connect(runtime(), &*transport, address, uri, Config::default()).await
 }
 
 /// What the relay thinks of the session: it answers a request, or closes the session. The client may
 /// learn of that at once.
-async fn is_welcome(session: Result<MoQSession, Error>) -> bool {
+async fn is_welcome(session: Result<MoQTSession, Error>) -> bool {
     let request = SubscribeRequest::new(FullTrackName::new(TrackNamespace::new(["no"]), "track"));
     let result = match session {
         Ok(session) => session.subscribe(request).await,

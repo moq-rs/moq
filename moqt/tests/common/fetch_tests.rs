@@ -13,8 +13,8 @@ use moqt::proto::{
     TrackStatus, TrackStatusOk, Version,
 };
 use moqt::{
-    Error, FetchHandle, FetchPublisher, FetchStreamPublisher, IncomingRequest, MoQSession, Request,
-    Runtime, StreamPublisher, SubscriptionHandle, TrackPublisher,
+    Error, FetchHandle, FetchPublisher, FetchStreamPublisher, IncomingRequest, MoQTSession,
+    Request, Runtime, StreamPublisher, SubscriptionHandle, TrackPublisher,
 };
 use rstest::rstest;
 
@@ -55,14 +55,14 @@ fn groups(first: u64, last: u64) -> Fetch {
     fetch
 }
 
-async fn next_fetch(session: &MoQSession) -> IncomingRequest<Fetch> {
+async fn next_fetch(session: &MoQTSession) -> IncomingRequest<Fetch> {
     match session.next_request().await.unwrap() {
         Some(Request::Fetch(request)) => request,
         other => panic!("{other:?}"),
     }
 }
 
-async fn next_subscribe(session: &MoQSession) -> IncomingRequest<SubscribeRequest> {
+async fn next_subscribe(session: &MoQTSession) -> IncomingRequest<SubscribeRequest> {
     match session.next_request().await.unwrap() {
         Some(Request::Subscribe(request)) => request,
         other => panic!("{other:?}"),
@@ -70,7 +70,7 @@ async fn next_subscribe(session: &MoQSession) -> IncomingRequest<SubscribeReques
 }
 
 /// Both sides of a FETCH that was accepted.
-async fn fetched(client: &MoQSession, server: &MoQSession) -> (FetchHandle, FetchPublisher) {
+async fn fetched(client: &MoQTSession, server: &MoQTSession) -> (FetchHandle, FetchPublisher) {
     let handle = client.fetch(groups(0, 9)).unwrap();
     let request = next_fetch(server).await;
     let publisher = request.accept(FetchOk::new(at(9, 9), false)).unwrap();
@@ -78,8 +78,8 @@ async fn fetched(client: &MoQSession, server: &MoQSession) -> (FetchHandle, Fetc
 }
 
 async fn subscribed(
-    client: &MoQSession,
-    server: &MoQSession,
+    client: &MoQTSession,
+    server: &MoQTSession,
     request: SubscribeRequest,
     ok: SubscribeOk,
 ) -> (SubscriptionHandle, TrackPublisher) {
@@ -99,7 +99,7 @@ async fn all(fetch: &mut FetchHandle) -> Result<Collector, Error> {
 /// Runs `test` with both ends, and then nothing is left.
 pub fn with_sessions(
     options: &Options,
-    test: impl AsyncFnOnce(&Simulation, &MoQSession, &MoQSession),
+    test: impl AsyncFnOnce(&Simulation, &MoQTSession, &MoQTSession),
 ) {
     let simulation = Simulation::new(options);
     let (client, server) = simulation.sessions();
@@ -957,7 +957,7 @@ fn fills_in_updates() {
 // ---------------------------------------------------------------------------
 // TRACK_STATUS, PUBLISH_STATE_NOTIFY and GOAWAY for one request
 
-async fn next_status(session: &MoQSession) -> IncomingRequest<TrackStatus> {
+async fn next_status(session: &MoQTSession) -> IncomingRequest<TrackStatus> {
     match session.next_request().await.unwrap() {
         Some(Request::TrackStatus(request)) => request,
         other => panic!("{other:?}"),
@@ -997,7 +997,7 @@ fn the_status_of_a_track(#[values(Draft18, Draft22)] version: Version) {
 }
 
 /// What `next_event` says about a request.
-async fn next_message(session: &MoQSession) -> (RequestId, ControlMessage) {
+async fn next_message(session: &MoQTSession) -> (RequestId, ControlMessage) {
     match session.next_event().await.unwrap() {
         Some(Event::Control {
             request_id,

@@ -1,4 +1,4 @@
-//! What waits until the application takes it out of `MoQSession::next_event`.
+//! What waits until the application takes it out of `MoQTSession::next_event`.
 
 use std::collections::VecDeque;
 
@@ -10,7 +10,7 @@ const MAX_EVENTS: usize = 1024;
 /// The same, in bytes of `Event::Frame`.
 const MAX_BYTES: usize = 1 << 20;
 
-/// What `MoQSession::next_event` returns.
+/// What `MoQTSession::next_event` returns.
 #[derive(Debug, Default)]
 pub(crate) struct Events {
     queue: VecDeque<Event>,

@@ -26,7 +26,7 @@
 `moqt` is an async library for [Media over QUIC Transport][draft] (MOQT), drafts 18 and 22. It publishes and
 subscribes to live media, or to any other data, over QUIC and WebTransport.
 
-- **One type for a session,** `MoQSession`, for clients and servers. Both sides can publish and subscribe.
+- **One type for a session,** `MoQTSession`, for clients and servers. Both sides can publish and subscribe.
 - **Any runtime.** `tokio` and `smol` are ready to use, and others need one trait.
 - **Four transports:** QUIC and WebTransport, each on `quinn` or on Cloudflare's `quiche`. WebTransport and
   native QUIC can share a port.
@@ -58,7 +58,7 @@ use std::sync::Arc;
 
 use moqt::proto::{FullTrackName, ReceivedItem, SubscribeRequest, TrackNamespace, Version};
 use moqt::transport::quic::quinn::{QuinnTransport, client_config, rustls, transport_config};
-use moqt::{Config, MoQSession, TokioRuntime};
+use moqt::{Config, MoQTSession, TokioRuntime};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 
 #[tokio::main]
@@ -77,7 +77,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // The session.
     let (addr, uri) = ("127.0.0.1:9667".parse()?, "moqt://localhost:9667");
-    let session = MoQSession::connect(runtime, &transport, addr, uri, Config::default()).await?;
+    let session = MoQTSession::connect(runtime, &transport, addr, uri, Config::default()).await?;
 
     // The track.
     let track = FullTrackName::new(TrackNamespace::new(["moq-date"]), "date");
@@ -104,11 +104,11 @@ use moqt::proto::{
     BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, RequestError,
     RequestErrorCode, SubgroupIdFormat, SubscribeOk,
 };
-use moqt::{Config, Error, MoQSession, Request, Runtime, TrackPublisher, Transport};
+use moqt::{Config, Error, MoQTSession, Request, Runtime, TrackPublisher, Transport};
 
 async fn serve(runtime: Arc<dyn Runtime>, transport: &dyn Transport) {
     while let Some(connection) = transport.accept().await {
-        let session = MoQSession::accept(runtime.clone(), connection, Config::default());
+        let session = MoQTSession::accept(runtime.clone(), connection, Config::default());
         runtime.spawn(Box::pin(async {
             if let Err(error) = serve_session(session.await).await {
                 eprintln!("a session has ended: {error}");
@@ -117,7 +117,7 @@ async fn serve(runtime: Arc<dyn Runtime>, transport: &dyn Transport) {
     }
 }
 
-async fn serve_session(session: Result<MoQSession, Error>) -> Result<(), Error> {
+async fn serve_session(session: Result<MoQTSession, Error>) -> Result<(), Error> {
     let session = session?;
     while let Some(request) = session.next_request().await? {
         match request {
@@ -170,10 +170,10 @@ publisher sends only those that pass:
 use std::iter::once;
 
 use moqt::proto::{FullTrackName, LocationFilter, RangeFilter, SubscribeRequest};
-use moqt::{Error, MoQSession, SubscriptionHandle};
+use moqt::{Error, MoQTSession, SubscriptionHandle};
 
 /// The first object of each group, from now on.
-async fn thumbnails(session: &MoQSession, track: FullTrackName) -> Result<SubscriptionHandle, Error> {
+async fn thumbnails(session: &MoQTSession, track: FullTrackName) -> Result<SubscriptionHandle, Error> {
     let mut request = SubscribeRequest::new(track);
     request.params.filter = Some(LocationFilter::NextObject);
     request.params.range_filters = vec![RangeFilter::object_id(0, once(0..=0))?];

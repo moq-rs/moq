@@ -6,7 +6,7 @@
 //! - an async [`Runtime`], like `tokio` or `smol`, for tasks, timers and sockets;
 //! - a [`Transport`], which opens and accepts a [`Connection`] for each session.
 //!
-//! On top of them is a [`MoQSession`]: one session with one peer, for clients and servers alike. A
+//! On top of them is a [`MoQTSession`]: one session with one peer, for clients and servers alike. A
 //! task in the background moves its messages and keeps its time, so an application only awaits what
 //! it wants.
 //!
@@ -23,7 +23,7 @@
 //! use std::sync::Arc;
 //!
 //! use moqt::proto::{FullTrackName, ReceivedItem, SubscribeRequest, TrackNamespace};
-//! use moqt::{Config, Error, MoQSession, Runtime, Transport};
+//! use moqt::{Config, Error, MoQTSession, Runtime, Transport};
 //!
 //! async fn watch(
 //!     runtime: Arc<dyn Runtime>,
@@ -31,7 +31,7 @@
 //!     addr: SocketAddr,
 //! ) -> Result<(), Error> {
 //!     let uri = "moqt://relay.example.com:4433/live";
-//!     let session = MoQSession::connect(runtime, transport, addr, uri, Config::default()).await?;
+//!     let session = MoQTSession::connect(runtime, transport, addr, uri, Config::default()).await?;
 //!
 //!     let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
 //!     let mut subscription = session.subscribe(SubscribeRequest::new(track)).await?;
@@ -59,11 +59,11 @@
 //! use std::sync::Arc;
 //!
 //! use moqt::proto::{RequestError, RequestErrorCode, SubscribeOk};
-//! use moqt::{Config, Error, MoQSession, Request, Runtime, TrackPublisher, Transport};
+//! use moqt::{Config, Error, MoQTSession, Request, Runtime, TrackPublisher, Transport};
 //!
 //! async fn serve(runtime: Arc<dyn Runtime>, transport: &dyn Transport) {
 //!     while let Some(connection) = transport.accept().await {
-//!         let session = MoQSession::accept(runtime.clone(), connection, Config::default());
+//!         let session = MoQTSession::accept(runtime.clone(), connection, Config::default());
 //!         // The next client does not wait for this one, not even for its handshake.
 //!         runtime.spawn(Box::pin(async {
 //!             if let Err(error) = serve_session(session.await).await {
@@ -73,7 +73,7 @@
 //!     }
 //! }
 //!
-//! async fn serve_session(session: Result<MoQSession, Error>) -> Result<(), Error> {
+//! async fn serve_session(session: Result<MoQTSession, Error>) -> Result<(), Error> {
 //!     let session = session?;
 //!     while let Some(request) = session.next_request().await? {
 //!         match request {
@@ -117,14 +117,14 @@
 //!
 //! Any future can be dropped, for example in a `select!`. Nothing that has come from the peer is
 //! lost then. A write that was dropped before it was ready has written nothing, and one that has
-//! returned `Ok` is accepted. [`MoQSession`] has the rules for the rest.
+//! returned `Ok` is accepted. [`MoQTSession`] has the rules for the rest.
 //!
 //! Handles end what they stand for when they are dropped:
 //!
 //! | Handle | Dropped |
 //! | --- | --- |
-//! | [`MoQSession`] | The session goes on as long as another handle is there, and then closes |
-//! | [`MoQRelaySession`] | The session closes |
+//! | [`MoQTSession`] | The session goes on as long as another handle is there, and then closes |
+//! | [`MoQTSession<Relay>`](mode::Relay) | The session closes |
 //! | [`Request`], [`IncomingRequest`] | The request is refused |
 //! | [`SubscriptionHandle`], [`FetchHandle`] | The request is cancelled |
 //! | [`TrackPublisher`] | The track ends with an error. `publish_done` ends it in good order |
@@ -143,8 +143,9 @@
 //!
 //! # A relay
 //!
-//! A [`MoQRelaySession`] has no handles. It passes on everything as it comes, for a relay that has
-//! its own way to keep requests apart, like the one of the crate [`moqr`](https://docs.rs/moqr).
+//! A session in the mode [`Relay`](mode::Relay) has no handles. It passes on everything as it comes,
+//! for a relay that has its own way to keep requests apart, like the one of the crate
+//! [`moqr`](https://docs.rs/moqr).
 //!
 //! # Logging
 //!
@@ -168,8 +169,9 @@
 
 mod driver;
 mod error;
+pub mod mode;
 mod session;
-#[cfg(test)]
+#[cfg(any(test, doctest))]
 mod test;
 pub mod transport;
 mod uri;
@@ -178,9 +180,9 @@ pub use moqp as proto;
 
 pub use error::{Error, TransportError};
 pub use session::{
-    Config, FetchHandle, FetchPublisher, FetchStreamPublisher, IncomingRequest, MoQRelaySession,
-    MoQSession, NamespaceEvent, NamespacePublishHandle, PublishNamespaceHandle, PublishedNamespace,
-    Request, SessionOutput, StreamPublisher, SubscribeNamespaceHandle, SubscribeTracksHandle,
+    Config, FetchHandle, FetchPublisher, FetchStreamPublisher, IncomingRequest, MoQTSession,
+    NamespaceEvent, NamespacePublishHandle, PublishNamespaceHandle, PublishedNamespace, Request,
+    SessionOutput, StreamPublisher, SubscribeNamespaceHandle, SubscribeTracksHandle,
     SubscriptionHandle, TrackPublisher, TracksPublishHandle,
 };
 pub use transport::{Connected, Connection, Transport};

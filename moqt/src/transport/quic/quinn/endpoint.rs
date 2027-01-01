@@ -168,7 +168,7 @@ impl QuinnTransport {
     }
 
     /// Waits for the next connection of a client. It has not begun its handshake yet:
-    /// [`MoQSession::accept`](crate::MoQSession::accept) does that. Returns `None` when there will
+    /// [`MoQTSession::accept`](crate::MoQTSession::accept) does that. Returns `None` when there will
     /// be no more.
     ///
     /// If the future is dropped, no connection is lost.

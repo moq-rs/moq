@@ -1,7 +1,18 @@
+#[cfg(test)]
 mod driver_test;
-#[cfg(any(feature = "web-transport-quiche", feature = "web-transport-quinn"))]
+#[cfg(all(
+    test,
+    any(feature = "web-transport-quiche", feature = "web-transport-quinn")
+))]
 mod http3_test;
-#[cfg(any(feature = "web-transport-quiche", feature = "web-transport-quinn"))]
+#[cfg(all(
+    test,
+    any(feature = "web-transport-quiche", feature = "web-transport-quinn")
+))]
 mod messages_test;
+#[cfg(test)]
 mod mock_test;
+#[cfg(doctest)]
+mod mode_doctest;
+#[cfg(test)]
 mod state_test;

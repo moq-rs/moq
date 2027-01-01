@@ -17,7 +17,7 @@ use moqt::proto::{
     TrackStatus, Version,
 };
 use moqt::{
-    Error, IncomingRequest, MoQSession, Request, Runtime, StreamPublisher, SubscriptionHandle,
+    Error, IncomingRequest, MoQTSession, Request, Runtime, StreamPublisher, SubscriptionHandle,
     TrackPublisher,
 };
 use rstest::rstest;
@@ -49,7 +49,7 @@ fn ended() -> PublishDone {
     PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "")
 }
 
-async fn next_subscribe(session: &MoQSession) -> IncomingRequest<SubscribeRequest> {
+async fn next_subscribe(session: &MoQTSession) -> IncomingRequest<SubscribeRequest> {
     match session.next_request().await.unwrap() {
         Some(Request::Subscribe(request)) => request,
         other => panic!("{other:?}"),
@@ -65,8 +65,8 @@ pub async fn begin(track: &mut TrackPublisher, group: u64) -> Result<StreamPubli
 
 /// Both sides of a subscription.
 pub async fn subscribed(
-    client: &MoQSession,
-    server: &MoQSession,
+    client: &MoQTSession,
+    server: &MoQTSession,
     name: &'static str,
 ) -> (SubscriptionHandle, TrackPublisher) {
     let accept = async {
@@ -181,7 +181,7 @@ fn closing_wakes_all_waiters(#[values(Draft18, Draft22)] version: Version) {
     simulation.finish();
 }
 
-/// Without a `MoQSession`, nobody can fetch a request. What is open goes on.
+/// Without a `MoQTSession`, nobody can fetch a request. What is open goes on.
 #[rstest]
 fn nobody_takes_requests_any_more(#[values(Draft18, Draft22)] version: Version) {
     let simulation = Simulation::new(&Options::new(version));

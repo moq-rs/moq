@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
-use moqt::MoQSession;
+use moqt::MoQTSession;
 use moqt::proto::Version;
 use moqt::transport::quic::quinn::{quinn::ConnectionId, rustls::ClientConfig};
 use moqx::util;
@@ -68,7 +68,7 @@ fn drafts(value: &str) -> Result<&'static [Version]> {
 struct Session {
     finished: bool,
     role: &'static str,
-    session: Option<MoQSession>,
+    session: Option<MoQTSession>,
     cid: Arc<OnceLock<u128>>,
 }
 
@@ -90,7 +90,7 @@ async fn wait_for<T>(limit: Duration, what: &str, operation: impl Future<Output 
 }
 
 impl Run<'_> {
-    async fn connect(&mut self, role: &'static str) -> Result<MoQSession> {
+    async fn connect(&mut self, role: &'static str) -> Result<MoQTSession> {
         // Keep the Initial DCID even when SETUP fails or the scenario times out.
         self.sessions.push(Session {
             role,

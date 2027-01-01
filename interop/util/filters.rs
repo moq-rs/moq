@@ -6,7 +6,7 @@ use moqt::proto::{
     Error as ProtoError, Fetch, FullTrackName, LocationFilter, RangeFilter, SubscribeNamespace,
     SubscribeRequest, SubscribeTracks, TrackNamespace, Version,
 };
-use moqt::{Error, MoQSession};
+use moqt::{Error, MoQTSession};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -77,7 +77,7 @@ pub async fn subscribe_filtered(
 
 /// What a FETCH with these filters brings.
 pub async fn fetch_filtered(
-    session: &MoQSession,
+    session: &MoQTSession,
     name: FullTrackName,
     range: LocationFilter,
     filters: Vec<RangeFilter>,
@@ -89,7 +89,7 @@ pub async fn fetch_filtered(
 }
 
 /// The peer has not said that it takes any, so nothing with a filter goes out.
-pub async fn ensure_no_filters_go_to(session: &MoQSession) -> Result<()> {
+pub async fn ensure_no_filters_go_to(session: &MoQTSession) -> Result<()> {
     fn check<T>(result: Result<T, Error>) -> Result<()> {
         let error = result.err();
         let is_refused = matches!(error, Some(Error::Api(ProtoError::NotSupported(_))));

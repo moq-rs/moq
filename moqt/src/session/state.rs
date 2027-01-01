@@ -16,7 +16,7 @@ use crate::{Error, TransportError};
 use crate::{MoQUri, Runtime};
 
 /// The session of the core, and who waits for what.
-pub(crate) struct MoQSessionRef {
+pub(crate) struct MoQTSessionRef {
     pub(crate) runtime: Arc<dyn Runtime>,
     pub(super) signals: Signals,
     /// Never locked during a system call or an `await`, or while a task is woken.
@@ -24,16 +24,15 @@ pub(crate) struct MoQSessionRef {
 }
 
 /// Every handle prints this, and the state is long.
-impl fmt::Debug for MoQSessionRef {
+impl fmt::Debug for MoQTSessionRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MoQSessionRef").finish_non_exhaustive()
+        f.debug_struct("MoQTSessionRef").finish_non_exhaustive()
     }
 }
 
-impl MoQSessionRef {
-    /// `max_items`: see `Config::subscription_receive`.
-    pub(crate) fn new(runtime: Arc<dyn Runtime>, max_items: usize) -> Self {
-        let state = Mutex::new(SessionState::new(runtime.now(), max_items));
+impl MoQTSessionRef {
+    pub(crate) fn new(runtime: Arc<dyn Runtime>, front: FrontEnd) -> Self {
+        let state = Mutex::new(SessionState::new(runtime.now(), front));
         Self {
             runtime,
             signals: Signals::default(),
@@ -44,7 +43,7 @@ impl MoQSessionRef {
     /// Do not wait in `action`, and do not drop a handle there: that locks it again.
     pub(crate) fn with<T>(&self, action: impl FnOnce(&mut SessionState) -> T) -> T {
         let now = self.runtime.now();
-        // Only a panic of the application can poison it: one in `MoQSession::with`. That
+        // Only a panic of the application can poison it: one in `MoQTSession::with`. That
         // must not take the connection down.
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.core.set_now(now);
@@ -63,7 +62,7 @@ impl MoQSessionRef {
         })
     }
 
-    /// For a `MoQRelaySession`.
+    /// For a relay.
     pub(super) fn raw<T>(&self, action: impl FnOnce(&mut Raw, &mut CoreSession) -> T) -> T {
         self.with(|state| {
             let (raw, core) = state.raw();
@@ -99,19 +98,19 @@ impl MoQSessionRef {
 
 /// Every handle of the application has one. When the last one goes, the session ends.
 #[derive(Debug)]
-pub(crate) struct Handle(Arc<MoQSessionRef>);
+pub(crate) struct Handle(Arc<MoQTSessionRef>);
 
 impl Handle {
-    pub(crate) fn new(inner: Arc<MoQSessionRef>) -> Self {
+    pub(crate) fn new(inner: Arc<MoQTSessionRef>) -> Self {
         inner.with(|state| state.handles += 1);
         Self(inner)
     }
 }
 
 impl std::ops::Deref for Handle {
-    type Target = MoQSessionRef;
+    type Target = MoQTSessionRef;
 
-    fn deref(&self) -> &MoQSessionRef {
+    fn deref(&self) -> &MoQTSessionRef {
         &self.0
     }
 }
@@ -137,20 +136,29 @@ impl Drop for Handle {
 #[derive(Debug)]
 pub(crate) struct SessionState {
     core: CoreSession,
+    /// It stays the same one.
     front: FrontEnd,
     /// How many `Handle`s there are.
     handles: usize,
 }
 
-/// How the application uses the session.
+/// How the application uses the session, by its mode.
 #[derive(Debug)]
-enum FrontEnd {
+pub(crate) enum FrontEnd {
     Handles(Box<Handles>),
-    /// Of a `MoQRelaySession`.
     Raw(Raw),
 }
 
 impl FrontEnd {
+    /// `max_items`: see `Config::subscription_receive`.
+    pub(crate) fn handles(max_items: usize) -> Self {
+        Self::Handles(Box::new(Handles::new(max_items)))
+    }
+
+    pub(crate) fn raw() -> Self {
+        Self::Raw(Raw::default())
+    }
+
     fn sort(&mut self, core: &mut CoreSession) {
         match self {
             Self::Handles(handles) => handles.sort(core),
@@ -174,10 +182,10 @@ impl FrontEnd {
 }
 
 impl SessionState {
-    fn new(now: Instant, max_items: usize) -> Self {
+    fn new(now: Instant, front: FrontEnd) -> Self {
         Self {
             core: CoreSession::new(now),
-            front: FrontEnd::Handles(Box::new(Handles::new(max_items))),
+            front,
             handles: 0,
         }
     }
@@ -215,11 +223,7 @@ impl SessionState {
         result
     }
 
-    pub(crate) fn set_raw(&mut self) {
-        self.front = FrontEnd::Raw(Raw::default());
-    }
-
-    /// One that can fetch requests. A `MoQRelaySession` has only its `Handle`.
+    /// One that can fetch requests. Of a relay, there is only one, and its `Handle` follows.
     pub(super) fn drop_session(&mut self) {
         if let FrontEnd::Handles(handles) = &mut self.front {
             handles.drop_session(&mut self.core);

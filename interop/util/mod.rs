@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use moqt::proto::Version;
-use moqt::{Config, MoQSession, Request, Transport};
+use moqt::{Config, MoQTSession, Request, Transport};
 
 use moqx::forwarder::Forwarder;
 
@@ -158,17 +158,17 @@ impl Server {
         Ok(self.transport.local_addr()?.port())
     }
 
-    pub async fn accept(&self) -> Result<MoQSession> {
+    pub async fn accept(&self) -> Result<MoQTSession> {
         let connection = poll_fn(|cx| self.transport.poll_accept(cx)).await;
         let connection = connection.context("no connection")?;
-        let session = MoQSession::accept(sessions::runtime()?, connection, Config::default());
+        let session = MoQTSession::accept(sessions::runtime()?, connection, Config::default());
         Ok(session.await?)
     }
 }
 
 /// The next request has to be a SUBSCRIBE for the track of the forwarder. It is served until its
 /// session ends.
-pub async fn serve_next(forwarder: &Forwarder, session: MoQSession) -> Result<()> {
+pub async fn serve_next(forwarder: &Forwarder, session: MoQTSession) -> Result<()> {
     let request = session.next_request().await?;
     let Some(Request::Subscribe(request)) = request else {
         anyhow::bail!("not a SUBSCRIBE: {request:?}");
@@ -198,7 +198,7 @@ pub async fn connect(
     path: &str,
     certificate: &Certificate,
     versions: &[Version],
-) -> Result<MoQSession> {
+) -> Result<MoQTSession> {
     connect_with(port, path, certificate, versions, Config::default()).await
 }
 
@@ -208,10 +208,10 @@ pub async fn connect_with(
     certificate: &Certificate,
     versions: &[Version],
     config: Config,
-) -> Result<MoQSession> {
+) -> Result<MoQTSession> {
     let transport = transport::client(certificate, versions)?;
     let (runtime, addr) = (sessions::runtime()?, ([127, 0, 0, 1], port).into());
     let uri = format!("moqt://localhost:{port}{path}");
-    let session = MoQSession::connect(runtime, &*transport, addr, &uri, config);
+    let session = MoQTSession::connect(runtime, &*transport, addr, &uri, config);
     Ok(session.await?)
 }

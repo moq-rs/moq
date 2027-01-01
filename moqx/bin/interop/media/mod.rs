@@ -6,7 +6,7 @@ use super::{Case, Run, wait_for};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use clap::ValueEnum;
-use moqt::{MoQSession, Request, SubscriptionHandle, TrackPublisher, proto::*};
+use moqt::{MoQTSession, Request, SubscriptionHandle, TrackPublisher, proto::*};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
 use tokio::{
@@ -158,7 +158,7 @@ async fn player(run: &mut Run<'_>, id: &str) -> Result<()> {
 }
 
 struct Source {
-    publisher: MoQSession,
+    publisher: MoQTSession,
     ns: TrackNamespace,
     dir: PathBuf,
 }
@@ -172,7 +172,7 @@ impl Source {
             .publish(PublishRequest::new(self.name(name)))
             .await?)
     }
-    async fn subscribe(&self, s: &MoQSession, name: &'static str) -> Result<SubscriptionHandle> {
+    async fn subscribe(&self, s: &MoQTSession, name: &'static str) -> Result<SubscriptionHandle> {
         let mut req = SubscribeRequest::new(self.name(name));
         req.params.group_order = Some(GroupOrder::OldestFirst);
         if name == "catalog" && s.version() == Version::Draft22 {

@@ -11,7 +11,7 @@ use moqt::proto::{
     SubscribeOk, SubscribeParameters, SubscribeRequest, TrackItem, TrackNamespace,
 };
 use moqt::{
-    Error, IncomingRequest, MoQSession, Request, Runtime, StreamPublisher, SubscriptionHandle,
+    Error, IncomingRequest, MoQTSession, Request, Runtime, StreamPublisher, SubscriptionHandle,
 };
 
 use super::runtime::{Either, Slot, TestRuntime, select};
@@ -101,8 +101,8 @@ enum Order {
 
 pub struct Show {
     pub simulation: Simulation,
-    pub client: MoQSession,
-    pub server: MoQSession,
+    pub client: MoQTSession,
+    pub server: MoQTSession,
     stage: Arc<Stage>,
     tracks: Vec<Track>,
     orders: BTreeMap<&'static str, Arc<Slot<Order>>>,
@@ -205,7 +205,7 @@ impl Show {
 
 // --- The publisher
 
-async fn listen(stage: Arc<Stage>, server: MoQSession) {
+async fn listen(stage: Arc<Stage>, server: MoQTSession) {
     while let Ok(Some(event)) = server.next_event().await {
         let Event::Delivered {
             request_id,
@@ -221,7 +221,7 @@ async fn listen(stage: Arc<Stage>, server: MoQSession) {
     }
 }
 
-async fn publish(stage: Arc<Stage>, server: MoQSession, tracks: Vec<Track>) {
+async fn publish(stage: Arc<Stage>, server: MoQTSession, tracks: Vec<Track>) {
     while let Ok(Some(request)) = server.next_request().await {
         let Request::Subscribe(request) = request else {
             panic!("not expected at the server: {request:?}");
@@ -316,7 +316,7 @@ async fn publish_group(
 
 // --- The subscriber
 
-async fn subscribe(stage: Arc<Stage>, client: MoQSession, track: Track, orders: Arc<Slot<Order>>) {
+async fn subscribe(stage: Arc<Stage>, client: MoQTSession, track: Track, orders: Arc<Slot<Order>>) {
     let mut request = SubscribeRequest::new(full_track_name(track.name));
     request.params = track.params.clone();
     let mut subscription = client.subscribe(request).await.unwrap();

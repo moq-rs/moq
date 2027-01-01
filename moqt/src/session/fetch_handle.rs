@@ -12,7 +12,7 @@ use super::state::Handle;
 use super::subscription_handle::request_update;
 use crate::Error;
 
-/// Objects that we fetch, from [`MoQSession::fetch`](super::MoQSession::fetch).
+/// Objects that we fetch, from [`MoQTSession::fetch`](super::MoQTSession::fetch).
 ///
 /// Dropping it cancels the FETCH.
 ///
@@ -25,10 +25,10 @@ use crate::Error;
 ///
 /// ```no_run
 /// use moqt::proto::{Fetch, FullTrackName, LocationFilter, ReceivedItem};
-/// use moqt::{Error, MoQSession};
+/// use moqt::{Error, MoQTSession};
 ///
 /// /// The last three groups that are published.
-/// async fn catch_up(session: &MoQSession, track: FullTrackName) -> Result<(), Error> {
+/// async fn catch_up(session: &MoQTSession, track: FullTrackName) -> Result<(), Error> {
 ///     let mut request = Fetch::new(track);
 ///     request.params.filter = Some(LocationFilter::RelativeStart(3));
 ///     let mut fetch = session.fetch(request)?;
@@ -61,7 +61,7 @@ impl FetchHandle {
     }
 
     /// Returns the ID that this request has in the events of
-    /// [`MoQSession::next_event`](super::MoQSession::next_event).
+    /// [`MoQTSession::next_event`](super::MoQTSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }

@@ -114,7 +114,7 @@ async fn viewer(
     source: &Source,
     role: &'static str,
     catalog: &Value,
-) -> Result<(MoQSession, SubscriptionHandle)> {
+) -> Result<(MoQTSession, SubscriptionHandle)> {
     run.media.set("failed_check", "catalog");
     log::debug!("connecting {role}");
     let session = run.connect(role).await?;

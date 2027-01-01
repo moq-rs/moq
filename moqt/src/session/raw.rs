@@ -7,7 +7,7 @@ use moqp::{Command, ControlMessage, Event, RequestId, ResetStreamErrorCode, Trac
 
 use super::core_session::{CoreSession, is_too_far_behind};
 use super::handles::{is_request, refusal};
-use super::relay_session::SessionOutput;
+use super::relay::SessionOutput;
 use super::wakes::Wakes;
 use crate::Error;
 

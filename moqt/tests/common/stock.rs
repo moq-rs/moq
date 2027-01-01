@@ -13,8 +13,8 @@ use moqt::proto::{
     SubscribeRequest, TrackItem, TrackStatusOk, to_fetch_range,
 };
 use moqt::{
-    Error, FetchStreamPublisher, IncomingRequest, MoQSession, Request, Runtime, SubscriptionHandle,
-    TrackPublisher,
+    Error, FetchStreamPublisher, IncomingRequest, MoQTSession, Request, Runtime,
+    SubscriptionHandle, TrackPublisher,
 };
 
 type Objects = BTreeMap<AbsoluteLocation, Bytes>;
@@ -59,7 +59,7 @@ impl Stock {
     pub async fn serve(
         self: Arc<Self>,
         runtime: Arc<dyn Runtime>,
-        session: MoQSession,
+        session: MoQTSession,
     ) -> Result<(), Error> {
         while let Some(request) = session.next_request().await? {
             let this = self.clone();

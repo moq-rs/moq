@@ -17,7 +17,7 @@ use moqt::proto::{
     SubscribeOk, SubscribeRequest, SubscribeTracks, SubscribeTracksOk, TrackNamespace, TrackStatus,
     Version, encode_properties, property, to_fetch_range,
 };
-use moqt::{Error, MoQSession, NamespaceEvent, Request, SubscriptionHandle};
+use moqt::{Error, MoQTSession, NamespaceEvent, Request, SubscriptionHandle};
 use rstest::rstest;
 use tokio::sync::mpsc;
 
@@ -82,11 +82,11 @@ impl TheirServer {
         Self::start("moqrelayserver", versions, &[])
     }
 
-    async fn connect(&self, path: &str) -> Result<MoQSession> {
+    async fn connect(&self, path: &str) -> Result<MoQTSession> {
         self.connect_with(path, &self.versions).await
     }
 
-    async fn connect_with(&self, path: &str, versions: &[Version]) -> Result<MoQSession> {
+    async fn connect_with(&self, path: &str, versions: &[Version]) -> Result<MoQTSession> {
         connect(self.port, path, &self.certificate, versions).await
     }
 }
@@ -147,7 +147,7 @@ fn next_object(name: FullTrackName) -> SubscribeRequest {
 }
 
 /// Until the publisher is there: the relay does not know the track before.
-async fn subscribe_when_published(session: &MoQSession) -> Result<SubscriptionHandle> {
+async fn subscribe_when_published(session: &MoQTSession) -> Result<SubscriptionHandle> {
     loop {
         match session.subscribe(next_object(track_name())).await {
             Err(Error::Request(error)) => {
@@ -1229,7 +1229,7 @@ async fn moxygen_joins(
 /// Answers a SUBSCRIBE when the first `middle` objects are there. The others follow. The fill
 /// is a part of the subscription, or a FETCH behind it.
 async fn publish_from_the_middle(
-    session: &MoQSession,
+    session: &MoQTSession,
     objects: &[Object],
     middle: usize,
     extensions: Extensions,
@@ -1330,7 +1330,7 @@ async fn we_join(
 }
 
 /// Until it is cancelled: the relay may ask the publisher for what it does not have.
-async fn answer_fetches(session: &MoQSession, objects: &[Object]) -> Result<usize> {
+async fn answer_fetches(session: &MoQTSession, objects: &[Object]) -> Result<usize> {
     let mut count = 0;
     while let Some(request) = session.next_request().await? {
         let Request::Fetch(request) = request else {

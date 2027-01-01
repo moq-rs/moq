@@ -17,7 +17,7 @@ use moqr::{CacheSettings, RelaySettings};
 use moqt::proto::{Goaway, SessionCloseErrorCode, TrackNamespace, Version};
 use moqt::transport::quic::quinn::transport_config;
 use moqt::transport::web_transport::quinn::{QuinnWebTransport, server_config};
-use moqt::{Config, Connection, MoQRelaySession, Transport};
+use moqt::{Config, Connection, MoQTSession, Transport, mode};
 use moqx::relay::Relay;
 use moqx::util;
 use tokio::task::JoinSet;
@@ -100,7 +100,7 @@ async fn serve_session(
     connection: Box<dyn Connection>,
 ) -> Result<()> {
     let config = Config::default();
-    let session = MoQRelaySession::accept(util::runtime()?, connection, config).await?;
+    let session = MoQTSession::<mode::Relay>::accept(util::runtime()?, connection, config).await?;
     let (version, setup) = (session.version(), session.peer_setup());
     log::info!("{peer}: a client with {version:?}: {setup:?}");
     let path = setup.path.clone();

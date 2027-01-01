@@ -14,7 +14,7 @@ use moqt::transport::quic::quinn::quinn::{
 };
 use moqt::transport::quic::quinn::rustls::{self, pki_types};
 use moqt::transport::quic::quinn::{QuinnTransport, transport_config};
-use moqt::{Config, Connected, Connection, Error, MoQSession, Runtime, Transport, TransportError};
+use moqt::{Config, Connected, Connection, Error, MoQTSession, Runtime, Transport, TransportError};
 use pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use crate::common::network::{Link, Pipe, Rng};
@@ -259,38 +259,38 @@ impl Simulation {
         Arc::new(self.runtime.clone())
     }
 
-    pub fn connect(&self) -> impl Future<Output = Result<MoQSession, Error>> + Send + '_ {
+    pub fn connect(&self) -> impl Future<Output = Result<MoQTSession, Error>> + Send + '_ {
         let config = self.options.client.clone();
         let (runtime, addr) = (self.dyn_runtime(), self.server_address);
-        MoQSession::connect(runtime, &self.client, addr, self.options.uri, config)
+        MoQTSession::connect(runtime, &self.client, addr, self.options.uri, config)
     }
 
     /// `None`: the server is closed.
     pub fn accept(
         &self,
-    ) -> impl Future<Output = Option<Result<MoQSession, Error>>> + Send + 'static + use<> {
+    ) -> impl Future<Output = Option<Result<MoQTSession, Error>>> + Send + 'static + use<> {
         let (server, runtime) = (self.server.clone(), self.dyn_runtime());
         let (config, path) = (self.options.server.clone(), self.server_path.clone());
         async move {
             let connection = poll_fn(|cx| crate::kind::poll_incoming(&server, cx)).await?;
             let connection = Box::new(Watched { connection, path });
-            Some(MoQSession::accept(runtime, connection, config).await)
+            Some(MoQTSession::accept(runtime, connection, config).await)
         }
     }
 
     /// In the background, until the server is closed.
-    pub fn accept_all(&self, serve: impl Fn(Result<MoQSession, Error>) + Send + Sync + 'static) {
+    pub fn accept_all(&self, serve: impl Fn(Result<MoQTSession, Error>) + Send + Sync + 'static) {
         let (server, runtime) = (self.server.clone(), self.dyn_runtime());
         let config = self.options.server.clone();
         self.runtime.spawn(Box::pin(async move {
             while let Some(connection) = server.accept().await {
-                serve(MoQSession::accept(runtime.clone(), connection, config.clone()).await);
+                serve(MoQTSession::accept(runtime.clone(), connection, config.clone()).await);
             }
         }));
     }
 
     /// The client and the server.
-    pub fn sessions(&self) -> (MoQSession, MoQSession) {
+    pub fn sessions(&self) -> (MoQTSession, MoQTSession) {
         let both = self.runtime.block_on(async {
             let accepted = Arc::new(Slot::default());
             let (accept, same) = (self.accept(), accepted.clone());

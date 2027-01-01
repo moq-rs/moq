@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use moqp::{Role, SessionCloseErrorCode, Timed, TransportAction, TransportInput};
 
 use crate::session::Config;
-use crate::session::state::{MoQSessionRef, SessionState};
+use crate::session::state::{MoQTSessionRef, SessionState};
 use crate::transport::{Connected, Connection};
 use crate::{AsyncTimer, Error};
 
@@ -23,7 +23,7 @@ const LINGER: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub(crate) struct MoQDriver {
-    inner: Arc<MoQSessionRef>,
+    inner: Arc<MoQTSessionRef>,
     connection: Box<dyn Connection>,
     /// Made when it is needed first.
     timer: Option<Pin<Box<dyn AsyncTimer>>>,
@@ -51,7 +51,7 @@ enum Round {
 
 impl MoQDriver {
     pub(crate) fn new(
-        inner: Arc<MoQSessionRef>,
+        inner: Arc<MoQTSessionRef>,
         connection: Box<dyn Connection>,
         role: Role,
         config: Config,

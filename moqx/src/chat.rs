@@ -18,7 +18,7 @@ use moqt::proto::{
     RequestError, RequestErrorCode, RequestId, SubgroupIdFormat, SubscribeNamespace,
     SubscribeNamespaceOk, SubscribeRequest, TrackConsumer, TrackItem, TrackNamespace,
 };
-use moqt::{Error, IncomingRequest, MoQSession, NamespaceEvent, NamespacePublishHandle, Request};
+use moqt::{Error, IncomingRequest, MoQTSession, NamespaceEvent, NamespacePublishHandle, Request};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::timeout;
@@ -213,7 +213,7 @@ impl Chat {
     }
 
     /// Chats with whoever is at the other end, until that ends or we leave.
-    pub async fn run(&self, session: MoQSession) -> Result<(), Error> {
+    pub async fn run(&self, session: MoQTSession) -> Result<(), Error> {
         // The tasks that send our track, and all others. The latter end after `over`.
         let (mut speakers, mut tasks) = (JoinSet::new(), JoinSet::new());
         let over = Over::new();
@@ -330,7 +330,7 @@ impl Chat {
         }
     }
 
-    async fn announce(self, session: MoQSession, over: Over) {
+    async fn announce(self, session: MoQTSession, over: Over) {
         let request = PublishNamespace::new(self.0.namespace.clone());
         match session.publish_namespace(request).await {
             Ok(mut published) => tokio::select! {
@@ -342,7 +342,7 @@ impl Chat {
         }
     }
 
-    async fn discover(self, session: MoQSession, found: mpsc::Sender<TrackNamespace>, over: Over) {
+    async fn discover(self, session: MoQTSession, found: mpsc::Sender<TrackNamespace>, over: Over) {
         let request = SubscribeNamespace::new(self.0.prefix.clone());
         let mut namespaces = match session.subscribe_namespace(request).await {
             Ok(namespaces) => namespaces,
@@ -396,7 +396,7 @@ impl Chat {
 
     async fn listen(
         self,
-        session: MoQSession,
+        session: MoQTSession,
         person: Person,
         namespace: TrackNamespace,
         over: Over,

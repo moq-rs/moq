@@ -18,7 +18,7 @@ use super::{
 };
 use crate::Error;
 
-/// A request of the peer, from [`MoQSession::next_request`](super::MoQSession::next_request).
+/// A request of the peer, from [`MoQTSession::next_request`](super::MoQTSession::next_request).
 ///
 /// Each variant has an [`IncomingRequest`], with a method `accept` that returns the right handle.
 /// Dropping it refuses the request.
@@ -134,7 +134,7 @@ impl<R: RequestMessage + Debug> IncomingRequest<R> {
     }
 
     /// Returns the ID that this request has in the events of
-    /// [`MoQSession::next_event`](super::MoQSession::next_event).
+    /// [`MoQTSession::next_event`](super::MoQTSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }
@@ -248,7 +248,7 @@ impl IncomingRequest<SubscribeNamespace> {
 impl IncomingRequest<SubscribeTracks> {
     /// Accepts the request.
     ///
-    /// After this, offer each track with [`MoQSession::publish`](super::MoQSession::publish), as the parameters
+    /// After this, offer each track with [`MoQTSession::publish`](super::MoQTSession::publish), as the parameters
     /// of the request say: they have the order of the groups, and whether the objects have to wait.
     pub fn accept(mut self, ok: SubscribeTracksOk) -> Result<TracksPublishHandle, Error> {
         self.accept_with(ok)?;

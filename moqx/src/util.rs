@@ -13,7 +13,7 @@ use moqt::transport::quic::quinn::rustls::pki_types::{CertificateDer, PrivateKey
 use moqt::transport::quic::quinn::rustls::{self, RootCertStore};
 use moqt::transport::quic::quinn::{QuinnTransport, client_config, transport_config};
 use moqt::transport::web_transport::quinn::{self as web_transport, QuinnWebTransport};
-use moqt::{Config, MoQSession, MoQUri, Runtime, Transport, default_runtime};
+use moqt::{Config, MoQTSession, MoQUri, Runtime, Transport, default_runtime};
 use tokio::time::timeout;
 
 /// A `clap` parser: "18,22".
@@ -98,7 +98,7 @@ pub fn runtime() -> Result<Arc<dyn Runtime>> {
 const LIMIT: Duration = Duration::from_secs(5);
 
 /// Returns when the server has answered. The session keeps what it needs of the transport.
-pub async fn connect(url: &Url, ca: &Path, versions: &[Version]) -> Result<MoQSession> {
+pub async fn connect(url: &Url, ca: &Path, versions: &[Version]) -> Result<MoQTSession> {
     connect_with(url, client_tls(ca)?, versions, LIMIT, |_| {}).await
 }
 
@@ -109,7 +109,7 @@ pub async fn connect_with(
     versions: &[Version],
     limit: Duration,
     mut configure: impl FnMut(&mut ClientConfig),
-) -> Result<MoQSession> {
+) -> Result<MoQTSession> {
     let uri = &url.uri;
     let quic = match url.is_web_transport {
         true => web_transport::client_config(tls, transport_config())?,
@@ -150,7 +150,7 @@ async fn connect_to(
     url: &Url,
     versions: &[Version],
     quic: ClientConfig,
-) -> Result<MoQSession> {
+) -> Result<MoQTSession> {
     // Not every system has sockets that can do both.
     let local: IpAddr = match addr {
         SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
@@ -166,5 +166,5 @@ async fn connect_to(
         false => Box::new(QuinnTransport::client(runtime.clone(), local, quic)?),
     };
     let uri = url.uri.to_string();
-    Ok(MoQSession::connect(runtime, &*transport, addr, &uri, config).await?)
+    Ok(MoQTSession::connect(runtime, &*transport, addr, &uri, config).await?)
 }

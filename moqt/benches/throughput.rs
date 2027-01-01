@@ -31,7 +31,7 @@ use moqt::proto::{
     SubscribeRequest, TrackItem, TrackNamespace, Version,
 };
 use moqt::transport::quic::quinn::{client_config, quinn, server_config, transport_config};
-use moqt::{Config, Error, MoQSession, Request, Runtime, TokioRuntime, TrackPublisher};
+use moqt::{Config, Error, MoQTSession, Request, Runtime, TokioRuntime, TrackPublisher};
 use tokio::sync::{mpsc, oneshot};
 
 use sockets::{Certificate, Kind, LOCALHOST};
@@ -180,7 +180,7 @@ fn full_track_name() -> FullTrackName {
 // --- With MOQT
 
 /// One session for each client, with its publisher. Both sides speak only this draft.
-async fn connect(workload: Workload) -> Vec<(MoQSession, MoQSession)> {
+async fn connect(workload: Workload) -> Vec<(MoQTSession, MoQTSession)> {
     let Workload {
         kind,
         version,
@@ -194,11 +194,11 @@ async fn connect(workload: Workload) -> Vec<(MoQSession, MoQSession)> {
     for _ in 0..clients {
         let accept = async {
             let connection = poll_fn(|cx| server.poll_accept(cx)).await.unwrap();
-            MoQSession::accept(runtime(), connection, Config::default()).await
+            MoQTSession::accept(runtime(), connection, Config::default()).await
         };
         let client = certificate.client(kind, runtime(), version);
         let uri = format!("moqt://{remote}");
-        let connect = MoQSession::connect(runtime(), &*client, remote, &uri, Config::default());
+        let connect = MoQTSession::connect(runtime(), &*client, remote, &uri, Config::default());
         let (publisher, subscriber) = tokio::join!(accept, connect);
         let (publisher, subscriber) = (publisher.unwrap(), subscriber.unwrap());
         assert_eq!(publisher.version(), version);
@@ -234,7 +234,7 @@ async fn with_moqt(workload: Workload, received: Arc<AtomicU64>) {
     }
 }
 
-async fn accept_subscriber(session: &MoQSession) -> Result<TrackPublisher, Error> {
+async fn accept_subscriber(session: &MoQTSession) -> Result<TrackPublisher, Error> {
     match session.next_request().await? {
         Some(Request::Subscribe(request)) => request.accept(SubscribeOk::default()),
         other => panic!("{other:?}"),

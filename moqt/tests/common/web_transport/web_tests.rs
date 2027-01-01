@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
+use moqt::mode::Endpoint;
 use moqt::proto::{SessionCloseErrorCode, StreamId, Version};
-use moqt::{Config, Error, MoQSession, Runtime, Transport};
+use moqt::{Config, Error, MoQTSession, Runtime, Transport};
 use rstest::rstest;
 
 use Version::{Draft18, Draft22};
@@ -245,7 +246,8 @@ fn native_quic_and_web_transport_side_by_side(#[values(Draft18, Draft22)] versio
                 use_native_client(&simulation, version);
             }
             let runtime = simulation.dyn_runtime();
-            let session = MoQSession::connect(runtime, transport, server, uri, config.clone());
+            let session =
+                MoQTSession::<Endpoint>::connect(runtime, transport, server, uri, config.clone());
             let session = session.await.unwrap();
             assert_eq!(session.version(), version);
             let server = accepted.get().await;

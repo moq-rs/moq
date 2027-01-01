@@ -63,7 +63,7 @@ impl FetchPublisher {
     }
 
     /// Returns the ID that this request has in the events of
-    /// [`MoQSession::next_event`](super::MoQSession::next_event).
+    /// [`MoQTSession::next_event`](super::MoQTSession::next_event).
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }
@@ -154,7 +154,7 @@ impl FetchStreamPublisher {
     }
 
     /// Returns the ID that this stream has in the events of
-    /// [`MoQSession::next_event`](super::MoQSession::next_event).
+    /// [`MoQTSession::next_event`](super::MoQTSession::next_event).
     pub fn data_stream_id(&self) -> DataStreamId {
         self.writer.data_stream_id
     }

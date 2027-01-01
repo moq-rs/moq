@@ -70,10 +70,10 @@ struct Track {
     reports: Reports,
 }
 
-/// Requests of ours begin here. Those below are free for `MoQSession::with`.
+/// Requests of ours begin here. Those below are free for `MoQTSession::with`.
 const FIRST_REQUEST_ID: u64 = 1 << 63;
 
-/// `false`: it was made in `MoQSession::with`, so its events go to `next_event`. A handle
+/// `false`: it was made in `MoQTSession::with`, so its events go to `next_event`. A handle
 /// that is gone needs none.
 fn has_handle(request_id: RequestId) -> bool {
     !matches!(request_id, RequestId::Local(id) if id < FIRST_REQUEST_ID)
@@ -357,7 +357,7 @@ impl Handles {
 
     // --- Requests of the peer
 
-    /// Nobody can fetch them without a `MoQSession`.
+    /// Nobody can fetch them without a `MoQTSession`.
     fn refuse_if_alone(&mut self, core: &mut CoreSession) {
         while self.sessions == 0
             && let Some((request_id, message)) = self.requests.pop_front()

@@ -9,7 +9,7 @@ use moqt::proto::{
     PropertyValue, PublishDone, PublishDoneStatusCode, PublishNamespace, ReceivedItem,
     SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackItem, TrackNamespace, property,
 };
-use moqt::{MoQSession, Request, SubscriptionHandle, TrackPublisher};
+use moqt::{MoQTSession, Request, SubscriptionHandle, TrackPublisher};
 use tokio::time::sleep;
 
 use super::{Run, wait_for};
@@ -46,7 +46,7 @@ pub(super) async fn test(run: &mut Run<'_>, prefix: TrackNamespace) -> Result<()
 }
 
 async fn accept(
-    publisher: &MoQSession,
+    publisher: &MoQTSession,
     prefix: &TrackNamespace,
 ) -> Result<(TrackPublisher, TrackNamespace)> {
     let Some(Request::Subscribe(request)) = publisher.next_request().await? else {

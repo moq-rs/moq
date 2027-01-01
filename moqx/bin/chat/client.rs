@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use moqt::proto::Version;
 use moqt::transport::quic::quinn::{QuinnTransport, server_config, transport_config};
-use moqt::{Config, Connection, MoQSession, Transport};
+use moqt::{Config, Connection, MoQTSession, Transport};
 use moqx::chat::{Chat, ChatEvent, Person};
 use moqx::util;
 use tokio::sync::mpsc;
@@ -51,7 +51,7 @@ struct Args {
 }
 
 async fn accept(chat: Chat, connection: Box<dyn Connection>) -> Result<()> {
-    let session = MoQSession::accept(util::runtime()?, connection, Config::default()).await?;
+    let session = MoQTSession::accept(util::runtime()?, connection, Config::default()).await?;
     log::info!("connected with {:?}", session.version());
     Ok(chat.run(session).await?)
 }

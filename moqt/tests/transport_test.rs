@@ -27,7 +27,7 @@ use moqt::proto::{
     TransportAction, TransportInput, TransportType, Version,
 };
 use moqt::{
-    Config, Connected, Connection, Error, MoQSession, MoQUri, Request, Runtime, Transport,
+    Config, Connected, Connection, Error, MoQTSession, MoQUri, Request, Runtime, Transport,
     TransportError,
 };
 use rstest::rstest;
@@ -474,7 +474,7 @@ fn track() -> FullTrackName {
 /// Until the client closes the session.
 async fn serve(runtime: Arc<dyn Runtime>, transport: Arc<dyn Transport>) -> Result<(), Error> {
     let connection = transport.accept().await.unwrap();
-    let session = MoQSession::accept(runtime, connection, Config::default()).await?;
+    let session = MoQTSession::accept(runtime, connection, Config::default()).await?;
     while let Some(request) = session.next_request().await? {
         let Request::Subscribe(request) = request else {
             panic!("{request:?}");
@@ -496,7 +496,7 @@ async fn serve(runtime: Arc<dyn Runtime>, transport: Arc<dyn Transport>) -> Resu
     Ok(())
 }
 
-async fn receive(session: &MoQSession) -> Result<(), Error> {
+async fn receive(session: &MoQTSession) -> Result<(), Error> {
     let mut subscription = session.subscribe(SubscribeRequest::new(track())).await?;
     let (mut received, mut is_reset, mut done) = (0, false, None);
     while let Some(item) = subscription.next().await? {
@@ -521,9 +521,9 @@ async fn receive(session: &MoQSession) -> Result<(), Error> {
 async fn connect(
     runtime: Arc<dyn Runtime>,
     transport: &TestTransport,
-) -> Result<MoQSession, Error> {
+) -> Result<MoQTSession, Error> {
     let addr = ([192, 0, 2, 1], 443).into();
-    MoQSession::connect(runtime, transport, addr, URI, Config::default()).await
+    MoQTSession::connect(runtime, transport, addr, URI, Config::default()).await
 }
 
 /// Runs a whole session. Returns what the client and the server say.
@@ -609,7 +609,7 @@ fn a_session_on_web_transport_has_no_path() {
     runtime.finish();
 }
 
-fn sessions(runtime: &TestRuntime) -> (Arc<TestTransport>, MoQSession, MoQSession) {
+fn sessions(runtime: &TestRuntime) -> (Arc<TestTransport>, MoQTSession, MoQTSession) {
     let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
     let transport = TestTransport::new(
         runtime,
@@ -620,7 +620,7 @@ fn sessions(runtime: &TestRuntime) -> (Arc<TestTransport>, MoQSession, MoQSessio
     let inner = shared.clone();
     runtime.spawn(Box::pin(async move {
         let connection = same.accept().await.unwrap();
-        result.set(MoQSession::accept(inner, connection, Config::default()).await);
+        result.set(MoQTSession::accept(inner, connection, Config::default()).await);
     }));
     let client = connect(shared, &transport);
     let client = runtime.block_on(client).unwrap();

@@ -4,6 +4,7 @@
 //! whoever waits for what has come.
 
 mod core_session;
+mod endpoint;
 mod events;
 mod fetch_handle;
 mod fetch_publisher;
@@ -11,7 +12,7 @@ pub(crate) mod handles;
 mod namespace_request;
 mod publish_namespace_handle;
 mod raw;
-mod relay_session;
+mod relay;
 mod reports;
 mod request;
 pub(crate) mod state;
@@ -23,26 +24,26 @@ mod track_publisher;
 mod wakes;
 mod writers;
 
+use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
 use moqp::{
-    Command, ControlMessage, Event, Fetch, Goaway, MoQSettings, PublishNamespace, PublishRequest,
-    RequestId, ResetStreamErrorCode, Role, SessionCloseErrorCode, Setup, SubscribeNamespace,
-    SubscribeRequest, SubscribeTracks, TrackStatus, TrackStatusOk, TransportType, Version,
+    Command, Goaway, MoQSettings, Role, SessionCloseErrorCode, Setup, TransportType, Version,
 };
 
-use self::state::{Handle, MoQSessionRef};
+use self::state::{FrontEnd, Handle, MoQTSessionRef};
 use crate::Runtime;
 use crate::driver::MoQDriver;
+use crate::mode::{self, Endpoint, Mode};
 use crate::transport::{Connection, Transport};
 use crate::{Error, MoQUri};
 
 pub use self::fetch_handle::FetchHandle;
 pub use self::fetch_publisher::{FetchPublisher, FetchStreamPublisher};
 pub use self::publish_namespace_handle::{PublishNamespaceHandle, PublishedNamespace};
-pub use self::relay_session::{MoQRelaySession, SessionOutput};
+pub use self::relay::SessionOutput;
 pub use self::request::{IncomingRequest, Request};
 pub use self::stream_publisher::StreamPublisher;
 pub use self::subscribe_namespace_handle::{
@@ -128,8 +129,12 @@ impl Config {
 
 /// One session with one peer.
 ///
-/// There is only this type for clients and servers, and both sides can publish and subscribe. Each
-/// request returns a handle:
+/// There is only this type for clients and servers. It has one of two [modes](crate::mode), and
+/// keeps it until it ends. Most programs want an [`Endpoint`], which is the default.
+///
+/// # `Endpoint`
+///
+/// Both sides can publish and subscribe. Each request returns a handle:
 ///
 /// | Method | Returns |
 /// | --- | --- |
@@ -142,25 +147,58 @@ impl Config {
 /// | [`subscribe_tracks`](Self::subscribe_tracks) | [`SubscribeTracksHandle`], for as long as tracks should come |
 /// | [`next_request`](Self::next_request) | [`Request`], what the peer wants |
 ///
+/// Such a session can be cloned.
+///
+/// # `Relay`
+///
+/// There are no handles. Everything that the peer sends comes out of [`next`](Self::next), and
+/// commands and data go in with [`handle_event`](Self::handle_event) and
+/// [`handle_write`](Self::handle_write), as the core takes them. That suits a relay, which has to
+/// look at everything anyway and passes it on by the ID of its request.
+///
+/// What nobody has fetched waits in the core. That has limits, so the peer has to wait then. When
+/// the session has ended, `next` still returns what came before the end.
+///
+/// # Which mode it is
+///
+/// Where a type is written, `MoQTSession` means `MoQTSession<Endpoint>`. In an expression, Rust
+/// does not take the default. So name the mode there, unless something else says which one it is:
+///
+/// ```no_run
+/// # use std::{net::SocketAddr, sync::Arc};
+/// # use moqt::{Config, Connection, Error, Runtime, Transport};
+/// use moqt::{MoQTSession, mode};
+///
+/// # async fn run(
+/// #     runtime: Arc<dyn Runtime>, transport: &dyn Transport, addr: SocketAddr, uri: &str,
+/// #     connection: Box<dyn Connection>,
+/// # ) -> Result<(), Error> {
+/// # let (r, config, c) = (runtime.clone(), Config::default(), Config::default());
+/// let player = MoQTSession::<mode::Endpoint>::connect(r, transport, addr, uri, c).await?;
+/// let relay = MoQTSession::<mode::Relay>::accept(runtime, connection, config).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
 /// # Tasks
 ///
 /// A task in the background moves the messages and keeps the time, also while the application is
-/// busy. A session can be cloned, and all handles can go to other tasks, so that each request can
-/// have its own.
+/// busy. All handles can go to other tasks, so that each request can have its own.
 ///
 /// # The end
 ///
 /// The session lives as long as there is a clone of it or any other handle. After that, it sends
-/// what is left, and closes in the background. [`close`](Self::close) also waits until the peer has
-/// been told, which a program should do before it exits.
+/// what is left, and closes in the background. Requests that nobody has looked at are refused, and
+/// what is still open after ten seconds is cut off. [`close`](Self::close) also waits until the peer
+/// has been told, which a program should do before it exits.
 ///
 /// # Cancel safety
 ///
 /// Any future can be dropped at any time, for example in a `select!`. What was dropped before it
 /// was ready:
 ///
-/// - **Reading,** such as [`next_request`](Self::next_request): nothing is lost, and the next call
-///   gets it.
+/// - **Reading,** such as [`next_request`](Self::next_request) or [`next`](Self::next): nothing is
+///   lost, and the next call gets it.
 /// - **Requests,** such as [`subscribe`](Self::subscribe): the request is cancelled. Only an update
 ///   goes on, and its answer is lost.
 /// - **Writing,** of an object or a piece of it: nothing was written. What was to be written goes
@@ -170,16 +208,17 @@ impl Config {
 ///
 /// To end a track or a stream does not wait, so there is no future.
 #[derive(Debug)]
-pub struct MoQSession {
-    pub(crate) handle: Handle,
-    pub(crate) setup: Arc<Setup>,
-    pub(crate) version: Version,
+pub struct MoQTSession<M: Mode = Endpoint> {
+    handle: Handle,
+    setup: Arc<Setup>,
+    version: Version,
+    mode: PhantomData<M>,
 }
 
 /// Fails to compile if a session or a part of it cannot move to another task.
 const _: () = {
     const fn assert_send<T: Send + Sync + 'static>() {}
-    assert_send::<MoQSession>();
+    assert_send::<MoQTSession>();
     assert_send::<Request>();
     assert_send::<SubscriptionHandle>();
     assert_send::<TrackPublisher>();
@@ -193,28 +232,77 @@ const _: () = {
     assert_send::<NamespacePublishHandle>();
     assert_send::<SubscribeTracksHandle>();
     assert_send::<TracksPublishHandle>();
-    assert_send::<MoQRelaySession>();
+    assert_send::<MoQTSession<mode::Relay>>();
     assert_send::<Error>();
 };
 
-impl Clone for MoQSession {
-    fn clone(&self) -> Self {
-        self.handle.handles(|handles, _| handles.add_session());
-        Self {
-            handle: self.handle.clone(),
-            setup: self.setup.clone(),
-            version: self.version,
-        }
-    }
+/// What is the same in both modes.
+type Begun = (Handle, Arc<Setup>, Version);
+
+fn open(
+    runtime: &Arc<dyn Runtime>,
+    transport: &dyn Transport,
+    addr: SocketAddr,
+    uri: &str,
+    mut config: Config,
+) -> Result<(Box<dyn Connection>, Config), Error> {
+    let mut uri: MoQUri = uri.parse()?;
+    let setup = &mut config.setup;
+    setup.path.get_or_insert_with(|| uri.path().to_owned());
+    setup
+        .authority
+        .get_or_insert_with(|| uri.authority().to_owned());
+    config.check(runtime, Role::Client)?;
+
+    // What the application has set in the configuration counts more.
+    let Setup {
+        authority, path, ..
+    } = &config.setup;
+    uri.ask_for(authority.as_deref(), path.as_deref());
+    Ok((transport.connect(addr, &uri)?, config))
 }
 
-impl Drop for MoQSession {
+/// Not generic, so that there is one copy of it in a program. If the future is dropped, the
+/// connection ends.
+async fn begin(
+    runtime: Arc<dyn Runtime>,
+    connection: Box<dyn Connection>,
+    role: Role,
+    config: Config,
+    is_raw: bool,
+) -> Result<Begun, Error> {
+    let front = if is_raw {
+        FrontEnd::raw()
+    } else {
+        FrontEnd::handles(config.subscription_receive)
+    };
+    let inner = Arc::new(MoQTSessionRef::new(runtime.clone(), front));
+    let handle = Handle::new(inner.clone());
+    runtime.spawn(Box::pin(MoQDriver::new(inner, connection, role, config)));
+    let begun = handle
+        .wait(&handle.signals.phase_changed, |state| state.poll_begun())
+        .await;
+    let (setup, version) = begun?;
+    Ok((handle, setup, version))
+}
+
+impl<M: Mode> Drop for MoQTSession<M> {
     fn drop(&mut self) {
         self.handle.with(|state| state.drop_session());
     }
 }
 
-impl MoQSession {
+/// What a session has in any mode.
+impl<M: Mode> MoQTSession<M> {
+    pub(crate) fn new((handle, setup, version): Begun) -> Self {
+        Self {
+            handle,
+            setup,
+            version,
+            mode: PhantomData,
+        }
+    }
+
     // --- The begin
 
     /// Connects to a server. Returns when the server has sent its SETUP.
@@ -222,6 +310,8 @@ impl MoQSession {
     /// `addr` is where the packets go. `uri` begins with `moqt://`: the certificate must be for its
     /// host, and its path says what we want there. Looking up the address of the host is up to the
     /// application, because each runtime has its own way.
+    ///
+    /// The mode is the one of the type: see [above](Self#which-mode-it-is).
     ///
     /// # Errors
     ///
@@ -236,31 +326,10 @@ impl MoQSession {
         uri: &str,
         config: Config,
     ) -> Result<Self, Error> {
-        let (connection, config) = Self::open(&runtime, transport, addr, uri, config)?;
-        Self::begin(runtime, connection, Role::Client, config, false).await
-    }
-
-    fn open(
-        runtime: &Arc<dyn Runtime>,
-        transport: &dyn Transport,
-        addr: SocketAddr,
-        uri: &str,
-        mut config: Config,
-    ) -> Result<(Box<dyn Connection>, Config), Error> {
-        let mut uri: MoQUri = uri.parse()?;
-        let setup = &mut config.setup;
-        setup.path.get_or_insert_with(|| uri.path().to_owned());
-        setup
-            .authority
-            .get_or_insert_with(|| uri.authority().to_owned());
-        config.check(runtime, Role::Client)?;
-
-        // What the application has set in the configuration counts more.
-        let Setup {
-            authority, path, ..
-        } = &config.setup;
-        uri.ask_for(authority.as_deref(), path.as_deref());
-        Ok((transport.connect(addr, &uri)?, config))
+        let (connection, config) = open(&runtime, transport, addr, uri, config)?;
+        Ok(Self::new(
+            begin(runtime, connection, Role::Client, config, M::IS_RAW).await?,
+        ))
     }
 
     /// Begins a session on a connection that a client has opened. Returns when the client has sent
@@ -269,6 +338,8 @@ impl MoQSession {
     /// The connection comes from `Transport::accept`. Call this in a task of its own, so that one
     /// slow client does not hold up the next one. The [crate documentation](crate#a-server) has an
     /// example.
+    ///
+    /// The mode is the one of the type: see [above](Self#which-mode-it-is).
     ///
     /// # Errors
     ///
@@ -281,33 +352,9 @@ impl MoQSession {
         config: Config,
     ) -> Result<Self, Error> {
         config.check(&runtime, Role::Server)?;
-        Self::begin(runtime, connection, Role::Server, config, false).await
-    }
-
-    /// `is_raw`: for a `MoQRelaySession`. If the future is dropped, the connection ends.
-    async fn begin(
-        runtime: Arc<dyn Runtime>,
-        connection: Box<dyn Connection>,
-        role: Role,
-        config: Config,
-        is_raw: bool,
-    ) -> Result<Self, Error> {
-        let max_items = config.subscription_receive;
-        let inner = Arc::new(MoQSessionRef::new(runtime.clone(), max_items));
-        if is_raw {
-            inner.with(|state| state.set_raw());
-        }
-        let handle = Handle::new(inner.clone());
-        runtime.spawn(Box::pin(MoQDriver::new(inner, connection, role, config)));
-        let begun = handle
-            .wait(&handle.signals.phase_changed, |state| state.poll_begun())
-            .await;
-        let (setup, version) = begun?;
-        Ok(Self {
-            handle,
-            setup,
-            version,
-        })
+        Ok(Self::new(
+            begin(runtime, connection, Role::Server, config, M::IS_RAW).await?,
+        ))
     }
 
     /// Returns the version of the protocol that the two sides have agreed on.
@@ -324,189 +371,12 @@ impl MoQSession {
         &self.setup
     }
 
-    // --- Requests
+    // --- The end
 
-    /// Asks for the objects of a track, and waits until the publisher has accepted.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Request`] if the publisher refuses.
-    pub async fn subscribe(&self, request: SubscribeRequest) -> Result<SubscriptionHandle, Error> {
-        let message = ControlMessage::Subscribe(request);
-        let request_id = self
-            .handle
-            .handles(|handles, core| handles.request(core, message))?;
-        let mut subscription = SubscriptionHandle::new(self.handle.clone(), request_id);
-        subscription.wait_for_ok().await?;
-        Ok(subscription)
-    }
-
-    /// Offers a track, and waits until the subscriber has accepted.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Request`] if the subscriber refuses.
-    pub async fn publish(&self, request: PublishRequest) -> Result<TrackPublisher, Error> {
-        let message = ControlMessage::Publish(request);
-        let request_id = self
-            .handle
-            .handles(|handles, core| handles.request(core, message))?;
-        let mut publisher = TrackPublisher::new(self.handle.clone(), request_id);
-        publisher.wait_for_ok().await?;
-        Ok(publisher)
-    }
-
-    /// Asks for objects that are already published.
-    ///
-    /// This does not wait for the publisher: [`FetchHandle::fetch_ok`] does, and
-    /// [`FetchHandle::next`] returns the objects.
-    ///
-    /// To get the objects from before a new subscription, set
-    /// [`fill`](moqp::SubscribeParameters::fill) in the parameters of
-    /// [`subscribe`](Self::subscribe) instead. That leaves no gap between the past and the present.
-    pub fn fetch(&self, fetch: Fetch) -> Result<FetchHandle, Error> {
-        let message = ControlMessage::Fetch(fetch);
-        let request_id = self
-            .handle
-            .handles(|handles, core| handles.request(core, message))?;
-        Ok(FetchHandle::new(self.handle.clone(), request_id))
-    }
-
-    /// Asks what the publisher knows of a track, without subscribing.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Request`] if the publisher refuses, for example because it does not have the track.
-    pub async fn track_status(&self, track_status: TrackStatus) -> Result<TrackStatusOk, Error> {
-        struct Waiting<'a>(&'a Handle, RequestId);
-        impl Drop for Waiting<'_> {
-            fn drop(&mut self) {
-                let request_id = self.1;
-                let code = Some(ResetStreamErrorCode::CANCELLED);
-                let cancel = Command::Cancel { request_id, code };
-                self.0
-                    .handles(|handles, core| handles.drop_track(core, request_id, Some(cancel)));
-            }
-        }
-        let message = ControlMessage::TrackStatus(track_status);
-        let request_id = self
-            .handle
-            .handles(|handles, core| handles.request(core, message))?;
-        let _waiting = Waiting(&self.handle, request_id);
-        match subscription_handle::answer(&self.handle, request_id).await? {
-            ControlMessage::TrackStatusOk(ok) => Ok(ok),
-            _ => Ok(TrackStatusOk::default()), // The core gives no other answer.
-        }
-    }
-
-    /// Tells the peer that we have tracks in a namespace, and waits until it has accepted.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Request`] if the peer refuses.
-    pub async fn publish_namespace(
-        &self,
-        publish_namespace: PublishNamespace,
-    ) -> Result<PublishNamespaceHandle, Error> {
-        let message = ControlMessage::PublishNamespace(publish_namespace);
-        let request_id = self
-            .handle
-            .handles(|handles, core| handles.request(core, message))?;
-        let mut namespace = PublishNamespaceHandle::new(self.handle.clone(), request_id);
-        namespace.wait_for_ok().await?;
-        Ok(namespace)
-    }
-
-    /// Asks which namespaces there are below a prefix, now and later, and waits until the publisher
-    /// has accepted.
-    ///
-    /// The prefix must not overlap with that of another such request that is open.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Request`] if the publisher refuses.
-    pub async fn subscribe_namespace(
-        &self,
-        subscribe_namespace: SubscribeNamespace,
-    ) -> Result<SubscribeNamespaceHandle, Error> {
-        let message = ControlMessage::SubscribeNamespace(subscribe_namespace);
-        let request_id = self
-            .handle
-            .handles(|handles, core| handles.request(core, message))?;
-        let mut subscription = SubscribeNamespaceHandle::new(self.handle.clone(), request_id);
-        subscription.wait_for_ok().await?;
-        Ok(subscription)
-    }
-
-    /// Asks for every track below a prefix, now and later, and waits until the publisher has
-    /// accepted.
-    ///
-    /// Each track comes as a [`Request::Publish`] out of [`next_request`](Self::next_request),
-    /// maybe even before this returns. The prefix must not overlap with that of another such
-    /// request that is open.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Request`] if the publisher refuses.
-    pub async fn subscribe_tracks(
-        &self,
-        subscribe_tracks: SubscribeTracks,
-    ) -> Result<SubscribeTracksHandle, Error> {
-        let message = ControlMessage::SubscribeTracks(subscribe_tracks);
-        let request_id = self
-            .handle
-            .handles(|handles, core| handles.request(core, message))?;
-        let mut subscription = SubscribeTracksHandle::new(self.handle.clone(), request_id);
-        subscription.wait_for_ok().await?;
-        Ok(subscription)
-    }
-
-    /// Waits for the next request of the peer. Returns `None` when the session has ended without an
-    /// error.
-    ///
-    /// An application that serves nothing need not call this. The requests then wait without an
-    /// answer.
-    pub async fn next_request(&self) -> Result<Option<Request>, Error> {
-        loop {
-            let next = self
-                .handle
-                .wait(&self.handle.signals.request_received, |state| {
-                    let (handles, core) = state.handles();
-                    handles.poll_request(core)
-                })
-                .await?;
-            let Some((request_id, message)) = next else {
-                return Ok(None);
-            };
-            if let Some(request) = Request::new(&self.handle, request_id, message) {
-                return Ok(Some(request));
-            }
-        }
-    }
-
-    // --- The whole session
-
-    /// Waits for the next event that concerns the whole session. Returns `None` when the session
-    /// has ended without an error.
-    ///
-    /// These are [`Event::Goaway`] and the optional events that [`Config::settings`] turns on.
-    ///
-    /// Two messages about a single request come here as well, so that whoever reads a track does
-    /// not have to stop for them. They are an [`Event::Control`] with the `request_id` of the
-    /// handle:
-    ///
-    /// - `PublishStateNotify`: a publisher has changed our subscription.
-    /// - `Goaway`: we should make this request again somewhere else, and drop the handle.
-    ///
-    /// Nobody has to call this. If too many optional events wait, the oldest ones are thrown away,
-    /// and [`Event::Lost`] counts them.
-    pub async fn next_event(&self) -> Result<Option<Event>, Error> {
-        self.handle
-            .wait(&self.handle.signals.event_received, |state| {
-                let (handles, core) = state.handles();
-                handles.poll_event(core)
-            })
-            .await
+    /// Returns whether the session has ended, for any reason. Nothing more goes in then, but what has
+    /// come before the end can still be read.
+    pub fn is_closed(&self) -> bool {
+        self.handle.with(|state| state.has_ended())
     }
 
     /// Asks the peer to go, and waits until it has.
@@ -556,21 +426,5 @@ impl MoQSession {
         self.handle
             .wait(phase_changed, |state| state.poll_over())
             .await
-    }
-
-    /// Does something with the session of the core, at the time that it gets as well. It
-    /// is for what has no method here.
-    ///
-    /// A request that is made there needs a `RequestId::Local` below 2^63, and its events
-    /// come from `next_event`. Its data has nowhere to go, so a subscription that is made
-    /// there is cancelled when the first data comes. Do not poll the core: what comes out
-    /// then is missing here. Nothing else happens in this session meanwhile, so do not
-    /// wait in there, and do not use a handle of this session.
-    pub fn with<T>(
-        &self,
-        action: impl FnOnce(&mut moqp::MoQSession, Instant) -> T,
-    ) -> Result<T, Error> {
-        self.handle
-            .with(|state| state.call(|core, now| Ok(action(core, now))))
     }
 }
