@@ -174,7 +174,9 @@ The [interop tests](interop) need the programs of the others, which their script
 every pull request.
 
 Two benchmarks show what it costs: the core by itself, and all transports over loopback next to plain
-`quinn`. Both take a filter, for example `quinn/4` for four clients.
+`quinn`. Both measure drafts 18 and 22, and take a filter, for example `draft22/quinn/4` for four clients,
+and `--runs N` for several runs. The second one also measures the latency at a fixed rate, see its source.
+The results that later versions are compared with are in [`docs/benchmarks`](docs/benchmarks).
 
 ```bash
 cargo bench -p moqp --bench session
