@@ -317,7 +317,7 @@ fn what_only_draft_22_can_ask_for(
         if is_fill {
             params.fill = Some(FillParameters::default());
         } else {
-            params.range_filters = vec![RangeFilter::object_id(0, [0..=4]).unwrap()];
+            params.range_filters = vec![RangeFilter::object_id(0, std::iter::once(0..=4)).unwrap()];
         }
         let accept = async {
             if version == Draft22 {
