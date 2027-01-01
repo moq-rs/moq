@@ -11,7 +11,6 @@ use sansio::Protocol;
 use super::core_session::CoreSession;
 use super::handles::Handles;
 use super::raw::Raw;
-use super::relay_session::SessionOutput;
 use super::wakes::Signals;
 use crate::{Error, TransportError};
 use crate::{MoQUri, Runtime};
@@ -128,9 +127,7 @@ impl Drop for Handle {
         self.0.with(|state| {
             state.handles -= 1;
             if state.handles == 0 {
-                // What was written still goes out.
-                let _ = state.command(Command::Drain);
-                state.core.wake_driver();
+                state.abandon();
             }
         });
     }
@@ -180,7 +177,7 @@ impl SessionState {
     fn new(now: Instant, max_items: usize) -> Self {
         Self {
             core: CoreSession::new(now),
-            front: FrontEnd::Handles(Box::new(Handles::new(max_items, 1))),
+            front: FrontEnd::Handles(Box::new(Handles::new(max_items))),
             handles: 0,
         }
     }
@@ -222,24 +219,19 @@ impl SessionState {
         self.front = FrontEnd::Raw(Raw::default());
     }
 
+    /// One that can fetch requests. A `MoQRelaySession` has only its `Handle`.
     pub(super) fn drop_session(&mut self) {
-        let alone = FrontEnd::Handles(Box::new(Handles::new(0, 0)));
-        match &mut self.front {
-            FrontEnd::Handles(handles) => return handles.drop_session(&mut self.core),
-            FrontEnd::Raw(raw) => {
-                // From now on, the rest is refused as in any other session.
-                let next = std::mem::take(raw).into_next();
-                self.front = alone;
-                if let FrontEnd::Handles(handles) = &mut self.front {
-                    for output in next {
-                        match output {
-                            SessionOutput::Event(event) => handles.on_event(&mut self.core, event),
-                            SessionOutput::Data(data) => handles.on_data(&mut self.core, data),
-                            SessionOutput::HasRoom => {}
-                        }
-                    }
-                }
-            }
+        if let FrontEnd::Handles(handles) = &mut self.front {
+            handles.drop_session(&mut self.core);
+        }
+    }
+
+    /// The application has dropped everything. What was written still goes out.
+    fn abandon(&mut self) {
+        // First, so that no request comes after those that are there.
+        let _ = self.core.command(Command::Drain);
+        if let FrontEnd::Raw(raw) = &mut self.front {
+            raw.abandon(&mut self.core);
         }
         self.front.sort(&mut self.core);
         self.core.wake_driver();

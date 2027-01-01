@@ -93,10 +93,10 @@ impl Track {
 }
 
 impl Handles {
-    /// `max_items`: see `Config::subscription_receive`. `sessions`: how many can fetch requests.
-    pub(super) fn new(max_items: usize, sessions: usize) -> Self {
+    /// `max_items`: see `Config::subscription_receive`.
+    pub(super) fn new(max_items: usize) -> Self {
         Self {
-            sessions,
+            sessions: 1,
             next_request_id: FIRST_REQUEST_ID,
             max_items,
             requests: VecDeque::new(),
@@ -173,7 +173,7 @@ impl Handles {
         }
     }
 
-    pub(super) fn on_event(&mut self, core: &mut CoreSession, event: Event) {
+    fn on_event(&mut self, core: &mut CoreSession, event: Event) {
         match event {
             Event::Control {
                 request_id,
@@ -213,13 +213,7 @@ impl Handles {
         message: ControlMessage,
     ) {
         match message {
-            ControlMessage::Subscribe(_)
-            | ControlMessage::Publish(_)
-            | ControlMessage::Fetch(_)
-            | ControlMessage::TrackStatus(_)
-            | ControlMessage::PublishNamespace(_)
-            | ControlMessage::SubscribeNamespace(_)
-            | ControlMessage::SubscribeTracks(_) => {
+            message if is_request(&message) => {
                 self.tracks.insert(request_id, Track::default());
                 self.requests.push_back((request_id, message));
                 core.wakes().request_received();
@@ -341,7 +335,7 @@ impl Handles {
         }
     }
 
-    pub(super) fn on_data(&mut self, core: &mut CoreSession, data: TrackData) {
+    fn on_data(&mut self, core: &mut CoreSession, data: TrackData) {
         let TrackData {
             request_id, item, ..
         } = data;
@@ -854,6 +848,20 @@ impl Handles {
     pub(crate) fn pending(&self) -> Vec<usize> {
         self.writers.pending()
     }
+}
+
+/// Whether it begins one, and so has to have an answer.
+pub(super) fn is_request(message: &ControlMessage) -> bool {
+    matches!(
+        message,
+        ControlMessage::Subscribe(_)
+            | ControlMessage::Publish(_)
+            | ControlMessage::Fetch(_)
+            | ControlMessage::TrackStatus(_)
+            | ControlMessage::PublishNamespace(_)
+            | ControlMessage::SubscribeNamespace(_)
+            | ControlMessage::SubscribeTracks(_)
+    )
 }
 
 /// For a request that nobody has answered.

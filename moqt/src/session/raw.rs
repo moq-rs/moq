@@ -3,9 +3,10 @@
 use std::collections::VecDeque;
 use std::task::Poll;
 
-use moqp::{Event, RequestId, TrackItem};
+use moqp::{Command, ControlMessage, Event, RequestId, ResetStreamErrorCode, TrackItem};
 
 use super::core_session::{CoreSession, is_too_far_behind};
+use super::handles::{is_request, refusal};
 use super::relay_session::SessionOutput;
 use super::wakes::Wakes;
 use crate::Error;
@@ -18,6 +19,8 @@ pub(crate) struct Raw {
     is_waiting: bool,
     /// There may be room now.
     has_room: bool,
+    /// `next` stays empty from now on.
+    is_abandoned: bool,
 }
 
 impl Raw {
@@ -28,16 +31,24 @@ impl Raw {
             if let Some(event) = core.poll_event() {
                 match event {
                     Event::Closed { .. } => self.finish(core.wakes()),
-                    event => self.next.push_back(SessionOutput::Event(event)),
+                    event => self.push(core, SessionOutput::Event(event)),
                 }
             } else if let Some(data) = core.poll_read() {
-                self.next.push_back(SessionOutput::Data(data));
+                self.push(core, SessionOutput::Data(data));
             } else {
                 break;
             }
         }
         if !self.next.is_empty() {
             core.wakes().event_received();
+        }
+    }
+
+    fn push(&mut self, core: &mut CoreSession, output: SessionOutput) {
+        if self.is_abandoned {
+            refuse(core, output);
+        } else {
+            self.next.push_back(output);
         }
     }
 
@@ -93,8 +104,30 @@ impl Raw {
         wakes.event_received();
     }
 
-    /// What nobody has read.
-    pub(super) fn into_next(self) -> VecDeque<SessionOutput> {
-        self.next
+    /// Nobody reads any more, and nobody will. What has come already goes before what the core
+    /// still has.
+    pub(super) fn abandon(&mut self, core: &mut CoreSession) {
+        self.is_abandoned = true;
+        for output in std::mem::take(&mut self.next) {
+            refuse(core, output);
+        }
+    }
+}
+
+/// What nobody reads. The peer should not wait for it. An error: it does not any more.
+fn refuse(core: &mut CoreSession, output: SessionOutput) {
+    match output {
+        SessionOutput::Event(Event::Control {
+            request_id,
+            message,
+        }) if is_request(&message) => core.command_quietly(Command::Control {
+            request_id,
+            message: ControlMessage::RequestError(refusal(&message)),
+        }),
+        SessionOutput::Data(data) => core.command_quietly(Command::Cancel {
+            request_id: data.request_id,
+            code: Some(ResetStreamErrorCode::CANCELLED),
+        }),
+        _ => {}
     }
 }
