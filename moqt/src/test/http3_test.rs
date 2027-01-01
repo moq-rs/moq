@@ -13,8 +13,8 @@ use sansio::Protocol;
 use crate::transport::Connected;
 use crate::transport::web_transport::WebTransportError;
 use crate::transport::web_transport::http3::{
-    self, CONTROL, FAREWELL, HANDSHAKE, Http3, NO_ERROR, REQUEST, SHORT_FAREWELL, Side, State,
-    UNREAD, close_capsule, code, request, to_http3,
+    self, CONTROL, FAREWELL, HANDSHAKE, Http3, NO_ERROR, REQUEST, REST, SHORT_FAREWELL, Side,
+    State, close_capsule, code, request, to_http3,
 };
 use crate::transport::web_transport::messages::{self, PeerSettings, Request, Response};
 
@@ -653,9 +653,12 @@ fn the_end_is_a_capsule(#[values(1, 10_000)] size: usize) {
     assert_eq!(client.inputs(), []);
 }
 
-/// The session gets that as well. But a peer that goes on after the end cannot fill the memory.
+/// The session gets that as well, however much QUIC may have. But a peer that goes on after the end
+/// does not keep the session.
 #[rstest]
 fn paused_streams_are_read_at_the_end(#[values(true, false)] goes_on: bool) {
+    /// With a large window.
+    const UNREAD: usize = 16 << 20;
     let (mut client, mut server) = open(100);
     let code = SessionCloseErrorCode::new(3);
     server.feed(6, b"\x40\x54\x00a", 100);
@@ -688,7 +691,11 @@ fn paused_streams_are_read_at_the_end(#[values(true, false)] goes_on: bool) {
     server.read(data_of(first, &rest, !goes_on));
     assert_eq!(server.news(), [data_of(first, &rest, !goes_on)]);
     if goes_on {
+        server.now += REST - Duration::from_millis(1);
         server.read(data_of(first, b"c", false));
+        assert_eq!(server.news(), [data_of(first, b"c", false)]);
+        server.now += Duration::from_millis(1);
+        server.read(data_of(first, b"d", false));
     } else {
         assert!(server.http3.handle_quiet());
     }

@@ -32,8 +32,9 @@ const MAX_EARLY: usize = 16;
 /// The reason for the end has at most so many bytes.
 const MAX_REASON: usize = 1024;
 
-/// So much unread data of one stream can QUIC have, with the windows that we give it.
-pub(crate) const UNREAD: usize = 1 << 20;
+/// How long we take what QUIC still has when the peer has ended the session. It is there already, so
+/// this is for a peer that goes on sending.
+pub(crate) const REST: Duration = Duration::from_secs(5);
 
 /// Up to this size, the first data goes into one piece with the header of its stream.
 const SMALL: usize = 1024;
@@ -115,9 +116,10 @@ pub(crate) struct Http3 {
     early: Vec<StreamId>,
     /// Streams that the session has paused.
     paused: BTreeSet<StreamId>,
-    /// The peer has ended the session, and we read the streams that were paused. So many bytes
-    /// may still come.
-    rest: Option<usize>,
+    /// The peer has ended the session. After this, we take nothing more of it.
+    rest_ends_at: Option<Instant>,
+    /// Since then, we read the streams that were paused, whatever the session says.
+    reads_rest: bool,
     early_datagrams: usize,
 
     uni_credit: u64,
@@ -318,7 +320,8 @@ impl Http3 {
             unsent: HashMap::new(),
             early: Vec::new(),
             paused: BTreeSet::new(),
-            rest: None,
+            rest_ends_at: None,
+            reads_rest: false,
             early_datagrams: 0,
             uni_credit: 0,
             bidi_credit: 0,
@@ -345,9 +348,9 @@ impl Http3 {
         let State::Ending(code) = self.state else {
             return false;
         };
-        if self.rest.is_none() && !self.paused.is_empty() {
+        if !self.reads_rest && !self.paused.is_empty() {
             // Nobody has to hold back the peer any more.
-            self.rest = Some(self.paused.len().saturating_mul(UNREAD));
+            self.reads_rest = true;
             for stream_id in std::mem::take(&mut self.paused) {
                 self.set_readable(stream_id, true);
             }
@@ -434,7 +437,10 @@ impl Http3 {
             State::Handshake => {
                 self.break_off(code::REQUEST_INCOMPLETE, "the request ends too early");
             }
-            State::Open => self.state = State::Ending(code),
+            State::Open => {
+                self.state = State::Ending(code);
+                self.rest_ends_at = Some(self.now + REST);
+            }
             State::Closing if self.is_known => self.close_quic(NO_ERROR, ""),
             State::Closing | State::Ending(_) | State::Over => {}
         }
@@ -587,12 +593,10 @@ impl Http3 {
     fn on_data(&mut self, stream_id: StreamId, data: Bytes, fin: bool) {
         // Also after its end: the other half of a stream may go on.
         let Some(other) = self.others.get_mut(&stream_id) else {
-            if let (State::Ending(code), Some(rest)) = (self.state, self.rest) {
-                // More than QUIC had: this is new.
-                let Some(rest) = rest.checked_sub(data.len()) else {
-                    return self.end_session(code);
-                };
-                self.rest = Some(rest);
+            if let State::Ending(code) = self.state
+                && self.rest_ends_at.is_some_and(|end| self.now >= end)
+            {
+                return self.end_session(code);
             }
             if fin {
                 self.paused.remove(&stream_id);
@@ -973,7 +977,7 @@ impl Http3 {
                 TransportAction::ResetStream { stream_id, code }
             }
             TransportAction::SetReadable { stream_id, enabled } => {
-                if self.rest.is_some() {
+                if self.reads_rest {
                     return;
                 }
                 if enabled {

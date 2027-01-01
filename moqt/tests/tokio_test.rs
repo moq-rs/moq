@@ -681,3 +681,66 @@ async fn the_socket_knows_ecn_and_batches() {
         assert_eq!(received, sent);
     }
 }
+
+/// With windows that are not ours, more can be in QUIC when the peer closes. An application that
+/// was behind gets all of it.
+#[cfg(feature = "web-transport-quinn")]
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_lost_at_the_end_with_a_large_window() {
+    use moqt::transport::quic::quinn::transport_config;
+    use moqt::transport::web_transport::quinn::{QuinnWebTransport, client_config};
+
+    const WINDOW: u32 = 8 << 20;
+    const SIZE: usize = 7 << 20;
+    let test = async {
+        for version in Version::ALL {
+            let certificate = Certificate::new();
+            let server = certificate.server(Kind::QuinnWeb, runtime());
+            let mut quic = transport_config();
+            quic.stream_receive_window(WINDOW.into());
+            let quic = client_config(certificate.client_tls(), quic).unwrap();
+            let local = LOCALHOST.parse().unwrap();
+            let client = QuinnWebTransport::client(runtime(), local, quic, &[*version]).unwrap();
+            let addr = server.local_addr().unwrap();
+            let publish = async {
+                let connection = poll_fn(|cx| server.poll_accept(cx)).await.unwrap();
+                let session = MoQTSession::accept(runtime(), connection, Config::default());
+                let session: MoQTSession = session.await.unwrap();
+                let request = match session.next_request().await.unwrap() {
+                    Some(Request::Subscribe(request)) => request,
+                    other => panic!("{other:?}"),
+                };
+                let mut track = request.accept(SubscribeOk::default()).unwrap();
+                let options = BeginSubgroupOptions::default();
+                let stream = track.begin_subgroup(0, SubgroupIdFormat::Zero, None, options);
+                let mut stream = stream.await.unwrap();
+                let mut header = ObjectHeader::new(0, 0);
+                header.subgroup = Some(0);
+                let payload = Bytes::from(vec![7; SIZE]);
+                stream.object(header, payload).await.unwrap();
+                stream.end_of_subgroup().unwrap();
+                let done = PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, "");
+                track.publish_done(done).unwrap();
+                // Until it has arrived.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                session.close().await;
+            };
+            let read = async {
+                let session = connect(&client, addr).await.unwrap();
+                let request = SubscribeRequest::new(full_track_name("a"));
+                let mut subscription = session.subscribe(request).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                let mut received = 0;
+                while let Some(item) = subscription.next().await.unwrap() {
+                    if let TrackItem::ObjectPayload { payload, .. } = item {
+                        received += payload.len();
+                    }
+                }
+                assert_eq!(received, SIZE);
+            };
+            tokio::join!(publish, read);
+        }
+    };
+    let limit = Duration::from_secs(30);
+    timeout(limit, test).await.expect("this takes too long");
+}

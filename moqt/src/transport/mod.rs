@@ -104,8 +104,9 @@ pub trait Connection: Debug + Send + 'static {
     /// Returns the next input for the core.
     ///
     /// If the connection is lost or the peer has closed it, the last input is `SessionEnd`. All
-    /// that has arrived comes before it, also of streams that the session has stopped reading. After
-    /// it, or after `CloseSession`, nothing comes any more.
+    /// that has arrived comes before it, also of streams that the session has stopped reading. It keeps
+    /// to its limits all the same, see [`SetReadable`](TransportAction::SetReadable). After
+    /// `SessionEnd`, or after `CloseSession`, nothing comes any more.
     fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Timed<TransportInput>>;
 
     /// Takes an action, and never waits. The next [`poll_read`](Self::poll_read) carries it out.
