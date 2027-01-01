@@ -21,6 +21,6 @@ jobs:
       - uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
           # The others are not published from here.
-          package: moqp,moqr,moqt
+          package: moqp,moqr,moqt,moqx
           # As on docs.rs. The transports on `quiche` build BoringSSL.
           feature-group: all-features

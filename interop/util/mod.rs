@@ -30,9 +30,9 @@ pub use namespaces::Namespaces;
 pub use peer::Peer;
 pub use relay_server::RelayServer;
 pub use track::{
-    Mode, Object, OpenTrack, Published, Receiver, fetch_all, fetchable, forward, many_streams,
-    publish, publish_and_pause, publish_some, publish_to, serve_fetch, test_track, track_name,
-    write_range,
+    Mode, Object, OpenTrack, Pace, Published, Receiver, fetch_all, fetchable, forward,
+    many_streams, publish, publish_and_pause, publish_some, publish_to, serve_fetch, test_track,
+    track_name, write_range,
 };
 pub use transport::IS_WEB_TRANSPORT;
 

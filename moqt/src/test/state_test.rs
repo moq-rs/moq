@@ -1365,7 +1365,7 @@ fn a_relay_session_that_is_dropped_refuses_in_order(
         let Poll::Ready(Err(Error::Request(error))) = wakes.poll(subscribe.as_mut()) else {
             panic!("no answer");
         };
-        assert_eq!(error.error_code, RequestErrorCode::NOT_SUPPORTED);
+        assert_eq!(error.error_code, RequestErrorCode::GOING_AWAY);
         refused += 1;
     }
     let refusals = &pair.sides[SERVER].refusals;

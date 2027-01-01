@@ -44,7 +44,7 @@ The protocol itself is in [`moqp`](https://crates.io/crates/moqp), without I/O, 
 
 ```toml
 [dependencies]
-moqt = "0.1.1"
+moqt = "0.2"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -247,7 +247,7 @@ C++ compiler. For `smol` in place of `tokio`:
 
 ```toml
 [dependencies]
-moqt = { version = "0.1.1", default-features = false, features = ["runtime-smol", "transport-quinn"] }
+moqt = { version = "0.2", default-features = false, features = ["runtime-smol", "transport-quinn"] }
 ```
 
 For another runtime or transport, implement the trait `Runtime` or `Transport`.
