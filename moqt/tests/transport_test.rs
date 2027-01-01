@@ -520,9 +520,10 @@ async fn receive(session: &MoQTSession) -> Result<(), Error> {
 async fn connect(
     runtime: Arc<dyn Runtime>,
     transport: &TestTransport,
+    config: Config,
 ) -> Result<MoQTSession, Error> {
     let addr = ([192, 0, 2, 1], 443).into();
-    MoQTSession::connect(runtime, transport, addr, URI, Config::default()).await
+    MoQTSession::connect(runtime, transport, addr, URI, config).await
 }
 
 /// Runs a whole session. Returns what the client and the server say.
@@ -535,7 +536,7 @@ fn play(scripts: [Script; 2]) -> (Result<(), Error>, Result<(), Error>) {
     runtime.spawn(Box::pin(async move { result.set(serve.await) }));
     let results = runtime.block_on(async {
         let client = async {
-            let session = connect(shared, &transport);
+            let session = connect(shared, &transport, Config::default());
             let session = session.await?;
             receive(&session).await?;
             session.close().await;
@@ -597,6 +598,30 @@ fn no_version_or_no_datagrams(#[case] version: Option<Version>, #[case] datagram
     }
 }
 
+/// Streams that nobody reads must leave some for the others.
+#[rstest]
+#[case(1_023, true)]
+#[case(1_024, false)]
+fn the_limit_for_unread_streams(#[case] max: usize, #[case] is_allowed: bool) {
+    let runtime = TestRuntime::new();
+    let scripts = std::array::from_fn(|_| Script::new(Version::Draft22));
+    let transport = TestTransport::new(&runtime, scripts);
+    let mut config = Config::default();
+    config.settings.max_unread_streams = max;
+    let result = runtime.block_on(async {
+        let session = connect(Arc::new(runtime.clone()), &transport, config);
+        timeout(&runtime, ms(100), session).await
+    });
+    // There is no server, so one that is allowed waits.
+    match result {
+        None => assert!(is_allowed),
+        Some(result) => {
+            assert!(!is_allowed);
+            assert!(matches!(result, Err(Error::Api(_))), "{result:?}");
+        }
+    }
+}
+
 /// The path of the URI is for the transport: it goes into the request of WebTransport.
 #[test]
 fn a_session_on_web_transport_has_no_path() {
@@ -621,7 +646,7 @@ fn sessions(runtime: &TestRuntime) -> (Arc<TestTransport>, MoQTSession, MoQTSess
         let connection = same.accept().await.unwrap();
         result.set(MoQTSession::accept(inner, connection, Config::default()).await);
     }));
-    let client = connect(shared, &transport);
+    let client = connect(shared, &transport, Config::default());
     let client = runtime.block_on(client).unwrap();
     let server = runtime.block_on(accepted.get()).unwrap();
     (transport, client, server)

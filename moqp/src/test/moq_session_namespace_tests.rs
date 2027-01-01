@@ -6,6 +6,7 @@ use rstest::rstest;
 use super::is_api_error;
 use super::moq_session_test_common::*;
 use crate::framer::{Frame, FrameType, StreamContext};
+use crate::session::request_stream::MAX_UNWRITTEN_REQUEST_BYTES;
 use crate::*;
 
 use ControlMessage as Message;
@@ -681,6 +682,31 @@ fn reports_that_nobody_reads(
         Some(cancelled(Local(0), code))
     );
     pair.assert_clean();
+}
+
+/// A first list can be long, so the reports have only their own limit. Until they are out, updates
+/// of this request wait.
+#[rstest]
+fn many_reports_at_once(#[values(Draft18, Draft22)] version: Version) {
+    let mut solo = serving(version, Namespaces, "a");
+    let stream_id = StreamId::Peer(1);
+    let waits = |solo: &Solo| solo.end.session.unwritten_request_bytes(stream_id).unwrap();
+    let mut count = 0;
+    while waits(&solo) <= 2 * MAX_UNWRITTEN_REQUEST_BYTES {
+        let suffix = format!("{count}{}", "x".repeat(4_000));
+        solo.control(Peer(0), reported(&suffix)).unwrap();
+        count += 1;
+    }
+    let params = RequestUpdateParameters::default();
+    let request_id = 2;
+    let update = Frame::RequestUpdate { request_id, params };
+    let update = encoded_on(version, FrameType::SubscribeNamespace, true, update);
+    solo.data(stream_id, &update, false);
+    assert_eq!(solo.end.events, []);
+    let total = solo.written(stream_id).0.len() as u64;
+    solo.input(TransportInput::Written { stream_id, total });
+    assert_eq!(solo.end.events.len(), 1);
+    solo.assert_open();
 }
 
 // ---------------------------------------------------------------------------

@@ -5,8 +5,8 @@ use super::request_stream::RequestStream;
 use super::{MoQSession, api_error};
 use crate::framer::{Frame, FrameType, StreamContext};
 use crate::{
-    ControlMessage, Error, Event, MoQStatsEvent, RequestId, ResetStreamErrorCode, TrackProperties,
-    TrackStatus, TrackStatusOk,
+    ControlMessage, Error, Event, MoQPublishError, MoQStatsEvent, RequestId, ResetStreamErrorCode,
+    TrackProperties, TrackStatus, TrackStatusOk,
 };
 
 impl MoQSession {
@@ -104,6 +104,10 @@ impl MoQSession {
         // It has to be there if we know it.
         notify.largest = notify.largest.max(publisher.largest);
         let message = self.encode_on_request(request_id, Frame::PublishStateNotify(notify))?;
+        // It only informs, so the peer can do without it.
+        if !request.stream.has_room_for(&self.context, &message) {
+            return Err(MoQPublishError::TooFarBehind.into());
+        }
         self.queue_on_request(request_id, message, false);
         Ok(())
     }

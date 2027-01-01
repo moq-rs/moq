@@ -1087,6 +1087,8 @@ struct Half {
     paused: bool,
     /// FIN or reset was sent.
     ended: bool,
+    /// A reset was sent, so the transport has thrown the rest away.
+    abandoned: bool,
     /// FIN or reset has arrived, or the receiver does not want more.
     done: bool,
     acknowledge: bool,
@@ -1479,6 +1481,7 @@ impl Pair {
                 TransportAction::ResetStream { stream_id, code } => {
                     let id = self.find(role, stream_id);
                     let half = self.half(id, role);
+                    half.abandoned = true;
                     if !half.done {
                         half.reset = Some(code);
                         half.ended = true;
@@ -1531,6 +1534,31 @@ impl Pair {
             }
         }
         unreported
+    }
+
+    /// Of our messages on each request stream.
+    pub(super) fn limit_unwritten(&mut self, max: u64) {
+        for end in &mut self.ends {
+            end.session.set_max_unwritten_request_bytes(max);
+        }
+    }
+
+    /// Counts what waits on the request streams once more. Returns the most.
+    pub(super) fn check_unwritten(&self) -> u64 {
+        let mut most = 0;
+        for (id, stream) in &self.streams {
+            for sender in ROLES {
+                let half = &stream.halves[index(sender)];
+                let session = &self.ends[index(sender)].session;
+                let stream_id = self.name(*id, sender);
+                if let Some(unwritten) = session.unwritten_request_bytes(stream_id) {
+                    let waits = (half.handed - half.written) * u64::from(!half.abandoned);
+                    assert_eq!(unwritten, waits, "{sender:?} {stream_id:?}");
+                    most = most.max(unwritten);
+                }
+            }
+        }
+        most
     }
 
     fn accepted(&self, half: &Half) -> u64 {

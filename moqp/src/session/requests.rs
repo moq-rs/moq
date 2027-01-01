@@ -76,10 +76,13 @@ impl Requests {
         (request.received_updates.len() as u64) < self.ours.updates
     }
 
-    /// Whether we may.
+    /// Whether we may. A peer that sets no limit, or a high one, gets no more than we take.
     pub(super) fn may_send_update(&self, request: &Request) -> bool {
-        let limit = self.peers.updates;
-        limit == 0 || (request.sent_updates.len() as u64) < limit
+        let limit = match self.peers.updates {
+            0 => self.ours.updates,
+            limit => limit.min(self.ours.updates),
+        };
+        (request.sent_updates.len() as u64) < limit
     }
 
     pub(super) fn max_filter_ranges(&self) -> usize {

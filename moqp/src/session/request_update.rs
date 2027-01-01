@@ -7,9 +7,10 @@ use super::{MoQSession, api_error};
 use crate::compat18::{fills_are_fetches, has_max_request_updates};
 use crate::framer::Frame;
 use crate::{
-    AbsoluteLocation, ControlMessage, Error, Event, LocationFilter, MoQStatsEvent, PublishDone,
-    PublishDoneStatusCode, RangeFilters, RequestError, RequestId, RequestUpdate, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode, TrackNamespace,
+    AbsoluteLocation, ControlMessage, Error, Event, LocationFilter, MoQPublishError, MoQStatsEvent,
+    PublishDone, PublishDoneStatusCode, RangeFilters, RequestError, RequestId, RequestUpdate,
+    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode,
+    TrackNamespace,
 };
 
 /// We wait for the answer.
@@ -114,6 +115,10 @@ impl MoQSession {
             params: params.clone(),
         };
         let message = self.encode_on_request(request_id, frame)?;
+        // One of the session itself is a part of its answer, and comes once.
+        if update_id.is_some() && !request.stream.has_room_for(&self.context, &message) {
+            return Err(MoQPublishError::TooFarBehind.into());
+        }
         self.requests.use_wire_id();
         if let Some(fill) = &params.fill {
             self.receive
@@ -250,6 +255,7 @@ impl MoQSession {
         self.requests.add_update(update_id, request_id);
         self.stats(request_id, MoQStatsEvent::RequestUpdate);
         if is_refused {
+            // Whoever has read this update also reads the next one.
             self.send_update_answers(request_id);
         } else {
             self.emit(Event::Control {
@@ -288,10 +294,16 @@ impl MoQSession {
         }
         update.answer = Some(answer);
         self.send_update_answers(request_id);
+        // At draft 18, more of them may have waited for this.
+        if let Some(request) = self.requests.get(request_id)
+            && let Some(stream_id) = request.stream.stream_id()
+        {
+            self.read_request_stream(stream_id, false);
+        }
         Ok(())
     }
 
-    /// As many as are ready, in their order.
+    /// As many as are ready, in their order. The caller reads on.
     fn send_update_answers(&mut self, request_id: RequestId) {
         while let Some(request) = self.requests.get_mut(request_id)
             && let Some(update) = request.received_updates.front_mut()
@@ -312,6 +324,15 @@ impl MoQSession {
             };
             self.requests.remove_update(update_id);
             self.send_on_request(request_id, frame, false);
+            // We read on, because the peer may wait for that too. So it has to read our answers.
+            if let Some(request) = self.requests.get(request_id)
+                && request.is_ours
+                && request.stream.is_too_far_behind(&self.context)
+            {
+                let code = ResetStreamErrorCode::TOO_FAR_BEHIND;
+                self.on_request_failed(request_id, code, "the peer does not read our answers");
+                break;
+            }
             if let Some((params, range_filters, largest)) = accepted {
                 self.update_settings(request_id, &params, &range_filters, largest);
                 if let Some(fill) = &params.fill {
@@ -323,12 +344,6 @@ impl MoQSession {
             if !is_ok {
                 self.end_after_failed_update(request_id);
             }
-        }
-        // At draft 18, more of them may have waited for this.
-        if let Some(request) = self.requests.get(request_id)
-            && let Some(stream_id) = request.stream.stream_id()
-        {
-            self.read_request_stream(stream_id, false);
         }
         self.check_joining_fetches();
         self.check_fetch_sent(request_id);

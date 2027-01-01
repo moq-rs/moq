@@ -1,9 +1,10 @@
 //! What all parts of a session have to know: the time, and what was agreed at its start.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 
+use super::request_stream::MAX_UNWRITTEN_REQUEST_BYTES;
 use super::{MoQSettings, Role, TransportType};
 use crate::framer::{Frame, StreamContext, write_frame};
 use crate::{Error, Version};
@@ -17,6 +18,8 @@ pub(super) struct Context {
     role: Role,
     transport_type: TransportType,
     settings: MoQSettings,
+    /// Always the constant, but for tests.
+    max_unwritten_request_bytes: u64,
 }
 
 impl Context {
@@ -33,6 +36,7 @@ impl Context {
             role,
             transport_type,
             settings,
+            max_unwritten_request_bytes: MAX_UNWRITTEN_REQUEST_BYTES,
         }
     }
 
@@ -43,6 +47,11 @@ impl Context {
 
     pub(super) fn now(&self) -> Instant {
         self.now
+    }
+
+    /// Whether less than `timeout` has passed since then. However long that is, the clock can tell.
+    pub(super) fn is_within(&self, timeout: Duration, since: Instant) -> bool {
+        self.now.saturating_duration_since(since) < timeout
     }
 
     pub(super) fn version(&self) -> Version {
@@ -59,6 +68,16 @@ impl Context {
 
     pub(super) fn settings(&self) -> &MoQSettings {
         &self.settings
+    }
+
+    /// Of our messages on one request stream.
+    pub(super) fn max_unwritten_request_bytes(&self) -> u64 {
+        self.max_unwritten_request_bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_max_unwritten_request_bytes(&mut self, max: u64) {
+        self.max_unwritten_request_bytes = max;
     }
 
     /// In our version. `context`: where the message goes.

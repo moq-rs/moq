@@ -97,7 +97,7 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 | SET-15 | MOQT_IMPLEMENTATION is sent with name and version, unless it is turned off | SHOULD | 10.3.1.5 | 9.1.5 | 2 | the_control_stream_comes_first_with_our_setup, options_that_we_cannot_send_are_refused |
 | SET-16 | No MAX_FILTER_RANGES means 0: the peer may not send range filters, and a request with one gets REQUEST_ERROR with INVALID_FILTER. We send 64, unless the application says something else | MUST | - | 9.1.6 | 3, 12 | the_control_stream_comes_first_with_our_setup, what_the_peer_may_ask_for |
 | SET-17 | MAX_REQUEST_UPDATES: missing and 0 both mean no limit. We send a value above 0 (see note 2) | MUST | - | 9.1.7 | 2 | the_control_stream_comes_first_with_our_setup, options_that_we_cannot_send_are_refused |
-| SET-18 | We keep to the peer's MAX_REQUEST_UPDATES on each request stream | MUST | - | 9.1.7 | 3 | too_many_updates |
+| SET-18 | We keep to the peer's MAX_REQUEST_UPDATES on each request stream | MUST | - | 9.1.7 | 3 | too_many_updates, updates_of_our_own |
 | SET-19 | More updates than we allow on one stream: close TOO_MANY_REQUEST_UPDATES | MUST | - | 9.1.7 | 3 | too_many_updates |
 
 ## Message contents
@@ -331,6 +331,10 @@ and which test shows it. Each phase of the work adds the rules of its own area. 
 1. **PUBLISH_OK at draft 18.** The table of message types in section 10 still lists `0x1E`. Section 10.5 and the change log say that
    PUBLISH is answered by REQUEST_OK, and that PUBLISH_OK is only a short name for it. We follow those, as moxygen does.
 2. **MAX_REQUEST_UPDATES.** A value of 0 is not "none allowed" but "no limit", so it protects nothing.
+   Whatever the peer says, we send no more updates than we would take ourselves: 16, unless the application says something else. That
+   is our limit at draft 18 too, which does not have the option: there we stop reading the request. Nor do we read on while the peer
+   leaves more than 256 KiB of our answers unread. If the request is our own PUBLISH, we reset it with TOO_FAR_BEHIND instead. Tests:
+   `updates_of_our_own`, `updates_that_wait_at_draft_18`, `answers_that_the_peer_does_not_read`, `a_subscriber_that_does_not_read`.
 3. **Not built:** 0-RTT, session-level tracks, and the cache for authorization tokens. We say so with MAX_AUTH_TOKEN_CACHE_SIZE 0, which
    is the default, and a peer that uses it all the same is refused (REQ-5). Rules that only bind the application, as how to choose names
    or groups, are not in the tables.
