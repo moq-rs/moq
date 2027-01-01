@@ -133,6 +133,7 @@ jobs:
             | grep -vE '^moqp/src/(versions|framer|codec|compat18)\.rs:|^moqp/src/test/'
       # The rest of `moqt` knows a transport and a runtime by their traits. Those of the
       # runtime come from `quinn`, by way of `lib.rs`. `tokio::sync` works on any runtime.
+      # The examples in the documentation are programs of their own, so they do not count.
       - name: Check that only their modules know a transport library and tokio
         run: |
           leaks=$(
@@ -143,6 +144,7 @@ jobs:
             grep -rnE '(tokio|smol|async_io)::' moqt/src --include='*.rs' \
               | grep -v 'tokio::sync::'
           ) || true
+          leaks=$(echo "$leaks" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//[/!]') || true
           echo "$leaks"
           test -z "$leaks"
       - name: Build with other sets of features
