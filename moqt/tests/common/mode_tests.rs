@@ -476,7 +476,10 @@ fn a_relay_session_that_is_dropped_while_it_writes(
         }
         let (b, c) = waiting.await;
         assert!(matches!(b, Err(moqt::Error::Closed { .. })), "{b:?}");
-        assert!(matches!(c, Err(moqt::Error::Request(_))), "{c:?}");
+        let Err(moqt::Error::Request(error)) = c else {
+            panic!("{c:?}");
+        };
+        assert_eq!(error.error_code, RequestErrorCode::GOING_AWAY);
         let took = runtime.now() - start;
         assert!((10 * SECOND..12 * SECOND).contains(&took), "{took:?}");
         assert!(client.is_closed());

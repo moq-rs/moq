@@ -2,11 +2,14 @@
 
 use std::task::Poll;
 
-use moqp::{Command, ControlMessage, Event, RequestId, ResetStreamErrorCode, TrackItem};
+use moqp::{
+    Command, ControlMessage, Event, RequestError, RequestErrorCode, RequestId,
+    ResetStreamErrorCode, TrackItem,
+};
 use sansio::Protocol;
 
 use super::core_session::{CoreSession, is_too_far_behind};
-use super::handles::{is_request, refusal};
+use super::handles::is_request;
 use super::relay::SessionOutput;
 use super::wakes::Wakes;
 use crate::Error;
@@ -105,15 +108,21 @@ fn poll_output(core: &mut CoreSession) -> Option<SessionOutput> {
 }
 
 /// What nobody reads. The peer should not wait for it. An error: it does not any more.
+///
+/// A request gets the same answer as one that comes later, which the core refuses.
 fn refuse(core: &mut CoreSession, output: SessionOutput) {
     match output {
         SessionOutput::Event(Event::Control {
             request_id,
             message,
-        }) if is_request(&message) => core.command_quietly(Command::Control {
-            request_id,
-            message: ControlMessage::RequestError(refusal(&message)),
-        }),
+        }) if is_request(&message) => {
+            let code = RequestErrorCode::GOING_AWAY;
+            let error = RequestError::new(code, "the session is ending");
+            core.command_quietly(Command::Control {
+                request_id,
+                message: ControlMessage::RequestError(error),
+            });
+        }
         SessionOutput::Data(data) => core.command_quietly(Command::Cancel {
             request_id: data.request_id,
             code: Some(ResetStreamErrorCode::CANCELLED),
