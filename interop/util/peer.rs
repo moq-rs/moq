@@ -1,12 +1,13 @@
+use std::io::{BufRead, BufReader, PipeReader, pipe};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, ensure};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
-use tokio::task::JoinSet;
 
 #[derive(Debug, Default)]
 struct Output {
@@ -24,33 +25,35 @@ pub struct Peer {
     child: Child,
     output: Arc<Mutex<Output>>,
     changed: watch::Receiver<()>,
-    readers: JoinSet<()>,
+    /// Threads, which can read to the end also when the test is over.
+    readers: Vec<JoinHandle<()>>,
 }
 
 impl Peer {
     pub fn start(program: &Path, args: impl IntoIterator<Item = String>) -> Result<Self> {
-        let mut child = Command::new(program)
+        let (stdout, for_stdout) = pipe()?;
+        let (stderr, for_stderr) = pipe()?;
+        let child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(for_stdout)
+            .stderr(for_stderr)
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("{} (see interop/README.md)", program.display()))?;
         let output = Arc::new(Mutex::new(Output::default()));
         let (change, changed) = watch::channel(());
-        let mut readers = JoinSet::new();
-        let stdout = child.stdout.take().context("no stdout")?;
-        let stderr = child.stderr.take().context("no stderr")?;
-        readers.spawn(read(stdout, true, output.clone(), change.clone()));
-        readers.spawn(read(stderr, false, output.clone(), change));
+        let readers = [(stdout, true), (stderr, false)].map(|(from, is_stdout)| {
+            let (output, change) = (output.clone(), change.clone());
+            thread::spawn(move || read(from, is_stdout, &output, &change))
+        });
         let name = program.file_name().unwrap_or_default();
         Ok(Self {
             name: name.to_string_lossy().into_owned(),
             child,
             output,
             changed,
-            readers,
+            readers: readers.into(),
         })
     }
 
@@ -96,8 +99,15 @@ impl Peer {
     /// Until it ends by itself. Returns what it has printed.
     pub async fn finish(&mut self) -> Result<(ExitStatus, Vec<String>)> {
         let status = self.child.wait().await?;
-        while self.readers.join_next().await.is_some() {}
+        self.read_to_end();
         Ok((status, self.lines()))
+    }
+
+    /// When the program has ended.
+    fn read_to_end(&mut self) {
+        for reader in self.readers.drain(..) {
+            reader.join().expect("a reader does not panic");
+        }
     }
 
     /// The same, and it must have succeeded.
@@ -110,6 +120,9 @@ impl Peer {
 
 impl Drop for Peer {
     fn drop(&mut self) {
+        // Its last words say why it has closed the session. An error: it has ended.
+        let _ = self.child.start_kill();
+        self.read_to_end();
         // The tests catch this and show it only if they fail.
         eprintln!("--- log of {}", self.name);
         for line in &self.output.lock().unwrap().log {
@@ -118,17 +131,11 @@ impl Drop for Peer {
     }
 }
 
-async fn read(
-    from: impl AsyncRead + Unpin,
-    is_stdout: bool,
-    output: Arc<Mutex<Output>>,
-    change: watch::Sender<()>,
-) {
+fn read(from: PipeReader, is_stdout: bool, output: &Mutex<Output>, change: &watch::Sender<()>) {
     let mut from = BufReader::new(from);
     let mut line = Vec::new();
     while from
         .read_until(b'\n', &mut line)
-        .await
         .is_ok_and(|length| length > 0)
     {
         let text = String::from_utf8_lossy(&line).trim_end().to_owned();

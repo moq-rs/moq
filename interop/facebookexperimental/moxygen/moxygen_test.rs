@@ -24,10 +24,10 @@ use tokio::sync::mpsc;
 use moqx::chat::{Chat, ChatEvent, Person};
 use moqx::forwarder::Forwarder;
 use util::{
-    Certificate, Filtered, IS_WEB_TRANSPORT, Mode, Namespaces, Object, OpenTrack, Peer, Receiver,
-    RelayServer, Server, connect, connect_with, drafts, ensure_no_filters_go_to, fetch_all,
-    fetch_filtered, fetchable, forward, free_port, in_time, little_room, many_streams, programs,
-    publish, publish_and_pause, publish_to, serve_fetch, serve_next, subscribe_filtered,
+    Certificate, Filtered, IS_WEB_TRANSPORT, Mode, Namespaces, Object, OpenTrack, Pace, Peer,
+    Receiver, RelayServer, Server, connect, connect_with, drafts, ensure_no_filters_go_to,
+    fetch_all, fetch_filtered, fetchable, forward, free_port, in_time, little_room, many_streams,
+    programs, publish, publish_and_pause, publish_to, serve_fetch, serve_next, subscribe_filtered,
     test_track, track_name, write_range,
 };
 
@@ -331,6 +331,12 @@ async fn relay_refuses_an_unknown_track(
 
 /// Between the objects of a test track.
 const TEST_INTERVAL: Duration = Duration::from_millis(5);
+/// For moxygen's test client, which wants the groups in order. Each one has a stream of its own,
+/// so a group must have arrived before the next one begins.
+const GROUP_BY_GROUP: Pace = Pace {
+    interval: TEST_INTERVAL,
+    before_group: Duration::from_millis(100),
+};
 /// Only a field of the name: `last_object` counts.
 const OBJECTS_PER_GROUP: u64 = 10;
 /// Of a test track.
@@ -613,7 +619,7 @@ async fn test_client(
         assert_eq!(request.full_track_name, track.name());
         let mut ok = SubscribeOk::default();
         ok.extensions = TestTrack::track_properties();
-        publish(request.accept(ok)?, track.objects(), true, TEST_INTERVAL).await?;
+        publish(request.accept(ok)?, track.objects(), true, GROUP_BY_GROUP).await?;
         assert_success(&mut client).await
     })
     .await
@@ -1273,7 +1279,7 @@ async fn publish_from_the_middle(
         let until = objects.partition_point(|object| object.location() <= end);
         Ok(serve_fetch(request, &objects[..until], extensions, before_end).await?)
     };
-    let live = publish(track, live.to_vec(), true, TEST_INTERVAL);
+    let live = publish(track, live.to_vec(), true, GROUP_BY_GROUP);
     let (past, live) = tokio::join!(past, live);
     past?;
     assert_eq!(live?.sent, objects[middle..]);

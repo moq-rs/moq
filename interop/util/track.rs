@@ -154,15 +154,32 @@ impl From<TrackPublisher> for OpenTrack {
     }
 }
 
+/// How long a publisher waits before an object. A [`Duration`] is for all of them.
+#[derive(Debug, Clone, Copy)]
+pub struct Pace {
+    pub interval: Duration,
+    /// Before the first object of a group, but not of the first one.
+    pub before_group: Duration,
+}
+
+impl From<Duration> for Pace {
+    fn from(interval: Duration) -> Self {
+        Self {
+            interval,
+            before_group: interval,
+        }
+    }
+}
+
 /// Publishes the objects like a live track, one every `interval`: time goes on while the
 /// subscriber has paused. But it begins when `forward` is on for the first time.
 pub async fn publish(
     track: impl Into<OpenTrack>,
     objects: Vec<Object>,
     forward: bool,
-    interval: Duration,
+    pace: impl Into<Pace>,
 ) -> Result<Published, Error> {
-    publish_some(track, objects, |_| true, forward, interval).await
+    publish_some(track, objects, |_| true, forward, pace).await
 }
 
 /// The same, with a pause between the last object and PUBLISH_DONE. Otherwise PUBLISH_DONE may
@@ -179,7 +196,7 @@ pub async fn publish_and_pause(
         track.into(),
         objects,
         forward,
-        interval,
+        interval.into(),
         Duration::from_millis(100),
     )
     .await
@@ -191,17 +208,17 @@ pub async fn publish_some(
     objects: Vec<Object>,
     is_wanted: impl Fn(&Object) -> bool,
     forward: bool,
-    interval: Duration,
+    pace: impl Into<Pace>,
 ) -> Result<Published, Error> {
     let objects = with_places(objects, is_wanted);
-    publish_until_end(track.into(), objects, forward, interval, Duration::ZERO).await
+    publish_until_end(track.into(), objects, forward, pace.into(), Duration::ZERO).await
 }
 
 async fn publish_until_end(
     mut track: OpenTrack,
     objects: Vec<(Object, Place)>,
     mut forward: bool,
-    interval: Duration,
+    pace: Pace,
     before_end: Duration,
 ) -> Result<Published, Error> {
     let mut published = Published {
@@ -209,7 +226,7 @@ async fn publish_until_end(
         is_cancelled: false,
         updates: 0,
     };
-    let result = publish_objects(&mut track, objects, &mut forward, interval, &mut published);
+    let result = publish_objects(&mut track, objects, &mut forward, pace, &mut published);
     match result.await {
         Ok(()) if published.is_cancelled => {}
         Err(Error::DeliveryCancelled(_)) => published.is_cancelled = true,
@@ -271,13 +288,20 @@ async fn publish_objects(
     track: &mut OpenTrack,
     objects: Vec<(Object, Place)>,
     forward: &mut bool,
-    interval: Duration,
+    pace: Pace,
     published: &mut Published,
 ) -> Result<(), Error> {
     let mut has_begun = *forward;
     let mut open: HashMap<(u64, u64), StreamPublisher> = HashMap::new();
+    let mut last_group = None;
     for (object, place) in objects {
-        let mut next = std::pin::pin!(sleep(interval));
+        let last = last_group.replace(object.group);
+        let begins_group = last.is_some_and(|last| last != object.group);
+        let wait = match begins_group {
+            true => pace.before_group,
+            false => pace.interval,
+        };
+        let mut next = std::pin::pin!(sleep(wait));
         loop {
             tokio::select! {
                 () = &mut next, if has_begun => break,
