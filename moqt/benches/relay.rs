@@ -41,7 +41,7 @@ use moqr::RelaySettings;
 use moqt::proto::{
     AbsoluteLocation, BeginSubgroupOptions, Fetch, FetchOk, FullTrackName, LocationFilter,
     ObjectHeader, PublishNamespace, SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackItem,
-    TrackNamespace, Version,
+    TrackNamespace, TrackStatusOk, Version,
 };
 use moqt::transport::quic::quinn::quinn;
 use moqt::{
@@ -261,6 +261,12 @@ async fn serve(session: MoQTSession, workload: Workload, start: Instant) -> Resu
             Request::Fetch(request) => {
                 tokio::spawn(serve_fetch(request, workload.old_objects));
             }
+            // The relay asks how far the track goes, if it does not know.
+            Request::TrackStatus(request) => {
+                let mut ok = TrackStatusOk::default();
+                ok.largest = Some(AbsoluteLocation::new(0, workload.old_objects.0 - 1));
+                request.accept(ok)?;
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -330,7 +336,7 @@ async fn keep_fetching(
         if is_stuck {
             std::future::pending::<()>().await;
         }
-        while let Some(item) = fetch.next().await? {
+        while let Some(item) = fetch.next().await.expect("no FETCH fails") {
             if let TrackItem::ObjectPayload { payload, .. } = item {
                 fetched.fetch_add(payload.len() as u64, Ordering::Relaxed);
             }
