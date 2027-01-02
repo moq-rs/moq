@@ -687,6 +687,36 @@ async fn moxygen_publishes(
     .await
 }
 
+/// The same, but we read nothing before moxygen has closed the session and has gone. It waits until we
+/// have acknowledged everything, so all of it has to be there. Our session stops reading at 256 KiB.
+#[rstest]
+#[case::stream_per_group(MEDIUM_STREAM_PER_GROUP)]
+#[case::stream_per_object(STREAM_PER_OBJECT)]
+#[case::two_streams_and_gaps(TWO_STREAMS_AND_GAPS)]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn moxygen_has_gone_before_we_read(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[case] track: TestTrack,
+) -> Result<()> {
+    in_time(async {
+        let server = Server::new(&[version])?;
+        let mut publisher = test_publisher(&track, version, server.port()?)?;
+        let session = server.accept().await?;
+        let Some(Request::Publish(request)) = session.next_request().await? else {
+            anyhow::bail!("not a PUBLISH");
+        };
+        let mut ok = PublishOk::default();
+        ok.params.forward = Some(true);
+        let subscription = request.accept(ok)?;
+        publisher.succeed().await?;
+        let received = Receiver::new(subscription).rest().await?;
+        assert_same(&received, &track.objects(), TRACK_PRIORITY);
+        Ok(())
+    })
+    .await
+}
+
 /// The relay takes a track at one draft and serves it at another one. Nothing of an object
 /// may change.
 #[rstest]
