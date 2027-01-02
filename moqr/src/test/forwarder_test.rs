@@ -13,9 +13,7 @@ use moqp::{
 };
 use rstest::rstest;
 
-use crate::{
-    ForwarderBacklog, ForwarderEvent, ForwarderSettings, MoQSubscriptionForwarder, SubscriberId,
-};
+use crate::{ForwarderBacklog, ForwarderEvent, ForwarderSettings, MoQForwarder, SubscriberId};
 
 const SOURCE: RequestId = RequestId::Local(0);
 const A: DataStreamId = DataStreamId::new(100);
@@ -54,7 +52,7 @@ fn forward(forward: bool) -> RequestUpdateParameters {
 /// A forwarder, and what each subscriber has got: a text for each stream, in the order in
 /// which they have begun.
 struct Test {
-    forwarder: MoQSubscriptionForwarder,
+    forwarder: MoQForwarder,
     now: Instant,
     received: BTreeMap<(SubscriberId, DataStreamId), String>,
     datagrams: BTreeMap<SubscriberId, Vec<String>>,
@@ -65,10 +63,10 @@ struct Test {
 
 impl Test {
     fn new() -> Self {
-        Self::with(MoQSubscriptionForwarder::new(name()))
+        Self::with(MoQForwarder::new(name()))
     }
 
-    fn with(forwarder: MoQSubscriptionForwarder) -> Self {
+    fn with(forwarder: MoQForwarder) -> Self {
         Self {
             forwarder,
             now: Instant::now(),
@@ -480,7 +478,7 @@ fn who_is_too_far_behind_loses_the_oldest_subgroup() {
         max_bytes: 5_000,
         ..ForwarderSettings::default()
     };
-    let forwarder = MoQSubscriptionForwarder::new(name()).with_settings(settings);
+    let forwarder = MoQForwarder::new(name()).with_settings(settings);
     let mut test = Test::with(forwarder);
     let (fast, slow, stuck) = (test.subscriber(), test.subscriber(), test.subscriber());
     let payload = "x".repeat(1_000);
@@ -513,11 +511,7 @@ fn with_timeout(property: u64, timeout: Duration) -> Test {
     let ms = u64::try_from(timeout.as_millis()).unwrap();
     let properties = [(property, moqp::PropertyValue::Integer(ms))];
     let extensions = encode_properties(properties).unwrap();
-    Test::with(MoQSubscriptionForwarder::with_track(
-        name(),
-        None,
-        extensions,
-    ))
+    Test::with(MoQForwarder::with_track(name(), None, extensions))
 }
 
 /// Nothing of it has been sent, so nobody misses anything if it is not begun at all.
@@ -605,7 +599,7 @@ fn datagrams_wait_only_for_a_while() {
         max_datagrams: 3,
         ..ForwarderSettings::default()
     };
-    let forwarder = MoQSubscriptionForwarder::new(name()).with_settings(settings);
+    let forwarder = MoQForwarder::new(name()).with_settings(settings);
     let mut test = Test::with(forwarder);
     let id = test.subscriber();
     let start = AbsoluteLocation::new(0, 4);
@@ -684,18 +678,14 @@ fn the_answers_tell_what_the_track_is_like() {
     let extensions = with_timeout(property::OBJECT_DELIVERY_TIMEOUT, ms(5));
     let extensions = extensions.forwarder.extensions().clone();
     let largest = AbsoluteLocation::new(3, 3);
-    let forwarder = MoQSubscriptionForwarder::with_track(name(), Some(largest), extensions.clone());
+    let forwarder = MoQForwarder::with_track(name(), Some(largest), extensions.clone());
     let mut test = Test::with(forwarder);
     let (_, ok) = { test.forwarder }
         .add_subscriber(&subscribe(LocationFilter::None))
         .unwrap();
     assert_eq!((ok.largest, &ok.extensions), (Some(largest), &extensions));
 
-    test = Test::with(MoQSubscriptionForwarder::with_track(
-        name(),
-        Some(largest),
-        extensions,
-    ));
+    test = Test::with(MoQForwarder::with_track(name(), Some(largest), extensions));
     let id = test.subscriber();
     test.begin(A, 4);
     test.object(A, 4, 7, "");
@@ -866,7 +856,7 @@ fn requests_for_a_new_group_become_one() {
     let dynamic = PropertyValue::Integer(1);
     let extensions = encode_properties([(property::DYNAMIC_GROUPS, dynamic)]).unwrap();
     let largest = Some(AbsoluteLocation::new(5, 1));
-    let mut forwarder = MoQSubscriptionForwarder::with_track(name(), largest, extensions);
+    let mut forwarder = MoQForwarder::with_track(name(), largest, extensions);
     assert!(!forwarder.new_group_request(5), "there is one already");
     assert!(forwarder.new_group_request(0));
     assert!(!forwarder.new_group_request(0));
@@ -881,7 +871,7 @@ fn requests_for_a_new_group_become_one() {
     forwarder.change_source();
     assert!(forwarder.new_group_request(7));
 
-    let mut other = MoQSubscriptionForwarder::new(name());
+    let mut other = MoQForwarder::new(name());
     assert!(!other.new_group_request(0), "the publisher cannot do that");
 }
 

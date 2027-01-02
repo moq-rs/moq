@@ -235,7 +235,7 @@ the URL is not in the certificate.
 | --- | --- |
 | [`src/chat.rs`](src/chat.rs) | publish a chat track, discover peers and subscribe to their messages |
 | [`src/util.rs`](src/util.rs) | certificates, and a connection to a host with several addresses |
-| [`src/forwarder.rs`](src/forwarder.rs) | one track for many subscribers, with `MoQSubscriptionForwarder` and a task for each of them |
+| [`src/forwarder.rs`](src/forwarder.rs) | one track for many subscribers, with `MoQForwarder` and a task for each of them |
 | [`src/relay.rs`](src/relay.rs) | the loop around `MoQRelay`, with a task for each session |
 
 ## Tests

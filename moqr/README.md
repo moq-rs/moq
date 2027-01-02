@@ -151,8 +151,8 @@ If all SUBSCRIBE_TRACKS together have too many ranges, a new one is refused with
 
 ## One track for many, without a relay
 
-`MoQSubscriptionForwarder` is the part that gives one track to many subscribers. It also works on its own, for
-a publisher that serves its subscribers itself, like the chat in
+`MoQForwarder` is the part that gives one track to many subscribers. It also works on its own, for a publisher
+that serves its subscribers itself, like the chat in
 [MoQ X Apps](https://github.com/moq-rs/moq/tree/master/moqx).
 
 ## Documentation

@@ -10,7 +10,7 @@ use std::sync::mpsc as sync;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use moqr::{ForwarderSettings, MoQSubscriptionForwarder};
+use moqr::{ForwarderSettings, MoQForwarder};
 use moqt::proto::{
     BeginSubgroupOptions, DataStreamId, FullTrackName, MoQSettings, ObjectHeader, PublishDone,
     PublishDoneStatusCode, PublishNamespace, PublishNamespaceOk, ReceivedItem, RequestId,
@@ -411,7 +411,7 @@ async fn a_slow_subscriber_does_not_hold_up_the_others() {
         let name = FullTrackName::new(namespace(&["live"]), "video");
         let mut settings = ForwarderSettings::default();
         settings.max_bytes = MAX_BYTES;
-        let forwarder = MoQSubscriptionForwarder::new(name.clone()).with_settings(settings);
+        let forwarder = MoQForwarder::new(name.clone()).with_settings(settings);
         let forwarder = Forwarder::new(forwarder);
         let server = Server::new();
         let mut subscriptions = Vec::new();

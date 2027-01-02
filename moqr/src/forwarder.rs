@@ -16,12 +16,12 @@ use crate::item_queue::ItemQueue;
 /// How many subgroups, and how many datagrams, it remembers in case they come again.
 const MAX_REMEMBERED: usize = 256;
 
-/// One of the subscribers of a [`MoQSubscriptionForwarder`], which gives out these IDs.
+/// One of the subscribers of a [`MoQForwarder`], which gives out these IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub struct SubscriberId(pub u64);
 
-/// How much a [`MoQSubscriptionForwarder`] keeps for subscribers that are behind.
+/// How much a [`MoQForwarder`] keeps for subscribers that are behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ForwarderSettings {
@@ -45,8 +45,8 @@ impl Default for ForwarderSettings {
     }
 }
 
-/// What waits in a [`MoQSubscriptionForwarder`], as
-/// [`TrackItem::buffered_size`](moqp::TrackItem::buffered_size) counts it.
+/// What waits in a [`MoQForwarder`], as [`TrackItem::buffered_size`](moqp::TrackItem::buffered_size)
+/// counts it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ForwarderBacklog {
@@ -60,7 +60,7 @@ pub struct ForwarderBacklog {
     pub datagram_bytes: usize,
 }
 
-/// What a [`MoQSubscriptionForwarder`] tells its source.
+/// What a [`MoQForwarder`] tells its source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ForwarderEvent {
@@ -97,12 +97,12 @@ pub enum ForwarderEvent {
 ///     BeginSubgroupOptions, DataStreamId, FlowControlState, FullTrackName, ObjectHeader,
 ///     RequestId, SubgroupIdFormat, SubscribeRequest, TrackConsumer, TrackItem, TrackNamespace,
 /// };
-/// use moqr::MoQSubscriptionForwarder;
+/// use moqr::MoQForwarder;
 ///
 /// fn main() -> Result<(), Box<dyn std::error::Error>> {
 ///     let now = Instant::now();
 ///     let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
-///     let mut forwarder = MoQSubscriptionForwarder::new(track.clone());
+///     let mut forwarder = MoQForwarder::new(track.clone());
 ///
 ///     // Two sessions have received a SUBSCRIBE for the track. Both get the answer `ok`.
 ///     let request = SubscribeRequest::new(track);
@@ -134,7 +134,7 @@ pub enum ForwarderEvent {
 /// }
 /// ```
 #[derive(Debug)]
-pub struct MoQSubscriptionForwarder {
+pub struct MoQForwarder {
     full_track_name: FullTrackName,
     /// Of the track.
     extensions: Extensions,
@@ -328,7 +328,7 @@ impl Subscriber {
 // ---------------------------------------------------------------------------
 // The track
 
-impl MoQSubscriptionForwarder {
+impl MoQForwarder {
     /// Creates a forwarder for a track of our own that has no objects yet.
     pub fn new(full_track_name: FullTrackName) -> Self {
         Self::with_track(full_track_name, None, Extensions::new())
@@ -484,7 +484,7 @@ impl MoQSubscriptionForwarder {
 // ---------------------------------------------------------------------------
 // The subscribers
 
-impl MoQSubscriptionForwarder {
+impl MoQForwarder {
     /// Adds the subscriber of a SUBSCRIBE for this track. Returns its ID and the answer.
     ///
     /// # Errors
@@ -851,15 +851,15 @@ impl MoQSubscriptionForwarder {
 // ---------------------------------------------------------------------------
 // The source
 
-/// A [`MoQSubscriptionForwarder`] at one moment, from [`at`](MoQSubscriptionForwarder::at). It
-/// takes the items of the source.
+/// A [`MoQForwarder`] at one moment, from [`at`](MoQForwarder::at). It takes the
+/// items of the source.
 #[derive(Debug)]
 pub struct ForwarderAt<'a> {
-    forwarder: &'a mut MoQSubscriptionForwarder,
+    forwarder: &'a mut MoQForwarder,
     now: Instant,
 }
 
-impl MoQSubscriptionForwarder {
+impl MoQForwarder {
     /// Returns the side for the source, which takes items that come at `now`.
     pub fn at(&mut self, now: Instant) -> ForwarderAt<'_> {
         ForwarderAt {

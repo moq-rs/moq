@@ -5,12 +5,12 @@
 
 mod allocator;
 mod cache_test;
+mod forwarder_test;
 mod item_queue_test;
 mod location_ranges_test;
 mod relay_net;
 mod relay_random_test;
 mod relay_test;
-mod subscription_forwarder_test;
 
 /// The same numbers each time (xorshift).
 pub(crate) struct Random(pub(crate) u64);

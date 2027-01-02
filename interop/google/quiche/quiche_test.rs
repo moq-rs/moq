@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use moqr::MoQSubscriptionForwarder;
+use moqr::MoQForwarder;
 use moqt::proto::{
     AbsoluteLocation, AuthToken, Event, Extensions, Fetch, FillParameters, FullTrackName, Goaway,
     GroupOrder, LocationFilter, ObjectStatus, PropertyValue, PublishNamespace, PublishNamespaceOk,
@@ -1552,7 +1552,7 @@ async fn we_forward_from_quiche_to_quiche(
 ) -> Result<()> {
     in_time(async {
         let server = Server::new(BOTH)?;
-        let forwarder = Forwarder::new(MoQSubscriptionForwarder::new(track_name()));
+        let forwarder = Forwarder::new(MoQForwarder::new(track_name()));
         let mut subscribers = Vec::new();
         for version in [Version::Draft18, Version::Draft22, Version::Draft22] {
             let args = ["--role=client", "--action=subscribe"];
