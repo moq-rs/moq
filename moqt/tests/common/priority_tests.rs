@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use moqt::Runtime;
-use moqt::proto::{GroupOrder, RequestUpdateParameters, TrackItem, Version};
+use moqt::proto::Version;
+use moqt::proto::object::TrackItem;
+use moqt::proto::parameter::{GroupOrder, RequestUpdateParameters};
 use rstest::rstest;
 
 use Version::{Draft18, Draft22};

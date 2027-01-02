@@ -1,6 +1,6 @@
 //! What the transport lets us send: how many streams we may open, and how large a datagram may be.
 
-use crate::StreamId;
+use crate::transport::StreamId;
 
 #[derive(Debug, Default)]
 pub(super) struct StreamCredit {

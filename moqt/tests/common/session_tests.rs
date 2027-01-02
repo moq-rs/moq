@@ -4,11 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use moqt::proto::{
-    BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, PublishOk,
-    PublishRequest, ResetStreamErrorCode, SessionCloseErrorCode, SubgroupIdFormat, SubscribeOk,
-    SubscribeRequest, TrackItem, Version,
-};
+use moqt::proto::Version;
+use moqt::proto::code::{PublishDoneStatusCode, ResetStreamErrorCode, SessionCloseErrorCode};
+use moqt::proto::message::{PublishDone, PublishOk, PublishRequest, SubscribeOk, SubscribeRequest};
+use moqt::proto::object::{BeginSubgroupOptions, ObjectHeader, SubgroupIdFormat, TrackItem};
 use moqt::{Error, Request, Runtime, Transport};
 use rstest::rstest;
 

@@ -7,9 +7,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use moqp::{
-    DataStreamId, FlowControlState, MoQPublishError, RequestId, ResetStreamErrorCode, TrackItem,
-};
+use moqp::code::ResetStreamErrorCode;
+use moqp::object::{DataStreamId, TrackItem};
+use moqp::transport::FlowControlState;
+use moqp::{MoQPublishError, RequestId};
 
 use super::core_session::{CoreSession, is_too_far_behind};
 use super::wakes::Wakes;

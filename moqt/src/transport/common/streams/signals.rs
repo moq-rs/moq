@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 
-use moqp::StreamId;
+use moqp::transport::StreamId;
 
 use super::library::Later;
 

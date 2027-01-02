@@ -3,10 +3,12 @@
 use super::send_room::{Level, fits, high_water, low_water};
 use super::stream_publisher::Flow;
 use super::{SendStreams, StreamName, to_send_priority};
+use crate::object::DataStreamId;
 use crate::session::context::Context;
 use crate::session::output::Output;
+use crate::transport::{FlowControlState, SendPriority};
 use crate::uni_stream_queue::{Lane, StreamRank};
-use crate::{DataStreamId, Error, FlowControlState, MoQPublishError, SendPriority};
+use crate::{Error, MoQPublishError};
 
 impl SendStreams {
     /// Whether this many more bytes can wait. If not, nothing has changed, and

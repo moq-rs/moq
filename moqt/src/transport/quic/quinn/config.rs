@@ -31,8 +31,8 @@ const INCOMING_BUFFERS: u64 = 16 << 20;
 ///
 /// A connection sends a sign of life every 10 seconds, and ends after 30 seconds without an answer.
 /// The peer may have 1,024 unidirectional streams open, for its data, and 1,024 bidirectional ones,
-/// for its requests. [`MoQSettings`](moqp::MoQSettings#memory) says how much memory a session can
-/// need for them. Change what does not suit you. Only `send_window` has no effect.
+/// for its requests. [`MoQSettings`](moqp::settings::MoQSettings#memory) says how much memory a
+/// session can need for them. Change what does not suit you. Only `send_window` has no effect.
 pub fn transport_config() -> TransportConfig {
     let mut config = TransportConfig::default();
     config

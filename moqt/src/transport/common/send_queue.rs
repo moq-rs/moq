@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use moqp::{RankInRequest, RequestId, SendPriority, StreamId};
+use moqp::RequestId;
+use moqp::transport::{RankInRequest, SendPriority, StreamId};
 
 /// How important a stream is, without its place in its request. Smaller is sent
 /// first.

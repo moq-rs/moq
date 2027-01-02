@@ -8,7 +8,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use moqt::mode::Mode;
-use moqt::proto::{Timed, TransportAction, TransportInput, Version};
+use moqt::proto::transport::{TransportAction, TransportInput};
+use moqt::proto::{Timed, Version};
 use moqt::transport::quic::quinn::quinn::{
     ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, PathStats, TransportConfig,
     VarInt,

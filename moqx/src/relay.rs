@@ -11,7 +11,8 @@ use std::time::Instant;
 
 use event_listener::Event as Signal;
 use moqr::{MoQRelay, RelayAction, RelaySettings, SessionId, SessionMessage};
-use moqt::proto::{Command, ControlMessage, Event, Goaway, RequestError, Timed};
+use moqt::proto::message::{ControlMessage, Goaway, RequestError};
+use moqt::proto::{Command, Event, Timed};
 use moqt::{Error, MoQTSession, Runtime, SessionOutput, mode};
 use sansio::Protocol;
 

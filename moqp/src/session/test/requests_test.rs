@@ -1,9 +1,11 @@
 use super::*;
+use crate::RequestId;
 use crate::framer::FrameType;
+use crate::message::Setup;
 use crate::session::bidi_stream_control::{Request, Track, TrackSettings};
 use crate::session::request_stream::RequestStream;
 use crate::session::requests::Requests;
-use crate::{FullTrackName, RequestId, Setup, TrackNamespace};
+use crate::track::{FullTrackName, TrackNamespace};
 
 fn request(stream: RequestStream) -> Request {
     let name = FullTrackName::new(TrackNamespace::new(["a"]), "b");

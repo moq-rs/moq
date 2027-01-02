@@ -4,8 +4,9 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::RequestId;
+use crate::object::DataStreamId;
 use crate::uni_stream_queue::{Lane, StreamRank, UniStreamQueue};
-use crate::{DataStreamId, RequestId};
 
 /// Room for what all streams together have not sent yet.
 #[derive(Debug, Default)]

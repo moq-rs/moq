@@ -6,10 +6,9 @@ mod peers_test;
 mod tracks_test;
 
 use bytes::Bytes;
-use moqp::{
-    AbsoluteLocation, DataStreamId, FullTrackName, ObjectHeader, RequestId, TrackItem,
-    TrackNamespace,
-};
+use moqp::RequestId;
+use moqp::object::{DataStreamId, ObjectHeader, TrackItem};
+use moqp::track::{AbsoluteLocation, FullTrackName, TrackNamespace};
 
 use super::{RequestKey, SessionId};
 

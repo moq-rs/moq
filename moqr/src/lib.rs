@@ -38,10 +38,9 @@
 //! ```
 //! use std::time::Instant;
 //!
-//! use moqp::{
-//!     Command, ControlMessage, Event, FullTrackName, PublishNamespace, RequestId,
-//!     SubscribeRequest, Timed, TrackNamespace,
-//! };
+//! use moqp::message::{ControlMessage, PublishNamespace, SubscribeRequest};
+//! use moqp::track::{FullTrackName, TrackNamespace};
+//! use moqp::{Command, Event, RequestId, Timed};
 //! use moqr::{MoQRelay, RelayAction, RelaySettings, SessionMessage};
 //! use sansio::Protocol;
 //!
@@ -100,7 +99,10 @@
 //! it. The relay ignores that, as it does not know the request.
 //!
 //! ```
-//! use moqp::{AuthToken, Command, ControlMessage, Event, RequestError, RequestErrorCode};
+//! use moqp::code::RequestErrorCode;
+//! use moqp::message::{ControlMessage, RequestError};
+//! use moqp::parameter::AuthToken;
+//! use moqp::{Command, Event};
 //!
 //! /// To publish needs a token. Returns the answer if the relay must not get this event. It goes
 //! /// to `handle_event` of the session.
@@ -121,8 +123,8 @@
 //! }
 //! ```
 //!
-//! [`ControlMessage::is_request`](moqp::ControlMessage::is_request) tells requests from everything
-//! else.
+//! [`ControlMessage::is_request`](moqp::message::ControlMessage::is_request) tells requests from
+//! everything else.
 //!
 //! # What to rely on
 //!

@@ -4,11 +4,14 @@ use super::bidi_stream_control::{Track, TrackSettings, check_our_tokens};
 use super::namespaces::{Namespaces, check_published_namespace, join};
 use super::request_stream::RequestStream;
 use super::{MoQSession, api_error};
+use crate::code::ResetStreamErrorCode;
 use crate::framer::{Frame, FrameType};
-use crate::{
-    ControlMessage, Error, Event, MoQStatsEvent, Namespace, NamespaceDone, RequestId,
-    ResetStreamErrorCode, SubscribeNamespace, SubscribeNamespaceOk, TrackNamespace,
+use crate::message::{
+    ControlMessage, Namespace, NamespaceDone, SubscribeNamespace, SubscribeNamespaceOk,
 };
+use crate::stats::MoQStatsEvent;
+use crate::track::TrackNamespace;
+use crate::{Error, Event, RequestId};
 
 const KIND: FrameType = FrameType::SubscribeNamespace;
 const TOO_LONG: &str = "with its prefix, the namespace is too long";

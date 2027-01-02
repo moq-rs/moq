@@ -14,12 +14,14 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
-use moqt::proto::{
-    AbsoluteLocation, BeginSubgroupOptions, FullTrackName, LocationFilter, ObjectHeader,
-    ObjectStatus, PublishRequest, RequestError, RequestErrorCode, RequestUpdate, RequestUpdateOk,
-    ResetStreamErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRange, TrackNamespace, Version,
-    to_subscribe_range,
+use moqt::proto::Version;
+use moqt::proto::code::{RequestErrorCode, ResetStreamErrorCode};
+use moqt::proto::filter::{LocationFilter, SubscribeRange, to_subscribe_range};
+use moqt::proto::message::{
+    PublishRequest, RequestError, RequestUpdate, RequestUpdateOk, SubscribeOk,
 };
+use moqt::proto::object::{BeginSubgroupOptions, ObjectHeader, ObjectStatus, SubgroupIdFormat};
+use moqt::proto::track::{AbsoluteLocation, FullTrackName, TrackNamespace};
 use moqt::transport::quic::quinn::{QuinnTransport, server_config, transport_config};
 use moqt::{
     Config, Connection, Error, IncomingRequest, MoQTSession, Request, StreamPublisher,
@@ -319,7 +321,8 @@ async fn main() -> Result<()> {
 mod tests {
     use std::sync::Arc;
 
-    use moqt::proto::{SubscribeRequest, TrackItem};
+    use moqt::proto::message::SubscribeRequest;
+    use moqt::proto::object::TrackItem;
     use moqt::transport::quic::quinn::client_config;
     use moqt::transport::quic::quinn::rustls::{
         self, RootCertStore, pki_types::PrivatePkcs8KeyDer,
@@ -386,8 +389,8 @@ mod tests {
         if let Some((_, stream)) = publisher.stream.take() {
             stream.end_of_subgroup().unwrap();
         }
-        let ended = moqt::proto::PublishDoneStatusCode::TRACK_ENDED;
-        let done = moqt::proto::PublishDone::new(ended, "");
+        let ended = moqt::proto::code::PublishDoneStatusCode::TRACK_ENDED;
+        let done = moqt::proto::message::PublishDone::new(ended, "");
         publisher.track.publish_done(done).unwrap();
 
         let mut seen = std::collections::BTreeMap::new();

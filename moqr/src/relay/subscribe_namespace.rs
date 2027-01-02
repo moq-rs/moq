@@ -1,9 +1,8 @@
 //! SUBSCRIBE_NAMESPACE: who wants to know which namespaces there are (7.4).
 
-use moqp::{
-    Command, ControlMessage, RequestUpdateOk, RequestUpdateParameters, SubscribeNamespace,
-    SubscribeNamespaceOk,
-};
+use moqp::Command;
+use moqp::message::{ControlMessage, RequestUpdateOk, SubscribeNamespace, SubscribeNamespaceOk};
+use moqp::parameter::RequestUpdateParameters;
 
 use super::peers::Request;
 use super::{MoQRelay, RequestKey, SessionMessage, control};

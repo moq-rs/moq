@@ -10,10 +10,12 @@ mod send_streams_test;
 
 use std::time::{Duration, Instant};
 
+use super::Role;
 use super::context::Context;
 use super::output::Output;
-use super::{MoQSettings, Role, TransportType};
-use crate::{Event, StreamId, TransportAction, Version};
+use crate::settings::MoQSettings;
+use crate::transport::{StreamId, TransportAction, TransportType};
+use crate::{Event, Version};
 
 const OURS: StreamId = StreamId::Local(0);
 const THEIRS: StreamId = StreamId::Peer(0);

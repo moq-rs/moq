@@ -3,7 +3,10 @@
 //! The header only has a Request ID, so we remember which of our requests such a stream may still
 //! come for.
 
-use crate::{FetchParameters, FillParameters, GroupOrder, LocationFilter, RequestId, StreamId};
+use crate::RequestId;
+use crate::filter::LocationFilter;
+use crate::parameter::{FetchParameters, FillParameters, GroupOrder};
+use crate::transport::StreamId;
 
 /// One that may come.
 #[derive(Debug, Clone, Copy)]

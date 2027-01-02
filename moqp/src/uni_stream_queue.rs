@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::{DataStreamId, RankInRequest, RequestId};
+use crate::RequestId;
+use crate::object::DataStreamId;
+use crate::transport::RankInRequest;
 
 /// Publisher priority, then the order inside the request.
 pub(crate) type StreamRank = (u8, RankInRequest);

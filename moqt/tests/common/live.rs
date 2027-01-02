@@ -5,11 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use moqt::proto::{
-    BeginSubgroupOptions, DataStreamId, Event, FullTrackName, ObjectHeader, PublishDone,
-    PublishDoneStatusCode, RequestId, RequestUpdateOk, RequestUpdateParameters, SubgroupIdFormat,
-    SubscribeOk, SubscribeParameters, SubscribeRequest, TrackItem, TrackNamespace,
+use moqt::proto::code::PublishDoneStatusCode;
+use moqt::proto::message::{PublishDone, RequestUpdateOk, SubscribeOk, SubscribeRequest};
+use moqt::proto::object::{
+    BeginSubgroupOptions, DataStreamId, ObjectHeader, SubgroupIdFormat, TrackItem,
 };
+use moqt::proto::parameter::{RequestUpdateParameters, SubscribeParameters};
+use moqt::proto::track::{FullTrackName, TrackNamespace};
+use moqt::proto::{Event, RequestId};
 use moqt::{
     Error, IncomingRequest, MoQTSession, Request, Runtime, StreamPublisher, SubscriptionHandle,
 };

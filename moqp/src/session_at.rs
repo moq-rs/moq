@@ -5,13 +5,16 @@ use std::time::Instant;
 
 use sansio::Protocol;
 
-use crate::{
-    Command, ControlMessage, Error, Fetch, FetchResult, MoQSession, PublishNamespace,
-    PublishNamespaceResult, PublishRequest, PublishResult, Publisher, RequestError, RequestId,
-    SubscribeNamespace, SubscribeNamespaceResult, SubscribeRequest, SubscribeResult,
-    SubscribeTracks, SubscribeTracksResult, Subscriber, Timed, TrackConsumer, TrackData, TrackItem,
-    TrackStatus, TrackStatusResult,
+use crate::message::{
+    ControlMessage, Fetch, PublishNamespace, PublishRequest, RequestError, SubscribeNamespace,
+    SubscribeRequest, SubscribeTracks, TrackStatus,
 };
+use crate::object::{TrackConsumer, TrackItem};
+use crate::request::{
+    FetchResult, PublishNamespaceResult, PublishResult, Publisher, SubscribeNamespaceResult,
+    SubscribeResult, SubscribeTracksResult, Subscriber, TrackStatusResult,
+};
+use crate::{Command, Error, MoQSession, RequestId, Timed, TrackData};
 
 /// A session at one moment, from [`MoQSession::at`].
 ///
@@ -34,10 +37,10 @@ impl MoQSession {
     /// ```
     /// use std::time::Instant;
     ///
-    /// use moqp::{
-    ///     FullTrackName, MoQSession, Publisher, RequestError, RequestId, SubscribeRequest,
-    ///     TrackNamespace,
-    /// };
+    /// use moqp::message::{RequestError, SubscribeRequest};
+    /// use moqp::request::Publisher;
+    /// use moqp::track::{FullTrackName, TrackNamespace};
+    /// use moqp::{MoQSession, RequestId};
     ///
     /// fn subscribe(session: &mut MoQSession, now: Instant) -> Result<(), RequestError> {
     ///     let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");

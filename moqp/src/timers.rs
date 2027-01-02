@@ -5,7 +5,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
-use crate::{DataStreamId, RequestId, StreamId};
+use crate::RequestId;
+use crate::object::DataStreamId;
+use crate::transport::StreamId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum TimerId {

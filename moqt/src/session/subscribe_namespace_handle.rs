@@ -1,9 +1,12 @@
 //! Reports about namespaces, for SUBSCRIBE_NAMESPACE.
 
-use moqp::{
-    ControlMessage, Goaway, Namespace, NamespaceDone, RequestId, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, SubscribeNamespaceOk, TrackNamespace,
+use moqp::RequestId;
+use moqp::code::ResetStreamErrorCode;
+use moqp::message::{
+    ControlMessage, Goaway, Namespace, NamespaceDone, RequestUpdateOk, SubscribeNamespaceOk,
 };
+use moqp::parameter::RequestUpdateParameters;
+use moqp::track::TrackNamespace;
 
 use super::namespace_request::NamespaceRequest;
 use super::reports::Report;
@@ -29,7 +32,8 @@ pub enum NamespaceEvent {
 /// # Examples
 ///
 /// ```no_run
-/// use moqt::proto::{SubscribeNamespace, TrackNamespace};
+/// use moqt::proto::message::SubscribeNamespace;
+/// use moqt::proto::track::TrackNamespace;
 /// use moqt::{Error, MoQTSession, NamespaceEvent};
 ///
 /// async fn rooms(session: &MoQTSession) -> Result<(), Error> {

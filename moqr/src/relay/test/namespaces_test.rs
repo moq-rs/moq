@@ -1,4 +1,5 @@
-use moqp::{ControlMessage, TrackNamespace};
+use moqp::message::ControlMessage;
+use moqp::track::TrackNamespace;
 
 use super::{key, name};
 use crate::relay::namespaces::Namespaces;

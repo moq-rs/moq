@@ -4,7 +4,9 @@ use std::future::poll_fn;
 use std::time::Instant;
 
 use bytes::Bytes;
-use moqp::{DataStreamId, ObjectHeader, RequestId, ResetStreamErrorCode, TrackItem};
+use moqp::RequestId;
+use moqp::code::ResetStreamErrorCode;
+use moqp::object::{DataStreamId, ObjectHeader, TrackItem};
 
 use super::state::Handle;
 use crate::Error;

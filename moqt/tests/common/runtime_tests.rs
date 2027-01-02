@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use moqt::proto::{
-    BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, SubgroupIdFormat,
-    SubscribeOk, SubscribeRequest, TrackItem, Version,
-};
+use moqt::proto::Version;
+use moqt::proto::code::PublishDoneStatusCode;
+use moqt::proto::message::{PublishDone, SubscribeOk, SubscribeRequest};
+use moqt::proto::object::{BeginSubgroupOptions, ObjectHeader, SubgroupIdFormat, TrackItem};
 use moqt::{Config, Error, MoQTSession, Request, Runtime, SubscriptionHandle, Transport};
 use rstest::rstest;
 

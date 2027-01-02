@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use moqp::{AbsoluteLocation, GroupOrder};
+use moqp::parameter::GroupOrder;
+use moqp::track::AbsoluteLocation;
 use rstest::rstest;
 
 use super::Random;

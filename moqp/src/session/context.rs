@@ -4,9 +4,11 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 
+use super::Role;
 use super::request_stream::MAX_UNWRITTEN_REQUEST_BYTES;
-use super::{MoQSettings, Role, TransportType};
 use crate::framer::{Frame, StreamContext, write_frame};
+use crate::settings::MoQSettings;
+use crate::transport::TransportType;
 use crate::{Error, Version};
 
 /// Every part reads it. Only the session itself changes it, and only the time.

@@ -5,13 +5,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use moqt::proto::{
-    AbsoluteLocation, Fetch, FetchOk, FetchParameters, FillParameters, Goaway, GroupOrder,
-    LocationFilter, ObjectHeader, ObjectOrigin, PublishDone, PublishDoneStatusCode,
-    PublishStateNotify, ReceivedItem, RequestError, RequestErrorCode, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, SubscribeOk, SubscribeParameters,
-    SubscribeRequest, TrackItem, TrackStatus, TrackStatusOk, Version,
+use moqt::proto::Version;
+use moqt::proto::code::{PublishDoneStatusCode, RequestErrorCode, ResetStreamErrorCode};
+use moqt::proto::filter::LocationFilter;
+use moqt::proto::message::{
+    Fetch, FetchOk, Goaway, PublishDone, PublishStateNotify, RequestError, RequestUpdateOk,
+    SubscribeOk, SubscribeRequest, TrackStatus, TrackStatusOk,
 };
+use moqt::proto::object::{ObjectHeader, ObjectOrigin, ReceivedItem, TrackItem};
+use moqt::proto::parameter::{
+    FetchParameters, FillParameters, GroupOrder, RequestUpdateParameters, SubscribeParameters,
+};
+use moqt::proto::track::AbsoluteLocation;
 use moqt::{
     Error, FetchHandle, FetchPublisher, FetchStreamPublisher, IncomingRequest, MoQTSession,
     PayloadPermit, Request, RequestNotice, Runtime, StreamPublisher, SubscriptionHandle,

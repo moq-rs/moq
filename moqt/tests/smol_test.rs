@@ -9,10 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use moqt::proto::{
-    BeginSubgroupOptions, FullTrackName, ObjectHeader, PublishDone, PublishDoneStatusCode,
-    SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackItem, TrackNamespace, Version,
-};
+use moqt::proto::Version;
+use moqt::proto::code::PublishDoneStatusCode;
+use moqt::proto::message::{PublishDone, SubscribeOk, SubscribeRequest};
+use moqt::proto::object::{BeginSubgroupOptions, ObjectHeader, SubgroupIdFormat, TrackItem};
+use moqt::proto::track::{FullTrackName, TrackNamespace};
 use moqt::{Config, Error, MoQTSession, Request, Runtime, SmolRuntime, Transport, default_runtime};
 use rstest::rstest;
 

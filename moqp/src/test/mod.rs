@@ -41,8 +41,9 @@ mod unread_streams_test;
 
 use bytes::{BufMut, Bytes, BytesMut};
 
+use crate::code::SessionCloseErrorCode;
 use crate::error::ParseError;
-use crate::{Error, MoQPublishError, SessionCloseErrorCode};
+use crate::{Error, MoQPublishError};
 
 /// Hex digits, with spaces anywhere. A word after `'` is text: `02 'ab`.
 fn hex(text: &str) -> Bytes {

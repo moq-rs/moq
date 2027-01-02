@@ -6,7 +6,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
-use moqp::SessionCloseErrorCode;
+use moqp::code::SessionCloseErrorCode;
 use quinn::{ConnectionError, RecvStream, StoppedError, VarInt, WriteError};
 
 use crate::TransportError;

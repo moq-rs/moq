@@ -9,12 +9,16 @@ use bytes::Bytes;
 use moqt::MoQTSession;
 use moqt::mode::{Endpoint, Relay};
 use moqt::proto::Version::{self, Draft18, Draft22};
-use moqt::proto::{
-    BeginSubgroupOptions, Command, ControlMessage, DataStreamId, Error, Event, Goaway,
-    ObjectHeader, PublishDone, PublishDoneStatusCode, PublishOk, PublishRequest, ReceivedItem,
-    RequestErrorCode, RequestId, RequestUpdate, RequestUpdateParameters, SessionCloseErrorCode,
-    SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackData, TrackItem,
+use moqt::proto::code::{PublishDoneStatusCode, RequestErrorCode, SessionCloseErrorCode};
+use moqt::proto::message::{
+    ControlMessage, Goaway, PublishDone, PublishOk, PublishRequest, RequestUpdate, SubscribeOk,
+    SubscribeRequest,
 };
+use moqt::proto::object::{
+    BeginSubgroupOptions, DataStreamId, ObjectHeader, ReceivedItem, SubgroupIdFormat, TrackItem,
+};
+use moqt::proto::parameter::RequestUpdateParameters;
+use moqt::proto::{Command, Error, Event, RequestId, TrackData};
 use moqt::{Request, Runtime as _, SessionOutput};
 use rstest::rstest;
 

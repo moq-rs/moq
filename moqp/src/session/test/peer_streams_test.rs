@@ -1,7 +1,7 @@
 use super::*;
-use crate::BufferingThresholds;
 use crate::session::peer_streams::{MAX_EARLY_STREAMS, PeerStream, PeerStreams};
 use crate::session::request_stream::RequestStream;
+use crate::settings::{BufferingThresholds, MoQSettings};
 
 #[test]
 fn only_requests_keep_the_session_open() {

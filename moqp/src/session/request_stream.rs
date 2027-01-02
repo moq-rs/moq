@@ -5,10 +5,12 @@ use bytes::Bytes;
 
 use super::context::Context;
 use super::output::Output;
+use crate::code::ResetStreamErrorCode;
 use crate::codec::MoQControlCodec;
 use crate::error::ParseError;
 use crate::framer::RawFrame;
-use crate::{Direction, ResetStreamErrorCode, SendPriority, StreamId, TransportAction};
+use crate::stats::Direction;
+use crate::transport::{SendPriority, StreamId, TransportAction};
 
 /// Bytes of messages that wait until we have answered what came before them, or until the
 /// application has read it. Not even one large message has to fit: when they can be read, the

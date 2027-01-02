@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use moqp::TrackItem;
+use moqp::object::TrackItem;
 
 /// The only one who counts the bytes is the queue itself, so they are right wherever its items go.
 #[derive(Debug, Default)]

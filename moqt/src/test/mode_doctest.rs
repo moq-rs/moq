@@ -8,7 +8,8 @@ macro_rules! compiles {
         #[doc = concat!(
             "```no_run\n# #![allow(unused)]\n",
             "use std::{net::SocketAddr, sync::Arc};\n",
-            "use moqt::{Config, Connection, Error, MoQTSession, Runtime, Transport, proto::*};\n",
+            "use moqt::{Config, Connection, Error, MoQTSession, Runtime, Transport};\n",
+            "use moqt::proto::{Command, TrackData, code::*, message::*};\n",
             "use moqt::mode::{Endpoint, Mode, Relay};\n",
             "struct Other;\ntrait Mine {}\nfn can_be_cloned<T: Clone>() {}\n",
             $code, "\n```"
@@ -24,7 +25,8 @@ macro_rules! refused {
             #[doc = concat!(
                 "```compile_fail\n# #![allow(unused)]\n",
                 "use std::{net::SocketAddr, sync::Arc};\n",
-                "use moqt::{Config, Connection, Error, MoQTSession, Runtime, Transport, proto::*};\n",
+                "use moqt::{Config, Connection, Error, MoQTSession, Runtime, Transport};\n",
+                "use moqt::proto::{Command, TrackData, code::*, message::*};\n",
                 "use moqt::mode::{Endpoint, Mode, Relay};\n",
                 "struct Other;\ntrait Mine {}\nfn can_be_cloned<T: Clone>() {}\n",
                 $bad, "\n```"

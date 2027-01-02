@@ -5,13 +5,17 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use moqp::{
-    AbsoluteLocation, BeginSubgroupOptions, DataStreamId, Error, FlowControlState, FullTrackName,
-    LocationFilter, ObjectHeader, PropertyValue, PublishDone, PublishDoneStatusCode, PublishOk,
-    PublishOkParameters, RequestErrorCode, RequestId, RequestUpdateParameters,
-    ResetStreamErrorCode, SubgroupIdFormat, SubscribeParameters, SubscribeRequest, TrackConsumer,
-    TrackItem, TrackNamespace, encode_properties, property,
+use moqp::code::{PublishDoneStatusCode, RequestErrorCode, ResetStreamErrorCode};
+use moqp::filter::LocationFilter;
+use moqp::message::{PublishDone, PublishOk, SubscribeRequest};
+use moqp::object::{
+    BeginSubgroupOptions, DataStreamId, ObjectHeader, SubgroupIdFormat, TrackConsumer, TrackItem,
 };
+use moqp::parameter::{PublishOkParameters, RequestUpdateParameters, SubscribeParameters};
+use moqp::property::{PropertyValue, encode_properties};
+use moqp::track::{AbsoluteLocation, FullTrackName, TrackNamespace};
+use moqp::transport::FlowControlState;
+use moqp::{Error, RequestId, property};
 use rstest::rstest;
 
 use crate::{ForwarderBacklog, ForwarderEvent, ForwarderSettings, MoQForwarder, SubscriberId};
@@ -503,7 +507,7 @@ fn who_is_too_far_behind_loses_the_oldest_subgroup() {
 
 fn with_timeout(property: u64, timeout: Duration) -> Test {
     let ms = u64::try_from(timeout.as_millis()).unwrap();
-    let properties = [(property, moqp::PropertyValue::Integer(ms))];
+    let properties = [(property, moqp::property::PropertyValue::Integer(ms))];
     let extensions = encode_properties(properties).unwrap();
     Test::with(MoQForwarder::with_track(name(), None, extensions))
 }
@@ -576,7 +580,7 @@ fn the_first_object_can_change_the_timeouts() {
     let mut header = header(0, 0);
     let none = [(
         property::OBJECT_DELIVERY_TIMEOUT,
-        moqp::PropertyValue::Integer(0),
+        moqp::property::PropertyValue::Integer(0),
     )];
     header.extensions = encode_properties(none).unwrap();
     let mut forwarder = test.forwarder.at(test.now);

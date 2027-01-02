@@ -3,10 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
-use moqt::proto::{
-    KnownNamespaces, PublishNamespaceOk, RequestError, RequestErrorCode, SubscribeNamespaceOk,
-    TrackNamespace,
-};
+use moqt::proto::code::RequestErrorCode;
+use moqt::proto::message::{PublishNamespaceOk, RequestError, SubscribeNamespaceOk};
+use moqt::proto::track::{KnownNamespaces, TrackNamespace};
 use moqt::{MoQTSession, NamespacePublishHandle, PublishedNamespace, Request};
 use tokio::sync::watch;
 

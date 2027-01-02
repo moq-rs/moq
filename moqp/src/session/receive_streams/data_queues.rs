@@ -3,7 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
-use crate::{DataStreamId, RequestId, ResetStreamErrorCode, StreamId, Timed, TrackData, TrackItem};
+use crate::code::ResetStreamErrorCode;
+use crate::object::{DataStreamId, TrackItem};
+use crate::transport::StreamId;
+use crate::{RequestId, Timed, TrackData};
 
 /// Data for the application, and which stream it came from.
 #[derive(Debug)]

@@ -6,7 +6,15 @@ use super::{Case, Run, wait_for};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use clap::ValueEnum;
-use moqt::{MoQTSession, Request, RequestUpdates, SubscriptionHandle, TrackPublisher, proto::*};
+use moqt::proto::Version;
+use moqt::proto::filter::LocationFilter;
+use moqt::proto::message::{PublishNamespace, PublishRequest, RequestUpdateOk, SubscribeRequest};
+use moqt::proto::object::{
+    BeginSubgroupOptions, ObjectHeader, ObjectStatus, ReceivedItem, SubgroupIdFormat,
+};
+use moqt::proto::parameter::{FillParameters, GroupOrder, SubscribeParameters};
+use moqt::proto::track::{FullTrackName, TrackNamespace};
+use moqt::{MoQTSession, Request, RequestUpdates, SubscriptionHandle, TrackPublisher};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
 use tokio::{

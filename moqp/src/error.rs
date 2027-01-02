@@ -1,6 +1,8 @@
 //! The error of all calls that can fail, and the one of the decoder.
 
-use crate::{MoQPublishError, RequestError, RequestErrorCode, SessionCloseErrorCode};
+use crate::MoQPublishError;
+use crate::code::{RequestErrorCode, SessionCloseErrorCode};
+use crate::message::RequestError;
 
 /// A call that a session, a filter or another part of this crate refuses.
 ///

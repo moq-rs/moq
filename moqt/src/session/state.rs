@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use moqp::{Command, Setup, Timed, TransportAction, TransportInput, Version};
+use moqp::message::Setup;
+use moqp::transport::{TransportAction, TransportInput};
+use moqp::{Command, Timed, Version};
 use sansio::Protocol;
 
 use super::core_session::CoreSession;

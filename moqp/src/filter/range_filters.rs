@@ -10,9 +10,12 @@ use std::ops::RangeInclusive;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::error::ParseError;
-use crate::track_properties::{Properties, property};
+use crate::object::ObjectHeader;
+use crate::property;
+use crate::property::Properties;
+use crate::property::{Extensions, PropertyValue};
 use crate::varint::{Cursor, write_varint};
-use crate::{Error, Extensions, MoQPublishError, ObjectHeader, PropertyValue};
+use crate::{Error, MoQPublishError};
 
 /// 10.4: of a track that does not say it.
 pub(crate) const DEFAULT_PUBLISHER_PRIORITY: u8 = 128;
@@ -40,8 +43,8 @@ pub enum RangeFilterType {
 /// sets.
 ///
 /// The peer limits how many ranges a request may have: see
-/// [`Setup::max_filter_ranges`](crate::Setup::max_filter_ranges). So the constructors sort the
-/// ranges, and join those that touch each other.
+/// [`Setup::max_filter_ranges`](crate::message::Setup::max_filter_ranges). So the constructors sort
+/// the ranges, and join those that touch each other.
 ///
 /// # Errors
 ///
@@ -54,7 +57,9 @@ pub enum RangeFilterType {
 /// ```
 /// use std::iter::once;
 ///
-/// use moqp::{Error, RangeFilter, SubscribeParameters};
+/// use moqp::Error;
+/// use moqp::filter::RangeFilter;
+/// use moqp::parameter::SubscribeParameters;
 ///
 /// fn main() -> Result<(), Error> {
 ///     // The first object of each group, or, up to object 9, what is important.
@@ -96,8 +101,8 @@ impl RangeFilter {
     /// Creates a filter that takes others away.
     ///
     /// In a REQUEST_UPDATE, it removes all filters of this type, whatever their SetID is. In
-    /// [`FillParameters`](crate::FillParameters), it says that the fill does not take over those of
-    /// the subscription.
+    /// [`FillParameters`](crate::parameter::FillParameters), it says that the fill does not take
+    /// over those of the subscription.
     pub fn remove(filter_type: RangeFilterType) -> Self {
         Self::new(filter_type, Bytes::new())
     }
@@ -212,7 +217,9 @@ fn api_error(reason: &'static str) -> Error {
 /// ```
 /// use std::iter::once;
 ///
-/// use moqp::{Error, ObjectHeader, RangeFilter, RangeFilters};
+/// use moqp::Error;
+/// use moqp::filter::{RangeFilter, RangeFilters};
+/// use moqp::object::ObjectHeader;
 ///
 /// fn main() -> Result<(), Error> {
 ///     let filters = [RangeFilter::object_id(0, once(0..=4))?];
@@ -249,7 +256,7 @@ impl TryFrom<&[RangeFilter]> for RangeFilters {
     /// Decodes the filters of a request.
     ///
     /// Fails for what a peer would refuse with
-    /// [`INVALID_FILTER`](crate::RequestErrorCode::INVALID_FILTER).
+    /// [`INVALID_FILTER`](crate::code::RequestErrorCode::INVALID_FILTER).
     fn try_from(filters: &[RangeFilter]) -> Result<Self, Error> {
         let mut found = Self::default();
         found.update(filters)?;
@@ -264,7 +271,7 @@ impl RangeFilters {
     }
 
     /// Returns the number of ranges in all filters, which must not exceed
-    /// [`Setup::max_filter_ranges`](crate::Setup::max_filter_ranges).
+    /// [`Setup::max_filter_ranges`](crate::message::Setup::max_filter_ranges).
     pub fn range_count(&self) -> usize {
         self.filters.iter().map(|(_, ranges)| ranges.len()).sum()
     }
@@ -277,7 +284,7 @@ impl RangeFilters {
     /// # Errors
     ///
     /// Fails for what a peer would refuse with
-    /// [`INVALID_FILTER`](crate::RequestErrorCode::INVALID_FILTER). Nothing has changed then.
+    /// [`INVALID_FILTER`](crate::code::RequestErrorCode::INVALID_FILTER). Nothing has changed then.
     pub fn update(&mut self, filters: &[RangeFilter]) -> Result<(), Error> {
         // The draft leaves open what "it" is that a parameter replaces or removes. One without a
         // value has no SetID, so it can only mean the whole type.

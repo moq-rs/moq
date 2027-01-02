@@ -8,11 +8,12 @@ use bytes::Bytes;
 use super::bidi_stream_control::{Request, Track, TrackSettings};
 use super::request_stream::RequestStream;
 use super::{MoQSession, api_error};
+use crate::code::{RequestErrorCode, ResetStreamErrorCode};
 use crate::framer::{Frame, FrameType, StreamContext, is_name_too_long};
-use crate::{
-    ControlMessage, Error, Event, FullTrackName, MoQStatsEvent, RequestError, RequestErrorCode,
-    RequestId, ResetStreamErrorCode, TrackNamespace,
-};
+use crate::message::{ControlMessage, RequestError};
+use crate::stats::MoQStatsEvent;
+use crate::track::{FullTrackName, TrackNamespace};
+use crate::{Error, Event, RequestId};
 
 /// What a namespace takes in memory, next to its fields.
 const NAMESPACE_BYTES: usize = 64;

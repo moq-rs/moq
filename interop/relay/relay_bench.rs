@@ -36,11 +36,15 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use moqr::RelaySettings;
-use moqt::proto::{
-    AbsoluteLocation, BeginSubgroupOptions, Fetch, FetchOk, FetchParameters, FullTrackName,
-    LocationFilter, ObjectHeader, PublishNamespace, SubgroupIdFormat, SubscribeNamespace,
-    SubscribeOk, SubscribeRequest, TrackItem, TrackNamespace, TrackStatusOk, Version,
+use moqt::proto::Version;
+use moqt::proto::filter::LocationFilter;
+use moqt::proto::message::{
+    Fetch, FetchOk, PublishNamespace, SubscribeNamespace, SubscribeOk, SubscribeRequest,
+    TrackStatusOk,
 };
+use moqt::proto::object::{BeginSubgroupOptions, ObjectHeader, SubgroupIdFormat, TrackItem};
+use moqt::proto::parameter::FetchParameters;
+use moqt::proto::track::{AbsoluteLocation, FullTrackName, TrackNamespace};
 use moqt::transport::quic::quinn::quinn;
 use moqt::{
     Config, Error, FetchHandle, IncomingRequest, MoQTSession, Request, Runtime,

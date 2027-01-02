@@ -1,15 +1,17 @@
-//! What a session can report for statistics.
+//! What a session reports for statistics and for logs.
 
 use std::time::Duration;
 
-use crate::{DataStreamId, PublishDoneStatusCode, RequestErrorCode, ResetStreamErrorCode};
+use crate::code::{PublishDoneStatusCode, RequestErrorCode, ResetStreamErrorCode};
+use crate::object::DataStreamId;
 
 /// Something worth counting. See [`Event::PublisherStats`](crate::Event::PublisherStats) and
 /// [`Event::SubscriberStats`](crate::Event::SubscriberStats).
 ///
 /// These reports are for metrics. An application does not need them to work correctly, and they
-/// come only if [`EventSettings::stats`](crate::EventSettings::stats) turns them on. Latencies are
-/// the time from a request to its answer, and only the side that has made the request reports them.
+/// come only if [`EventSettings::stats`](crate::settings::EventSettings::stats) turns them on.
+/// Latencies are the time from a request to its answer, and only the side that has made the request
+/// reports them.
 ///
 /// The names are those of the methods in moxygen's `MoQPublisherStatsCallback` and
 /// `MoQSubscriberStatsCallback`, without the `on`.
@@ -93,4 +95,14 @@ pub enum MoQStatsEvent {
     },
     /// A datagram was thrown away: too large, too late, or without room for it.
     DatagramDropped,
+}
+
+/// Which way a message went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Direction {
+    /// From this side to the peer.
+    Sent,
+    /// From the peer to this side.
+    Received,
 }

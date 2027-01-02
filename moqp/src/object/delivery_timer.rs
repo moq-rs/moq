@@ -2,9 +2,10 @@
 
 use std::time::{Duration, Instant};
 
+use crate::property;
+use crate::property::{Extensions, TrackProperties};
+use crate::property::{Properties, PropertyValue};
 use crate::setters::setters;
-use crate::track_properties::{Properties, PropertyValue, property};
-use crate::{Extensions, TrackProperties};
 
 /// The delivery timeouts of a subscription (section 5.2).
 ///
@@ -19,7 +20,7 @@ use crate::{Extensions, TrackProperties};
 /// ```
 /// use std::time::Duration;
 ///
-/// use moqp::DeliveryTimeouts;
+/// use moqp::object::DeliveryTimeouts;
 ///
 /// let publisher = DeliveryTimeouts::default().with_object(Duration::from_secs(2));
 /// let subscriber = DeliveryTimeouts::default().with_object(Duration::from_millis(500));

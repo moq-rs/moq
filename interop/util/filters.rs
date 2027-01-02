@@ -2,11 +2,11 @@ use std::pin::pin;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use moqt::proto::{
-    Error as ProtoError, Fetch, FetchParameters, FullTrackName, LocationFilter, RangeFilter,
-    SubscribeNamespace, SubscribeParameters, SubscribeRequest, SubscribeTracks,
-    SubscribeTracksParameters, TrackNamespace, Version,
-};
+use moqt::proto::filter::{LocationFilter, RangeFilter};
+use moqt::proto::message::{Fetch, SubscribeNamespace, SubscribeRequest, SubscribeTracks};
+use moqt::proto::parameter::{FetchParameters, SubscribeParameters, SubscribeTracksParameters};
+use moqt::proto::track::{FullTrackName, TrackNamespace};
+use moqt::proto::{Error as ProtoError, Version};
 use moqt::{Error, MoQTSession};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;

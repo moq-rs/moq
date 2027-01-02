@@ -24,7 +24,9 @@
 //! use std::net::SocketAddr;
 //! use std::sync::Arc;
 //!
-//! use moqt::proto::{FullTrackName, ReceivedItem, SubscribeRequest, TrackNamespace};
+//! use moqt::proto::message::SubscribeRequest;
+//! use moqt::proto::object::ReceivedItem;
+//! use moqt::proto::track::{FullTrackName, TrackNamespace};
 //! use moqt::{Config, Error, MoQTSession, Runtime, Transport};
 //!
 //! async fn watch(
@@ -62,11 +64,10 @@
 //! use std::net::SocketAddr;
 //! use std::sync::Arc;
 //!
-//! use moqt::proto::{
-//!     BeginSubgroupOptions, FullTrackName, ObjectHeader, PublishDone, PublishDoneStatusCode,
-//!     PublishNamespace, RequestError, RequestErrorCode, SubgroupIdFormat, SubscribeOk,
-//!     TrackNamespace,
-//! };
+//! use moqt::proto::code::{PublishDoneStatusCode, RequestErrorCode};
+//! use moqt::proto::message::{PublishDone, PublishNamespace, RequestError, SubscribeOk};
+//! use moqt::proto::object::{BeginSubgroupOptions, ObjectHeader, SubgroupIdFormat};
+//! use moqt::proto::track::{FullTrackName, TrackNamespace};
 //! use moqt::{Config, Error, MoQTSession, Request, Runtime, TrackPublisher, Transport};
 //!
 //! async fn publish(
@@ -127,10 +128,9 @@
 //! ```no_run
 //! use std::sync::Arc;
 //!
-//! use moqt::proto::{
-//!     BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, RequestError,
-//!     RequestErrorCode, SubgroupIdFormat, SubscribeOk,
-//! };
+//! use moqt::proto::code::{PublishDoneStatusCode, RequestErrorCode};
+//! use moqt::proto::message::{PublishDone, RequestError, SubscribeOk};
+//! use moqt::proto::object::{BeginSubgroupOptions, ObjectHeader, SubgroupIdFormat};
 //! use moqt::{Config, Error, MoQTSession, Request, Runtime, TrackPublisher, Transport};
 //!
 //! async fn serve(runtime: Arc<dyn Runtime>, transport: &dyn Transport) {
@@ -248,17 +248,17 @@
 //!
 //! | Without a limit of your own | How long it can take |
 //! | --- | --- |
-//! | [`connect`](MoQTSession::connect), [`accept`](MoQTSession::accept) | 30 seconds for QUIC by default, then 10 for WebTransport if it is used, and then 5 for the SETUPs, which is [`setup_timeout`](proto::MoQSettings::setup_timeout) |
+//! | [`connect`](MoQTSession::connect), [`accept`](MoQTSession::accept) | 30 seconds for QUIC by default, then 10 for WebTransport if it is used, and then 5 for the SETUPs, which is [`setup_timeout`](proto::settings::MoQSettings::setup_timeout) |
 //! | an answer, like the one of [`subscribe`](MoQTSession::subscribe) | as long as the peer wants. For a track that nobody publishes yet, `rendezvous_timeout` in the request says how long a relay may wait |
 //! | [`drain`](MoQTSession::drain) | until the last request has ended, which can be never |
-//! | [`goaway`](MoQTSession::goaway) | the same, or [`Goaway::timeout`](proto::Goaway::timeout) if it is set |
+//! | [`goaway`](MoQTSession::goaway) | the same, or [`Goaway::timeout`](proto::message::Goaway::timeout) if it is set |
 //! | [`close`](MoQTSession::close) | a second. Call it before the program exits, or the peer waits until its own timeout |
 //!
 //! # Flow control and memory
 //!
 //! Writing waits until there is room, and whoever does not read slows down only the publisher of
 //! that track. All that waits in a session has a limit: see [`Config`] and
-//! [`MoQSettings`](proto::MoQSettings).
+//! [`MoQSettings`](proto::settings::MoQSettings).
 //!
 //! # A relay
 //!

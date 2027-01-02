@@ -9,12 +9,18 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
-use moqt::proto::{
-    BeginSubgroupOptions, Event, Goaway, ObjectHeader, PublishDone, PublishDoneStatusCode,
-    PublishOk, PublishRequest, ReceivedItem, RequestError, RequestErrorCode, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode, SubgroupIdFormat,
-    SubscribeOk, SubscribeRequest, TrackItem, TrackStatus, Version,
+use moqt::proto::code::{
+    PublishDoneStatusCode, RequestErrorCode, ResetStreamErrorCode, SessionCloseErrorCode,
 };
+use moqt::proto::message::{
+    Goaway, PublishDone, PublishOk, PublishRequest, RequestError, RequestUpdateOk, SubscribeOk,
+    SubscribeRequest, TrackStatus,
+};
+use moqt::proto::object::{
+    BeginSubgroupOptions, ObjectHeader, ReceivedItem, SubgroupIdFormat, TrackItem,
+};
+use moqt::proto::parameter::RequestUpdateParameters;
+use moqt::proto::{Event, Version};
 use moqt::{
     Error, IncomingRequest, MoQTSession, Request, Runtime, StreamPublisher, SubscriptionHandle,
     TrackPublisher,

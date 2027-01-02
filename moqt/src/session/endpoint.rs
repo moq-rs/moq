@@ -1,10 +1,11 @@
 //! The methods of a session in the mode `Endpoint`. Each request returns a handle.
 
-use moqp::{
-    Command, ControlMessage, Event, Fetch, PublishNamespace, PublishRequest, RequestId,
-    ResetStreamErrorCode, SubscribeNamespace, SubscribeRequest, SubscribeTracks, TrackStatus,
-    TrackStatusOk,
+use moqp::code::ResetStreamErrorCode;
+use moqp::message::{
+    ControlMessage, Fetch, PublishNamespace, PublishRequest, SubscribeNamespace, SubscribeRequest,
+    SubscribeTracks, TrackStatus, TrackStatusOk,
 };
+use moqp::{Command, Event, RequestId};
 
 use super::state::Handle;
 use super::{
@@ -64,7 +65,7 @@ impl MoQTSession<Endpoint> {
     /// [`FetchHandle::next`] returns the objects.
     ///
     /// To get the objects from before a new subscription, set
-    /// [`fill`](moqp::SubscribeParameters::fill) in the parameters of
+    /// [`fill`](moqp::parameter::SubscribeParameters::fill) in the parameters of
     /// [`subscribe`](Self::subscribe) instead. That leaves no gap between the past and the present.
     pub fn fetch(&self, fetch: Fetch) -> Result<FetchHandle, Error> {
         let message = ControlMessage::Fetch(fetch);

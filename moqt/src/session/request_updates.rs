@@ -3,7 +3,8 @@
 use std::future::poll_fn;
 use std::sync::Arc;
 
-use moqp::{RequestId, RequestUpdate};
+use moqp::RequestId;
+use moqp::message::RequestUpdate;
 
 use super::IncomingRequest;
 use super::state::{Handle, MoQTSessionRef};
@@ -25,7 +26,7 @@ use crate::Error;
 /// with a PUBLISH, where both sides may send them:
 ///
 /// ```no_run
-/// # use moqt::proto::RequestUpdateParameters;
+/// # use moqt::proto::parameter::RequestUpdateParameters;
 /// # use moqt::{Error, SubscriptionHandle};
 /// # async fn change(mut track: SubscriptionHandle) -> Result<(), Error> {
 /// # let params = RequestUpdateParameters::default();

@@ -7,7 +7,7 @@ use super::context::Context;
 use super::output::Output;
 use super::request_stream::{MAX_UNREAD_REQUEST_BYTES, RequestStream};
 use crate::codec::{MoQControlCodec, MoQObjectStreamCodec};
-use crate::{StreamId, TransportAction};
+use crate::transport::{StreamId, TransportAction};
 
 /// Streams that wait for the end of the setup. moxygen has the same number.
 pub(crate) const MAX_EARLY_STREAMS: usize = 100;

@@ -31,10 +31,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use moqp::{
-    Command, Goaway, MoQPublishError, MoQSettings, Role, SessionCloseErrorCode, Setup,
-    TransportType, Version,
-};
+use moqp::code::SessionCloseErrorCode;
+use moqp::message::{Goaway, Setup};
+use moqp::settings::MoQSettings;
+use moqp::transport::TransportType;
+use moqp::{Command, MoQPublishError, Role, Version};
 
 use self::state::{FrontEnd, Handle, MoQTSessionRef};
 use crate::Runtime;
@@ -66,7 +67,8 @@ pub use self::track_publisher::TrackPublisher;
 /// use std::time::Duration;
 ///
 /// use moqt::Config;
-/// use moqt::proto::{MoQSettings, Setup};
+/// use moqt::proto::message::Setup;
+/// use moqt::proto::settings::MoQSettings;
 ///
 /// let config = Config::default()
 ///     .with_setup(Setup::default().with_moqt_implementation("player/1.0"))
@@ -405,8 +407,8 @@ impl<M: Mode> MoQTSession<M> {
     ///
     /// # Errors
     ///
-    /// [`Error::Closed`] with [`GOAWAY_TIMEOUT`](moqp::SessionCloseErrorCode::GOAWAY_TIMEOUT) if
-    /// requests are still open after [`Goaway::timeout`].
+    /// [`Error::Closed`] with [`GOAWAY_TIMEOUT`](moqp::code::SessionCloseErrorCode::GOAWAY_TIMEOUT)
+    /// if requests are still open after [`Goaway::timeout`].
     pub async fn goaway(&self, goaway: Goaway) -> Result<(), Error> {
         self.handle
             .with(|state| state.command(Command::Goaway(goaway)))?;

@@ -11,12 +11,15 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use moqp::{
-    BeginSubgroupOptions, Command, ControlMessage, DataStreamId, FullTrackName, MoQSession,
-    MoQSettings, ObjectHeader, ObjectReceiver, RequestId, Role, Setup, StreamId, SubgroupIdFormat,
-    SubscribeOk, SubscribeRequest, Timed, TrackConsumer, TrackData, TrackItem, TrackNamespace,
-    TransportAction, TransportInput, TransportType, Version,
+use moqp::message::{ControlMessage, Setup, SubscribeOk, SubscribeRequest};
+use moqp::object::{
+    BeginSubgroupOptions, DataStreamId, ObjectHeader, ObjectReceiver, SubgroupIdFormat,
+    TrackConsumer, TrackItem,
 };
+use moqp::settings::MoQSettings;
+use moqp::track::{FullTrackName, TrackNamespace};
+use moqp::transport::{StreamId, TransportAction, TransportInput, TransportType};
+use moqp::{Command, MoQSession, RequestId, Role, Timed, TrackData, Version};
 use sansio::Protocol;
 
 const MEASURE: Duration = Duration::from_millis(500);

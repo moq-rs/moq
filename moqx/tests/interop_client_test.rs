@@ -311,7 +311,9 @@ fn silent_relay_reports_a_failed_setup_with_its_initial_connection_id() {
 
 #[tokio::test]
 async fn a_missing_reply_and_a_stalled_shutdown_both_fail() {
-    use moqt::proto::{PublishNamespace, PublishNamespaceOk, TrackNamespace, Version};
+    use moqt::proto::Version;
+    use moqt::proto::message::{PublishNamespace, PublishNamespaceOk};
+    use moqt::proto::track::TrackNamespace;
     use moqt::transport::quic::quinn::{QuinnTransport, rustls, server_config, transport_config};
     use moqt::{Config, MoQTSession, Request, Transport, default_runtime};
     use std::sync::Arc;

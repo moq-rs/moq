@@ -1,10 +1,10 @@
 use bytes::Bytes;
 
 use super::{hex, is_api_error};
-use crate::{
-    Extensions, ObjectHeader, PropertyValue, RangeFilter, RangeFilterType, RangeFilters,
-    encode_properties, property,
-};
+use crate::filter::{RangeFilter, RangeFilterType, RangeFilters};
+use crate::object::ObjectHeader;
+use crate::property;
+use crate::property::{Extensions, PropertyValue, encode_properties};
 
 /// Properties that no draft has.
 const LEVEL: u64 = 0x100;

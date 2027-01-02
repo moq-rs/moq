@@ -4,10 +4,11 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::Poll;
 
-use moqp::{
-    BufferingThresholds, EventSettings, MoQSettings, RequestUpdateParameters, ResetStreamErrorCode,
-    TransportInput, Version,
-};
+use moqp::Version;
+use moqp::code::ResetStreamErrorCode;
+use moqp::parameter::RequestUpdateParameters;
+use moqp::settings::{BufferingThresholds, EventSettings, MoQSettings};
+use moqp::transport::TransportInput;
 use rstest::rstest;
 
 use super::mock_test::{Wakes, now_or_never};

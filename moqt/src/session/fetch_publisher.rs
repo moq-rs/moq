@@ -3,10 +3,11 @@
 use std::time::Instant;
 
 use bytes::Bytes;
-use moqp::{
-    AbsoluteLocation, Command, ControlMessage, DataStreamId, FetchOk, Goaway, ObjectHeader,
-    RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, TrackItem,
-};
+use moqp::code::{RequestErrorCode, ResetStreamErrorCode};
+use moqp::message::{ControlMessage, FetchOk, Goaway, RequestError};
+use moqp::object::{DataStreamId, ObjectHeader, TrackItem};
+use moqp::track::AbsoluteLocation;
+use moqp::{Command, RequestId};
 
 use super::state::Handle;
 use super::stream_publisher::{ObjectWriter, PayloadPermit};
@@ -28,7 +29,9 @@ use crate::Error;
 /// # Examples
 ///
 /// ```no_run
-/// use moqt::proto::{AbsoluteLocation, Fetch, FetchOk, ObjectHeader};
+/// use moqt::proto::message::{Fetch, FetchOk};
+/// use moqt::proto::object::ObjectHeader;
+/// use moqt::proto::track::AbsoluteLocation;
 /// use moqt::{Error, IncomingRequest};
 ///
 /// /// Answers with a single object.

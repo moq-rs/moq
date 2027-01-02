@@ -7,10 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use moqt::proto::{
-    ResetStreamErrorCode, SendPriority, SessionCloseErrorCode, StreamId, Timed, TransportAction,
-    TransportInput,
-};
+use moqt::proto::Timed;
+use moqt::proto::code::{ResetStreamErrorCode, SessionCloseErrorCode};
+use moqt::proto::transport::{SendPriority, StreamId, TransportAction, TransportInput};
 use moqt::{Connection, Runtime};
 
 use crate::common::runtime::TestRuntime;

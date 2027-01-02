@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use moqp::{FullTrackName, TrackNamespace};
+use moqp::track::{FullTrackName, TrackNamespace};
 
 /// So many tracks wait that the publisher has skipped.
 const MAX_BLOCKED: usize = 1024;

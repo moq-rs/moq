@@ -3,10 +3,11 @@
 use std::future::poll_fn;
 use std::task::{Context, Poll};
 
-use moqp::{
-    Command, ControlMessage, FetchOk, Goaway, ObjectReceiver, ReceivedItem, RequestId,
-    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, TrackConsumer, TrackItem,
-};
+use moqp::code::ResetStreamErrorCode;
+use moqp::message::{ControlMessage, FetchOk, Goaway, RequestUpdateOk};
+use moqp::object::{ObjectReceiver, ReceivedItem, TrackConsumer, TrackItem};
+use moqp::parameter::RequestUpdateParameters;
+use moqp::{Command, RequestId};
 
 use super::RequestNotices;
 use super::state::Handle;
@@ -25,7 +26,10 @@ use crate::Error;
 /// # Examples
 ///
 /// ```no_run
-/// use moqt::proto::{Fetch, FullTrackName, LocationFilter, ReceivedItem};
+/// use moqt::proto::filter::LocationFilter;
+/// use moqt::proto::message::Fetch;
+/// use moqt::proto::object::ReceivedItem;
+/// use moqt::proto::track::FullTrackName;
 /// use moqt::{Error, MoQTSession};
 ///
 /// /// The last three groups that are published.
@@ -46,7 +50,8 @@ use crate::Error;
 /// publisher that sends the objects first would wait for the reader:
 ///
 /// ```no_run
-/// # use moqt::proto::{Fetch, ReceivedItem, ReceivedObject};
+/// # use moqt::proto::message::Fetch;
+/// # use moqt::proto::object::{ReceivedItem, ReceivedObject};
 /// # use moqt::{Error, MoQTSession};
 /// /// The objects, and whether the track has ended with them.
 /// async fn rest(session: &MoQTSession, request: Fetch) -> Result<(Vec<ReceivedObject>, bool), Error> {
@@ -107,10 +112,10 @@ impl FetchHandle {
     /// Waits until the publisher has accepted.
     ///
     /// The publisher may send the objects first. If they are too many for
-    /// [`per_request_receive`](moqp::BufferingThresholds::per_request_receive), it cannot go on
-    /// before [`next`](Self::next) has taken some, and both sides wait for ever. So call this after
-    /// the last object, as in the [example](Self#examples), or if it is known that the publisher
-    /// answers first.
+    /// [`per_request_receive`](moqp::settings::BufferingThresholds::per_request_receive), it cannot
+    /// go on before [`next`](Self::next) has taken some, and both sides wait for ever. So call this
+    /// after the last object, as in the [example](Self#examples), or if it is known that the
+    /// publisher answers first.
     ///
     /// # Errors
     ///

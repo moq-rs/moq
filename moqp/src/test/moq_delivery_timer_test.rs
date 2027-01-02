@@ -2,8 +2,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-use crate::delivery_timer::DeliveryTimeouts;
-use crate::{PropertyValue, encode_properties, property};
+use crate::object::DeliveryTimeouts;
+use crate::property;
+use crate::property::{PropertyValue, encode_properties};
 
 fn timeouts(object: Option<u64>, subgroup: Option<u64>) -> DeliveryTimeouts {
     DeliveryTimeouts {

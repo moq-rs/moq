@@ -98,8 +98,8 @@ cargo run -p moqx --bin moq_relay_server -- --cert cert.pem --key key.pem
 ```rust
 use std::time::{Duration, Instant};
 
+use moqp::track::TrackNamespace;
 use moqr::{CacheSettings, MoQRelay, RelaySettings};
-use moqp::TrackNamespace;
 use sansio::Protocol;
 
 let cache = CacheSettings::default()
