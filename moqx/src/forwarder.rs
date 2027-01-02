@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use moqr::{MoQForwarder, SubscriberId};
-use moqt::proto::{DataStreamId, ResetStreamErrorCode, SubscribeRequest, TrackItem};
+use moqt::proto::code::ResetStreamErrorCode;
+use moqt::proto::message::SubscribeRequest;
+use moqt::proto::object::{DataStreamId, TrackItem};
 use moqt::{Error, IncomingRequest, StreamPublisher};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;

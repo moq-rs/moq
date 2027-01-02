@@ -1,7 +1,7 @@
 use bytes::Bytes;
 
 use super::*;
-use crate::ResetStreamErrorCode;
+use crate::code::ResetStreamErrorCode;
 use crate::session::request_stream::{
     MAX_UNREAD_REQUEST_BYTES, MAX_UNWRITTEN_REQUEST_BYTES, RequestStream,
 };

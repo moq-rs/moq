@@ -11,12 +11,18 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use moqr::{ForwarderSettings, MoQForwarder};
-use moqt::proto::{
-    BeginSubgroupOptions, DataStreamId, FullTrackName, MoQSettings, ObjectHeader, PublishDone,
-    PublishDoneStatusCode, PublishNamespace, PublishNamespaceOk, ReceivedItem, RequestId,
-    ResetStreamErrorCode, SessionCloseErrorCode, Setup, SubgroupIdFormat, SubscribeNamespace,
-    SubscribeNamespaceOk, SubscribeRequest, TrackConsumer, TrackItem, TrackNamespace, Version,
+use moqt::proto::code::{PublishDoneStatusCode, ResetStreamErrorCode, SessionCloseErrorCode};
+use moqt::proto::message::{
+    PublishDone, PublishNamespace, PublishNamespaceOk, Setup, SubscribeNamespace,
+    SubscribeNamespaceOk, SubscribeRequest,
 };
+use moqt::proto::object::{
+    BeginSubgroupOptions, DataStreamId, ObjectHeader, ReceivedItem, SubgroupIdFormat,
+    TrackConsumer, TrackItem,
+};
+use moqt::proto::settings::MoQSettings;
+use moqt::proto::track::{FullTrackName, TrackNamespace};
+use moqt::proto::{RequestId, Version};
 use moqt::transport::quic::quinn::rustls::pki_types::pem::PemObject;
 use moqt::transport::quic::quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use moqt::transport::quic::quinn::rustls::{self, RootCertStore};

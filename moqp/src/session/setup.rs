@@ -3,10 +3,14 @@
 use std::net::Ipv6Addr;
 
 use super::range_filters::DEFAULT_MAX_FILTER_RANGES;
-use super::{MoQSession, Role, TransportType, api_error};
+use super::{MoQSession, Role, api_error};
+use crate::code::SessionCloseErrorCode;
 use crate::error::ParseError;
+use crate::message::Setup;
+use crate::parameter::AuthToken;
 use crate::timers::TimerId;
-use crate::{AuthToken, Error, Event, SessionCloseErrorCode, Setup};
+use crate::transport::TransportType;
+use crate::{Error, Event};
 
 const MOQT_IMPLEMENTATION: &str = concat!("moqp/", env!("CARGO_PKG_VERSION"));
 

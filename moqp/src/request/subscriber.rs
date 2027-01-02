@@ -2,11 +2,13 @@
 
 use std::task::Poll;
 
-use crate::publisher::not_supported;
-use crate::{
-    Command, ControlMessage, PublishError, PublishNamespace, PublishNamespaceError,
-    PublishNamespaceOk, PublishOk, PublishRequest, Publisher, RequestError, RequestId,
+use crate::message::{
+    ControlMessage, PublishError, PublishNamespace, PublishNamespaceError, PublishNamespaceOk,
+    PublishOk, PublishRequest, RequestError,
 };
+use crate::request::Publisher;
+use crate::request::publisher::not_supported;
+use crate::{Command, RequestId};
 
 // `Pending`: the answer follows, as a `ControlMessage`.
 /// The answer to a PUBLISH.
@@ -59,7 +61,9 @@ pub trait Subscriber {
 /// # Examples
 ///
 /// ```
-/// use moqp::{Command, ControlMessage, Publisher, RequestId, Subscriber, dispatch};
+/// use moqp::message::ControlMessage;
+/// use moqp::request::{Publisher, Subscriber, dispatch};
+/// use moqp::{Command, RequestId};
 ///
 /// fn on_message(
 ///     request_id: RequestId,

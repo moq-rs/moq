@@ -16,6 +16,25 @@
 //!
 //! Whoever uses `moqt` finds this crate there as `moqt::proto`, because the messages are the same.
 //!
+//! # What is where
+//!
+//! The root of the crate has the session, and what goes into it and comes out of it. Everything else has
+//! a module:
+//!
+//! | Module | What it has |
+//! | --- | --- |
+//! | [`message`] | requests, their answers, and the other messages of the protocol |
+//! | [`parameter`] | the parameters of the requests, such as the priority |
+//! | [`code`] | the error codes |
+//! | [`track`] | the names of tracks, and positions in them |
+//! | [`object`] | objects, the pieces in which they travel, and who takes them |
+//! | [`property`] | the properties of tracks and objects |
+//! | [`filter`] | which objects of a track to send, or to pass on |
+//! | [`request`] | traits to make requests and to answer them |
+//! | [`settings`] | the limits and timeouts of a session |
+//! | [`stats`] | what a session reports for statistics |
+//! | [`transport`] | what a session and its transport say to each other |
+//!
 //! # Terms
 //!
 //! A *track* is a sequence of *objects*, and has a [`FullTrackName`]. Its objects form *groups*, and a
@@ -61,7 +80,9 @@
 //! `default`, and set the rest with the methods `with_…`:
 //!
 //! ```
-//! use moqp::{FullTrackName, GroupOrder, SubscribeParameters, SubscribeRequest, TrackNamespace};
+//! use moqp::message::SubscribeRequest;
+//! use moqp::parameter::{GroupOrder, SubscribeParameters};
+//! use moqp::track::{FullTrackName, TrackNamespace};
 //!
 //! let track = FullTrackName::new(TrackNamespace::new(["camera"]), "video");
 //! let params = SubscribeParameters::default()
@@ -82,7 +103,16 @@
 //! use std::iter::from_fn;
 //! use std::time::Instant;
 //!
-//! use moqp::*;
+//! use moqp::message::{ControlMessage, Setup, SubscribeOk, SubscribeRequest};
+//! use moqp::object::{
+//!     BeginSubgroupOptions, DataStreamId, ObjectHeader, ObjectReceiver, ReceivedItem,
+//!     SubgroupIdFormat, TrackConsumer,
+//! };
+//! use moqp::request::{Publisher, ReplyContext};
+//! use moqp::settings::MoQSettings;
+//! use moqp::track::{FullTrackName, TrackNamespace};
+//! use moqp::transport::{StreamId, TransportAction, TransportInput, TransportType};
+//! use moqp::{Error, Event, MoQSession, RequestId, Role, Timed, Version};
 //! use sansio::Protocol;
 //!
 //! /// Carries out what one session wants from its transport. A stream has the same number on
@@ -174,8 +204,8 @@
 //!
 //! - **Nothing that a peer sends can cause a panic or an error.** The session refuses a request, or
 //!   closes with the code that the draft names, and the application sees an [`Event`].
-//! - **Every buffer has a limit.** [`MoQSettings`] has them, and says [how much
-//!   memory](MoQSettings#memory) a session can need. When one is full, the peer has to wait, or a
+//! - **Every buffer has a limit.** [`MoQSettings`](crate::settings::MoQSettings) has them, and says [how much
+//!   memory](settings::MoQSettings#memory) a session can need. When one is full, the peer has to wait, or a
 //!   request ends. What comes out of a session has its own memory, and never keeps a large buffer of
 //!   the transport.
 //! - **Every request and every stream ends exactly once,** also when the connection is lost.
@@ -185,14 +215,27 @@
 //! # Conventions
 //!
 //! Section numbers in this documentation are those of [draft 22][moqt-draft], unless it says
-//! otherwise. Names of types come from [moxygen](https://github.com/facebookexperimental/moxygen)
-//! first, and then from the draft.
+//! otherwise.
 //!
 //! Public types can get new fields and variants at any time, so they are `#[non_exhaustive]`: create
 //! them with `new` or `default`, and give every `match` a last arm for the rest.
 //!
 //! The crate writes a few messages for debugging with [`log`](https://docs.rs/log).
 //!
+//! [`AbsoluteLocation`]: track::AbsoluteLocation
+//! [`FullTrackName`]: track::FullTrackName
+//! [`MoQSettings`]: settings::MoQSettings
+//! [`ObjectFilter`]: filter::ObjectFilter
+//! [`ObjectReceiver`]: object::ObjectReceiver
+//! [`Publisher`]: request::Publisher
+//! [`RangeFilters`]: filter::RangeFilters
+//! [`ReplyContext`]: request::ReplyContext
+//! [`Subscriber`]: request::Subscriber
+//! [`TrackConsumer`]: object::TrackConsumer
+//! [`TrackConsumerFilter`]: filter::TrackConsumerFilter
+//! [`TransportAction`]: transport::TransportAction
+//! [`TransportInput`]: transport::TransportInput
+//! [`dispatch`]: request::dispatch
 //! [moqt-draft]: https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-22
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -202,67 +245,42 @@
 #![deny(clippy::disallowed_methods)] // No clock is read here: see clippy.toml.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+pub mod code;
 mod codec;
 mod compat18;
-mod consumers;
-mod delivery_timer;
 mod egress_ack_tracker;
 mod error;
 mod event_queue;
 mod event_size;
-mod filters;
+pub mod filter;
 mod framer;
-mod known_namespaces;
-mod location;
-mod object_receiver;
+pub mod message;
+pub mod object;
+pub mod parameter;
 mod peer_request_ids;
+pub mod property;
 mod protocol;
 mod publish_error;
-mod publisher;
-mod range_filters;
-mod reply_context;
+pub mod request;
 mod session;
 mod session_at;
 mod setters;
-mod stats;
-mod subscriber;
+pub mod settings;
+pub mod stats;
 #[cfg(test)]
 mod test;
 mod timers;
-mod track_properties;
-mod types;
+pub mod track;
+pub mod transport;
 mod uni_stream_queue;
 mod varint;
 mod versions;
 
-pub use consumers::{BeginSubgroupOptions, TrackConsumer, TrackItem};
-pub use delivery_timer::DeliveryTimeouts;
 pub use error::Error;
-pub use filters::{ObjectFilter, TrackConsumerFilter};
-pub use known_namespaces::KnownNamespaces;
-pub use location::{SubscribeRange, to_fetch_range, to_subscribe_range};
-pub use object_receiver::{ObjectOrigin, ObjectReceiver, ReceivedItem, ReceivedObject};
-pub use protocol::{
-    Command, Direction, Event, FlowControlState, RankInRequest, Ready, SendPriority, StreamId,
-    Timed, TrackData, TransportAction, TransportInput,
-};
+pub use protocol::{Command, Event, Ready, RequestId, Timed, TrackData};
 pub use publish_error::MoQPublishError;
-pub use publisher::{
-    FetchResult, Publisher, SubscribeNamespaceResult, SubscribeResult, SubscribeTracksResult,
-    TrackStatusResult,
-};
-pub use range_filters::{RangeFilter, RangeFilterType, RangeFilters};
-pub use reply_context::{ReplyContext, RequestMessage};
-pub use session::{
-    BufferingThresholds, EventSettings, MoQSession, MoQSettings, Role, TransportType,
-};
+pub use session::{MoQSession, Role};
 pub use session_at::SessionAt;
-pub use stats::MoQStatsEvent;
-pub use subscriber::{PublishNamespaceResult, PublishResult, Subscriber, dispatch};
-pub use track_properties::{
-    Extensions, Properties, PropertyValue, TrackProperties, encode_properties, property,
-};
-pub use types::*;
 pub use versions::Version;
 
 /// The examples in the README have to work, too.

@@ -17,15 +17,26 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use moqr::{CacheSettings, ForwarderSettings, RelaySettings};
-use moqt::proto::{
-    AbsoluteLocation, AuthToken, BeginSubgroupOptions, BufferingThresholds, ControlMessage, Event,
-    Fetch, FetchParameters, FullTrackName, Goaway, LocationFilter, MoQSettings, ObjectHeader,
-    PropertyValue, PublishDone, PublishDoneStatusCode, PublishNamespace, PublishOk, PublishRequest,
-    RangeFilter, ReceivedItem, RequestError, RequestErrorCode, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode, SubgroupIdFormat,
-    SubscribeNamespace, SubscribeOk, SubscribeParameters, SubscribeRequest, SubscribeTracks,
-    SubscribeTracksParameters, TrackItem, TrackNamespace, TrackStatus, Version, encode_properties,
+use moqt::proto::code::{
+    PublishDoneStatusCode, RequestErrorCode, ResetStreamErrorCode, SessionCloseErrorCode,
 };
+use moqt::proto::filter::{LocationFilter, RangeFilter};
+use moqt::proto::message::{
+    ControlMessage, Fetch, Goaway, PublishDone, PublishNamespace, PublishOk, PublishRequest,
+    RequestError, RequestUpdateOk, SubscribeNamespace, SubscribeOk, SubscribeRequest,
+    SubscribeTracks, TrackStatus,
+};
+use moqt::proto::object::{
+    BeginSubgroupOptions, ObjectHeader, ReceivedItem, SubgroupIdFormat, TrackItem,
+};
+use moqt::proto::parameter::{
+    AuthToken, FetchParameters, RequestUpdateParameters, SubscribeParameters,
+    SubscribeTracksParameters,
+};
+use moqt::proto::property::{PropertyValue, encode_properties};
+use moqt::proto::settings::{BufferingThresholds, MoQSettings};
+use moqt::proto::track::{AbsoluteLocation, FullTrackName, TrackNamespace};
+use moqt::proto::{Event, Version};
 use moqt::{
     Config, Error, MoQTSession, NamespaceEvent, PublishNamespaceHandle, Request, Runtime,
     SubscriptionHandle, TokioRuntime, TrackPublisher, Transport, mode,

@@ -9,10 +9,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use moqr::RelaySettings;
-use moqt::proto::{
-    FullTrackName, PublishDone, PublishDoneStatusCode, PublishNamespace, SubscribeOk,
-    SubscribeParameters, SubscribeRequest, TrackItem, TrackNamespace, Version,
-};
+use moqt::proto::Version;
+use moqt::proto::code::PublishDoneStatusCode;
+use moqt::proto::message::{PublishDone, PublishNamespace, SubscribeOk, SubscribeRequest};
+use moqt::proto::object::TrackItem;
+use moqt::proto::parameter::SubscribeParameters;
+use moqt::proto::track::{FullTrackName, TrackNamespace};
 use moqt::{Config, Error, MoQTSession, Request, Runtime, SmolRuntime, mode};
 use moqx::relay::Relay;
 use rstest::rstest;

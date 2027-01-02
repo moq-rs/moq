@@ -5,10 +5,9 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
-use crate::consumers::ITEM_BYTES;
-use crate::{
-    DataStreamId, Error, MoQPublishError, ObjectHeader, RequestId, TrackConsumer, TrackItem,
-};
+use crate::object::consumers::ITEM_BYTES;
+use crate::object::{DataStreamId, ObjectHeader, TrackConsumer, TrackItem};
+use crate::{Error, MoQPublishError, RequestId};
 
 /// How an object has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -149,9 +148,8 @@ impl From<Payload> for Bytes {
 /// ```
 /// use std::time::Instant;
 ///
-/// use moqp::{
-///     DataStreamId, Error, ObjectHeader, ObjectReceiver, ReceivedItem, RequestId, TrackConsumer,
-/// };
+/// use moqp::object::{DataStreamId, ObjectHeader, ObjectReceiver, ReceivedItem, TrackConsumer};
+/// use moqp::{Error, RequestId};
 ///
 /// fn main() -> Result<(), Error> {
 ///     let (request, stream) = (RequestId::Local(0), DataStreamId::new(0));

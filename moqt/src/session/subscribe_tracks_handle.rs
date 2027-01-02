@@ -1,9 +1,10 @@
 //! Requests for every track below a prefix, with SUBSCRIBE_TRACKS.
 
-use moqp::{
-    ControlMessage, FullTrackName, Goaway, PublishBlocked, RequestId, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, SubscribeTracksOk,
-};
+use moqp::RequestId;
+use moqp::code::ResetStreamErrorCode;
+use moqp::message::{ControlMessage, Goaway, PublishBlocked, RequestUpdateOk, SubscribeTracksOk};
+use moqp::parameter::RequestUpdateParameters;
+use moqp::track::FullTrackName;
 
 use super::namespace_request::NamespaceRequest;
 use super::reports::Report;
@@ -22,7 +23,8 @@ use crate::Error;
 /// # Examples
 ///
 /// ```no_run
-/// use moqt::proto::{PublishOk, SubscribeTracks, TrackNamespace};
+/// use moqt::proto::message::{PublishOk, SubscribeTracks};
+/// use moqt::proto::track::TrackNamespace;
 /// use moqt::{Error, MoQTSession, Request};
 ///
 /// async fn everything(session: &MoQTSession) -> Result<(), Error> {

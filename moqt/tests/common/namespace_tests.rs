@@ -3,13 +3,16 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use moqt::proto::{
-    FullTrackName, Goaway, ObjectHeader, PublishDone, PublishDoneStatusCode, PublishNamespace,
-    PublishNamespaceOk, PublishOk, PublishRequest, RequestError, RequestErrorCode, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, SubscribeNamespace, SubscribeNamespaceOk,
-    SubscribeTracks, SubscribeTracksOk, SubscribeTracksParameters, TrackItem, TrackNamespace,
-    Version,
+use moqt::proto::Version;
+use moqt::proto::code::{PublishDoneStatusCode, RequestErrorCode, ResetStreamErrorCode};
+use moqt::proto::message::{
+    Goaway, PublishDone, PublishNamespace, PublishNamespaceOk, PublishOk, PublishRequest,
+    RequestError, RequestUpdateOk, SubscribeNamespace, SubscribeNamespaceOk, SubscribeTracks,
+    SubscribeTracksOk,
 };
+use moqt::proto::object::{ObjectHeader, TrackItem};
+use moqt::proto::parameter::{RequestUpdateParameters, SubscribeTracksParameters};
+use moqt::proto::track::{FullTrackName, TrackNamespace};
 use moqt::{
     Error, MoQTSession, NamespaceEvent, NamespacePublishHandle, PublishNamespaceHandle,
     PublishedNamespace, Request, Runtime, SubscribeNamespaceHandle, SubscribeTracksHandle,

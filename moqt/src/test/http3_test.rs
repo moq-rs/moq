@@ -2,11 +2,10 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use moqp::Timed;
 use moqp::Version::{self, Draft18, Draft22};
-use moqp::{
-    ResetStreamErrorCode, SendPriority, SessionCloseErrorCode, StreamId, Timed, TransportAction,
-    TransportInput, TransportType,
-};
+use moqp::code::{ResetStreamErrorCode, SessionCloseErrorCode};
+use moqp::transport::{SendPriority, StreamId, TransportAction, TransportInput, TransportType};
 use rstest::rstest;
 use sansio::Protocol;
 

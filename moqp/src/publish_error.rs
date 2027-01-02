@@ -3,9 +3,6 @@
 /// A call that breaks the rules for publishing.
 ///
 /// Only [`TooFarBehind`](Self::TooFarBehind) can happen to a correct application.
-///
-/// Of moxygen's codes, `BLOCKED` and `CANCELLED` are events here, and `WRITE_ERROR` cannot happen
-/// without I/O.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MoQPublishError {

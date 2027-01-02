@@ -7,10 +7,14 @@ use bytes::Bytes;
 use super::MoQSession;
 use super::bidi_stream_control::Track;
 use super::request_stream::RequestStream;
+use crate::RequestId;
+use crate::code::RequestErrorCode;
 use crate::compat18::{JoiningStart, joining_range};
 use crate::framer::FrameType;
+use crate::message::{Fetch, RequestError};
+use crate::parameter::FetchParameters;
 use crate::timers::TimerId;
-use crate::{Fetch, FetchParameters, RequestError, RequestErrorCode, RequestId, StreamId};
+use crate::transport::StreamId;
 
 /// So many wait at once.
 pub(crate) const MAX_JOINING_FETCHES: usize = 16;

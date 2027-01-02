@@ -3,10 +3,9 @@ use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 use clap::ValueEnum;
-use moqt::proto::{
-    FullTrackName, PublishNamespace, RequestErrorCode, SubscribeNamespace, SubscribeOk,
-    SubscribeRequest, TrackNamespace,
-};
+use moqt::proto::code::RequestErrorCode;
+use moqt::proto::message::{PublishNamespace, SubscribeNamespace, SubscribeOk, SubscribeRequest};
+use moqt::proto::track::{FullTrackName, TrackNamespace};
 use moqt::{
     Error, MoQTSession, NamespaceEvent, PublishNamespaceHandle, Request, SubscribeNamespaceHandle,
     TrackPublisher,

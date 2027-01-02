@@ -1,5 +1,7 @@
 //! Raw TS on one track. The oracle consumes arrival order separately from bytes.
 use super::*;
+use moqt::proto::code::PublishDoneStatusCode;
+use moqt::proto::message::PublishDone;
 use std::{cell::Cell, io::Write, path::Path};
 use tokio::time::timeout_at;
 

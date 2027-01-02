@@ -1,9 +1,8 @@
 //! PUBLISH_NAMESPACE, and which publisher gets the request for a track (4, 7.4).
 
-use moqp::{
-    ControlMessage, FullTrackName, PublishNamespace, PublishNamespaceOk, RequestErrorCode,
-    TrackNamespace,
-};
+use moqp::code::RequestErrorCode;
+use moqp::message::{ControlMessage, PublishNamespace, PublishNamespaceOk};
+use moqp::track::{FullTrackName, TrackNamespace};
 
 use super::peers::Request;
 use super::{MoQRelay, RequestKey, SessionId};

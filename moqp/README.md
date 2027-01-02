@@ -71,10 +71,10 @@ A program calls them in a loop. This is one turn of it:
 use std::iter::from_fn;
 use std::time::Instant;
 
-use moqp::{
-    Error, Event, MoQSession, MoQSettings, Role, Setup, Timed, TransportAction, TransportInput,
-    TransportType, Version,
-};
+use moqp::message::Setup;
+use moqp::settings::MoQSettings;
+use moqp::transport::{TransportAction, TransportInput, TransportType};
+use moqp::{Error, Event, MoQSession, Role, Timed, Version};
 use sansio::Protocol;
 
 /// One turn of the loop around a session.
@@ -131,7 +131,9 @@ those that pass go out. The filters also work on their own:
 ```rust
 use std::iter::once;
 
-use moqp::{Error, ObjectHeader, RangeFilter, RangeFilters};
+use moqp::Error;
+use moqp::filter::{RangeFilter, RangeFilters};
+use moqp::object::ObjectHeader;
 
 fn main() -> Result<(), Error> {
     let mut filters = RangeFilters::default();

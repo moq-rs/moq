@@ -5,9 +5,11 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use crate::delivery_timer::DeliveryTimeouts;
+use crate::RequestId;
+use crate::object::DataStreamId;
+use crate::object::DeliveryTimeouts;
+use crate::transport::StreamId;
 use crate::uni_stream_queue::{Lane, StreamRank};
-use crate::{DataStreamId, RequestId, StreamId};
 
 /// A transport that does not report `Finished` must not fill our memory.
 pub(crate) const MAX_PENDING: usize = 1024;

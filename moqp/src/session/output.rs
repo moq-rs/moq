@@ -10,12 +10,14 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use super::context::Context;
+use crate::code::SessionCloseErrorCode;
 use crate::event_queue::EventQueue;
+use crate::message::ControlMessage;
+use crate::object::DataStreamId;
+use crate::stats::{Direction, MoQStatsEvent};
 use crate::timers::{TimerId, Timers};
-use crate::{
-    ControlMessage, DataStreamId, Direction, Event, FlowControlState, MoQStatsEvent, Ready,
-    RequestId, SessionCloseErrorCode, StreamId, Timed, TransportAction,
-};
+use crate::transport::{FlowControlState, StreamId, TransportAction};
+use crate::{Event, Ready, RequestId, Timed};
 
 #[derive(Debug, Default)]
 pub(super) struct Output {

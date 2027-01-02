@@ -58,7 +58,10 @@ certificate in `cert.pem`, and nothing else.
 use std::error::Error;
 use std::sync::Arc;
 
-use moqt::proto::{FullTrackName, ReceivedItem, SubscribeRequest, TrackNamespace, Version};
+use moqt::proto::Version;
+use moqt::proto::message::SubscribeRequest;
+use moqt::proto::object::ReceivedItem;
+use moqt::proto::track::{FullTrackName, TrackNamespace};
 use moqt::transport::quic::quinn::{QuinnTransport, client_config, rustls, transport_config};
 use moqt::{Config, MoQTSession, TokioRuntime};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
@@ -102,10 +105,9 @@ Each connection has a session of its own, in a task of its own. The requests of 
 ```rust,no_run
 use std::sync::Arc;
 
-use moqt::proto::{
-    BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, RequestError,
-    RequestErrorCode, SubgroupIdFormat, SubscribeOk,
-};
+use moqt::proto::code::{PublishDoneStatusCode, RequestErrorCode};
+use moqt::proto::message::{PublishDone, RequestError, SubscribeOk};
+use moqt::proto::object::{BeginSubgroupOptions, ObjectHeader, SubgroupIdFormat};
 use moqt::{Config, Error, MoQTSession, Request, Runtime, TrackPublisher, Transport};
 
 async fn serve(runtime: Arc<dyn Runtime>, transport: &dyn Transport) {
@@ -214,9 +216,10 @@ publisher sends only those that pass:
 ```rust,no_run
 use std::iter::once;
 
-use moqt::proto::{
-    FullTrackName, LocationFilter, RangeFilter, SubscribeParameters, SubscribeRequest,
-};
+use moqt::proto::filter::{LocationFilter, RangeFilter};
+use moqt::proto::message::SubscribeRequest;
+use moqt::proto::parameter::SubscribeParameters;
+use moqt::proto::track::FullTrackName;
 use moqt::{Error, MoQTSession, SubscriptionHandle};
 
 /// The first object of each group, from now on.

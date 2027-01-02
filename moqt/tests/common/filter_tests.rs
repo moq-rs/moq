@@ -4,13 +4,19 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use moqt::proto::{
-    AbsoluteLocation, BeginSubgroupOptions, Extensions, Fetch, FetchParameters, LocationFilter,
-    ObjectHeader, PropertyValue, PublishDone, PublishDoneStatusCode, PublishOk, PublishRequest,
-    RangeFilter, RangeFilterType, RequestUpdateOk, RequestUpdateParameters, Setup,
-    SubgroupIdFormat, SubscribeOk, SubscribeParameters, SubscribeRequest, SubscribeTracks,
-    SubscribeTracksOk, SubscribeTracksParameters, TrackItem, Version, encode_properties,
+use moqt::proto::Version;
+use moqt::proto::code::PublishDoneStatusCode;
+use moqt::proto::filter::{LocationFilter, RangeFilter, RangeFilterType};
+use moqt::proto::message::{
+    Fetch, PublishDone, PublishOk, PublishRequest, RequestUpdateOk, Setup, SubscribeOk,
+    SubscribeRequest, SubscribeTracks, SubscribeTracksOk,
 };
+use moqt::proto::object::{BeginSubgroupOptions, ObjectHeader, SubgroupIdFormat, TrackItem};
+use moqt::proto::parameter::{
+    FetchParameters, RequestUpdateParameters, SubscribeParameters, SubscribeTracksParameters,
+};
+use moqt::proto::property::{Extensions, PropertyValue, encode_properties};
+use moqt::proto::track::AbsoluteLocation;
 use moqt::{Config, Error, MoQTSession, Request, TrackPublisher};
 use rstest::rstest;
 

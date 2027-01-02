@@ -3,13 +3,20 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
-use moqp::{
-    AbsoluteLocation, DataStreamId, DeliveryTimeouts, Error, Extensions, FlowControlState,
-    FullTrackName, LocationFilter, MoQPublishError, ObjectHeader, PublishDone, PublishOk,
-    PublishRequest, RequestError, RequestErrorCode, RequestId, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRange,
-    SubscribeRequest, TrackConsumer, TrackItem, TrackProperties, to_subscribe_range,
+use moqp::code::{RequestErrorCode, ResetStreamErrorCode};
+use moqp::filter::{LocationFilter, SubscribeRange, to_subscribe_range};
+use moqp::message::{
+    PublishDone, PublishOk, PublishRequest, RequestError, RequestUpdateOk, SubscribeOk,
+    SubscribeRequest,
 };
+use moqp::object::{
+    DataStreamId, DeliveryTimeouts, ObjectHeader, SubgroupIdFormat, TrackConsumer, TrackItem,
+};
+use moqp::parameter::RequestUpdateParameters;
+use moqp::property::{Extensions, TrackProperties};
+use moqp::track::{AbsoluteLocation, FullTrackName};
+use moqp::transport::FlowControlState;
+use moqp::{Error, MoQPublishError, RequestId};
 
 use crate::item_queue::ItemQueue;
 
@@ -61,8 +68,8 @@ impl ForwarderSettings {
     }
 }
 
-/// What waits in a [`MoQForwarder`], as [`TrackItem::buffered_size`](moqp::TrackItem::buffered_size)
-/// counts it.
+/// What waits in a [`MoQForwarder`], as
+/// [`TrackItem::buffered_size`](moqp::object::TrackItem::buffered_size) counts it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ForwarderBacklog {
@@ -109,10 +116,14 @@ pub enum ForwarderEvent {
 /// ```
 /// use std::time::Instant;
 ///
-/// use moqp::{
-///     BeginSubgroupOptions, DataStreamId, FlowControlState, FullTrackName, ObjectHeader,
-///     RequestId, SubgroupIdFormat, SubscribeRequest, TrackConsumer, TrackItem, TrackNamespace,
+/// use moqp::RequestId;
+/// use moqp::message::SubscribeRequest;
+/// use moqp::object::{
+///     BeginSubgroupOptions, DataStreamId, ObjectHeader, SubgroupIdFormat, TrackConsumer,
+///     TrackItem,
 /// };
+/// use moqp::track::{FullTrackName, TrackNamespace};
+/// use moqp::transport::FlowControlState;
 /// use moqr::MoQForwarder;
 ///
 /// fn main() -> Result<(), Box<dyn std::error::Error>> {

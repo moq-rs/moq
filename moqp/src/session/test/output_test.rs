@@ -1,6 +1,7 @@
 use super::*;
+use crate::code::SessionCloseErrorCode;
+use crate::settings::{EventSettings, MoQSettings};
 use crate::timers::TimerId;
-use crate::{EventSettings, SessionCloseErrorCode};
 
 const CODE: SessionCloseErrorCode = SessionCloseErrorCode::NO_ERROR;
 const SECOND: Duration = Duration::from_secs(1);
@@ -53,7 +54,7 @@ fn there_are_no_timers_after_the_end() {
 #[test]
 fn reports_are_only_for_those_who_want_them() {
     let request_id = crate::RequestId::Peer(0);
-    let event = crate::MoQStatsEvent::DatagramDropped;
+    let event = crate::stats::MoQStatsEvent::DatagramDropped;
     for stats in [false, true] {
         let settings =
             MoQSettings::default().with_events(EventSettings::default().with_stats(stats));

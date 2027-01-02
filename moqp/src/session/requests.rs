@@ -10,8 +10,10 @@ use super::joining_fetch::JoiningFetch;
 use super::send_streams::SendRules;
 use super::track_publisher::TrackPublisher;
 use super::track_receive_state::SubscribeTrackReceiveState;
+use crate::RequestId;
+use crate::message::Setup;
 use crate::peer_request_ids::PeerRequestIds;
-use crate::{RequestId, Setup, StreamId};
+use crate::transport::StreamId;
 
 #[derive(Debug)]
 pub(super) struct Requests {

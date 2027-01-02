@@ -3,12 +3,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use moqt::proto::{
-    AbsoluteLocation, BeginSubgroupOptions, DataStreamId, Extensions, Fetch, FetchOk,
-    FullTrackName, LocationFilter, ObjectHeader, ObjectStatus, PublishDone, PublishDoneStatusCode,
-    ReceivedItem, RequestError, RequestErrorCode, RequestId, RequestUpdateOk, ResetStreamErrorCode,
-    SubgroupIdFormat, SubscribeRange, TrackConsumer, TrackItem, TrackNamespace, to_fetch_range,
+use moqt::proto::RequestId;
+use moqt::proto::code::{PublishDoneStatusCode, RequestErrorCode, ResetStreamErrorCode};
+use moqt::proto::filter::{LocationFilter, SubscribeRange, to_fetch_range};
+use moqt::proto::message::{Fetch, FetchOk, PublishDone, RequestError, RequestUpdateOk};
+use moqt::proto::object::{
+    BeginSubgroupOptions, DataStreamId, ObjectHeader, ObjectStatus, ReceivedItem, SubgroupIdFormat,
+    TrackConsumer, TrackItem,
 };
+use moqt::proto::property::Extensions;
+use moqt::proto::track::{AbsoluteLocation, FullTrackName, TrackNamespace};
 use moqt::{
     Error, FetchHandle, FetchStreamPublisher, IncomingRequest, RequestUpdates, StreamPublisher,
     SubscriptionHandle, TrackPublisher,

@@ -14,7 +14,10 @@
 //!
 //! ```no_run
 //! use std::path::Path;
-//! use moqt::proto::{FullTrackName, ReceivedItem, SubscribeRequest, TrackNamespace, Version};
+//! use moqt::proto::Version;
+//! use moqt::proto::message::SubscribeRequest;
+//! use moqt::proto::object::ReceivedItem;
+//! use moqt::proto::track::{FullTrackName, TrackNamespace};
 //! use moqx::util::{connect, parse_url};
 //!
 //! #[tokio::main]

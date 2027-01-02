@@ -14,11 +14,12 @@
 
 use std::time::{Duration, Instant};
 
-use moqp::{
-    Command, ControlMessage, DataStreamId, Error, Event, FlowControlState, Goaway, MoQPublishError,
-    PublishDoneStatusCode, RequestError, RequestErrorCode, RequestId, ResetStreamErrorCode, Timed,
-    TrackData, TrackItem, TrackNamespace,
-};
+use moqp::code::{PublishDoneStatusCode, RequestErrorCode, ResetStreamErrorCode};
+use moqp::message::{ControlMessage, Goaway, RequestError};
+use moqp::object::{DataStreamId, TrackItem};
+use moqp::track::TrackNamespace;
+use moqp::transport::FlowControlState;
+use moqp::{Command, Error, Event, MoQPublishError, RequestId, Timed, TrackData};
 
 use crate::timers::Timers;
 use crate::{CacheSettings, ForwarderSettings, MoQCache};
@@ -196,7 +197,7 @@ pub enum PublisherPolicy {
     #[default]
     LastWins,
     /// The old one, as long as it is there. The new one gets a REQUEST_ERROR with the code
-    /// [`UNINTERESTED`](moqp::RequestErrorCode::UNINTERESTED), and may try again later.
+    /// [`UNINTERESTED`](moqp::code::RequestErrorCode::UNINTERESTED), and may try again later.
     ///
     /// The price: a publisher that has lost its connection without a word can only return when its
     /// old session has timed out. In `moqt`, that takes 30 seconds by default.
@@ -206,7 +207,7 @@ pub enum PublisherPolicy {
 /// What a [`MoQRelay`] has in its memory, and why. What waits in the sessions is not in there.
 ///
 /// The bytes of the data are counted as
-/// [`TrackItem::buffered_size`](moqp::TrackItem::buffered_size) does.
+/// [`TrackItem::buffered_size`](moqp::object::TrackItem::buffered_size) does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RelayBacklog {

@@ -8,10 +8,11 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use moqt::proto::{
-    AbsoluteLocation, FullTrackName, PublishOk, RequestUpdateParameters, TrackItem, TrackNamespace,
-    Version,
-};
+use moqt::proto::Version;
+use moqt::proto::message::PublishOk;
+use moqt::proto::object::TrackItem;
+use moqt::proto::parameter::RequestUpdateParameters;
+use moqt::proto::track::{AbsoluteLocation, FullTrackName, TrackNamespace};
 use moqt::transport::quic::quinn::rustls::{self, pki_types};
 use moqt::transport::quic::quinn::{QuinnTransport, server_config, transport_config};
 use moqt::{Config, MoQTSession, Request, SubscriptionHandle, Transport, default_runtime};

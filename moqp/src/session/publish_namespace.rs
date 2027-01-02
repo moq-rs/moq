@@ -5,9 +5,9 @@ use super::bidi_stream_control::{TrackSettings, check_our_tokens};
 use super::namespaces::check_published_namespace;
 use super::request_stream::RequestStream;
 use crate::framer::{Frame, FrameType};
-use crate::{
-    ControlMessage, Error, MoQStatsEvent, PublishNamespace, PublishNamespaceOk, RequestId,
-};
+use crate::message::{ControlMessage, PublishNamespace, PublishNamespaceOk};
+use crate::stats::MoQStatsEvent;
+use crate::{Error, RequestId};
 
 const KIND: FrameType = FrameType::PublishNamespace;
 

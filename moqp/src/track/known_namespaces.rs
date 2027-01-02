@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
-use crate::{RequestId, TrackNamespace};
+use crate::RequestId;
+use crate::track::TrackNamespace;
 
 /// The namespaces that others publish, each one once.
 ///
@@ -15,12 +16,13 @@ use crate::{RequestId, TrackNamespace};
 /// also has to say which session.
 ///
 /// How much one source can report is limited by
-/// [`MoQSettings::max_namespace_bytes`](crate::MoQSettings::max_namespace_bytes), not here.
+/// [`MoQSettings::max_namespace_bytes`](crate::settings::MoQSettings::max_namespace_bytes), not here.
 ///
 /// # Examples
 ///
 /// ```
-/// use moqp::{KnownNamespaces, RequestId, TrackNamespace};
+/// use moqp::RequestId;
+/// use moqp::track::{KnownNamespaces, TrackNamespace};
 ///
 /// let (one, two) = (RequestId::Peer(0), RequestId::Local(0));
 /// let meeting = TrackNamespace::new(["example.com", "meeting"]);

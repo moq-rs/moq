@@ -6,12 +6,16 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use event_listener::Event;
-use moqt::proto::{
-    AbsoluteLocation, BeginSubgroupOptions, DataStreamId, Fetch, FetchOk, FillParameters,
-    FullTrackName, GroupOrder, LocationFilter, ObjectHeader, PublishDone, PublishDoneStatusCode,
-    RequestError, RequestErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeParameters,
-    SubscribeRange, SubscribeRequest, TrackItem, TrackStatusOk, to_fetch_range,
+use moqt::proto::code::{PublishDoneStatusCode, RequestErrorCode};
+use moqt::proto::filter::{LocationFilter, SubscribeRange, to_fetch_range};
+use moqt::proto::message::{
+    Fetch, FetchOk, PublishDone, RequestError, SubscribeOk, SubscribeRequest, TrackStatusOk,
 };
+use moqt::proto::object::{
+    BeginSubgroupOptions, DataStreamId, ObjectHeader, SubgroupIdFormat, TrackItem,
+};
+use moqt::proto::parameter::{FillParameters, GroupOrder, SubscribeParameters};
+use moqt::proto::track::{AbsoluteLocation, FullTrackName};
 use moqt::{
     Error, FetchStreamPublisher, IncomingRequest, MoQTSession, Request, Runtime,
     SubscriptionHandle, TrackPublisher,

@@ -11,10 +11,9 @@ use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
-use moqp::{
-    ResetStreamErrorCode, SendPriority, SessionCloseErrorCode, StreamId, Timed, TransportAction,
-    TransportInput,
-};
+use moqp::Timed;
+use moqp::code::{ResetStreamErrorCode, SessionCloseErrorCode};
+use moqp::transport::{SendPriority, StreamId, TransportAction, TransportInput};
 
 use super::send_queue::SendQueue;
 use crate::{AsyncTimer, Runtime, TransportError};

@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use moqt::proto::{
-    AbsoluteLocation, DataStreamId, FullTrackName, LocationFilter, SubscribeRequest, TrackItem,
-    TrackNamespace, Version,
-};
+use moqt::proto::Version;
+use moqt::proto::filter::LocationFilter;
+use moqt::proto::message::SubscribeRequest;
+use moqt::proto::object::{DataStreamId, TrackItem};
+use moqt::proto::track::{AbsoluteLocation, FullTrackName, TrackNamespace};
 use moqx::util;
 
 #[derive(Parser)]

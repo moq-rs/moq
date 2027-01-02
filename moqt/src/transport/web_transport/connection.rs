@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use moqp::{SessionCloseErrorCode, Timed, TransportAction, TransportInput};
+use moqp::Timed;
+use moqp::code::SessionCloseErrorCode;
+use moqp::transport::{TransportAction, TransportInput};
 use sansio::Protocol;
 
 use super::http3::{Http3, Side};

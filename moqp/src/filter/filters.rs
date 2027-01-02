@@ -1,13 +1,14 @@
 //! Ready-made filters for track data.
 //!
 //! Each stands before another [`TrackConsumer`]: a session, an
-//! [`ObjectReceiver`](crate::ObjectReceiver), a forwarder, or one more filter. For requests, a
-//! filter is a [`Publisher`](crate::Publisher) or a [`Subscriber`](crate::Subscriber) that has a
-//! `downstream`.
+//! [`ObjectReceiver`](crate::object::ObjectReceiver), a forwarder, or one more filter. For
+//! requests, a filter is a [`Publisher`](crate::request::Publisher) or a
+//! [`Subscriber`](crate::request::Subscriber) that has a `downstream`.
 
 use std::collections::BTreeMap;
 
-use crate::{DataStreamId, Error, ObjectHeader, RequestId, TrackConsumer, TrackItem};
+use crate::object::{DataStreamId, ObjectHeader, TrackConsumer, TrackItem};
+use crate::{Error, RequestId};
 
 /// A filter that shows every item to a function.
 ///
@@ -17,7 +18,8 @@ use crate::{DataStreamId, Error, ObjectHeader, RequestId, TrackConsumer, TrackIt
 /// # Examples
 ///
 /// ```
-/// use moqp::{ObjectReceiver, TrackConsumerFilter, TrackItem};
+/// use moqp::filter::TrackConsumerFilter;
+/// use moqp::object::{ObjectReceiver, TrackItem};
 ///
 /// // Takes the priorities off all subgroups, so that the one of the track counts.
 /// let filter = TrackConsumerFilter::new(ObjectReceiver::default(), |_, mut item| {
@@ -72,12 +74,13 @@ where
 /// A stream begins downstream with the first object that passes, or not at all. A FETCH and a fill
 /// pass as they are, because an object that is missing there would mean that it does not exist.
 ///
-/// For what a subscriber can ask for itself, see [`RangeFilters`](crate::RangeFilters).
+/// For what a subscriber can ask for itself, see [`RangeFilters`](crate::filter::RangeFilters).
 ///
 /// # Examples
 ///
 /// ```
-/// use moqp::{ObjectFilter, ObjectReceiver};
+/// use moqp::filter::ObjectFilter;
+/// use moqp::object::ObjectReceiver;
 ///
 /// // Only the first object of each group.
 /// let filter = ObjectFilter::new(ObjectReceiver::default(), |header| header.id == 0);

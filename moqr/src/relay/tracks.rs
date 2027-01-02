@@ -4,13 +4,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 
-use moqp::{
-    AbsoluteLocation, DataStreamId, Error, Extensions, FillParameters, FlowControlState,
-    FullTrackName, GroupOrder, LocationFilter, MoQPublishError, ObjectHeader, PublishDone,
-    PublishDoneStatusCode, PublishOk, PublishRequest, RequestError, RequestId, RequestUpdateOk,
-    RequestUpdateParameters, SubscribeOk, SubscribeParameters, SubscribeRange, SubscribeRequest,
-    TrackConsumer, TrackItem, TrackNamespace, TrackProperties,
+use moqp::code::PublishDoneStatusCode;
+use moqp::filter::{LocationFilter, SubscribeRange};
+use moqp::message::{
+    PublishDone, PublishOk, PublishRequest, RequestError, RequestUpdateOk, SubscribeOk,
+    SubscribeRequest,
 };
+use moqp::object::{DataStreamId, ObjectHeader, TrackConsumer, TrackItem};
+use moqp::parameter::{FillParameters, GroupOrder, RequestUpdateParameters, SubscribeParameters};
+use moqp::property::{Extensions, TrackProperties};
+use moqp::track::{AbsoluteLocation, FullTrackName, TrackNamespace};
+use moqp::transport::FlowControlState;
+use moqp::{Error, MoQPublishError, RequestId};
 
 use super::{RequestKey, SessionId, TrackId};
 use crate::cache::Verdict;
@@ -460,7 +465,7 @@ impl Track {
         let order = fill.group_order.or(subscriber.group_order);
         let order = order.or(properties.default_publisher_group_order);
         let filter = fill.filter.unwrap_or(subscriber.filter);
-        let range = moqp::to_fetch_range(filter, largest)?;
+        let range = moqp::filter::to_fetch_range(filter, largest)?;
         Some((range, order.unwrap_or_default()))
     }
 

@@ -16,12 +16,13 @@ use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use moqt::mode::Endpoint;
-use moqt::proto::{
-    AbsoluteLocation, BeginSubgroupOptions, Fetch, FetchParameters, FullTrackName, LocationFilter,
-    ObjectHeader, PublishDone, PublishDoneStatusCode, SessionCloseErrorCode, SubgroupIdFormat,
-    SubscribeOk, SubscribeParameters, SubscribeRequest, TrackItem, TrackNamespace, TrackStatus,
-    Version,
-};
+use moqt::proto::Version;
+use moqt::proto::code::{PublishDoneStatusCode, SessionCloseErrorCode};
+use moqt::proto::filter::LocationFilter;
+use moqt::proto::message::{Fetch, PublishDone, SubscribeOk, SubscribeRequest, TrackStatus};
+use moqt::proto::object::{BeginSubgroupOptions, ObjectHeader, SubgroupIdFormat, TrackItem};
+use moqt::proto::parameter::{FetchParameters, SubscribeParameters};
+use moqt::proto::track::{AbsoluteLocation, FullTrackName, TrackNamespace};
 use moqt::udp::{EcnCodepoint, RecvMeta, Transmit};
 use moqt::{
     Config, Error, IncomingRequest, MoQTSession, Request, Runtime, TokioRuntime, TrackPublisher,

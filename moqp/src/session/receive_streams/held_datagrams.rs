@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
-use crate::ObjectHeader;
-use crate::consumers::ITEM_BYTES;
+use crate::object::ObjectHeader;
+use crate::object::consumers::ITEM_BYTES;
 
 // moxygen has the first two numbers.
 pub(crate) const MAX_HELD_DATAGRAM_ALIASES: usize = 10;

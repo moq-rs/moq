@@ -7,9 +7,11 @@ use std::task::Poll;
 use std::time::Duration;
 
 use moqt::mode::Endpoint;
-use moqt::proto::{
-    PublishDoneStatusCode, SessionCloseErrorCode, StreamId, SubscribeRequest, TrackItem, Version,
-};
+use moqt::proto::Version;
+use moqt::proto::code::{PublishDoneStatusCode, SessionCloseErrorCode};
+use moqt::proto::message::SubscribeRequest;
+use moqt::proto::object::TrackItem;
+use moqt::proto::transport::StreamId;
 use moqt::{Config, Error, MoQTSession, Runtime, Transport};
 use rstest::rstest;
 

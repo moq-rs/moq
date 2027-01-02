@@ -5,12 +5,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use moqt::proto::{
-    AbsoluteLocation, BeginSubgroupOptions, Fetch, FillParameters, GroupOrder, LocationFilter,
-    ObjectHeader, ObjectStatus, PublishDone, PublishDoneStatusCode, RangeFilter, ReceivedItem,
-    RequestError, RequestErrorCode, RequestUpdateOk, RequestUpdateParameters, SubgroupIdFormat,
-    SubscribeOk, SubscribeRequest, TrackItem, Version,
+use moqt::proto::Version;
+use moqt::proto::code::{PublishDoneStatusCode, RequestErrorCode};
+use moqt::proto::filter::{LocationFilter, RangeFilter};
+use moqt::proto::message::{
+    Fetch, PublishDone, RequestError, RequestUpdateOk, SubscribeOk, SubscribeRequest,
 };
+use moqt::proto::object::{
+    BeginSubgroupOptions, ObjectHeader, ObjectStatus, ReceivedItem, SubgroupIdFormat, TrackItem,
+};
+use moqt::proto::parameter::{FillParameters, GroupOrder, RequestUpdateParameters};
+use moqt::proto::track::AbsoluteLocation;
 use moqt::{Error, MoQTSession, Request, SubscriptionHandle};
 use rstest::rstest;
 

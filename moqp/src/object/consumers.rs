@@ -8,11 +8,12 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
+use crate::code::ResetStreamErrorCode;
+use crate::message::PublishDone;
+use crate::object::{DataStreamId, ObjectHeader, SubgroupIdFormat};
 use crate::setters::setters;
-use crate::{
-    AbsoluteLocation, DataStreamId, Error, ObjectHeader, PublishDone, RequestId,
-    ResetStreamErrorCode, SubgroupIdFormat,
-};
+use crate::track::AbsoluteLocation;
+use crate::{Error, RequestId};
 
 /// What an item that waits counts at least, so that empty objects have a limit too.
 pub(crate) const ITEM_BYTES: usize = 64;
@@ -49,7 +50,7 @@ pub enum TrackItem {
         options: BeginSubgroupOptions,
     },
     /// Begins a fill: objects from before the subscription, which it has asked for with
-    /// [`FillParameters`](crate::FillParameters).
+    /// [`FillParameters`](crate::parameter::FillParameters).
     BeginFill {
         /// The new stream.
         data_stream_id: DataStreamId,
@@ -97,7 +98,8 @@ pub enum TrackItem {
         end: AbsoluteLocation,
     },
     /// In a fill or a FETCH: objects up to a location have not come in time. See
-    /// [`FetchParameters::fill_timeout`](crate::FetchParameters::fill_timeout). Draft 22 only.
+    /// [`FetchParameters::fill_timeout`](crate::parameter::FetchParameters::fill_timeout). Draft 22
+    /// only.
     EndOfTimedOutRange {
         /// The stream.
         data_stream_id: DataStreamId,
@@ -168,7 +170,7 @@ impl TrackItem {
     /// # Examples
     ///
     /// ```
-    /// use moqp::{DataStreamId, TrackItem};
+    /// use moqp::object::{DataStreamId, TrackItem};
     ///
     /// let item = TrackItem::ObjectPayload {
     ///     data_stream_id: DataStreamId::new(1),
@@ -250,8 +252,8 @@ setters! {
 /// it on to `consume`, for whoever writes data.
 ///
 /// A filter implements `consume` as well: it changes an item, or drops it, and calls the next
-/// consumer. [`TrackConsumerFilter`](crate::TrackConsumerFilter) and
-/// [`ObjectFilter`](crate::ObjectFilter) are ready to use.
+/// consumer. [`TrackConsumerFilter`](crate::filter::TrackConsumerFilter) and
+/// [`ObjectFilter`](crate::filter::ObjectFilter) are ready to use.
 ///
 /// # Errors
 ///
@@ -262,7 +264,8 @@ setters! {
 /// # Examples
 ///
 /// ```
-/// use moqp::{Error, RequestId, TrackConsumer, TrackItem};
+/// use moqp::object::{TrackConsumer, TrackItem};
+/// use moqp::{Error, RequestId};
 ///
 /// /// Counts the bytes of all payloads.
 /// #[derive(Default)]

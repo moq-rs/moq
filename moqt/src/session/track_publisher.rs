@@ -3,11 +3,13 @@
 use std::future::poll_fn;
 
 use bytes::Bytes;
-use moqp::{
-    BeginSubgroupOptions, Command, ControlMessage, DataStreamId, Goaway, ObjectHeader, PublishDone,
-    PublishDoneStatusCode, PublishOk, PublishStateNotify, RequestId, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, SubgroupIdFormat, TrackItem,
+use moqp::code::{PublishDoneStatusCode, ResetStreamErrorCode};
+use moqp::message::{
+    ControlMessage, Goaway, PublishDone, PublishOk, PublishStateNotify, RequestUpdateOk,
 };
+use moqp::object::{BeginSubgroupOptions, DataStreamId, ObjectHeader, SubgroupIdFormat, TrackItem};
+use moqp::parameter::RequestUpdateParameters;
+use moqp::{Command, RequestId};
 
 use super::state::Handle;
 use super::stream_publisher::ObjectWriter;
@@ -29,9 +31,9 @@ use crate::Error;
 /// # Examples
 ///
 /// ```no_run
-/// use moqt::proto::{
-///     BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, SubgroupIdFormat,
-/// };
+/// use moqt::proto::code::PublishDoneStatusCode;
+/// use moqt::proto::message::PublishDone;
+/// use moqt::proto::object::{BeginSubgroupOptions, ObjectHeader, SubgroupIdFormat};
 /// use moqt::{Error, TrackPublisher};
 ///
 /// /// Ten groups with one object each.

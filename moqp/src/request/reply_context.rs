@@ -2,12 +2,13 @@
 
 use std::marker::PhantomData;
 
-use crate::{
-    Command, ControlMessage, Fetch, FetchOk, PublishNamespace, PublishNamespaceOk, PublishOk,
-    PublishRequest, RequestError, RequestId, RequestUpdate, RequestUpdateOk, SubscribeNamespace,
+use crate::message::{
+    ControlMessage, Fetch, FetchOk, PublishNamespace, PublishNamespaceOk, PublishOk,
+    PublishRequest, RequestError, RequestUpdate, RequestUpdateOk, SubscribeNamespace,
     SubscribeNamespaceOk, SubscribeOk, SubscribeRequest, SubscribeTracks, SubscribeTracksOk,
     TrackStatus, TrackStatusOk,
 };
+use crate::{Command, RequestId};
 
 /// A message that starts a request, with the only positive answer that fits it.
 pub trait RequestMessage {
@@ -22,9 +23,10 @@ pub trait RequestMessage {
 /// # Examples
 ///
 /// ```
-/// use moqp::{
-///     ReplyContext, RequestError, RequestErrorCode, RequestId, SubscribeOk, SubscribeRequest,
-/// };
+/// use moqp::RequestId;
+/// use moqp::code::RequestErrorCode;
+/// use moqp::message::{RequestError, SubscribeOk, SubscribeRequest};
+/// use moqp::request::ReplyContext;
 /// # use moqp::Command;
 ///
 /// fn on_subscribe(request_id: RequestId, request: &SubscribeRequest) -> Command {

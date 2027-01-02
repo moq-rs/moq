@@ -9,15 +9,21 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use moqr::MoQForwarder;
-use moqt::proto::{
-    AbsoluteLocation, Event, Extensions, Fetch, FetchParameters, FillParameters, FullTrackName,
-    Goaway, GroupOrder, LocationFilter, ObjectStatus, Properties, PropertyValue, PublishDone,
-    PublishDoneStatusCode, PublishNamespace, PublishNamespaceOk, PublishOk, PublishOkParameters,
-    PublishRequest, RangeFilter, RequestErrorCode, RequestUpdateOk, RequestUpdateParameters,
-    SessionCloseErrorCode, SubscribeNamespace, SubscribeOk, SubscribeParameters, SubscribeRequest,
-    SubscribeTracks, SubscribeTracksOk, SubscribeTracksParameters, TrackNamespace, TrackStatus,
-    Version, encode_properties, property, to_fetch_range,
+use moqt::proto::code::{PublishDoneStatusCode, RequestErrorCode, SessionCloseErrorCode};
+use moqt::proto::filter::{LocationFilter, RangeFilter, to_fetch_range};
+use moqt::proto::message::{
+    Fetch, Goaway, PublishDone, PublishNamespace, PublishNamespaceOk, PublishOk, PublishRequest,
+    RequestUpdateOk, SubscribeNamespace, SubscribeOk, SubscribeRequest, SubscribeTracks,
+    SubscribeTracksOk, TrackStatus,
 };
+use moqt::proto::object::ObjectStatus;
+use moqt::proto::parameter::{
+    FetchParameters, FillParameters, GroupOrder, PublishOkParameters, RequestUpdateParameters,
+    SubscribeParameters, SubscribeTracksParameters,
+};
+use moqt::proto::property::{Extensions, Properties, PropertyValue, encode_properties};
+use moqt::proto::track::{AbsoluteLocation, FullTrackName, TrackNamespace};
+use moqt::proto::{Event, Version, property};
 use moqt::{Error, MoQTSession, NamespaceEvent, Request, SubscriptionHandle};
 use rstest::rstest;
 use tokio::sync::mpsc;

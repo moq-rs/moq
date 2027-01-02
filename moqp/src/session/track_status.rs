@@ -3,11 +3,12 @@
 use super::bidi_stream_control::{Request, Track, TrackSettings, check_our_tokens};
 use super::request_stream::RequestStream;
 use super::{MoQSession, api_error};
+use crate::code::ResetStreamErrorCode;
 use crate::framer::{Frame, FrameType, StreamContext};
-use crate::{
-    ControlMessage, Error, Event, MoQPublishError, MoQStatsEvent, RequestId, ResetStreamErrorCode,
-    TrackProperties, TrackStatus, TrackStatusOk,
-};
+use crate::message::{ControlMessage, TrackStatus, TrackStatusOk};
+use crate::property::TrackProperties;
+use crate::stats::MoQStatsEvent;
+use crate::{Error, Event, MoQPublishError, RequestId};
 
 impl MoQSession {
     fn new_track_status(&self, track_status: &TrackStatus, stream: RequestStream) -> Request {
@@ -92,7 +93,7 @@ impl MoQSession {
     pub(super) fn publish_state_notify(
         &mut self,
         request_id: RequestId,
-        mut notify: crate::PublishStateNotify,
+        mut notify: crate::message::PublishStateNotify,
     ) -> Result<(), Error> {
         let request = self.requests.get(request_id).ok_or(Error::UnknownId)?;
         let Track::Publisher(publisher) = &request.track else {

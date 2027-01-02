@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use moqp::{SessionCloseErrorCode, Timed, TransportAction, TransportInput, TransportType, Version};
+use moqp::code::SessionCloseErrorCode;
+use moqp::transport::{TransportAction, TransportInput, TransportType};
+use moqp::{Timed, Version};
 
 use super::carrier::Carrier;
 use super::endpoint::{EndpointRef, Guest};

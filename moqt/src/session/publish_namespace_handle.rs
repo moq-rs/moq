@@ -1,9 +1,9 @@
 //! Namespaces that one side has told the other about, with PUBLISH_NAMESPACE.
 
-use moqp::{
-    ControlMessage, Goaway, PublishNamespaceOk, RequestId, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode,
-};
+use moqp::RequestId;
+use moqp::code::ResetStreamErrorCode;
+use moqp::message::{ControlMessage, Goaway, PublishNamespaceOk, RequestUpdateOk};
+use moqp::parameter::RequestUpdateParameters;
 
 use super::namespace_request::NamespaceRequest;
 use super::state::Handle;
@@ -18,7 +18,8 @@ use crate::Error;
 /// # Examples
 ///
 /// ```no_run
-/// use moqt::proto::{PublishNamespace, TrackNamespace};
+/// use moqt::proto::message::PublishNamespace;
+/// use moqt::proto::track::TrackNamespace;
 /// use moqt::{Error, MoQTSession};
 ///
 /// async fn announce(session: &MoQTSession) -> Result<(), Error> {

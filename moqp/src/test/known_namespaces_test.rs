@@ -1,4 +1,5 @@
-use crate::{KnownNamespaces, RequestId, TrackNamespace};
+use crate::RequestId;
+use crate::track::{KnownNamespaces, TrackNamespace};
 
 fn name(path: &str) -> TrackNamespace {
     let fields = path.split('/').filter(|field| !field.is_empty());

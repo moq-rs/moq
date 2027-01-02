@@ -5,11 +5,14 @@
 
 use bytes::Bytes;
 
-use crate::{
-    AuthToken, Command, ControlMessage, Event, FillParameters, FullTrackName, RangeFilter,
-    RequestError, RequestUpdateParameters, Setup, SubscribeParameters, SubscribeTracksParameters,
-    TrackNamespace,
+use crate::filter::RangeFilter;
+use crate::message::{ControlMessage, RequestError, Setup};
+use crate::parameter::{
+    AuthToken, FillParameters, RequestUpdateParameters, SubscribeParameters,
+    SubscribeTracksParameters,
 };
+use crate::track::{FullTrackName, TrackNamespace};
+use crate::{Command, Event};
 
 pub(crate) fn event_bytes(event: &Event) -> usize {
     match event {

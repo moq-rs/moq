@@ -2,11 +2,11 @@
 
 use std::future::poll_fn;
 
-use moqp::{
-    Command, ControlMessage, Goaway, ObjectReceiver, ReceivedItem, RequestId, RequestUpdate,
-    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, SubscribeOk, TrackConsumer,
-    TrackItem,
-};
+use moqp::code::ResetStreamErrorCode;
+use moqp::message::{ControlMessage, Goaway, RequestUpdate, RequestUpdateOk, SubscribeOk};
+use moqp::object::{ObjectReceiver, ReceivedItem, TrackConsumer, TrackItem};
+use moqp::parameter::RequestUpdateParameters;
+use moqp::{Command, RequestId};
 
 use super::state::Handle;
 use super::{RequestNotices, RequestUpdates};
@@ -28,14 +28,16 @@ use crate::Error;
 ///
 /// Whoever does not read slows down the publisher of this track, and the other tracks go on. But
 /// the streams that wait count for all tracks together, because the peer may open only so many. If
-/// there are more than [`max_unread_streams`](moqp::MoQSettings::max_unread_streams), those that
-/// have waited longest are given up. Then groups are missing here, as if the publisher had left
-/// them out.
+/// there are more than [`max_unread_streams`](moqp::settings::MoQSettings::max_unread_streams),
+/// those that have waited longest are given up. Then groups are missing here, as if the publisher
+/// had left them out.
 ///
 /// # Examples
 ///
 /// ```no_run
-/// use moqt::proto::{FullTrackName, ReceivedItem, SubscribeRequest, TrackNamespace};
+/// use moqt::proto::message::SubscribeRequest;
+/// use moqt::proto::object::ReceivedItem;
+/// use moqt::proto::track::{FullTrackName, TrackNamespace};
 /// use moqt::{Error, MoQTSession};
 ///
 /// async fn watch(session: &MoQTSession) -> Result<(), Error> {

@@ -12,13 +12,19 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use moqr::MoQForwarder;
-use moqt::proto::{
-    BeginSubgroupOptions, DataStreamId, FullTrackName, LocationFilter, ObjectHeader, ObjectStatus,
-    PublishDone, PublishDoneStatusCode, PublishNamespace, PublishNamespaceOk, ReceivedItem,
-    RequestError, RequestErrorCode, RequestId, SubgroupIdFormat, SubscribeNamespace,
-    SubscribeNamespaceOk, SubscribeParameters, SubscribeRequest, TrackConsumer, TrackItem,
-    TrackNamespace,
+use moqt::proto::RequestId;
+use moqt::proto::code::{PublishDoneStatusCode, RequestErrorCode};
+use moqt::proto::filter::LocationFilter;
+use moqt::proto::message::{
+    PublishDone, PublishNamespace, PublishNamespaceOk, RequestError, SubscribeNamespace,
+    SubscribeNamespaceOk, SubscribeRequest,
 };
+use moqt::proto::object::{
+    BeginSubgroupOptions, DataStreamId, ObjectHeader, ObjectStatus, ReceivedItem, SubgroupIdFormat,
+    TrackConsumer, TrackItem,
+};
+use moqt::proto::parameter::SubscribeParameters;
+use moqt::proto::track::{FullTrackName, TrackNamespace};
 use moqt::{Error, IncomingRequest, MoQTSession, NamespaceEvent, NamespacePublishHandle, Request};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};

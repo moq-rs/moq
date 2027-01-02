@@ -1,6 +1,7 @@
 //! From a Location Filter to the range that it selects (section 3.3.1).
 
-use crate::{AbsoluteLocation, LocationFilter};
+use crate::filter::LocationFilter;
+use crate::track::AbsoluteLocation;
 
 /// A range of locations. Both ends are inclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -33,7 +34,8 @@ impl SubscribeRange {
 /// # Examples
 ///
 /// ```
-/// use moqp::{AbsoluteLocation, LocationFilter, to_subscribe_range};
+/// use moqp::filter::{LocationFilter, to_subscribe_range};
+/// use moqp::track::AbsoluteLocation;
 ///
 /// let largest = Some(AbsoluteLocation::new(7, 3));
 /// let range = to_subscribe_range(LocationFilter::RelativeStart(1), largest);
@@ -71,13 +73,14 @@ pub fn to_subscribe_range(
 /// Largest Object of the track.
 ///
 /// Returns `None` if there is nothing in it. A FETCH is then refused with
-/// [`INVALID_RANGE`](crate::RequestErrorCode::INVALID_RANGE), and a fill opens no stream (section
-/// 3.4).
+/// [`INVALID_RANGE`](crate::code::RequestErrorCode::INVALID_RANGE), and a fill opens no stream
+/// (section 3.4).
 ///
 /// # Examples
 ///
 /// ```
-/// use moqp::{AbsoluteLocation, LocationFilter, to_fetch_range};
+/// use moqp::filter::{LocationFilter, to_fetch_range};
+/// use moqp::track::AbsoluteLocation;
 ///
 /// let largest = AbsoluteLocation::new(7, 3);
 /// let range = to_fetch_range(LocationFilter::None, Some(largest)).unwrap();

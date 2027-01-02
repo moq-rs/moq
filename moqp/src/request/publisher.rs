@@ -2,18 +2,19 @@
 
 use std::task::Poll;
 
-use crate::{
-    Fetch, FetchError, FetchOk, RequestError, RequestErrorCode, RequestId, SubscribeError,
-    SubscribeNamespace, SubscribeNamespaceError, SubscribeNamespaceOk, SubscribeOk,
-    SubscribeRequest, SubscribeTracks, SubscribeTracksError, SubscribeTracksOk, TrackStatus,
-    TrackStatusError, TrackStatusOk,
+use crate::RequestId;
+use crate::code::RequestErrorCode;
+use crate::message::{
+    Fetch, FetchError, FetchOk, RequestError, SubscribeError, SubscribeNamespace,
+    SubscribeNamespaceError, SubscribeNamespaceOk, SubscribeOk, SubscribeRequest, SubscribeTracks,
+    SubscribeTracksError, SubscribeTracksOk, TrackStatus, TrackStatusError, TrackStatusOk,
 };
 
 // `Pending`: the answer follows, as a `ControlMessage`.
 /// The answer to a SUBSCRIBE.
 ///
 /// [`Poll::Pending`] means that the answer follows later, as a
-/// [`ControlMessage`](crate::ControlMessage).
+/// [`ControlMessage`](crate::message::ControlMessage).
 pub type SubscribeResult = Result<Poll<SubscribeOk>, SubscribeError>;
 /// The answer to a FETCH. For `Pending`, see [`SubscribeResult`].
 pub type FetchResult = Result<Poll<FetchOk>, FetchError>;
@@ -38,17 +39,17 @@ pub(crate) fn not_supported<T>() -> Result<T, RequestError> {
 /// refuses it with [`NOT_SUPPORTED`](RequestErrorCode::NOT_SUPPORTED) if there is none. So an
 /// application implements only what it serves, and a filter only what it changes.
 ///
-/// [`dispatch`](crate::dispatch) calls the right method for a request that has arrived.
+/// [`dispatch`](crate::request::dispatch) calls the right method for a request that has arrived.
 ///
 /// # Examples
 ///
 /// ```
 /// use std::task::Poll;
 ///
-/// use moqp::{
-///     Publisher, RequestError, RequestErrorCode, RequestId, SubscribeOk, SubscribeRequest,
-///     SubscribeResult,
-/// };
+/// use moqp::RequestId;
+/// use moqp::code::RequestErrorCode;
+/// use moqp::message::{RequestError, SubscribeOk, SubscribeRequest};
+/// use moqp::request::{Publisher, SubscribeResult};
 ///
 /// /// Has one track.
 /// struct Clock;

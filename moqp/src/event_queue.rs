@@ -7,7 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::event_size::event_bytes;
-use crate::{ControlMessage, Event, Ready, RequestId, Timed};
+use crate::message::ControlMessage;
+use crate::{Event, Ready, RequestId, Timed};
 
 /// So many events that the application needs may wait before the session reads less. At half of
 /// it, all is as before.

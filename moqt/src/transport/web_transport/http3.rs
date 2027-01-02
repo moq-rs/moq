@@ -5,10 +5,9 @@ use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use moqp::{
-    ResetStreamErrorCode, SendPriority, SessionCloseErrorCode, StreamId, Timed, TransportAction,
-    TransportInput, TransportType, Version,
-};
+use moqp::code::{ResetStreamErrorCode, SessionCloseErrorCode};
+use moqp::transport::{SendPriority, StreamId, TransportAction, TransportInput, TransportType};
+use moqp::{Timed, Version};
 use sansio::Protocol;
 
 use super::messages::{self, HeaderError, PeerSettings, Request, Response, frame, stream};

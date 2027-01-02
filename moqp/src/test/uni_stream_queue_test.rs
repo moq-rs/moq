@@ -1,6 +1,8 @@
 use super::moq_session_test_common::Choices;
+use crate::RequestId;
+use crate::object::DataStreamId;
+use crate::transport::RankInRequest;
 use crate::uni_stream_queue::{StreamRank, UniStreamQueue};
-use crate::{DataStreamId, RankInRequest, RequestId};
 
 use RequestId::Local;
 

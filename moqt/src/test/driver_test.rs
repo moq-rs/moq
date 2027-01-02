@@ -6,10 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use moqp::{
-    Role, SessionCloseErrorCode, StreamId, Timed, TransportAction, TransportInput, TransportType,
-    Version,
-};
+use moqp::code::SessionCloseErrorCode;
+use moqp::transport::{StreamId, TransportAction, TransportInput, TransportType};
+use moqp::{Role, Timed, Version};
 
 use super::mock_test::{MockRuntime, Wakes};
 use crate::driver::{INPUTS, MoQDriver, ROUNDS};

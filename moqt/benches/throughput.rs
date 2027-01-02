@@ -26,10 +26,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use moqt::proto::{
-    BeginSubgroupOptions, FullTrackName, ObjectHeader, SubgroupIdFormat, SubscribeOk,
-    SubscribeRequest, TrackItem, TrackNamespace, Version,
-};
+use moqt::proto::Version;
+use moqt::proto::message::{SubscribeOk, SubscribeRequest};
+use moqt::proto::object::{BeginSubgroupOptions, ObjectHeader, SubgroupIdFormat, TrackItem};
+use moqt::proto::track::{FullTrackName, TrackNamespace};
 use moqt::transport::quic::quinn::{client_config, quinn, server_config, transport_config};
 use moqt::{Config, Error, MoQTSession, Request, Runtime, TokioRuntime, TrackPublisher};
 use tokio::sync::{mpsc, oneshot};

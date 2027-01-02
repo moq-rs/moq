@@ -47,7 +47,8 @@ use std::io;
 use std::net::SocketAddr;
 use std::task::{Context, Poll};
 
-use moqp::{Timed, TransportAction, TransportInput, TransportType, Version};
+use moqp::transport::{TransportAction, TransportInput, TransportType};
+use moqp::{Timed, Version};
 
 use crate::{MoQUri, TransportError};
 
@@ -84,12 +85,12 @@ pub(crate) const MAX_REQUEST_STREAMS: u32 = 1024;
 /// - report what concerns only one stream as a [`TransportInput`], never as the end of the
 ///   connection;
 /// - let the peer open more unidirectional streams than
-///   [`max_unread_streams`](moqp::MoQSettings::max_unread_streams). Otherwise streams that nobody
-///   reads can take all the places, and nothing else gets through. The transports of this crate
-///   allow 1,024;
+///   [`max_unread_streams`](moqp::settings::MoQSettings::max_unread_streams). Otherwise streams
+///   that nobody reads can take all the places, and nothing else gets through. The transports of
+///   this crate allow 1,024;
 /// - limit the streams of both kinds, because a session keeps something for each of them: see
-///   [`MoQSettings`](moqp::MoQSettings#memory). The transports of this crate allow 1,024 requests,
-///   too.
+///   [`MoQSettings`](moqp::settings::MoQSettings#memory). The transports of this crate allow 1,024
+///   requests, too.
 ///
 /// The documentation of an implementation should say how long the longest piece of
 /// [`StreamData`](TransportInput::StreamData) is, and how large the largest buffer that such a piece

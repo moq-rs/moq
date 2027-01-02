@@ -4,7 +4,8 @@ use bytes::Bytes;
 
 use super::context::Context;
 use super::output::Output;
-use crate::{SendPriority, Setup, StreamId, TransportAction};
+use crate::message::Setup;
+use crate::transport::{SendPriority, StreamId, TransportAction};
 
 #[derive(Debug)]
 pub(super) struct ControlStreams {

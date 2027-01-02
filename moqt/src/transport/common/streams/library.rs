@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use moqp::SessionCloseErrorCode;
+use moqp::code::SessionCloseErrorCode;
 
 use crate::TransportError;
 

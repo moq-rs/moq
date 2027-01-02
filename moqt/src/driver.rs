@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use moqp::{Role, SessionCloseErrorCode, Timed, TransportAction, TransportInput};
+use moqp::code::SessionCloseErrorCode;
+use moqp::transport::{TransportAction, TransportInput};
+use moqp::{Role, Timed};
 
 use crate::session::Config;
 use crate::session::state::{MoQTSessionRef, SessionState};

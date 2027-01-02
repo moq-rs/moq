@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
-use moqp::{
-    Command, ControlMessage, Event, Goaway, MoQPublishError, Ready, RequestId,
-    SessionCloseErrorCode, Setup, Timed, TrackData, TrackItem, TransportAction, TransportInput,
-    Version,
-};
+use moqp::code::SessionCloseErrorCode;
+use moqp::message::{ControlMessage, Goaway, Setup};
+use moqp::object::TrackItem;
+use moqp::transport::{TransportAction, TransportInput};
+use moqp::{Command, Event, MoQPublishError, Ready, RequestId, Timed, TrackData, Version};
 use sansio::Protocol;
 
 use super::wakes::Wakes;

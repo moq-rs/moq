@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use moqr::{CacheSettings, MoQRelay, RelaySettings};
-use moqt::proto::{Goaway, Version};
+use moqt::proto::Version;
+use moqt::proto::message::Goaway;
 use moqt::{Config, MoQTSession, Transport, mode};
 use tokio::task::AbortHandle;
 

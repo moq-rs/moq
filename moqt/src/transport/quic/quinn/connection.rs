@@ -5,7 +5,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use moqp::{Timed, TransportAction, TransportInput, TransportType, Version};
+use moqp::transport::{TransportAction, TransportInput, TransportType};
+use moqp::{Timed, Version};
 use quinn::crypto::rustls::HandshakeData;
 use quinn::{Connecting, Runtime};
 

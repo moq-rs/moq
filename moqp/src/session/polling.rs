@@ -1,7 +1,8 @@
 //! The output for the application, in order or by request. Both take from the same queues.
 
 use super::MoQSession;
-use crate::{Event, Ready, RequestId, Setup, Timed, TrackData};
+use crate::message::Setup;
+use crate::{Event, Ready, RequestId, Timed, TrackData};
 
 /// # Output by request
 ///

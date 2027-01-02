@@ -9,15 +9,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
 use bytes::Bytes;
-use moqp::{
-    BeginSubgroupOptions, BufferingThresholds, Command, ControlMessage, DataStreamId, Event,
-    FullTrackName, Goaway, MoQPublishError, MoQSettings, ObjectHeader, PublishDone,
-    PublishDoneStatusCode, PublishRequest, RequestErrorCode, RequestId, RequestUpdateOk,
-    RequestUpdateParameters, ResetStreamErrorCode, Role, SessionCloseErrorCode, StreamId,
-    SubgroupIdFormat, SubscribeNamespace, SubscribeNamespaceOk, SubscribeOk, SubscribeRequest,
-    Timed, TrackData, TrackItem, TrackNamespace, TransportAction, TransportInput, TransportType,
-    Version,
+use moqp::code::{
+    PublishDoneStatusCode, RequestErrorCode, ResetStreamErrorCode, SessionCloseErrorCode,
 };
+use moqp::message::{
+    ControlMessage, Goaway, PublishDone, PublishRequest, RequestUpdateOk, SubscribeNamespace,
+    SubscribeNamespaceOk, SubscribeOk, SubscribeRequest,
+};
+use moqp::object::{BeginSubgroupOptions, DataStreamId, ObjectHeader, SubgroupIdFormat, TrackItem};
+use moqp::parameter::RequestUpdateParameters;
+use moqp::settings::{BufferingThresholds, MoQSettings};
+use moqp::track::{FullTrackName, TrackNamespace};
+use moqp::transport::{StreamId, TransportAction, TransportInput, TransportType};
+use moqp::{Command, Event, MoQPublishError, RequestId, Role, Timed, TrackData, Version};
 use rstest::rstest;
 
 use super::mock_test::{MockRuntime, Wakes, now_or_never};
@@ -926,7 +930,7 @@ fn a_track_that_is_dropped(#[values(Version::Draft18, Version::Draft22)] version
     };
     assert_eq!(
         done.status_code,
-        moqp::PublishDoneStatusCode::INTERNAL_ERROR
+        moqp::code::PublishDoneStatusCode::INTERNAL_ERROR
     );
     assert_eq!(done.reason_phrase, "the publisher has stopped");
     assert!(now_or_never(subscription.next()).unwrap().is_none());

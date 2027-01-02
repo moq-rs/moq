@@ -4,7 +4,8 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
 
-use moqp::{RequestError, ResetStreamErrorCode, SessionCloseErrorCode};
+use moqp::code::{ResetStreamErrorCode, SessionCloseErrorCode};
+use moqp::message::RequestError;
 
 /// Why a call has failed, or a session or a track cannot go on.
 ///
@@ -16,7 +17,7 @@ use moqp::{RequestError, ResetStreamErrorCode, SessionCloseErrorCode};
 ///
 /// ```
 /// use moqt::Error;
-/// use moqt::proto::RequestErrorCode;
+/// use moqt::proto::code::RequestErrorCode;
 ///
 /// fn log(error: &Error) {
 ///     match error {

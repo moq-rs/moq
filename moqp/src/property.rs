@@ -1,14 +1,20 @@
 //! The properties of tracks and objects (sections 8.4 and 10).
 //!
-//! They are Key-Value-Pairs (section 8.3), as are the options of SETUP.
+//! They are pairs of a type and a value (section 8.3). The constants of this module are the types
+//! that the drafts define. Those from `0x78` to `0x7F` and from `0x3800` to `0x3FFF` are for
+//! applications. An even type has a number as its value, and an odd one has bytes: see
+//! [`PropertyValue`].
 
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
 
+use crate::code::RequestErrorCode;
 use crate::error::ParseError;
+use crate::message::RequestError;
+use crate::parameter::GroupOrder;
 use crate::varint::{Cursor, write_length_prefixed, write_varint};
-use crate::{Error, GroupOrder, MoQPublishError, RequestError, RequestErrorCode};
+use crate::{Error, MoQPublishError};
 
 /// The properties of a track or an object, in their encoded form.
 ///
@@ -17,39 +23,33 @@ use crate::{Error, GroupOrder, MoQPublishError, RequestError, RequestErrorCode};
 /// properties.
 pub type Extensions = Bytes;
 
-/// The types of the properties that the drafts define (section 10).
-///
-/// The types from `0x78` to `0x7F` and from `0x3800` to `0x3FFF` are for applications. An even type
-/// has a number as its value, and an odd one has bytes: see [`PropertyValue`].
-pub mod property {
-    /// How long an object is worth sending, in milliseconds. For tracks, and for the first object
-    /// of a subgroup. See [`DeliveryTimeouts`](crate::DeliveryTimeouts).
-    pub const OBJECT_DELIVERY_TIMEOUT: u64 = 0x02;
-    /// How long an object may be served from a cache, in milliseconds. For tracks.
-    pub const MAX_CACHE_DURATION: u64 = 0x04;
-    /// How long a complete subgroup is worth sending, in milliseconds. For tracks, and for the
-    /// first object of a subgroup. See [`DeliveryTimeouts`](crate::DeliveryTimeouts).
-    pub const SUBGROUP_DELIVERY_TIMEOUT: u64 = 0x06;
-    /// A list of properties inside this one, which relays must not change. For tracks and objects.
-    pub const IMMUTABLE_PROPERTIES: u64 = 0x0B;
-    /// The priority of all objects that have none of their own, from 0 to 255. For tracks. The
-    /// default is 128.
-    pub const DEFAULT_PUBLISHER_PRIORITY: u64 = 0x0E;
-    /// Which groups the publisher wants to go first: 1 for ascending, 2 for descending. For tracks.
-    /// The default is ascending.
-    pub const DEFAULT_PUBLISHER_GROUP_ORDER: u64 = 0x22;
-    /// 1 if subscribers may ask for a new group with NEW_GROUP_REQUEST. For tracks. The default is
-    /// 0.
-    pub const DYNAMIC_GROUPS: u64 = 0x30;
-    /// How many groups right before the one of this object do not exist. For objects.
-    pub const PRIOR_GROUP_ID_GAP: u64 = 0x3C;
-    /// How many objects right before this one do not exist. For objects.
-    pub const PRIOR_OBJECT_ID_GAP: u64 = 0x3E;
+/// How long an object is worth sending, in milliseconds. For tracks, and for the first object
+/// of a subgroup. See [`DeliveryTimeouts`](crate::object::DeliveryTimeouts).
+pub const OBJECT_DELIVERY_TIMEOUT: u64 = 0x02;
+/// How long an object may be served from a cache, in milliseconds. For tracks.
+pub const MAX_CACHE_DURATION: u64 = 0x04;
+/// How long a complete subgroup is worth sending, in milliseconds. For tracks, and for the
+/// first object of a subgroup. See [`DeliveryTimeouts`](crate::object::DeliveryTimeouts).
+pub const SUBGROUP_DELIVERY_TIMEOUT: u64 = 0x06;
+/// A list of properties inside this one, which relays must not change. For tracks and objects.
+pub const IMMUTABLE_PROPERTIES: u64 = 0x0B;
+/// The priority of all objects that have none of their own, from 0 to 255. For tracks. The
+/// default is 128.
+pub const DEFAULT_PUBLISHER_PRIORITY: u64 = 0x0E;
+/// Which groups the publisher wants to go first: 1 for ascending, 2 for descending. For tracks.
+/// The default is ascending.
+pub const DEFAULT_PUBLISHER_GROUP_ORDER: u64 = 0x22;
+/// 1 if subscribers may ask for a new group with NEW_GROUP_REQUEST. For tracks. The default is
+/// 0.
+pub const DYNAMIC_GROUPS: u64 = 0x30;
+/// How many groups right before the one of this object do not exist. For objects.
+pub const PRIOR_GROUP_ID_GAP: u64 = 0x3C;
+/// How many objects right before this one do not exist. For objects.
+pub const PRIOR_OBJECT_ID_GAP: u64 = 0x3E;
 
-    /// Returns `true` if whoever does not know this property must not use the track (section 3.7).
-    pub const fn is_mandatory(property_type: u64) -> bool {
-        matches!(property_type, 0x4000..=0x7FFF)
-    }
+/// Returns `true` if whoever does not know this property must not use the track (section 3.7).
+pub const fn is_mandatory(property_type: u64) -> bool {
+    matches!(property_type, 0x4000..=0x7FFF)
 }
 
 /// The value of a property. Its type says which kind it has.
@@ -96,7 +96,8 @@ pub(crate) fn parse_key_value<'a>(
 /// # Examples
 ///
 /// ```
-/// use moqp::{Error, Properties, PropertyValue, encode_properties, property};
+/// use moqp::Error;
+/// use moqp::property::{self, Properties, PropertyValue, encode_properties};
 ///
 /// fn main() -> Result<(), Error> {
 ///     let extensions = encode_properties([
@@ -136,7 +137,7 @@ fn api_error(reason: &'static str) -> Error {
 
 /// An iterator over encoded properties, with the type and the value of each.
 ///
-/// Those inside [`IMMUTABLE_PROPERTIES`](property::IMMUTABLE_PROPERTIES) are not unpacked: give its
+/// Those inside [`IMMUTABLE_PROPERTIES`] are not unpacked: give its
 /// value to another `Properties`. If something cannot be decoded, the iterator returns an error and
 /// then ends.
 #[derive(Debug, Clone)]
@@ -214,14 +215,15 @@ pub(crate) fn write_track_properties(
 /// What the properties of a track say, as far as the drafts define them.
 ///
 /// `None` means that a property is absent, so the default of the draft applies. Those inside
-/// [`IMMUTABLE_PROPERTIES`](property::IMMUTABLE_PROPERTIES) count, too.
+/// [`IMMUTABLE_PROPERTIES`] count, too.
 ///
 /// # Examples
 ///
 /// ```
 /// use std::time::Duration;
 ///
-/// use moqp::{Error, PropertyValue, TrackProperties, encode_properties, property};
+/// use moqp::Error;
+/// use moqp::property::{self, PropertyValue, TrackProperties, encode_properties};
 ///
 /// fn main() -> Result<(), Error> {
 ///     let cache = (property::MAX_CACHE_DURATION, PropertyValue::Integer(5_000));
@@ -234,17 +236,17 @@ pub(crate) fn write_track_properties(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TrackProperties {
-    /// From [`OBJECT_DELIVERY_TIMEOUT`](property::OBJECT_DELIVERY_TIMEOUT).
+    /// From [`OBJECT_DELIVERY_TIMEOUT`].
     pub object_delivery_timeout: Option<Duration>,
-    /// From [`SUBGROUP_DELIVERY_TIMEOUT`](property::SUBGROUP_DELIVERY_TIMEOUT).
+    /// From [`SUBGROUP_DELIVERY_TIMEOUT`].
     pub subgroup_delivery_timeout: Option<Duration>,
-    /// From [`MAX_CACHE_DURATION`](property::MAX_CACHE_DURATION).
+    /// From [`MAX_CACHE_DURATION`].
     pub max_cache_duration: Option<Duration>,
-    /// From [`DEFAULT_PUBLISHER_PRIORITY`](property::DEFAULT_PUBLISHER_PRIORITY).
+    /// From [`DEFAULT_PUBLISHER_PRIORITY`].
     pub default_publisher_priority: Option<u8>,
-    /// From [`DEFAULT_PUBLISHER_GROUP_ORDER`](property::DEFAULT_PUBLISHER_GROUP_ORDER).
+    /// From [`DEFAULT_PUBLISHER_GROUP_ORDER`].
     pub default_publisher_group_order: Option<GroupOrder>,
-    /// From [`DYNAMIC_GROUPS`](property::DYNAMIC_GROUPS): whether subscribers may ask for a new
+    /// From [`DYNAMIC_GROUPS`]: whether subscribers may ask for a new
     /// group.
     pub dynamic_groups: Option<bool>,
     /// The type of a mandatory property that this crate does not know, if there is one. A session
@@ -265,7 +267,7 @@ impl TrackProperties {
         let mut properties = Properties::new(extensions.clone());
         while let Some((key, value)) = properties.parse_next()? {
             match value {
-                PropertyValue::Bytes(value) if key == property::IMMUTABLE_PROPERTIES => {
+                PropertyValue::Bytes(value) if key == IMMUTABLE_PROPERTIES => {
                     // What follows may still be an error of the session.
                     has_two |= immutable.replace(value).is_some();
                 }
@@ -281,7 +283,7 @@ impl TrackProperties {
         loop {
             match properties.parse_next() {
                 Ok(None) => return Ok(Ok(found)),
-                Ok(Some((key, _))) if key == property::IMMUTABLE_PROPERTIES => {
+                Ok(Some((key, _))) if key == IMMUTABLE_PROPERTIES => {
                     return Ok(Err(MoQPublishError::MalformedTrack(
                         "IMMUTABLE_PROPERTIES inside themselves",
                     )));
@@ -297,7 +299,7 @@ impl TrackProperties {
     }
 
     fn add(&mut self, key: u64, value: &PropertyValue) -> Result<(), ParseError> {
-        if property::is_mandatory(key) {
+        if is_mandatory(key) {
             self.unknown_mandatory.get_or_insert(key);
         }
         let PropertyValue::Integer(value) = *value else {
@@ -305,24 +307,24 @@ impl TrackProperties {
         };
         // If a property is there twice, the first one counts.
         match key {
-            property::OBJECT_DELIVERY_TIMEOUT => {
+            OBJECT_DELIVERY_TIMEOUT => {
                 self.object_delivery_timeout
                     .get_or_insert(Duration::from_millis(value));
             }
-            property::SUBGROUP_DELIVERY_TIMEOUT => {
+            SUBGROUP_DELIVERY_TIMEOUT => {
                 self.subgroup_delivery_timeout
                     .get_or_insert(Duration::from_millis(value));
             }
-            property::MAX_CACHE_DURATION => {
+            MAX_CACHE_DURATION => {
                 self.max_cache_duration
                     .get_or_insert(Duration::from_millis(value));
             }
-            property::DEFAULT_PUBLISHER_PRIORITY => {
+            DEFAULT_PUBLISHER_PRIORITY => {
                 let value = u8::try_from(value)
                     .map_err(|_| ParseError::violation("DEFAULT_PUBLISHER_PRIORITY is over 255"))?;
                 self.default_publisher_priority.get_or_insert(value);
             }
-            property::DEFAULT_PUBLISHER_GROUP_ORDER => {
+            DEFAULT_PUBLISHER_GROUP_ORDER => {
                 let value = match value {
                     1 => GroupOrder::OldestFirst,
                     2 => GroupOrder::NewestFirst,
@@ -334,7 +336,7 @@ impl TrackProperties {
                 };
                 self.default_publisher_group_order.get_or_insert(value);
             }
-            property::DYNAMIC_GROUPS => {
+            DYNAMIC_GROUPS => {
                 if value > 1 {
                     return Err(ParseError::violation("DYNAMIC_GROUPS is not 0 or 1"));
                 }

@@ -3,7 +3,8 @@
 use std::future::poll_fn;
 use std::sync::Arc;
 
-use moqp::{Goaway, PublishStateNotify, RequestId};
+use moqp::RequestId;
+use moqp::message::{Goaway, PublishStateNotify};
 
 use super::state::{Handle, MoQTSessionRef};
 use crate::Error;

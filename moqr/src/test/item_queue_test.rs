@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use bytes::Bytes;
-use moqp::{DataStreamId, ObjectHeader, TrackItem};
+use moqp::object::{DataStreamId, ObjectHeader, TrackItem};
 
 use super::Random;
 use crate::item_queue::ItemQueue;

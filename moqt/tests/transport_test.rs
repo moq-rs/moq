@@ -20,12 +20,13 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
-use moqt::proto::{
-    BeginSubgroupOptions, Fetch, FullTrackName, MoQSettings, ObjectHeader, PublishDone,
-    PublishDoneStatusCode, ResetStreamErrorCode, SessionCloseErrorCode, StreamId, SubgroupIdFormat,
-    SubscribeOk, SubscribeRequest, Timed, TrackItem, TrackNamespace, TransportAction,
-    TransportInput, TransportType, Version,
-};
+use moqt::proto::code::{PublishDoneStatusCode, ResetStreamErrorCode, SessionCloseErrorCode};
+use moqt::proto::message::{Fetch, PublishDone, SubscribeOk, SubscribeRequest};
+use moqt::proto::object::{BeginSubgroupOptions, ObjectHeader, SubgroupIdFormat, TrackItem};
+use moqt::proto::settings::MoQSettings;
+use moqt::proto::track::{FullTrackName, TrackNamespace};
+use moqt::proto::transport::{StreamId, TransportAction, TransportInput, TransportType};
+use moqt::proto::{Timed, Version};
 use moqt::{
     Config, Connected, Connection, Error, MoQTSession, MoQUri, Request, Runtime, Transport,
     TransportError,
