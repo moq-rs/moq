@@ -128,7 +128,10 @@
 //! ```no_run
 //! use std::sync::Arc;
 //!
-//! use moqt::proto::{RequestError, RequestErrorCode, SubscribeOk};
+//! use moqt::proto::{
+//!     BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, RequestError,
+//!     RequestErrorCode, SubgroupIdFormat, SubscribeOk,
+//! };
 //! use moqt::{Config, Error, MoQTSession, Request, Runtime, TrackPublisher, Transport};
 //!
 //! async fn serve(runtime: Arc<dyn Runtime>, transport: &dyn Transport) {
@@ -156,10 +159,20 @@
 //!     }
 //!     Ok(())
 //! }
-//! # async fn publish(_: TrackPublisher) -> Result<(), Error> { Ok(()) }
+//!
+//! /// One group with one object, and then the track ends.
+//! async fn publish(mut track: TrackPublisher) -> Result<(), Error> {
+//!     let (subgroup, options) = (SubgroupIdFormat::Zero, BeginSubgroupOptions::default());
+//!     let mut stream = track.begin_subgroup(0, subgroup, None, options).await?;
+//!     let mut header = ObjectHeader::new(0, 0);
+//!     header.subgroup = Some(0);
+//!     stream.object(header, "hello".into()).await?;
+//!     stream.end_of_subgroup()?;
+//!     track.publish_done(PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, ""))
+//! }
 //! ```
 //!
-//! [`TrackPublisher`] shows how to send the objects.
+//! [`TrackPublisher`] has more about how to send objects.
 //!
 //! # Features
 //!
