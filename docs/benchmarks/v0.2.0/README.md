@@ -14,12 +14,13 @@ Both versions ran on the same day, in turns. The same benchmarks were built with
 | Runtime, network | Tokio with a thread for each core. Loopback, server and clients in one process |
 | Samples | Three of everything, in turns. One of the stalled subscriber |
 
-The commands are those of [the baseline](../v0.1.1/README.md), which also says how far to trust the numbers. Latency
+The commands are those of [the baseline](../v0.1.1/README.md), which also says how far to trust the numbers. Since
+then, `relay_test` of `moqt` has become the test `relay` of `interop`. Latency
 was measured at the rates of the baseline, for both versions. The relay has a benchmark of its own, whose workloads are
-described in [`relay.rs`](../../../moqt/benches/relay.rs):
+described in [`relay_bench.rs`](../../../interop/relay/relay_bench.rs):
 
 ```bash
-cargo bench -p moqt --bench relay -- --runs 3
+cargo bench -p interop --bench relay -- --runs 3
 ```
 
 The raw samples of 0.2.0 are next to this file, and those of 0.1.1 from the same day are in [`v0.1.1`](v0.1.1). The relay was

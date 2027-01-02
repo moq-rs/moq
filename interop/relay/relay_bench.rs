@@ -1,6 +1,6 @@
 //! How long the work of a relay keeps a thread, and how late live objects are because of it.
 //!
-//! `cargo bench -p moqt --bench relay -- [filter] [--runs N]`, for example `video/10/`. A publisher
+//! `cargo bench -p interop --bench relay -- [filter] [--runs N]`, for example `video/10/`. A publisher
 //! and all subscribers have a session each with one relay, over loopback. The relay has threads of
 //! its own. Nothing in the library is counted: the tasks are timed from outside.
 //!
@@ -20,11 +20,8 @@
 //! | `stuck/F` | like `fetch/F`, but nobody reads what the FETCHes bring |
 //! | `names/P` | `video/1/1`, and `P` sessions that publish namespaces and end them again, as fast as they can, with 32 sessions that hear of each |
 
-#[allow(dead_code)]
-#[path = "../../moqx/src/relay.rs"]
-mod relay;
 #[allow(dead_code, unused_macros)]
-#[path = "../tests/common/sockets.rs"]
+#[path = "../../moqt/tests/common/sockets.rs"]
 mod sockets;
 
 use std::collections::HashMap;
@@ -49,9 +46,9 @@ use moqt::{
     Config, Error, FetchHandle, IncomingRequest, MoQTSession, Request, Runtime,
     SubscribeNamespaceHandle, TokioRuntime,
 };
+use moqx::relay::Relay;
 use tokio::task::JoinSet;
 
-use relay::Relay;
 use sockets::{Certificate, Kind};
 
 const WARM_UP: Duration = Duration::from_secs(1);

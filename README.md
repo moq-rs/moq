@@ -52,7 +52,7 @@ applications, and a relay.
 
 [MoQ X Apps](moqx) has a date server, a text client, a chat, a relay and an
 [interop client](moqx#interop-client) for testing relays.
-[`interop`](interop) has the tests against other implementations. The names in `reserved` are for later.
+[`interop`](interop) has the tests against other implementations, and those of the relay. The names in `reserved` are for later.
 
 ```text
                       MoQ X Apps
@@ -171,8 +171,13 @@ and over a simulated network. The transports on `quiche` need a C++ compiler and
 cargo test -p moqt --features transport-quiche,web-transport-quiche,runtime-smol
 ```
 
-The [interop tests](interop) need the programs of the others, which their scripts build. CI does all of this for
-every pull request.
+```bash
+cargo test -p interop --features web-transport-quinn,web-transport-quiche,runtime-smol
+```
+
+The second command runs sessions through the relay, on every transport. The tests against other implementations are in
+the same crate, [`interop`](interop), and need the programs of the others, which their scripts build. CI does all of
+this for every pull request.
 
 Three benchmarks show what it costs. The first two are the core by itself, and all transports over loopback next to
 plain `quinn`. Both measure drafts 18 and 22, and take a filter, for example `draft22/quinn/4` for four clients,
@@ -189,7 +194,7 @@ cargo bench -p moqt --all-features --bench throughput
 ```
 
 ```bash
-cargo bench -p moqt --bench relay
+cargo bench -p interop --bench relay
 ```
 
 To read the documentation of all crates on your computer:

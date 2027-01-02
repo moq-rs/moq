@@ -11,8 +11,6 @@ homepage.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-# They use the relay of `moqx` from its folder, which is not in the package.
-exclude = ["benches/relay.rs", "tests/relay_test.rs", "tests/smol_test.rs"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -51,7 +49,6 @@ web-transport-quinn = ["transport-quinn"]
 web-transport-quiche = ["transport-quiche"]
 
 [dev-dependencies]
-moqr.workspace = true
 rcgen.workspace = true
 rstest.workspace = true
 smol.workspace = true
@@ -85,16 +82,7 @@ required-features = ["runtime-tokio", "transport-quinn"]
 name = "smol_test"
 required-features = ["runtime-smol", "transport-quinn"]
 
-[[test]]
-name = "relay_test"
-required-features = ["runtime-tokio", "transport-quinn"]
-
 [[bench]]
 name = "throughput"
-harness = false
-required-features = ["runtime-tokio", "transport-quinn"]
-
-[[bench]]
-name = "relay"
 harness = false
 required-features = ["runtime-tokio", "transport-quinn"]

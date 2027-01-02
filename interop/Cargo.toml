@@ -1,6 +1,6 @@
 [package]
 name = "interop"
-description = "Interop tests of MOQ with other implementations"
+description = "Interop tests of MOQ with other implementations, and tests of the relay"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -18,17 +18,19 @@ workspace = true
 doctest = false
 
 [features]
-# Each one names the transport of the tests. If there are several, the last one here counts, so
-# any of them goes together with the default.
+# The transport of the tests with other implementations: if there are several, the last one here
+# counts, so any of them goes together with the default. The tests of the relay use all of them.
 default = ["transport-quinn"]
 ## Plain QUIC, and our side is on `quinn`.
 transport-quinn = ["moqt/transport-quinn"]
 ## Plain QUIC, and our side is on Cloudflare's `quiche`.
 transport-quiche = ["moqt/transport-quiche"]
 ## WebTransport, and our side is on `quinn`.
-web-transport-quinn = ["moqt/web-transport-quinn"]
+web-transport-quinn = ["transport-quinn", "moqt/web-transport-quinn"]
 ## WebTransport, and our side is on Cloudflare's `quiche`.
-web-transport-quiche = ["moqt/web-transport-quiche"]
+web-transport-quiche = ["transport-quiche", "moqt/web-transport-quiche"]
+## For the test of the relay on `smol`.
+runtime-smol = ["moqt/runtime-smol"]
 
 [dev-dependencies]
 moqx.workspace = true
@@ -43,6 +45,7 @@ log.workspace = true
 rcgen.workspace = true
 rstest.workspace = true
 sansio.workspace = true
+smol.workspace = true
 tokio = { workspace = true, features = ["full"] }
 
 [[test]]
@@ -52,3 +55,19 @@ path = "google/quiche/quiche_test.rs"
 [[test]]
 name = "moxygen"
 path = "facebookexperimental/moxygen/moxygen_test.rs"
+
+[[test]]
+name = "relay"
+path = "relay/relay_test.rs"
+required-features = ["transport-quinn"]
+
+[[test]]
+name = "relay_smol"
+path = "relay/relay_smol_test.rs"
+required-features = ["runtime-smol", "transport-quinn"]
+
+[[bench]]
+name = "relay"
+path = "relay/relay_bench.rs"
+harness = false
+required-features = ["transport-quinn"]
