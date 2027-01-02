@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
+use crate::setters::setters;
 use crate::{
     AbsoluteLocation, DataStreamId, Error, ObjectHeader, PublishDone, RequestId,
     ResetStreamErrorCode, SubgroupIdFormat,
@@ -234,6 +235,13 @@ pub struct BeginSubgroupOptions {
     pub contains_last_in_group: bool,
     /// Whether the stream begins with the first object of the subgroup.
     pub begins_with_first_object: bool,
+}
+
+setters! {
+    BeginSubgroupOptions {
+        with_contains_last_in_group(contains_last_in_group: bool),
+        with_begins_with_first_object(begins_with_first_object: bool),
+    }
 }
 
 /// Whoever takes the objects of a track.

@@ -25,14 +25,12 @@ const TOO_FAR_BEHIND: Result<(), Error> =
     Err(Error::MoQPublishError(MoQPublishError::TooFarBehind));
 
 fn with_priority(priority: u8) -> SubscribeParameters {
-    let mut params = SubscribeParameters::default();
-    params.priority = Some(priority);
-    params
+    SubscribeParameters::default().with_priority(priority)
 }
 
 fn limits(per_stream: usize, per_session: usize, uni_credit: u64) -> Options {
-    let mut settings = MoQSettings::default();
-    settings.events.stats = true;
+    let mut settings =
+        MoQSettings::default().with_events(EventSettings::default().with_stats(true));
     let thresholds = &mut settings.buffering_thresholds;
     thresholds.per_stream_send = per_stream;
     thresholds.per_session_send = per_session;
@@ -48,8 +46,7 @@ fn limits(per_stream: usize, per_session: usize, uni_credit: u64) -> Options {
 /// `Local(0)` is "a" and `Local(1)` is "b", with these subscriber priorities.
 fn two_tracks(version: Version, options: Options, priorities: [u8; 2]) -> Pair {
     let mut pair = Pair::subscribed_with(version, options, with_priority(priorities[0]));
-    let mut subscribe = SubscribeRequest::new(track("b"));
-    subscribe.params = with_priority(priorities[1]);
+    let subscribe = SubscribeRequest::new(track("b")).with_params(with_priority(priorities[1]));
     let message = Message::Subscribe(subscribe);
     pair.control(Client, Local(1), message).unwrap();
     pair.run(&mut Choices::default());
@@ -71,9 +68,7 @@ fn update(pair: &mut Pair, id: u64, params: RequestUpdateParameters) {
 }
 
 fn new_priority(priority: u8) -> RequestUpdateParameters {
-    let mut params = RequestUpdateParameters::default();
-    params.priority = Some(priority);
-    params
+    RequestUpdateParameters::default().with_priority(priority)
 }
 
 fn flow(pair: &mut Pair) -> Vec<(RequestId, DataStreamId, FlowControlState)> {
@@ -177,8 +172,7 @@ fn a_priority_in_the_answer_to_a_publish(#[values(Draft18, Draft22)] version: Ve
     pair.write(Server, Local(0), begin(A, 0)).unwrap();
     pair.run(&mut Choices::default());
     assert_eq!(opened(&pair), [(128, Local(0), 0)]);
-    let mut ok = PublishOk::default();
-    ok.params.priority = Some(7);
+    let ok = PublishOk::default().with_params(PublishOkParameters::default().with_priority(7));
     pair.control(Client, Peer(0), Message::PublishOk(ok))
         .unwrap();
     pair.run(&mut Choices::default());
@@ -219,8 +213,7 @@ fn the_first_object_names_the_subgroup(
         options: BeginSubgroupOptions::default(),
     };
     let object = |data_stream_id, subgroup, id| {
-        let mut header = ObjectHeader::new(0, id);
-        header.subgroup = Some(subgroup);
+        let header = ObjectHeader::new(0, id).with_subgroup(subgroup);
         TrackItem::BeginObject {
             data_stream_id,
             header,
@@ -761,8 +754,7 @@ fn a_new_priority_for_blocked_streams(#[values(Draft18, Draft22)] version: Versi
     fill(&mut pair, 0, B, 1);
     let waiting = [(Peer(1), C, Blocked), (Peer(0), B, Blocked)];
     assert_eq!(flow(&mut pair), waiting);
-    let mut params = RequestUpdateParameters::default();
-    params.priority = Some(200);
+    let params = RequestUpdateParameters::default().with_priority(200);
     let message = Message::RequestUpdate(RequestUpdate::new(Local(1), params));
     pair.control(Client, Local(2), message).unwrap();
     // Only the requests move on, not the data.
@@ -782,8 +774,8 @@ fn ended_streams_make_room(
     #[values(Draft18, Draft22)] version: Version,
     #[values(true, false)] is_written: bool,
 ) {
-    let mut settings = MoQSettings::default();
-    settings.buffering_thresholds.per_session_send = 200;
+    let settings = MoQSettings::default()
+        .with_buffering_thresholds(BufferingThresholds::default().with_per_session_send(200));
     let setup = Setup::default();
     let quic = TransportType::Quic;
     let mut solo = Solo::with(version, Server, quic, setup.clone(), settings).unwrap();
@@ -847,8 +839,7 @@ fn the_limit_holds_for_properties(#[values(Draft18, Draft22)] version: Version) 
     pair.write(Server, Peer(0), object(A, 0, 0, 600, now))
         .unwrap();
     fill(&mut pair, 0, A, 600);
-    let mut header = ObjectHeader::new(0, 1);
-    header.subgroup = Some(0);
+    let mut header = ObjectHeader::new(0, 1).with_subgroup(0);
     let property = PropertyValue::Bytes(vec![0; 500].into());
     header.extensions = encode_properties([(property::IMMUTABLE_PROPERTIES, property)]).unwrap();
     let item = TrackItem::BeginObject {

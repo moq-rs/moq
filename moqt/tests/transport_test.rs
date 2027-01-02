@@ -21,10 +21,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use moqt::proto::{
-    BeginSubgroupOptions, Fetch, FullTrackName, ObjectHeader, PublishDone, PublishDoneStatusCode,
-    ResetStreamErrorCode, SessionCloseErrorCode, StreamId, SubgroupIdFormat, SubscribeOk,
-    SubscribeRequest, Timed, TrackItem, TrackNamespace, TransportAction, TransportInput,
-    TransportType, Version,
+    BeginSubgroupOptions, Fetch, FullTrackName, MoQSettings, ObjectHeader, PublishDone,
+    PublishDoneStatusCode, ResetStreamErrorCode, SessionCloseErrorCode, StreamId, SubgroupIdFormat,
+    SubscribeOk, SubscribeRequest, Timed, TrackItem, TrackNamespace, TransportAction,
+    TransportInput, TransportType, Version,
 };
 use moqt::{
     Config, Connected, Connection, Error, MoQTSession, MoQUri, Request, Runtime, Transport,
@@ -483,8 +483,7 @@ async fn serve(runtime: Arc<dyn Runtime>, transport: Arc<dyn Transport>) -> Resu
         let begin = track.begin_subgroup(0, SubgroupIdFormat::Zero, None, options);
         let mut stream = begin.await?;
         for id in 0..OBJECTS {
-            let mut header = ObjectHeader::new(0, id);
-            header.subgroup = Some(0);
+            let header = ObjectHeader::new(0, id).with_subgroup(0);
             let payload = Bytes::from(vec![7; SIZE]);
             stream.object(header, payload).await?;
         }
@@ -606,8 +605,8 @@ fn the_limit_for_unread_streams(#[case] max: usize, #[case] is_allowed: bool) {
     let runtime = TestRuntime::new();
     let scripts = std::array::from_fn(|_| Script::new(Version::Draft22));
     let transport = TestTransport::new(&runtime, scripts);
-    let mut config = Config::default();
-    config.settings.max_unread_streams = max;
+    let config =
+        Config::default().with_settings(MoQSettings::default().with_max_unread_streams(max));
     let result = runtime.block_on(async {
         let session = connect(Arc::new(runtime.clone()), &transport, config);
         timeout(&runtime, ms(100), session).await

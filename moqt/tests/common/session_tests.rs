@@ -184,8 +184,7 @@ fn an_application_that_reads_after_the_end(#[values(Draft18, Draft22)] version: 
             let begin = track.begin_subgroup(group, SubgroupIdFormat::Zero, None, options);
             let mut stream = begin.await.unwrap();
             for id in 0..2 {
-                let mut header = ObjectHeader::new(group, id);
-                header.subgroup = Some(0);
+                let header = ObjectHeader::new(group, id).with_subgroup(0);
                 let payload = Bytes::from(vec![7; SIZE]);
                 stream.object(header, payload).await.unwrap();
             }
@@ -233,8 +232,7 @@ fn a_cancelled_subscription_sends_no_more_data(#[values(Draft18, Draft22)] versi
         let mut stream = begin.await.unwrap();
         let payload = Bytes::from(vec![7; SIZE]);
         for id in 0.. {
-            let mut header = ObjectHeader::new(0, id);
-            header.subgroup = Some(0);
+            let header = ObjectHeader::new(0, id).with_subgroup(0);
             if let Err(error) = stream.object(header, payload.clone()).await {
                 let mut updates = track.take_updates().unwrap();
                 assert_eq!(updates.next().await.unwrap().map(drop), None);

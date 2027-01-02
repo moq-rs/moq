@@ -8,8 +8,9 @@ use bytes::Bytes;
 use moqp::{
     AbsoluteLocation, BeginSubgroupOptions, DataStreamId, Error, FlowControlState, FullTrackName,
     LocationFilter, ObjectHeader, PropertyValue, PublishDone, PublishDoneStatusCode, PublishOk,
-    RequestErrorCode, RequestId, RequestUpdateParameters, ResetStreamErrorCode, SubgroupIdFormat,
-    SubscribeRequest, TrackConsumer, TrackItem, TrackNamespace, encode_properties, property,
+    PublishOkParameters, RequestErrorCode, RequestId, RequestUpdateParameters,
+    ResetStreamErrorCode, SubgroupIdFormat, SubscribeParameters, SubscribeRequest, TrackConsumer,
+    TrackItem, TrackNamespace, encode_properties, property,
 };
 use rstest::rstest;
 
@@ -24,9 +25,7 @@ fn header(group: u64, id: u64) -> ObjectHeader {
 }
 
 fn header_in(subgroup: u64, group: u64, id: u64) -> ObjectHeader {
-    let mut header = ObjectHeader::new(group, id);
-    header.subgroup = Some(subgroup);
-    header
+    ObjectHeader::new(group, id).with_subgroup(subgroup)
 }
 
 const fn ms(ms: u64) -> Duration {
@@ -38,15 +37,11 @@ fn name() -> FullTrackName {
 }
 
 fn subscribe(filter: LocationFilter) -> SubscribeRequest {
-    let mut request = SubscribeRequest::new(name());
-    request.params.filter = Some(filter);
-    request
+    SubscribeRequest::new(name()).with_params(SubscribeParameters::default().with_filter(filter))
 }
 
 fn forward(forward: bool) -> RequestUpdateParameters {
-    let mut params = RequestUpdateParameters::default();
-    params.forward = Some(forward);
-    params
+    RequestUpdateParameters::default().with_forward(forward)
 }
 
 /// A forwarder, and what each subscriber has got: a text for each stream, in the order in
@@ -98,8 +93,7 @@ impl Test {
     }
 
     fn begin_with(&mut self, stream: DataStreamId, group: u64, subgroup: SubgroupIdFormat) {
-        let mut options = BeginSubgroupOptions::default();
-        options.begins_with_first_object = true;
+        let options = BeginSubgroupOptions::default().with_begins_with_first_object(true);
         self.give(TrackItem::BeginSubgroup {
             data_stream_id: stream,
             group,
@@ -381,8 +375,8 @@ fn a_stream_that_leaves_the_filter_is_reset() {
     test.begin(A, 0);
     test.object(A, 0, 0, "a");
     test.read(id);
-    let mut params = RequestUpdateParameters::default();
-    params.filter = Some(LocationFilter::AbsoluteStart(AbsoluteLocation::new(0, 3)));
+    let mut params = RequestUpdateParameters::default()
+        .with_filter(LocationFilter::AbsoluteStart(AbsoluteLocation::new(0, 3)));
     test.update(id, &params);
     test.object(A, 0, 1, "b");
     test.object(A, 0, 2, "c");
@@ -567,8 +561,7 @@ fn a_subgroup_counts_as_old_from_its_end_on() {
     test.read(hurried);
     assert!(test.streams(hurried).is_empty());
     // An update counts at once.
-    let mut params = RequestUpdateParameters::default();
-    params.subgroup_delivery_timeout = Some(ms(20));
+    let params = RequestUpdateParameters::default().with_subgroup_delivery_timeout(ms(20));
     test.update(id, &params);
     assert_eq!(test.forwarder.poll_timeout(), Some(test.now + ms(20)));
     test.read(id);
@@ -659,8 +652,7 @@ fn the_source_learns_whether_anybody_wants_it() {
     test.update(one, &forward(false));
     assert_eq!(test.events(), [ForwarderEvent::ForwardChanged(false)]);
     // Draft 18 says it in PUBLISH_OK.
-    let mut ok = PublishOk::default();
-    ok.params.forward = Some(true);
+    let ok = PublishOk::default().with_params(PublishOkParameters::default().with_forward(true));
     test.forwarder.publish_ok(two, &ok).unwrap();
     assert_eq!(test.events(), [ForwarderEvent::ForwardChanged(true)]);
     // Nothing has changed for whoever asks only now.

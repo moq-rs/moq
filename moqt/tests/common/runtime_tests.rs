@@ -41,8 +41,7 @@ pub async fn publish(session: MoQTSession) {
         let options = BeginSubgroupOptions::default();
         let begin = track.begin_subgroup(0, SubgroupIdFormat::Zero, None, options);
         let mut stream = begin.await.unwrap();
-        let mut header = ObjectHeader::new(0, 0);
-        header.subgroup = Some(0);
+        let header = ObjectHeader::new(0, 0).with_subgroup(0);
         let payload = Bytes::from(vec![7; SIZE]);
         stream.object(header, payload).await.unwrap();
         stream.end_of_subgroup().unwrap();

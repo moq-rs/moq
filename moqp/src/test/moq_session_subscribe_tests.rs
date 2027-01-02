@@ -665,8 +665,8 @@ fn tokens_that_need_a_cache(#[values(Draft18, Draft22)] version: Version) {
     ];
     for (token, code) in cases {
         let mut solo = Solo::connected(version, Server);
-        let mut subscribe = SubscribeRequest::new(track("a"));
-        subscribe.params.auth_tokens = vec![token];
+        let subscribe = SubscribeRequest::new(track("a"))
+            .with_params(SubscribeParameters::default().with_auth_tokens(vec![token]));
         let frame = Frame::Subscribe {
             request_id: 0,
             subscribe,
@@ -683,8 +683,7 @@ fn tokens_that_need_a_cache(#[values(Draft18, Draft22)] version: Version) {
 #[rstest]
 fn track_properties_that_we_do_not_know(#[values(Draft18, Draft22)] version: Version) {
     let ok = |extensions| {
-        let mut subscribe_ok = SubscribeOk::default();
-        subscribe_ok.extensions = extensions;
+        let subscribe_ok = SubscribeOk::default().with_extensions(extensions);
         let frame = Frame::SubscribeOk {
             track_alias: 7,
             subscribe_ok,
@@ -876,8 +875,7 @@ fn a_peer_that_resets_early_streams(#[values(Draft18, Draft22)] version: Version
 /// that could take.
 #[rstest]
 fn late_data_with_the_longest_timeout(#[values(Draft18, Draft22)] version: Version) {
-    let mut settings = MoQSettings::default();
-    settings.unknown_alias_timeout = Duration::MAX;
+    let settings = MoQSettings::default().with_unknown_alias_timeout(Duration::MAX);
     let quic = TransportType::Quic;
     let mut solo = Solo::with(version, Client, quic, Setup::default(), settings).unwrap();
     solo.uni(CONTROL, &setup(version, Setup::default()), false);

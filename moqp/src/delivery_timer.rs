@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::setters::setters;
 use crate::track_properties::{Properties, PropertyValue, property};
 use crate::{Extensions, TrackProperties};
 
@@ -20,8 +21,8 @@ use crate::{Extensions, TrackProperties};
 ///
 /// use moqp::DeliveryTimeouts;
 ///
-/// let publisher = DeliveryTimeouts::new(Some(Duration::from_secs(2)), None);
-/// let subscriber = DeliveryTimeouts::new(Some(Duration::from_millis(500)), None);
+/// let publisher = DeliveryTimeouts::default().with_object(Duration::from_secs(2));
+/// let subscriber = DeliveryTimeouts::default().with_object(Duration::from_millis(500));
 /// let effective = publisher.effective(subscriber);
 /// assert_eq!(effective.object, Some(Duration::from_millis(500)));
 /// ```
@@ -34,6 +35,13 @@ pub struct DeliveryTimeouts {
     /// SUBGROUP_DELIVERY_TIMEOUT: the time from when all objects of the subgroup are known until
     /// the peer has acknowledged all of them.
     pub subgroup: Option<Duration>,
+}
+
+setters! {
+    DeliveryTimeouts {
+        with_object(object: Duration),
+        with_subgroup(subgroup: Duration),
+    }
 }
 
 impl DeliveryTimeouts {

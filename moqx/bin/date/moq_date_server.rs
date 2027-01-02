@@ -150,8 +150,7 @@ impl DatePublisher {
         }
         self.forward = update.params.forward.unwrap_or(self.forward);
         log::info!("a subscription is updated, forward: {}", self.forward);
-        let mut ok = RequestUpdateOk::default();
-        ok.largest = Some(self.largest);
+        let ok = RequestUpdateOk::default().with_largest(self.largest);
         update.accept(ok)
     }
 
@@ -200,8 +199,8 @@ impl DatePublisher {
         let mut stream = match open.filter(|(group, _)| *group == location.group) {
             Some((_, stream)) => stream,
             None => {
-                let mut options = BeginSubgroupOptions::default();
-                options.begins_with_first_object = location.object == subgroup;
+                let options = BeginSubgroupOptions::default()
+                    .with_begins_with_first_object(location.object == subgroup);
                 let subgroup = SubgroupIdFormat::Present(subgroup);
                 let begin = self
                     .track
@@ -222,8 +221,7 @@ async fn publish_to_relay(args: &Args, url: &util::Url) -> Result<()> {
     let ca = args.ca.as_ref().context("--ca is missing")?;
     let session = util::connect(url, ca, &args.versions).await?;
     let largest = now_location();
-    let mut publish = PublishRequest::new(track_name(&args.ns));
-    publish.largest = Some(largest);
+    let publish = PublishRequest::new(track_name(&args.ns)).with_largest(largest);
     let track = session.publish(publish).await?;
     let params = track.publish_ok().map(|ok| ok.params.clone());
     let params = params.unwrap_or_default();
@@ -261,8 +259,7 @@ async fn serve_session(
             Some(Request::Subscribe(request)) if request.full_track_name == track_name(&ns) => {
                 let largest = now_location();
                 let (filter, forward) = (request.params.filter, request.params.forward);
-                let mut ok = SubscribeOk::default();
-                ok.largest = Some(largest);
+                let ok = SubscribeOk::default().with_largest(largest);
                 let track = request.accept(ok)?;
                 let publisher = DatePublisher::new(track, mode, largest, filter, forward);
                 tokio::spawn(async move {

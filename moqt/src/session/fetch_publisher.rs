@@ -36,8 +36,7 @@ use crate::Error;
 ///     let end = AbsoluteLocation::new(0, 0);
 ///     let mut fetch = request.accept(FetchOk::new(end, false))?;
 ///     let mut stream = fetch.begin_fetch().await?;
-///     let mut header = ObjectHeader::new(end.group, end.object);
-///     header.subgroup = Some(0);
+///     let header = ObjectHeader::new(end.group, end.object).with_subgroup(0);
 ///     stream.object(header, "the first one".into()).await?;
 ///     stream.end_of_fetch()
 /// }

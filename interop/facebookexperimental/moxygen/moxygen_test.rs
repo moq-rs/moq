@@ -10,11 +10,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use moqr::MoQForwarder;
 use moqt::proto::{
-    AbsoluteLocation, Event, Extensions, Fetch, FillParameters, FullTrackName, Goaway, GroupOrder,
-    LocationFilter, ObjectStatus, Properties, PropertyValue, PublishDone, PublishDoneStatusCode,
-    PublishNamespace, PublishNamespaceOk, PublishOk, PublishRequest, RangeFilter, RequestErrorCode,
-    RequestUpdateOk, RequestUpdateParameters, SessionCloseErrorCode, SubscribeNamespace,
-    SubscribeOk, SubscribeRequest, SubscribeTracks, SubscribeTracksOk, TrackNamespace, TrackStatus,
+    AbsoluteLocation, Event, Extensions, Fetch, FetchParameters, FillParameters, FullTrackName,
+    Goaway, GroupOrder, LocationFilter, ObjectStatus, Properties, PropertyValue, PublishDone,
+    PublishDoneStatusCode, PublishNamespace, PublishNamespaceOk, PublishOk, PublishOkParameters,
+    PublishRequest, RangeFilter, RequestErrorCode, RequestUpdateOk, RequestUpdateParameters,
+    SessionCloseErrorCode, SubscribeNamespace, SubscribeOk, SubscribeParameters, SubscribeRequest,
+    SubscribeTracks, SubscribeTracksOk, SubscribeTracksParameters, TrackNamespace, TrackStatus,
     Version, encode_properties, property, to_fetch_range,
 };
 use moqt::{Error, MoQTSession, NamespaceEvent, Request, SubscriptionHandle};
@@ -141,9 +142,8 @@ fn assert_printed(lines: &[String], sent: &[Object]) {
 }
 
 fn next_object(name: FullTrackName) -> SubscribeRequest {
-    let mut request = SubscribeRequest::new(name);
-    request.params.filter = Some(LocationFilter::NextObject);
-    request
+    SubscribeRequest::new(name)
+        .with_params(SubscribeParameters::default().with_filter(LocationFilter::NextObject))
 }
 
 /// Until the publisher is there: the relay does not know the track before.
@@ -266,15 +266,13 @@ async fn relay_from_moxygen_to_us_with_a_pause(
         let mut receiver = Receiver::new(subscription);
         assert_consecutive(receiver.take(20).await?, mode);
 
-        let mut params = RequestUpdateParameters::default();
-        params.forward = Some(false);
+        let params = RequestUpdateParameters::default().with_forward(false);
         receiver.subscription().request_update(params).await?;
         // What was under way still comes, but no more than that.
         let late = tokio::time::timeout(TICK * 12, receiver.take(4)).await;
         assert!(late.is_err(), "{late:?} while paused");
 
-        let mut params = RequestUpdateParameters::default();
-        params.forward = Some(true);
+        let params = RequestUpdateParameters::default().with_forward(true);
         receiver.subscription().request_update(params).await?;
         assert_consecutive(receiver.take(20).await?, mode);
         Ok(())
@@ -621,8 +619,7 @@ async fn test_client(
             anyhow::bail!("not a SUBSCRIBE");
         };
         assert_eq!(request.full_track_name, track.name());
-        let mut ok = SubscribeOk::default();
-        ok.extensions = TestTrack::track_properties();
+        let ok = SubscribeOk::default().with_extensions(TestTrack::track_properties());
         publish(request.accept(ok)?, track.objects(), true, GROUP_BY_GROUP).await?;
         assert_success(&mut client).await
     })
@@ -680,8 +677,8 @@ async fn moxygen_publishes(
         assert_eq!(request.full_track_name, name);
         // The track is paused until somebody wants it.
         assert_eq!(request.params.forward, Some(false));
-        let mut ok = PublishOk::default();
-        ok.params.forward = Some(true);
+        let ok =
+            PublishOk::default().with_params(PublishOkParameters::default().with_forward(true));
         let subscription = request.accept(ok)?;
         let received = Receiver::new(subscription).rest().await?;
         assert_same(&received, &track.objects(), TRACK_PRIORITY);
@@ -710,8 +707,8 @@ async fn moxygen_has_gone_before_we_read(
         let Some(Request::Publish(request)) = session.next_request().await? else {
             anyhow::bail!("not a PUBLISH");
         };
-        let mut ok = PublishOk::default();
-        ok.params.forward = Some(true);
+        let ok =
+            PublishOk::default().with_params(PublishOkParameters::default().with_forward(true));
         let subscription = request.accept(ok)?;
         publisher.succeed().await?;
         let received = Receiver::new(subscription).rest().await?;
@@ -740,8 +737,8 @@ async fn relay_keeps_the_objects(
         let relay = TheirServer::relay(&[Version::Draft22, Version::Draft18])?;
         let publisher = relay.connect_with(RELAY_PATH, &[from]).await?;
         let subscriber = relay.connect_with(RELAY_PATH, &[to]).await?;
-        let mut request = PublishRequest::new(track_name());
-        request.extensions = TestTrack::track_properties();
+        let request =
+            PublishRequest::new(track_name()).with_extensions(TestTrack::track_properties());
         let published = publisher.publish(request).await?;
         let objects = track.objects();
         let publish = publish(published, objects.clone(), FORWARD, TEST_INTERVAL);
@@ -1099,15 +1096,12 @@ async fn parameters_of_moxygen(
 // The past: FETCH, fills and TRACK_STATUS
 
 fn fetch_request(name: FullTrackName, filter: LocationFilter) -> Fetch {
-    let mut request = Fetch::new(name);
-    request.params.filter = Some(filter);
-    request
+    Fetch::new(name).with_params(FetchParameters::default().with_filter(filter))
 }
 
 /// Each object once: a fill for what was there before, and then the live track.
 fn from_the_beginning(name: FullTrackName) -> SubscribeRequest {
-    let mut fill = FillParameters::default();
-    fill.filter = Some(LocationFilter::None);
+    let fill = FillParameters::default().with_filter(LocationFilter::None);
     let mut request = next_object(name);
     request.params.fill = Some(fill);
     request
@@ -1405,8 +1399,8 @@ async fn relay_with_a_late_subscriber(
         let publisher = relay.connect_with(RELAY_PATH, &[from]).await?;
         let first = relay.connect_with(RELAY_PATH, &[from]).await?;
         let late = relay.connect_with(RELAY_PATH, &[to]).await?;
-        let mut request = PublishRequest::new(track_name());
-        request.extensions = TestTrack::track_properties();
+        let request =
+            PublishRequest::new(track_name()).with_extensions(TestTrack::track_properties());
         let published = publisher.publish(request).await?;
         let objects = track.objects();
         let publish = publish_and_pause(published, objects.clone(), FORWARD, TEST_INTERVAL * 4);
@@ -1459,8 +1453,8 @@ async fn relay_sends_a_fetch_on(
         let relay = TheirServer::relay(BOTH)?;
         let publisher = relay.connect_with(RELAY_PATH, &[from]).await?;
         let subscriber = relay.connect_with(RELAY_PATH, &[to]).await?;
-        let mut request = PublishRequest::new(track_name());
-        request.extensions = TestTrack::track_properties();
+        let request =
+            PublishRequest::new(track_name()).with_extensions(TestTrack::track_properties());
         let _published = publisher.publish(request).await?;
         let objects = track.objects();
         let (start, end) = RANGE;
@@ -1681,9 +1675,7 @@ fn can_change_prefix(version: Version) -> bool {
 }
 
 fn new_prefix(text: &str) -> RequestUpdateParameters {
-    let mut params = RequestUpdateParameters::default();
-    params.track_namespace_prefix = Some(namespace(text));
-    params
+    RequestUpdateParameters::default().with_track_namespace_prefix(namespace(text))
 }
 
 /// Both sides are ours. The relay says when a namespace comes, when it is withdrawn, and when
@@ -2546,11 +2538,12 @@ async fn our_relay_offers_their_track_if_it_passes(
         let track = SMALL_STREAM_PER_GROUP;
         let subscriber = relay.connect_with(&[Version::Draft22]).await?;
         let wanted = if passes { MICROSECONDS } else { 1000 };
-        let mut request = SubscribeTracks::new(TrackNamespace::default());
-        request.params.range_filters = vec![
-            RangeFilter::track_property(0, TIMESCALE, once(wanted..=wanted))?,
-            RangeFilter::object_id(0, once(4..=4))?,
-        ];
+        let request = SubscribeTracks::new(TrackNamespace::default()).with_params(
+            SubscribeTracksParameters::default().with_range_filters(vec![
+                RangeFilter::track_property(0, TIMESCALE, once(wanted..=wanted))?,
+                RangeFilter::object_id(0, once(4..=4))?,
+            ]),
+        );
         let _tracks = subscriber.subscribe_tracks(request).await?;
         let port = relay.port()?;
         let args = ["--include_timestamp_extension"];
@@ -2558,8 +2551,10 @@ async fn our_relay_offers_their_track_if_it_passes(
         relay.wait_until(|relay| relay.num_tracks() == 1).await;
         // It comes later than the one of moxygen, and it always passes.
         let ours = relay.connect().await?;
-        let mut request = PublishRequest::new(track_name());
-        request.extensions = encode_properties([(TIMESCALE, PropertyValue::Integer(wanted))])?;
+        let request = PublishRequest::new(track_name()).with_extensions(encode_properties([(
+            TIMESCALE,
+            PropertyValue::Integer(wanted),
+        )])?);
         let _ours = ours.publish(request).await?;
         let Some(Request::Publish(request)) = subscriber.next_request().await? else {
             anyhow::bail!("not a PUBLISH");

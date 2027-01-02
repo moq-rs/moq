@@ -84,9 +84,9 @@ fn pieces_become_whole_objects() {
 fn an_object_keeps_its_header_and_its_time() {
     let mut receiver = ObjectReceiver::default();
     let at = Instant::now();
-    let mut header = ObjectHeader::new(3, 4);
-    header.priority = Some(7);
-    header.extensions = Bytes::from_static(b"\x02\x05");
+    let header = ObjectHeader::new(3, 4)
+        .with_priority(7)
+        .with_extensions(Bytes::from_static(b"\x02\x05"));
     give(
         &mut receiver,
         TrackItem::Datagram {
@@ -149,8 +149,7 @@ fn a_fill_and_the_live_objects_come_from_one_receiver() {
 #[test]
 fn a_fetch_also_tells_what_is_missing() {
     let mut receiver = ObjectReceiver::default();
-    let mut last = ObjectHeader::new(1, 9);
-    last.status = ObjectStatus::EndOfGroup;
+    let last = ObjectHeader::new(1, 9).with_status(ObjectStatus::EndOfGroup);
     receiver.begin_fetch(REQUEST, A).unwrap();
     let end = AbsoluteLocation::new(1, 8);
     give(

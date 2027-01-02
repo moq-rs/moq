@@ -4,7 +4,10 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::Poll;
 
-use moqp::{RequestUpdateParameters, ResetStreamErrorCode, TransportInput, Version};
+use moqp::{
+    BufferingThresholds, EventSettings, MoQSettings, RequestUpdateParameters, ResetStreamErrorCode,
+    TransportInput, Version,
+};
 use rstest::rstest;
 
 use super::mock_test::{Wakes, now_or_never};
@@ -27,8 +30,10 @@ struct Full {
 }
 
 fn full(tracks: usize) -> Full {
-    let mut config = Config::default();
-    config.settings.buffering_thresholds.per_session_send = 1_000;
+    let config = Config::default()
+        .with_settings(MoQSettings::default().with_buffering_thresholds(
+            BufferingThresholds::default().with_per_session_send(1_000),
+        ));
     let (mut pair, client, server) = Pair::new(Version::Draft22, &config);
     let mut first = subscribed(&mut pair, &client, &server);
     let all = (0..tracks).map(|_| subscribed(&mut pair, &client, &server));
@@ -218,8 +223,9 @@ fn requests_for_two_tasks(#[values(false, true)] together: bool) {
 /// behind while somebody waits for it.
 #[rstest]
 fn events_for_two_tasks(#[values(false, true)] is_first_dropped: bool) {
-    let mut config = Config::default();
-    config.settings.events.frames = true;
+    let config = Config::default().with_settings(
+        MoQSettings::default().with_events(EventSettings::default().with_frames(true)),
+    );
     let (mut pair, client, server) = Pair::new(Version::Draft22, &config);
     while Arc::new(Wakes::default())
         .poll(pin!(server.next_event()))

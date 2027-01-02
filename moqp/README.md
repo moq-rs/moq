@@ -143,8 +143,7 @@ fn main() -> Result<(), Error> {
         RangeFilter::priority(1, once(0..=100))?,
     ])?;
 
-    let mut header = ObjectHeader::new(7, 0);
-    header.priority = Some(200);
+    let mut header = ObjectHeader::new(7, 0).with_priority(200);
     assert!(filters.passes_object(&header, None));
     header.id = 5;
     assert!(!filters.passes_object(&header, None));

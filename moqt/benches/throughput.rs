@@ -250,8 +250,7 @@ async fn publish_object(
     let options = BeginSubgroupOptions::default();
     let stream = track.begin_subgroup(group, SubgroupIdFormat::Zero, None, options);
     let mut stream = stream.await?;
-    let mut header = ObjectHeader::new(group, 0);
-    header.subgroup = Some(0);
+    let header = ObjectHeader::new(group, 0).with_subgroup(0);
     stream.object(header, payload.clone()).await?;
     stream.end_of_subgroup()
 }

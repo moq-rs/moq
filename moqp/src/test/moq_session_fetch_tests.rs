@@ -500,8 +500,7 @@ fn a_stream_of_no_fetch(#[values(Draft18, Draft22)] version: Version) {
 // REQUEST_UPDATE
 
 fn update_priority(existing: RequestId, priority: u8) -> Message {
-    let mut params = RequestUpdateParameters::default();
-    params.priority = Some(priority);
+    let params = RequestUpdateParameters::default().with_priority(priority);
     Message::RequestUpdate(RequestUpdate::new(existing, params))
 }
 
@@ -524,8 +523,7 @@ fn an_update_of_a_fetch(#[values(Draft18, Draft22)] version: Version) {
     pair.control(Server, Peer(1), ok).unwrap();
     assert_ne!(pair.priorities(Server), before);
     // A FETCH has nothing else that could change.
-    let mut params = RequestUpdateParameters::default();
-    params.forward = Some(false);
+    let params = RequestUpdateParameters::default().with_forward(false);
     let forward = Message::RequestUpdate(RequestUpdate::new(Local(0), params));
     let result = pair.control(Client, Local(2), forward);
     assert!(result.is_err());

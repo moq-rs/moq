@@ -112,17 +112,14 @@ pub(super) fn small_update(version: Version, request: FrameType, request_id: u64
 
 /// One of 10,000 bytes.
 pub(super) fn large_params() -> RequestUpdateParameters {
-    let mut params = RequestUpdateParameters::default();
-    params.auth_tokens = vec![AuthToken::UseValue {
+    RequestUpdateParameters::default().with_auth_tokens(vec![AuthToken::UseValue {
         token_type: 0,
         token_value: vec![b'x'; 10_000].into(),
-    }];
-    params
+    }])
 }
 
 pub(super) fn update_ok(object: u64) -> Message {
-    let mut ok = RequestUpdateOk::default();
-    ok.largest = Some(AbsoluteLocation::new(0, object));
+    let ok = RequestUpdateOk::default().with_largest(AbsoluteLocation::new(0, object));
     Message::RequestUpdateOk(ok)
 }
 
@@ -230,9 +227,11 @@ fn the_longest_answers(#[values(Draft18, Draft22)] version: Version) {
     let mut solo = subscribed(version, Setup::default());
     let uri = format!("https://{}", "u".repeat(8_192 - 8));
     let mut refusal = RequestError::new(RequestErrorCode::REDIRECT, "r".repeat(1_024));
-    let mut redirect = Redirect::default();
-    redirect.connect_uri = uri;
-    redirect.full_track_name = FullTrackName::new(TrackNamespace::new(["a"]), "n".repeat(4_095));
+    let redirect = Redirect {
+        connect_uri: uri,
+        full_track_name: FullTrackName::new(TrackNamespace::new(["a"]), "n".repeat(4_095)),
+        ..Redirect::default()
+    };
     refusal.redirect = Some(Box::new(redirect));
     let before = unwritten(&solo, THEIRS);
     let mut waits = Vec::new();
@@ -357,8 +356,7 @@ fn a_fin_behind_unread_updates(#[values(Draft18, Draft22)] version: Version) {
 /// have gone out with their answers.
 #[rstest]
 fn updates_that_wait_at_draft_18(#[values(1, 4, 16, 64)] max: u64) {
-    let mut ours = Setup::default();
-    ours.max_request_updates = Some(max);
+    let ours = Setup::default().with_max_request_updates(max);
     let mut solo = serving(Draft18, ours);
     let request = FrameType::Subscribe;
     let data = updates(Draft18, request, 2, max + 1, &Default::default());
@@ -383,11 +381,10 @@ fn updates_that_wait_at_draft_18(#[values(1, 4, 16, 64)] max: u64) {
 /// The session refuses them by itself, one after the other.
 #[test]
 fn many_updates_that_the_session_refuses() {
-    let mut ours = Setup::default();
-    ours.max_filter_ranges = Some(0);
+    let ours = Setup::default().with_max_filter_ranges(0);
     let mut solo = subscribed(Draft22, ours);
-    let mut params = RequestUpdateParameters::default();
-    params.range_filters = vec![RangeFilter::object_id(0, [1..=2]).unwrap()];
+    let params = RequestUpdateParameters::default()
+        .with_range_filters(vec![RangeFilter::object_id(0, [1..=2]).unwrap()]);
     let data = updates(Draft22, FrameType::Publish, 2, COUNT, &params);
     solo.data(THEIRS, &data, false);
     assert_eq!(solo.end.events, []);
@@ -424,10 +421,9 @@ fn updates_of_our_own(
     } else {
         expected
     };
-    let with_limit = |max_request_updates| {
-        let mut setup = Setup::default();
-        setup.max_request_updates = max_request_updates;
-        setup
+    let with_limit = |max_request_updates| Setup {
+        max_request_updates,
+        ..Setup::default()
     };
     let mut solo = with_setup(version, Client, with_limit(ours), with_limit(theirs));
     let stream_id = subscribe_as_client(&mut solo);
@@ -494,8 +490,7 @@ fn state_notifications_that_the_peer_does_not_read() {
     let limit = 1_000;
     solo.end.session.set_max_unwritten_request_bytes(limit);
     let notify = || {
-        let mut notify = PublishStateNotify::default();
-        notify.forward = Some(true);
+        let notify = PublishStateNotify::default().with_forward(true);
         Message::PublishStateNotify(notify)
     };
     let results = (0..1_000).map(|_| solo.control(Peer(0), notify()));

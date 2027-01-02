@@ -57,9 +57,7 @@ fn all_in(track: u64, range: SubscribeRange, order: GroupOrder) -> VecDeque<Abso
 }
 
 fn header(at: AbsoluteLocation) -> ObjectHeader {
-    let mut header = ObjectHeader::new(at.group, at.object);
-    header.subgroup = Some(0);
-    header
+    ObjectHeader::new(at.group, at.object).with_subgroup(0)
 }
 
 fn name(track: u64) -> FullTrackName {
@@ -218,8 +216,7 @@ impl World {
         };
         let mut items = Vec::new();
         if served.group != Some(at.group) {
-            let mut options = BeginSubgroupOptions::default();
-            options.contains_last_in_group = true;
+            let mut options = BeginSubgroupOptions::default().with_contains_last_in_group(true);
             let mut before = (0..at.object).map(|id| AbsoluteLocation::new(at.group, id));
             options.begins_with_first_object = !before.any(|at| exists(track, at));
             items.push(TrackItem::BeginSubgroup {
@@ -490,8 +487,8 @@ impl World {
     }
 
     fn subscribe(&mut self, link: usize, track: u64) {
-        let mut request = SubscribeRequest::new(name(track));
-        request.params.filter = Some(LocationFilter::NextObject);
+        let mut request = SubscribeRequest::new(name(track))
+            .with_params(SubscribeParameters::default().with_filter(LocationFilter::NextObject));
         let is_paused = self.random.below(4) == 0;
         if is_paused {
             request.params.forward = Some(false);
@@ -698,9 +695,9 @@ impl World {
                 let ids: Vec<_> = self.clients[link].subscribed.keys().copied().collect();
                 if !ids.is_empty() {
                     let id = ids[self.random.below(ids.len() as u64) as usize];
-                    let mut params = RequestUpdateParameters::default();
-                    params.forward = Some(self.random.below(2) == 0);
-                    params.range_filters = self.some_range_filters(link);
+                    let params = RequestUpdateParameters::default()
+                        .with_forward(self.random.below(2) == 0)
+                        .with_range_filters(self.some_range_filters(link));
                     let update = M::RequestUpdate(RequestUpdate::new(id, params));
                     let update_id = self.net.next_request(link);
                     if self.net.try_send(link, update_id, update).is_ok() {

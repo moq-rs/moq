@@ -7,7 +7,8 @@ use moqt::proto::{
     FullTrackName, Goaway, ObjectHeader, PublishDone, PublishDoneStatusCode, PublishNamespace,
     PublishNamespaceOk, PublishOk, PublishRequest, RequestError, RequestErrorCode, RequestUpdateOk,
     RequestUpdateParameters, ResetStreamErrorCode, SubscribeNamespace, SubscribeNamespaceOk,
-    SubscribeTracks, SubscribeTracksOk, TrackItem, TrackNamespace, Version,
+    SubscribeTracks, SubscribeTracksOk, SubscribeTracksParameters, TrackItem, TrackNamespace,
+    Version,
 };
 use moqt::{
     Error, MoQTSession, NamespaceEvent, NamespacePublishHandle, PublishNamespaceHandle,
@@ -41,9 +42,7 @@ fn went(text: &str) -> Option<NamespaceEvent> {
 }
 
 fn new_prefix(text: &str) -> RequestUpdateParameters {
-    let mut params = RequestUpdateParameters::default();
-    params.track_namespace_prefix = Some(namespace(text));
-    params
+    RequestUpdateParameters::default().with_track_namespace_prefix(namespace(text))
 }
 
 async fn next_request(session: &MoQTSession) -> Request {
@@ -415,8 +414,8 @@ fn all_tracks_of_a_namespace(#[values(Draft18, Draft22)] version: Version) {
 #[rstest]
 fn a_subscription_to_tracks_that_changes(#[values(Draft18, Draft22)] version: Version) {
     with_sessions(&Options::new(version), async |_, client, server| {
-        let mut request = SubscribeTracks::new(namespace("live"));
-        request.params.forward = Some(false);
+        let request = SubscribeTracks::new(namespace("live"))
+            .with_params(SubscribeTracksParameters::default().with_forward(false));
         let (mut ours, mut theirs) = tracks(client, server, request).await;
         let mut updates = theirs.take_updates().unwrap();
         let mut params = new_prefix("live/a");

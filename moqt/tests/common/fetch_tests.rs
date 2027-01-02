@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use moqt::proto::{
-    AbsoluteLocation, Fetch, FetchOk, FillParameters, Goaway, GroupOrder, LocationFilter,
-    ObjectHeader, ObjectOrigin, PublishDone, PublishDoneStatusCode, PublishStateNotify,
-    ReceivedItem, RequestError, RequestErrorCode, RequestUpdateOk, RequestUpdateParameters,
-    ResetStreamErrorCode, SubscribeOk, SubscribeRequest, TrackItem, TrackStatus, TrackStatusOk,
-    Version,
+    AbsoluteLocation, Fetch, FetchOk, FetchParameters, FillParameters, Goaway, GroupOrder,
+    LocationFilter, ObjectHeader, ObjectOrigin, PublishDone, PublishDoneStatusCode,
+    PublishStateNotify, ReceivedItem, RequestError, RequestErrorCode, RequestUpdateOk,
+    RequestUpdateParameters, ResetStreamErrorCode, SubscribeOk, SubscribeParameters,
+    SubscribeRequest, TrackItem, TrackStatus, TrackStatusOk, Version,
 };
 use moqt::{
     Error, FetchHandle, FetchPublisher, FetchStreamPublisher, IncomingRequest, MoQTSession,
@@ -40,20 +40,20 @@ const fn at(group: u64, object: u64) -> AbsoluteLocation {
 }
 
 fn header(group: u64, object: u64) -> ObjectHeader {
-    let mut header = ObjectHeader::new(group, object);
-    header.subgroup = Some(0);
-    header.priority = Some(100); // It has to be there before the answer.
-    header
+    ObjectHeader::new(group, object)
+        .with_subgroup(0)
+        // It has to be there before the answer.
+        .with_priority(100)
 }
 
 /// All of these groups.
 fn groups(first: u64, last: u64) -> Fetch {
-    let mut fetch = Fetch::new(full_track_name("a"));
-    fetch.params.filter = Some(LocationFilter::AbsoluteStartGroupEnd {
-        start: at(first, 0),
-        end_group: last,
-    });
-    fetch
+    Fetch::new(full_track_name("a")).with_params(FetchParameters::default().with_filter(
+        LocationFilter::AbsoluteStartGroupEnd {
+            start: at(first, 0),
+            end_group: last,
+        },
+    ))
 }
 
 async fn next_fetch(session: &MoQTSession) -> IncomingRequest<Fetch> {
@@ -398,8 +398,8 @@ fn a_fetch_that_is_refused(#[values(Draft18, Draft22)] version: Version) {
             assert_eq!(code(&fetch.next().await.unwrap_err()), expected);
         }
         // Nothing can be in it.
-        let mut nothing = Fetch::new(full_track_name("a"));
-        nothing.params.filter = Some(LocationFilter::NextObject);
+        let nothing = Fetch::new(full_track_name("a"))
+            .with_params(FetchParameters::default().with_filter(LocationFilter::NextObject));
         assert!(matches!(client.fetch(nothing), Err(Error::Api(_))));
     });
 }
@@ -590,8 +590,7 @@ fn a_fetch_that_changes_its_priority(#[values(Draft18, Draft22)] version: Versio
         let (mut fetch, mut publisher) = fetched(client, server).await;
         fetch.fetch_ok().await.unwrap();
         let mut stream = publisher.begin_fetch().await.unwrap();
-        let mut params = RequestUpdateParameters::default();
-        params.priority = Some(7);
+        let params = RequestUpdateParameters::default().with_priority(7);
         let mut updates = publisher.take_updates().unwrap();
         let accept = async {
             let update = updates.next().await.unwrap().unwrap();
@@ -935,10 +934,10 @@ fn fills_in_updates() {
     with_sessions(
         &Options::new(Draft22),
         async |simulation, client, server| {
-            let mut ok = SubscribeOk::default();
-            ok.largest = Some(at(5, 0));
-            let mut request = SubscribeRequest::new(full_track_name("a"));
-            request.params.filter = Some(LocationFilter::NextObject);
+            let ok = SubscribeOk::default().with_largest(at(5, 0));
+            let request = SubscribeRequest::new(full_track_name("a")).with_params(
+                SubscribeParameters::default().with_filter(LocationFilter::NextObject),
+            );
             let (mut subscription, mut track) = subscribed(client, server, request, ok).await;
             let error = track.begin_fill(None).await.unwrap_err();
             assert!(
@@ -947,18 +946,16 @@ fn fills_in_updates() {
             );
             let mut updates = track.take_updates().unwrap();
             for group in [3, 1] {
-                let mut fill = FillParameters::default();
-                fill.filter = Some(LocationFilter::AbsoluteStartGroupEnd {
-                    start: at(group, 0),
-                    end_group: group,
-                });
-                let mut params = RequestUpdateParameters::default();
-                params.fill = Some(fill);
+                let fill =
+                    FillParameters::default().with_filter(LocationFilter::AbsoluteStartGroupEnd {
+                        start: at(group, 0),
+                        end_group: group,
+                    });
+                let params = RequestUpdateParameters::default().with_fill(fill);
                 let publish = async {
                     let update = updates.next().await.unwrap().unwrap();
                     let update_id = update.request_id();
-                    let mut ok = RequestUpdateOk::default();
-                    ok.largest = Some(at(5, 0));
+                    let ok = RequestUpdateOk::default().with_largest(at(5, 0));
                     update.accept(ok).unwrap();
                     let mut stream = track.begin_fill(Some(update_id)).await.unwrap();
                     let payload = Bytes::from_static(b"x");
@@ -998,8 +995,7 @@ fn fills_in_updates() {
         let request = SubscribeRequest::new(full_track_name("a"));
         let ok = SubscribeOk::default();
         let (mut subscription, _track) = subscribed(client, server, request, ok).await;
-        let mut params = RequestUpdateParameters::default();
-        params.fill = Some(FillParameters::default());
+        let params = RequestUpdateParameters::default().with_fill(FillParameters::default());
         let error = subscription.request_update(params).await.unwrap_err();
         let not_supported =
             |error: &moqt::proto::Error| matches!(error, moqt::proto::Error::NotSupported(_));
@@ -1029,8 +1025,7 @@ fn the_status_of_a_track(#[values(Draft18, Draft22)] version: Version) {
             let answer = async {
                 let request = next_status(server).await;
                 assert_eq!(request.full_track_name, full_track_name("a"));
-                let mut ok = TrackStatusOk::default();
-                ok.largest = Some(at(7, 8));
+                let ok = TrackStatusOk::default().with_largest(at(7, 8));
                 request.accept(ok).unwrap();
             };
             let (ok, ()) = join(ask(), answer).await;
@@ -1058,8 +1053,7 @@ fn a_publisher_that_tells_of_a_change(#[values(Draft18, Draft22)] version: Versi
         let request = SubscribeRequest::new(full_track_name("a"));
         let ok = SubscribeOk::default();
         let (mut subscription, mut track) = subscribed(client, server, request, ok).await;
-        let mut notify = PublishStateNotify::default();
-        notify.largest = Some(at(3, 4));
+        let notify = PublishStateNotify::default().with_largest(at(3, 4));
         let result = track.publish_state_notify(notify.clone());
         if version == Draft18 {
             // It does not have this message.

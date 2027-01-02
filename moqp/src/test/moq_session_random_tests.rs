@@ -76,8 +76,7 @@ impl Random {
     }
 
     fn with(version: Version, seed: u64, change: impl FnOnce(&mut MoQSettings)) -> Self {
-        let mut settings = MoQSettings::default();
-        settings.setup_timeout = Duration::from_secs(10_000);
+        let mut settings = MoQSettings::default().with_setup_timeout(Duration::from_secs(10_000));
         if seed % 8 < 4 {
             settings.max_unread_streams = 0;
             settings.unread_stream_timeout = Duration::from_millis(50);
@@ -197,13 +196,12 @@ impl Random {
     }
 
     fn fill(&mut self) -> Option<FillParameters> {
-        (self.choices.next(4) > 0).then(|| {
-            let mut fill = FillParameters::default();
-            fill.filter = self.filter();
-            fill.priority = self.priority();
-            fill.group_order = self.group_order();
-            fill.range_filters = self.range_filters();
-            fill
+        (self.choices.next(4) > 0).then(|| FillParameters {
+            filter: self.filter(),
+            priority: self.priority(),
+            group_order: self.group_order(),
+            range_filters: self.range_filters(),
+            ..FillParameters::default()
         })
     }
 
@@ -280,11 +278,13 @@ impl Random {
             }
             9 | 10 => {
                 if let Some((existing, _)) = self.pick(&open) {
-                    let mut params = RequestUpdateParameters::default();
-                    params.filter = self.filter();
-                    params.forward = self.forward();
-                    params.priority = self.priority();
-                    params.range_filters = self.range_filters();
+                    let mut params = RequestUpdateParameters {
+                        filter: self.filter(),
+                        forward: self.forward(),
+                        priority: self.priority(),
+                        range_filters: self.range_filters(),
+                        ..RequestUpdateParameters::default()
+                    };
                     if self.pair.version == Draft22 {
                         params.fill = self.fill();
                     }
@@ -342,17 +342,21 @@ impl Random {
             }
             17 => {
                 if let Some((id, _)) = self.pick(&open) {
-                    let mut notify = PublishStateNotify::default();
-                    notify.largest = self.largest();
-                    notify.forward = self.forward();
+                    let notify = PublishStateNotify {
+                        largest: self.largest(),
+                        forward: self.forward(),
+                        ..PublishStateNotify::default()
+                    };
                     let message = Message::PublishStateNotify(notify);
                     let _ = self.pair.control(role, id, message);
                 }
             }
             18 if self.choices.next(3) == 0 => {
                 if let Some((id, _)) = self.pick(&open) {
-                    let mut goaway = Goaway::default();
-                    goaway.timeout = self.timeout();
+                    let goaway = Goaway {
+                        timeout: self.timeout(),
+                        ..Goaway::default()
+                    };
                     let _ = self.pair.control(role, id, Message::Goaway(goaway));
                 }
             }
@@ -362,8 +366,10 @@ impl Random {
                     0 => Message::PublishNamespace(PublishNamespace::new(namespace)),
                     1 => Message::SubscribeNamespace(SubscribeNamespace::new(namespace)),
                     _ => {
-                        let mut subscribe = SubscribeTracks::new(namespace);
-                        subscribe.params.range_filters = self.range_filters();
+                        let subscribe = SubscribeTracks::new(namespace).with_params(
+                            SubscribeTracksParameters::default()
+                                .with_range_filters(self.range_filters()),
+                        );
                         Message::SubscribeTracks(subscribe)
                     }
                 };
@@ -408,9 +414,11 @@ impl Random {
         let largest = self.largest();
         match kind {
             Kind::Publisher => {
-                let mut ok = SubscribeOk::default();
-                ok.largest = largest;
-                ok.extensions = self.timeout_properties();
+                let ok = SubscribeOk {
+                    largest,
+                    extensions: self.timeout_properties(),
+                    ..SubscribeOk::default()
+                };
                 Message::SubscribeOk(ok)
             }
             Kind::Subscriber => {
@@ -422,16 +430,20 @@ impl Random {
                 Message::PublishOk(ok)
             }
             Kind::Update => {
-                let mut ok = RequestUpdateOk::default();
-                ok.largest = largest;
+                let ok = RequestUpdateOk {
+                    largest,
+                    ..RequestUpdateOk::default()
+                };
                 Message::RequestUpdateOk(ok)
             }
             Kind::Fetch | Kind::ServedFetch => {
                 Message::FetchOk(FetchOk::new(self.location(), false))
             }
             Kind::TrackStatus => {
-                let mut ok = TrackStatusOk::default();
-                ok.largest = largest;
+                let ok = TrackStatusOk {
+                    largest,
+                    ..TrackStatusOk::default()
+                };
                 Message::TrackStatusOk(ok)
             }
             Kind::PublishNamespace => Message::PublishNamespaceOk(PublishNamespaceOk::default()),

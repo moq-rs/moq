@@ -23,15 +23,18 @@ fn millis(millis: u64) -> Duration {
 
 /// The timeouts of the subscriber, in milliseconds.
 fn timeouts(object: Option<u64>, subgroup: Option<u64>) -> SubscribeParameters {
-    let mut params = SubscribeParameters::default();
-    params.object_delivery_timeout = object.map(millis);
-    params.subgroup_delivery_timeout = subgroup.map(millis);
-    params
+    SubscribeParameters {
+        object_delivery_timeout: object.map(millis),
+        subgroup_delivery_timeout: subgroup.map(millis),
+        ..SubscribeParameters::default()
+    }
 }
 
 fn with_credit(uni_credit: u64) -> Options {
-    let mut options = Options::default();
-    options.uni_credit = [1, uni_credit];
+    let mut options = Options {
+        uni_credit: [1, uni_credit],
+        ..Options::default()
+    };
     options.settings.events.stats = true;
     options
 }
@@ -293,13 +296,11 @@ fn track_with(object: u64, subgroup: u64) -> Bytes {
 /// objects.
 fn with_both(version: Version, publisher: u64, subscriber: Option<u64>) -> Pair {
     let mut pair = Pair::connected(version, with_credit(1));
-    let mut subscribe = SubscribeRequest::new(track("a"));
-    subscribe.params = timeouts(subscriber, None);
+    let subscribe = SubscribeRequest::new(track("a")).with_params(timeouts(subscriber, None));
     let message = Message::Subscribe(subscribe);
     pair.control(Client, Local(0), message).unwrap();
     pair.run(&mut Choices::default());
-    let mut ok = SubscribeOk::default();
-    ok.extensions = track_with(publisher, 0);
+    let ok = SubscribeOk::default().with_extensions(track_with(publisher, 0));
     pair.control(Server, Peer(0), Message::SubscribeOk(ok))
         .unwrap();
     pair.run(&mut Choices::default());
@@ -332,8 +333,8 @@ fn an_update_changes_the_timeout(#[values(Draft18, Draft22)] version: Version) {
     let at = pair.now;
     write(&mut pair, [begin(A, 0), object(A, 0, 0, 0, at)]);
     let update = |pair: &mut Pair, id, timeout| {
-        let mut params = RequestUpdateParameters::default();
-        params.object_delivery_timeout = Some(millis(timeout));
+        let params =
+            RequestUpdateParameters::default().with_object_delivery_timeout(millis(timeout));
         let update = RequestUpdate::new(Local(0), params);
         let message = Message::RequestUpdate(update);
         pair.control(Client, Local(id), message).unwrap();
@@ -365,8 +366,7 @@ fn an_update_changes_the_timeout_after_the_end(#[values(Draft18, Draft22)] versi
         pair.end(Server).session.poll_timeout(),
         Some(at + millis(1_000))
     );
-    let mut params = RequestUpdateParameters::default();
-    params.subgroup_delivery_timeout = Some(millis(400));
+    let params = RequestUpdateParameters::default().with_subgroup_delivery_timeout(millis(400));
     let update = RequestUpdate::new(Local(0), params);
     pair.control(Client, Local(1), Message::RequestUpdate(update))
         .unwrap();
@@ -393,9 +393,9 @@ fn the_first_object_changes_the_timeout(
         options.begins_with_first_object = is_first;
     }
     let object = |id, timeout| {
-        let mut header = ObjectHeader::new(0, id);
-        header.subgroup = Some(0);
-        header.extensions = track_with(timeout, 0);
+        let header = ObjectHeader::new(0, id)
+            .with_subgroup(0)
+            .with_extensions(track_with(timeout, 0));
         TrackItem::BeginObject {
             data_stream_id: A,
             header,
@@ -478,8 +478,7 @@ fn timeouts_after_the_end(#[values(Draft18, Draft22)] version: Version) {
     let mut pair = Pair::connected(version, with_credit(10));
     pair.control(Client, Local(0), subscribe_to("a")).unwrap();
     pair.run(&mut Choices::default());
-    let mut ok = SubscribeOk::default();
-    ok.extensions = track_with(0, 700);
+    let ok = SubscribeOk::default().with_extensions(track_with(0, 700));
     pair.control(Server, Peer(0), Message::SubscribeOk(ok))
         .unwrap();
     pair.run(&mut Choices::default());
@@ -489,8 +488,7 @@ fn timeouts_after_the_end(#[values(Draft18, Draft22)] version: Version) {
     let timeout = |pair: &mut Pair| pair.end(Server).session.poll_timeout();
     assert_eq!(timeout(&mut pair), Some(at + millis(700)));
     pair.wait(millis(300));
-    let mut params = RequestUpdateParameters::default();
-    params.subgroup_delivery_timeout = Some(millis(200));
+    let params = RequestUpdateParameters::default().with_subgroup_delivery_timeout(millis(200));
     let update = RequestUpdate::new(Local(0), params);
     pair.control(Client, Local(1), Message::RequestUpdate(update))
         .unwrap();
@@ -521,9 +519,9 @@ fn a_first_object_that_names_the_subgroup() {
         priority: None,
         options: BeginSubgroupOptions::default(),
     };
-    let mut header = ObjectHeader::new(0, 4);
-    header.subgroup = Some(4);
-    header.extensions = track_with(500, 0);
+    let header = ObjectHeader::new(0, 4)
+        .with_subgroup(4)
+        .with_extensions(track_with(500, 0));
     let object = TrackItem::BeginObject {
         data_stream_id: A,
         header,

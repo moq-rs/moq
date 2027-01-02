@@ -9,8 +9,8 @@ use event_listener::Event;
 use moqt::proto::{
     AbsoluteLocation, BeginSubgroupOptions, DataStreamId, Fetch, FetchOk, FillParameters,
     FullTrackName, GroupOrder, LocationFilter, ObjectHeader, PublishDone, PublishDoneStatusCode,
-    RequestError, RequestErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeRange,
-    SubscribeRequest, TrackItem, TrackStatusOk, to_fetch_range,
+    RequestError, RequestErrorCode, SubgroupIdFormat, SubscribeOk, SubscribeParameters,
+    SubscribeRange, SubscribeRequest, TrackItem, TrackStatusOk, to_fetch_range,
 };
 use moqt::{
     Error, FetchStreamPublisher, IncomingRequest, MoQTSession, Request, Runtime,
@@ -28,9 +28,7 @@ pub struct Stock {
 }
 
 fn header(location: AbsoluteLocation) -> ObjectHeader {
-    let mut header = ObjectHeader::new(location.group, location.object);
-    header.subgroup = Some(0);
-    header
+    ObjectHeader::new(location.group, location.object).with_subgroup(0)
 }
 
 fn largest(objects: &Objects) -> Option<AbsoluteLocation> {
@@ -288,10 +286,11 @@ pub async fn collect(subscription: &mut SubscriptionHandle) -> Result<Collector,
 /// Each object exactly once: those from `start` on that are published already in a fill, and
 /// the others live. It is the same for both drafts.
 pub fn from_the_past(name: FullTrackName, start: LocationFilter) -> SubscribeRequest {
-    let mut fill = FillParameters::default();
-    fill.filter = Some(start);
-    let mut request = SubscribeRequest::new(name);
-    request.params.filter = Some(LocationFilter::NextObject);
-    request.params.fill = Some(fill);
-    request
+    let fill = FillParameters::default().with_filter(start);
+
+    SubscribeRequest::new(name).with_params(
+        SubscribeParameters::default()
+            .with_filter(LocationFilter::NextObject)
+            .with_fill(fill),
+    )
 }

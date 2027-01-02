@@ -18,8 +18,8 @@ const SIZE: usize = 900;
 /// A client with two tracks, whose application reads only what the test tells it to. The aliases
 /// are 7 and 8.
 fn two_tracks(version: Version, change: impl FnOnce(&mut MoQSettings)) -> Solo {
-    let mut settings = MoQSettings::default();
-    settings.buffering_thresholds.per_request_receive = LIMIT;
+    let mut settings = MoQSettings::default()
+        .with_buffering_thresholds(BufferingThresholds::default().with_per_request_receive(LIMIT));
     change(&mut settings);
     let quic = TransportType::Quic;
     let mut solo = Solo::with(version, Client, quic, Setup::default(), settings).unwrap();

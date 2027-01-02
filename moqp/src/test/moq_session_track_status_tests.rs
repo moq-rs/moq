@@ -20,16 +20,16 @@ fn track_status() -> Message {
 }
 
 fn track_status_ok() -> Message {
-    let mut ok = TrackStatusOk::default();
-    ok.largest = Some(AbsoluteLocation::new(4, 2));
+    let ok = TrackStatusOk::default().with_largest(AbsoluteLocation::new(4, 2));
     Message::TrackStatusOk(ok)
 }
 
 fn goaway(uri: &str, timeout: Option<Duration>) -> Goaway {
-    let mut goaway = Goaway::default();
-    goaway.new_session_uri = uri.to_owned();
-    goaway.timeout = timeout;
-    goaway
+    Goaway {
+        new_session_uri: uri.to_owned(),
+        timeout,
+        ..Goaway::default()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -113,8 +113,7 @@ fn a_track_status_is_no_subscription(#[values(Draft18, Draft22)] version: Versio
 // PUBLISH_STATE_NOTIFY (9.10), which only draft 22 has
 
 fn notify(group: u64) -> Message {
-    let mut notify = PublishStateNotify::default();
-    notify.largest = Some(AbsoluteLocation::new(group, 0));
+    let notify = PublishStateNotify::default().with_largest(AbsoluteLocation::new(group, 0));
     Message::PublishStateNotify(notify)
 }
 

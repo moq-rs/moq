@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use moqt::proto::{
-    AbsoluteLocation, BeginSubgroupOptions, Extensions, Fetch, LocationFilter, ObjectHeader,
-    PropertyValue, PublishDone, PublishDoneStatusCode, PublishOk, PublishRequest, RangeFilter,
-    RangeFilterType, RequestUpdateOk, RequestUpdateParameters, SubgroupIdFormat, SubscribeOk,
-    SubscribeRequest, SubscribeTracks, SubscribeTracksOk, TrackItem, Version, encode_properties,
+    AbsoluteLocation, BeginSubgroupOptions, Extensions, Fetch, FetchParameters, LocationFilter,
+    ObjectHeader, PropertyValue, PublishDone, PublishDoneStatusCode, PublishOk, PublishRequest,
+    RangeFilter, RangeFilterType, RequestUpdateOk, RequestUpdateParameters, Setup,
+    SubgroupIdFormat, SubscribeOk, SubscribeParameters, SubscribeRequest, SubscribeTracks,
+    SubscribeTracksOk, SubscribeTracksParameters, TrackItem, Version, encode_properties,
 };
 use moqt::{Config, Error, MoQTSession, Request, TrackPublisher};
 use rstest::rstest;
@@ -43,9 +44,9 @@ async fn write_group(track: &mut TrackPublisher, group: u64) -> Result<(), Error
     let stream = track.begin_subgroup(group, SubgroupIdFormat::Zero, None, options);
     let mut stream = stream.await?;
     for id in 0..10 {
-        let mut header = ObjectHeader::new(group, id);
-        header.subgroup = Some(0);
-        header.extensions = with_property(KEY_FRAME, u64::from(id == 0));
+        let header = ObjectHeader::new(group, id)
+            .with_subgroup(0)
+            .with_extensions(with_property(KEY_FRAME, u64::from(id == 0)));
         let payload = Bytes::from(vec![id as u8; 3000]);
         stream.object(header, payload).await?;
     }
@@ -77,11 +78,12 @@ fn locations(received: &Collector) -> Vec<(u64, u64)> {
 #[test]
 fn a_subscription_with_range_filters() {
     with_sessions(&Options::new(Draft22), async |_, client, server| {
-        let mut request = SubscribeRequest::new(full_track_name("a"));
-        request.params.range_filters = vec![
-            RangeFilter::object_property(0, KEY_FRAME, [1..=1]).unwrap(),
-            RangeFilter::object_id(1, [4..=4, 6..=6]).unwrap(),
-        ];
+        let request = SubscribeRequest::new(full_track_name("a")).with_params(
+            SubscribeParameters::default().with_range_filters(vec![
+                RangeFilter::object_property(0, KEY_FRAME, [1..=1]).unwrap(),
+                RangeFilter::object_id(1, [4..=4, 6..=6]).unwrap(),
+            ]),
+        );
         let (subscription, mut track) =
             join(client.subscribe(request), accept_subscribe(server)).await;
         let mut subscription = subscription.unwrap();
@@ -98,8 +100,8 @@ fn a_subscription_with_range_filters() {
             while received.objects.len() < 3 {
                 received.take(subscription.next().await.unwrap().unwrap());
             }
-            let mut params = RequestUpdateParameters::default();
-            params.range_filters = vec![RangeFilter::object_id(1, [8..=u64::MAX]).unwrap()];
+            let params = RequestUpdateParameters::default()
+                .with_range_filters(vec![RangeFilter::object_id(1, [8..=u64::MAX]).unwrap()]);
             subscription.request_update(params).await.unwrap();
             while let Some(item) = subscription.next().await.unwrap() {
                 received.take(item);
@@ -127,9 +129,11 @@ fn a_fetch_and_a_fill_with_range_filters() {
             let runtime = simulation.runtime.clone();
             let serve = stock.clone().serve(Arc::new(runtime), server.clone());
             let ask = async {
-                let mut fetch = Fetch::new(full_track_name("a"));
-                fetch.params.filter = Some(LocationFilter::AbsoluteStart(at(1, 0)));
-                fetch.params.range_filters = vec![ids(7, 8)];
+                let fetch = Fetch::new(full_track_name("a")).with_params(
+                    FetchParameters::default()
+                        .with_filter(LocationFilter::AbsoluteStart(at(1, 0)))
+                        .with_range_filters(vec![ids(7, 8)]),
+                );
                 let mut fetch = client.fetch(fetch).unwrap();
                 let mut received = Collector::default();
                 while let Some(item) = fetch.next().await.unwrap() {
@@ -160,11 +164,12 @@ fn a_fetch_and_a_fill_with_range_filters() {
 #[test]
 fn tracks_that_do_not_pass() {
     with_sessions(&Options::new(Draft22), async |_, client, server| {
-        let mut request = SubscribeTracks::new(full_track_name("a").track_namespace);
-        request.params.range_filters = vec![
-            RangeFilter::track_property(0, LEVEL, [2..=3]).unwrap(),
-            ids(9, 9),
-        ];
+        let request = SubscribeTracks::new(full_track_name("a").track_namespace).with_params(
+            SubscribeTracksParameters::default().with_range_filters(vec![
+                RangeFilter::track_property(0, LEVEL, [2..=3]).unwrap(),
+                ids(9, 9),
+            ]),
+        );
         let accept = async {
             match server.next_request().await.unwrap() {
                 Some(Request::SubscribeTracks(request)) => {
@@ -176,8 +181,8 @@ fn tracks_that_do_not_pass() {
         let (tracks, _publisher) = join(client.subscribe_tracks(request), accept).await;
         let _tracks = tracks.unwrap();
         for level in 1..=4 {
-            let mut request = PublishRequest::new(full_track_name("a"));
-            request.extensions = with_property(LEVEL, level);
+            let request = PublishRequest::new(full_track_name("a"))
+                .with_extensions(with_property(LEVEL, level));
             if !(2..=3).contains(&level) {
                 let result = server.publish(request).await;
                 assert!(matches!(result, Err(Error::Api(_))), "{result:?}");
@@ -211,13 +216,12 @@ fn filters_that_the_peer_does_not_take(
     #[values(0, 1)] limit: u64,
 ) {
     let mut options = Options::new(version);
-    let mut config = Config::default();
-    config.setup.max_filter_ranges = Some(limit);
+    let config = Config::default().with_setup(Setup::default().with_max_filter_ranges(limit));
     options.server = config;
     with_sessions(&options, async |_, client, server| {
         let subscribe = |filters: &[RangeFilter]| {
-            let mut request = SubscribeRequest::new(full_track_name("a"));
-            request.params.range_filters = filters.to_vec();
+            let request = SubscribeRequest::new(full_track_name("a"))
+                .with_params(SubscribeParameters::default().with_range_filters(filters.to_vec()));
             client.subscribe(request)
         };
         let is_not_supported =

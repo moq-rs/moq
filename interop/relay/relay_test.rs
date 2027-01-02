@@ -16,14 +16,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use moqr::{CacheSettings, RelaySettings};
+use moqr::{CacheSettings, ForwarderSettings, RelaySettings};
 use moqt::proto::{
-    AbsoluteLocation, AuthToken, BeginSubgroupOptions, ControlMessage, Event, Fetch, FullTrackName,
-    Goaway, LocationFilter, ObjectHeader, PropertyValue, PublishDone, PublishDoneStatusCode,
-    PublishNamespace, PublishOk, PublishRequest, RangeFilter, ReceivedItem, RequestError,
-    RequestErrorCode, RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode,
-    SessionCloseErrorCode, SubgroupIdFormat, SubscribeNamespace, SubscribeOk, SubscribeRequest,
-    SubscribeTracks, TrackItem, TrackNamespace, TrackStatus, Version, encode_properties,
+    AbsoluteLocation, AuthToken, BeginSubgroupOptions, BufferingThresholds, ControlMessage, Event,
+    Fetch, FetchParameters, FullTrackName, Goaway, LocationFilter, MoQSettings, ObjectHeader,
+    PropertyValue, PublishDone, PublishDoneStatusCode, PublishNamespace, PublishOk, PublishRequest,
+    RangeFilter, ReceivedItem, RequestError, RequestErrorCode, RequestUpdateOk,
+    RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode, SubgroupIdFormat,
+    SubscribeNamespace, SubscribeOk, SubscribeParameters, SubscribeRequest, SubscribeTracks,
+    SubscribeTracksParameters, TrackItem, TrackNamespace, TrackStatus, Version, encode_properties,
 };
 use moqt::{
     Config, Error, MoQTSession, NamespaceEvent, PublishNamespaceHandle, Request, Runtime,
@@ -176,10 +177,8 @@ on_all_transports! {
 /// once, whatever the relay still has.
 async fn late_subscribers_miss_nothing(client: Kind, server: Kind) {
     with_versions(async |version| {
-        let mut settings = RelaySettings::default();
-        let mut cache = CacheSettings::default();
-        cache.max_cached_groups_per_track = 2;
-        settings.cache = Some(cache);
+        let cache = CacheSettings::default().with_max_cached_groups_per_track(2);
+        let settings = RelaySettings::default().with_cache(cache);
         let net = Net::with(client, server, settings, Config::default());
         let publisher = net.connect(version).await;
         let stock = Arc::new(Stock::default());
@@ -227,8 +226,8 @@ async fn late_subscribers_miss_nothing(client: Kind, server: Kind) {
 }
 
 async fn fetch(session: &MoQTSession, filter: LocationFilter) -> Collector {
-    let mut fetch = Fetch::new(full_track_name("a"));
-    fetch.params.filter = Some(filter);
+    let fetch = Fetch::new(full_track_name("a"))
+        .with_params(FetchParameters::default().with_filter(filter));
     let mut fetch = session.fetch(fetch).unwrap();
     let mut collector = Collector::default();
     while let Some(item) = fetch.next().await.unwrap() {
@@ -288,12 +287,10 @@ async fn next_publish(session: &MoQTSession) -> SubscriptionHandle {
 
 /// One group with one object.
 async fn publish_object(track: &mut TrackPublisher, group: u64, size: usize) -> Result<(), Error> {
-    let mut options = BeginSubgroupOptions::default();
-    options.begins_with_first_object = true;
+    let options = BeginSubgroupOptions::default().with_begins_with_first_object(true);
     let stream = track.begin_subgroup(group, SubgroupIdFormat::Zero, None, options);
     let mut stream = stream.await?;
-    let mut header = ObjectHeader::new(group, 0);
-    header.subgroup = Some(0);
+    let header = ObjectHeader::new(group, 0).with_subgroup(0);
     let payload = Bytes::from(vec![group as u8; size]);
     stream.object(header, payload).await?;
     stream.end_of_subgroup()
@@ -381,12 +378,14 @@ async fn each_subscriber_gets_what_passes_its_filters(client: Kind, server: Kind
             expected.retain(|at, _| (start..=end).contains(&at.object));
             assert_eq!(received.objects, expected);
 
-            let mut request = Fetch::new(full_track_name("a"));
-            request.params.filter = Some(LocationFilter::AbsoluteStartGroupEnd {
-                start: AbsoluteLocation::new(5, 0),
-                end_group: 6,
-            });
-            request.params.range_filters = filters;
+            let request = Fetch::new(full_track_name("a")).with_params(
+                FetchParameters::default()
+                    .with_filter(LocationFilter::AbsoluteStartGroupEnd {
+                        start: AbsoluteLocation::new(5, 0),
+                        end_group: 6,
+                    })
+                    .with_range_filters(filters),
+            );
             let mut fetch = session.fetch(request).unwrap();
             let mut received = Collector::default();
             while let Some(item) = fetch.next().await.unwrap() {
@@ -414,10 +413,11 @@ async fn only_tracks_that_pass_are_offered(client: Kind, server: Kind) {
     with_versions(async |version| {
         let net = Net::new(client, server);
         let subscriber = net.connect(Draft22).await;
-        let mut request = SubscribeTracks::new(live());
         let level = RangeFilter::track_property(0, LEVEL, [1..=1]).unwrap();
         let groups = RangeFilter::object_id(0, [0..=0]).unwrap();
-        request.params.range_filters = vec![level, groups];
+        let request = SubscribeTracks::new(live()).with_params(
+            SubscribeTracksParameters::default().with_range_filters(vec![level, groups]),
+        );
         let _tracks = subscriber.subscribe_tracks(request).await.unwrap();
         let publisher = net.connect(version).await;
         let mut others = Vec::new();
@@ -465,10 +465,12 @@ async fn a_slow_subscriber_does_not_delay_the_others(client: Kind, server: Kind)
     with_versions(async |version| {
         let slow_version = version;
         let fast_version = if version == Draft18 { Draft22 } else { Draft18 };
-        let mut settings = RelaySettings::default();
-        settings.forwarder.max_bytes = MAX_BYTES;
-        let mut config = Config::default();
-        config.settings.buffering_thresholds.per_session_send = 100_000;
+        let settings = RelaySettings::default()
+            .with_forwarder(ForwarderSettings::default().with_max_bytes(MAX_BYTES));
+        let config =
+            Config::default().with_settings(MoQSettings::default().with_buffering_thresholds(
+                BufferingThresholds::default().with_per_session_send(100_000),
+            ));
         let net = Net::with(client, server, settings, config);
         let publisher = net.connect(version).await;
         let _namespace = publish_live(&publisher).await;
@@ -492,8 +494,7 @@ async fn a_slow_subscriber_does_not_delay_the_others(client: Kind, server: Kind)
             let stream = track.begin_subgroup(group, SubgroupIdFormat::Zero, None, options);
             let mut stream = stream.await.unwrap();
             for id in 0..if group < GROUPS { OBJECTS } else { 1 } {
-                let mut header = ObjectHeader::new(group, id);
-                header.subgroup = Some(0);
+                let header = ObjectHeader::new(group, id).with_subgroup(0);
                 let payload = Bytes::from(vec![id as u8; SIZE]);
                 stream.object(header, payload.clone()).await.unwrap();
                 loop {
@@ -725,8 +726,9 @@ async fn a_subscriber_waits_for_its_publisher(client: Kind, server: Kind) {
     with_versions(async |version| {
         let net = Net::new(client, server);
         let subscriber = net.connect(Draft22).await;
-        let mut request = SubscribeRequest::new(full_track_name("a"));
-        request.params.rendezvous_timeout = Some(Duration::from_millis(50));
+        let mut request = SubscribeRequest::new(full_track_name("a")).with_params(
+            SubscribeParameters::default().with_rendezvous_timeout(Duration::from_millis(50)),
+        );
         match subscriber.subscribe(request.clone()).await {
             Err(Error::Request(error)) => assert_eq!(error.error_code, RequestErrorCode::TIMEOUT),
             other => panic!("{other:?}"),
@@ -917,8 +919,8 @@ async fn the_program_says_who_may_do_what(client: Kind, server: Kind) {
         };
         assert_eq!(object.payload, "hello");
         // A refused update ends its subscription, and the relay learns of that.
-        let mut params = RequestUpdateParameters::default();
-        params.priority = Some(1);
+        let params = RequestUpdateParameters::default()
+        .with_priority(1);
         refused(subscription.request_update(params).await, "no priorities");
         let received = collect(&mut subscription).await.unwrap();
         let is_failed = |item: &TrackItem| matches!(item, TrackItem::PublishDone(done) if done.status_code == PublishDoneStatusCode::UPDATE_FAILED);
@@ -943,8 +945,7 @@ async fn everybody_hears_a_goaway(client: Kind, server: Kind) {
             let request = SubscribeNamespace::new(live());
             drop(session.subscribe_namespace(request).await.unwrap());
         }
-        let mut goaway = Goaway::default();
-        goaway.timeout = Some(SECOND);
+        let goaway = Goaway::default().with_timeout(SECOND);
         net.relay.goaway(&goaway);
         for session in sessions {
             match session.next_event().await.unwrap() {

@@ -183,8 +183,8 @@ pub(super) fn vectors(version: Version) -> Vec<Vector> {
             "03 03 05 06",
         ),
     ] {
-        let mut subscribe = SubscribeRequest::new(track());
-        subscribe.params.filter = Some(filter);
+        let subscribe = SubscribeRequest::new(track())
+            .with_params(SubscribeParameters::default().with_filter(filter));
         let request_id = 0;
         let body = format!("00  02 01 'a 01 'b  01 'v  01 21 {}", pick(at_22, at_18));
         add(
@@ -282,11 +282,12 @@ pub(super) fn vectors(version: Version) -> Vec<Vector> {
         );
     }
 
-    let mut fetch = Fetch::new(track());
-    fetch.params.filter = Some(LocationFilter::AbsoluteRange {
-        start: at(1, 2),
-        end: at(4, 9),
-    });
+    let mut fetch = Fetch::new(track()).with_params(FetchParameters::default().with_filter(
+        LocationFilter::AbsoluteRange {
+            start: at(1, 2),
+            end: at(4, 9),
+        },
+    ));
     if v22 {
         let filter = RangeFilter::new(RangeFilterType::ObjectProperty, hex("00 3C 05"));
         fetch.params.range_filters = vec![filter];
@@ -327,8 +328,7 @@ pub(super) fn vectors(version: Version) -> Vec<Vector> {
             );
         }
     }
-    let mut fetch_ok = FetchOk::new(at(4, 9), true);
-    fetch_ok.extensions = hex("04 83E8");
+    let fetch_ok = FetchOk::new(at(4, 9), true).with_extensions(hex("04 83E8"));
     add(
         on(FrameType::Fetch),
         Frame::FetchOk(fetch_ok),
@@ -399,8 +399,8 @@ pub(super) fn vectors(version: Version) -> Vec<Vector> {
         0x07,
         "00",
     );
-    let mut subscribe_tracks = SubscribeTracks::new(TrackNamespace::new(["a"]));
-    subscribe_tracks.params.forward = Some(false);
+    let mut subscribe_tracks = SubscribeTracks::new(TrackNamespace::new(["a"]))
+        .with_params(SubscribeTracksParameters::default().with_forward(false));
     if v22 {
         subscribe_tracks.params.group_order = Some(GroupOrder::NewestFirst);
         let filter = RangeFilter::new(RangeFilterType::TrackProperty, "");
@@ -959,10 +959,10 @@ fn what_a_version_cannot_say_is_refused() {
     };
     let relative = subscribe(&|p| p.filter = Some(LocationFilter::RelativeStart(2)));
     let fill = subscribe(&|p| p.fill = Some(FillParameters::default()));
-    let mut fetch = Fetch::new(track());
-    fetch.params.filter = Some(LocationFilter::RelativeStart(2));
-    let mut publish = PublishRequest::new(track());
-    publish.params.priority = Some(1);
+    let fetch = Fetch::new(track())
+        .with_params(FetchParameters::default().with_filter(LocationFilter::RelativeStart(2)));
+    let publish =
+        PublishRequest::new(track()).with_params(PublishParameters::default().with_priority(1));
     for frame in [
         relative,
         fill,
@@ -1030,8 +1030,9 @@ fn what_a_version_cannot_say_is_refused() {
 #[test]
 fn durations_round_up() {
     // Half a millisecond is not 0, which would mean "no timeout".
-    let mut subscribe = SubscribeRequest::new(track());
-    subscribe.params.object_delivery_timeout = Some(Duration::from_micros(500));
+    let subscribe = SubscribeRequest::new(track()).with_params(
+        SubscribeParameters::default().with_object_delivery_timeout(Duration::from_micros(500)),
+    );
     let mut buf = BytesMut::new();
     let frame = Frame::Subscribe {
         request_id: 0,

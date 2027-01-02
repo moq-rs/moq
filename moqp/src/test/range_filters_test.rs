@@ -25,9 +25,7 @@ fn properties(properties: &[(u64, u64)]) -> Extensions {
 }
 
 fn object(id: u64) -> ObjectHeader {
-    let mut header = ObjectHeader::new(7, id);
-    header.subgroup = Some(0);
-    header
+    ObjectHeader::new(7, id).with_subgroup(0)
 }
 
 fn with_properties(values: &[(u64, u64)]) -> ObjectHeader {

@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use moqt::mode::Endpoint;
 use moqt::proto::{
-    AbsoluteLocation, BeginSubgroupOptions, Fetch, FullTrackName, LocationFilter, ObjectHeader,
-    PublishDone, PublishDoneStatusCode, SessionCloseErrorCode, SubgroupIdFormat, SubscribeOk,
-    SubscribeRequest, TrackItem, TrackNamespace, TrackStatus, Version,
+    AbsoluteLocation, BeginSubgroupOptions, Fetch, FetchParameters, FullTrackName, LocationFilter,
+    ObjectHeader, PublishDone, PublishDoneStatusCode, SessionCloseErrorCode, SubgroupIdFormat,
+    SubscribeOk, SubscribeParameters, SubscribeRequest, TrackItem, TrackNamespace, TrackStatus,
+    Version,
 };
 use moqt::udp::{EcnCodepoint, RecvMeta, Transmit};
 use moqt::{
@@ -84,8 +85,7 @@ async fn serve_track(
         // A late one does not hold up the next one.
         objects.spawn(async move {
             let mut stream = stream;
-            let mut header = ObjectHeader::new(group, 0);
-            header.subgroup = Some(0);
+            let header = ObjectHeader::new(group, 0).with_subgroup(0);
             let mut payload = BytesMut::from(&group.to_be_bytes()[..]);
             payload.put_bytes(7, track.size - 8);
             stream.object(header, payload.freeze()).await?;
@@ -108,8 +108,8 @@ async fn begin(track: &mut TrackPublisher, group: u64) -> Result<moqt::StreamPub
 /// How long after the first object of the track could be made each object has arrived.
 async fn subscribe(session: MoQTSession, track: Track) -> Result<Vec<Duration>, Error> {
     let start = Instant::now();
-    let mut request = SubscribeRequest::new(full_track_name(track.name));
-    request.params.priority = Some(track.priority);
+    let request = SubscribeRequest::new(full_track_name(track.name))
+        .with_params(SubscribeParameters::default().with_priority(track.priority));
     let mut subscription = session.subscribe(request).await?;
     let mut arrivals = Vec::new();
     let mut objects: HashMap<_, BytesMut> = HashMap::new();
@@ -313,11 +313,12 @@ async fn objects_that_were_published_before(client: Kind, server: Kind) {
             };
             assert!(largest.object <= 9);
             for group in 0..9 {
-                let mut fetch = Fetch::new(full_track_name("a"));
-                fetch.params.filter = Some(LocationFilter::AbsoluteStartGroupEnd {
-                    start: AbsoluteLocation::new(group, 0),
-                    end_group: group,
-                });
+                let fetch = Fetch::new(full_track_name("a")).with_params(
+                    FetchParameters::default().with_filter(LocationFilter::AbsoluteStartGroupEnd {
+                        start: AbsoluteLocation::new(group, 0),
+                        end_group: group,
+                    }),
+                );
                 let mut fetch = session.fetch(fetch).unwrap();
                 fetches.spawn(async move {
                     let mut collector = Collector::default();
@@ -714,8 +715,7 @@ async fn nothing_is_lost_at_the_end_with_a_large_window() {
                 let options = BeginSubgroupOptions::default();
                 let stream = track.begin_subgroup(0, SubgroupIdFormat::Zero, None, options);
                 let mut stream = stream.await.unwrap();
-                let mut header = ObjectHeader::new(0, 0);
-                header.subgroup = Some(0);
+                let header = ObjectHeader::new(0, 0).with_subgroup(0);
                 let payload = Bytes::from(vec![7; SIZE]);
                 stream.object(header, payload).await.unwrap();
                 stream.end_of_subgroup().unwrap();

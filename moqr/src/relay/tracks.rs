@@ -8,8 +8,8 @@ use moqp::{
     AbsoluteLocation, DataStreamId, Error, Extensions, FillParameters, FlowControlState,
     FullTrackName, GroupOrder, LocationFilter, MoQPublishError, ObjectHeader, PublishDone,
     PublishDoneStatusCode, PublishOk, PublishRequest, RequestError, RequestId, RequestUpdateOk,
-    RequestUpdateParameters, SubscribeOk, SubscribeRange, SubscribeRequest, TrackConsumer,
-    TrackItem, TrackNamespace, TrackProperties,
+    RequestUpdateParameters, SubscribeOk, SubscribeParameters, SubscribeRange, SubscribeRequest,
+    TrackConsumer, TrackItem, TrackNamespace, TrackProperties,
 };
 
 use super::{RequestKey, SessionId, TrackId};
@@ -577,8 +577,8 @@ impl Track {
 
     /// Our SUBSCRIBE, for all who want the track now.
     pub(super) fn subscribe_request(&self) -> SubscribeRequest {
-        let mut request = SubscribeRequest::new(self.name.clone());
-        request.params.filter = Some(LocationFilter::NextObject);
+        let mut request = SubscribeRequest::new(self.name.clone())
+            .with_params(SubscribeParameters::default().with_filter(LocationFilter::NextObject));
         if !self.is_wanted() {
             request.params.forward = Some(false);
         }

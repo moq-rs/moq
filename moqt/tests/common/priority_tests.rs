@@ -137,8 +137,7 @@ fn an_update_changes_the_priority(#[values(Draft18, Draft22)] version: Version) 
     ];
     let show = Show::begin(&options, &tracks, 16 * SECOND);
     show.play_until(4 * SECOND - ms(500));
-    let mut params = RequestUpdateParameters::default();
-    params.priority = Some(250);
+    let params = RequestUpdateParameters::default().with_priority(250);
     show.update("a", params);
     show.play();
     let report = show.finish();

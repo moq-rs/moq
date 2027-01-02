@@ -70,16 +70,17 @@ struct Args {
 
 impl Args {
     fn settings(&self) -> RelaySettings {
-        let mut cache = CacheSettings::default();
-        cache.max_cached_tracks = self.max_cached_tracks;
-        cache.max_cached_groups_per_track = self.max_cached_groups_per_track;
-        let mut settings = RelaySettings::default();
-        settings.cache = self.enable_cache.then_some(cache);
-        settings.publisher_policy = match self.publisher_policy {
+        let cache = CacheSettings::default()
+            .with_max_cached_tracks(self.max_cached_tracks)
+            .with_max_cached_groups_per_track(self.max_cached_groups_per_track);
+        let publisher_policy = match self.publisher_policy {
             Policy::LastWins => PublisherPolicy::LastWins,
             Policy::FirstWins => PublisherPolicy::FirstWins,
         };
-        settings.allowed_namespace_prefix = TrackNamespace::new(self.allowed_ns.clone());
+        let mut settings = RelaySettings::default()
+            .with_publisher_policy(publisher_policy)
+            .with_allowed_namespace_prefix(TrackNamespace::new(self.allowed_ns.clone()));
+        settings.cache = self.enable_cache.then_some(cache);
         settings
     }
 

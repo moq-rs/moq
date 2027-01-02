@@ -233,8 +233,7 @@ async fn relay(transport: QuinnTransport, version: Version) {
     next_object(&mut subscription).await;
     let second = next_object(&mut subscription).await;
 
-    let mut params = RequestUpdateParameters::default();
-    params.forward = Some(false);
+    let params = RequestUpdateParameters::default().with_forward(false);
     let ok = subscription.request_update(params).await.unwrap();
     // Two more would come. What the date server had sent until then may be under way:
     // when a minute begins, that is more than one object.

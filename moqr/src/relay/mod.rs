@@ -124,6 +124,60 @@ impl Default for RelaySettings {
     }
 }
 
+impl RelaySettings {
+    /// Sets [`cache`](Self::cache).
+    #[must_use]
+    pub fn with_cache(mut self, cache: CacheSettings) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    /// Sets [`forwarder`](Self::forwarder).
+    #[must_use]
+    pub fn with_forwarder(mut self, forwarder: ForwarderSettings) -> Self {
+        self.forwarder = forwarder;
+        self
+    }
+
+    /// Sets [`allowed_namespace_prefix`](Self::allowed_namespace_prefix).
+    #[must_use]
+    pub fn with_allowed_namespace_prefix(
+        mut self,
+        allowed_namespace_prefix: TrackNamespace,
+    ) -> Self {
+        self.allowed_namespace_prefix = allowed_namespace_prefix;
+        self
+    }
+
+    /// Sets [`publisher_policy`](Self::publisher_policy).
+    #[must_use]
+    pub fn with_publisher_policy(mut self, publisher_policy: PublisherPolicy) -> Self {
+        self.publisher_policy = publisher_policy;
+        self
+    }
+
+    /// Sets [`max_rendezvous_timeout`](Self::max_rendezvous_timeout).
+    #[must_use]
+    pub fn with_max_rendezvous_timeout(mut self, max_rendezvous_timeout: Duration) -> Self {
+        self.max_rendezvous_timeout = max_rendezvous_timeout;
+        self
+    }
+
+    /// Sets [`max_fetch_bytes`](Self::max_fetch_bytes).
+    #[must_use]
+    pub fn with_max_fetch_bytes(mut self, max_fetch_bytes: usize) -> Self {
+        self.max_fetch_bytes = max_fetch_bytes;
+        self
+    }
+
+    /// Sets [`max_tracks_filter_ranges`](Self::max_tracks_filter_ranges).
+    #[must_use]
+    pub fn with_max_tracks_filter_ranges(mut self, max_tracks_filter_ranges: usize) -> Self {
+        self.max_tracks_filter_ranges = max_tracks_filter_ranges;
+        self
+    }
+}
+
 /// Who has a track when a PUBLISH comes and another session publishes the same track already
 /// (section 7.3).
 ///

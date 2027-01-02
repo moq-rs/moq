@@ -12,8 +12,8 @@ use sansio::Protocol;
 
 use super::relay_net::{Net, waiting_bytes};
 use crate::{
-    CacheSettings, MoQRelay, PublisherPolicy, RelayAction, RelayBacklog, RelaySettings, SessionId,
-    SessionMessage,
+    CacheSettings, ForwarderSettings, MoQRelay, PublisherPolicy, RelayAction, RelayBacklog,
+    RelaySettings, SessionId, SessionMessage,
 };
 
 const TRACK_ENDED: PublishDoneStatusCode = PublishDoneStatusCode::TRACK_ENDED;
@@ -38,9 +38,8 @@ fn name(track: &str) -> FullTrackName {
 }
 
 fn subscribe(track: &str) -> SubscribeRequest {
-    let mut request = SubscribeRequest::new(name(track));
-    request.params.filter = Some(LocationFilter::NextObject);
-    request
+    SubscribeRequest::new(name(track))
+        .with_params(SubscribeParameters::default().with_filter(LocationFilter::NextObject))
 }
 
 fn paused(track: &str) -> SubscribeRequest {
@@ -50,8 +49,8 @@ fn paused(track: &str) -> SubscribeRequest {
 }
 
 fn fetch(track: &str, filter: LocationFilter) -> M {
-    let mut request = Fetch::new(name(track));
-    request.params.filter = Some(filter);
+    let request =
+        Fetch::new(name(track)).with_params(FetchParameters::default().with_filter(filter));
     M::Fetch(request)
 }
 
@@ -60,15 +59,11 @@ fn objects(start: AbsoluteLocation, end: AbsoluteLocation) -> LocationFilter {
 }
 
 fn forward(forward: bool) -> RequestUpdateParameters {
-    let mut params = RequestUpdateParameters::default();
-    params.forward = Some(forward);
-    params
+    RequestUpdateParameters::default().with_forward(forward)
 }
 
 fn new_group(group: u64) -> RequestUpdateParameters {
-    let mut params = RequestUpdateParameters::default();
-    params.new_group_request = Some(group);
-    params
+    RequestUpdateParameters::default().with_new_group_request(group)
 }
 
 fn subscribe_ok(largest: Option<AbsoluteLocation>) -> M {
@@ -343,8 +338,7 @@ fn settings_of_one_subscriber_are_not_for_the_publisher(
     request.params.subgroup_delivery_timeout = Some(ms(200));
     net.request(subscriber, M::Subscribe(request));
     let (_, request) = net.incoming_subscribe(publisher);
-    let mut expected = SubscribeParameters::default();
-    expected.filter = Some(LocationFilter::NextObject);
+    let expected = SubscribeParameters::default().with_filter(LocationFilter::NextObject);
     assert_eq!(request.params, expected);
     net.finish();
 }
@@ -357,8 +351,7 @@ fn a_mandatory_property_that_the_relay_does_not_know(#[values(Draft18, Draft22)]
     let subscriber = net.connect(version);
     net.request(subscriber, M::Subscribe(subscribe("a/t")));
     let (track, _) = net.incoming_subscribe(publisher);
-    let mut ok = SubscribeOk::default();
-    ok.extensions = properties(0x4000, 1);
+    let ok = SubscribeOk::default().with_extensions(properties(0x4000, 1));
     net.send(publisher, track, M::SubscribeOk(ok));
     let expected = RequestErrorCode::UNSUPPORTED_EXTENSION;
     assert_eq!(net.error(subscriber), expected);
@@ -369,14 +362,12 @@ fn a_mandatory_property_that_the_relay_does_not_know(#[values(Draft18, Draft22)]
         fetch("a/t", LocationFilter::AbsoluteStart(at(0, 0))),
     );
     let (id, _) = net.incoming_fetch(publisher);
-    let mut ok = FetchOk::new(at(0, 1), false);
-    ok.extensions = properties(0x4000, 1);
+    let ok = FetchOk::new(at(0, 1), false).with_extensions(properties(0x4000, 1));
     net.send(publisher, id, M::FetchOk(ok));
     assert_eq!(net.error(subscriber), expected);
     assert!(net.is_cancelled(publisher, id));
 
-    let mut publish = PublishRequest::new(name("a/u"));
-    publish.extensions = properties(0x4000, 1);
+    let publish = PublishRequest::new(name("a/u")).with_extensions(properties(0x4000, 1));
     net.request(publisher, M::Publish(publish));
     assert_eq!(net.error(publisher), expected);
     assert_eq!(net.relay.num_tracks(), 0);
@@ -463,8 +454,7 @@ fn a_track_that_nobody_wants_now_is_paused(
         panic!("no update");
     };
     assert_eq!(request.params, forward(true));
-    let mut ok = RequestUpdateOk::default();
-    ok.largest = Some(at(7, 7));
+    let ok = RequestUpdateOk::default().with_largest(at(7, 7));
     net.send(publisher, resume, M::RequestUpdateOk(ok.clone()));
     assert_eq!(net.message(second), (update, M::RequestUpdateOk(ok)));
     assert_eq!(net.subscribe_ok(third, three).largest, Some(at(7, 7)));
@@ -503,9 +493,9 @@ fn requests_for_a_new_group_go_to_the_publisher_once() {
     // The first one was alone then.
     let (track, request) = net.incoming_subscribe(publisher);
     assert_eq!(request.params.new_group_request, Some(2));
-    let mut ok = SubscribeOk::default();
-    ok.largest = Some(at(1, 0));
-    ok.extensions = properties(property::DYNAMIC_GROUPS, 1);
+    let ok = SubscribeOk::default()
+        .with_largest(at(1, 0))
+        .with_extensions(properties(property::DYNAMIC_GROUPS, 1));
     net.send(publisher, track, M::SubscribeOk(ok));
     assert_eq!(net.incoming_update(publisher).params, new_group(5));
     let (link, id) = links[0];
@@ -526,9 +516,9 @@ fn properties_of_the_track_can_be_left_out() {
     let mut net = Net::new();
     let extensions = properties(property::MAX_CACHE_DURATION, 60_000);
     let publisher = net.connect(Draft22);
-    let mut publish = PublishRequest::new(name("a/t"));
-    publish.extensions = extensions.clone();
-    publish.largest = Some(at(0, 0));
+    let publish = PublishRequest::new(name("a/t"))
+        .with_extensions(extensions.clone())
+        .with_largest(at(0, 0));
     let track = net.published_as(publisher, publish);
     // Somebody who keeps the publisher awake.
     let link = net.connect(Draft22);
@@ -736,8 +726,7 @@ fn a_published_track_goes_to_whoever_wants_it(
     let publisher = net.connect(publisher);
     net.subscribe_tracks(publisher, "a");
     net.messages(publisher);
-    let mut publish = PublishRequest::new(name("a/t"));
-    publish.largest = Some(at(1, 1));
+    let publish = PublishRequest::new(name("a/t")).with_largest(at(1, 1));
     let track = net.published_as(publisher, publish);
     let (one, request) = net.incoming_publish(early);
     assert_eq!(request.full_track_name, name("a/t"));
@@ -866,8 +855,8 @@ fn a_subscriber_can_decline_an_offer() {
 fn offers_may_be_paused() {
     let mut net = Net::new();
     let subscriber = net.connect(Draft22);
-    let mut request = SubscribeTracks::new(namespace("a"));
-    request.params.forward = Some(false);
+    let request = SubscribeTracks::new(namespace("a"))
+        .with_params(SubscribeTracksParameters::default().with_forward(false));
     let all = net.request(subscriber, M::SubscribeTracks(request));
     let publisher = net.connect(Draft18);
     let track = net.request(publisher, M::Publish(PublishRequest::new(name("a/t"))));
@@ -903,8 +892,7 @@ fn a_new_prefix_brings_only_new_tracks() {
         net.incoming_publish(subscriber).1.full_track_name,
         name("a/b/t")
     );
-    let mut params = RequestUpdateParameters::default();
-    params.track_namespace_prefix = Some(namespace("a"));
+    let params = RequestUpdateParameters::default().with_track_namespace_prefix(namespace("a"));
     net.update(subscriber, tracks, params);
     // The publisher has to send again before the relay can tell where the track is.
     net.answer_updates(publisher);
@@ -1089,8 +1077,8 @@ fn namespaces_come_and_go(#[values(Draft18, Draft22)] version: Version) {
     net.cancel(two, twice);
     assert_eq!(suffixes(&net.messages(watcher)), ["-b"]);
 
-    let mut params = RequestUpdateParameters::default();
-    params.track_namespace_prefix = Some(namespace("a/e"));
+    let mut params =
+        RequestUpdateParameters::default().with_track_namespace_prefix(namespace("a/e"));
     net.update(watcher, watch, params.clone());
     assert_eq!(net.messages(watcher).len(), 1);
     net.publish_namespace(two, "a/e/f");
@@ -1155,8 +1143,7 @@ fn the_status_of_a_track_comes_from_its_publisher(#[values(Draft18, Draft22)] ve
     let (request, M::TrackStatus(_)) = net.message(publisher) else {
         panic!("no request");
     };
-    let mut ok = TrackStatusOk::default();
-    ok.largest = Some(at(4, 2));
+    let ok = TrackStatusOk::default().with_largest(at(4, 2));
     net.send(publisher, request, M::TrackStatusOk(ok.clone()));
     assert_eq!(net.message(subscriber), (one, M::TrackStatusOk(ok)));
     net.request(subscriber, status("a/t"));
@@ -1252,9 +1239,11 @@ fn a_fetch_is_served_from_the_cache(
     let (publisher, track, subscriber, _) = net.pair(Draft22, version);
     net.group(publisher, track, 0, &["a", "b"]);
     net.group(publisher, track, 1, &["c", "d"]);
-    let mut request = Fetch::new(name("a/t"));
-    request.params.filter = Some(LocationFilter::None);
-    request.params.group_order = Some(order);
+    let request = Fetch::new(name("a/t")).with_params(
+        FetchParameters::default()
+            .with_filter(LocationFilter::None)
+            .with_group_order(order),
+    );
     let one = net.request(subscriber, M::Fetch(request));
     let (_, M::FetchOk(ok)) = net.message(subscriber) else {
         panic!("no answer");
@@ -1352,8 +1341,7 @@ fn a_fetch_works_without_a_subscription(
     if let M::TrackStatus(_) = message {
         // Draft 18 has no FETCH from the end.
         assert_eq!(filter, LocationFilter::RelativeStart(2));
-        let mut ok = TrackStatusOk::default();
-        ok.largest = Some(largest);
+        let ok = TrackStatusOk::default().with_largest(largest);
         net.send(publisher, id, M::TrackStatusOk(ok));
         (id, message) = net.message(publisher);
     }
@@ -1438,9 +1426,11 @@ fn a_fetch_does_not_wait_for_ever(#[case] version: Version, #[case] hole: &str) 
     net.group(publisher, track, 1, &["a"]);
     net.group(publisher, track, 3, &["b"]);
     let with_timeout = |start, timeout| {
-        let mut request = Fetch::new(name("a/t"));
-        request.params.filter = Some(LocationFilter::AbsoluteStart(start));
-        request.params.fill_timeout = Some(ms(timeout));
+        let request = Fetch::new(name("a/t")).with_params(
+            FetchParameters::default()
+                .with_filter(LocationFilter::AbsoluteStart(start))
+                .with_fill_timeout(ms(timeout)),
+        );
         M::Fetch(request)
     };
     let one = net.request(subscriber, with_timeout(at(1, 0), 100));
@@ -1459,8 +1449,8 @@ fn a_fetch_does_not_wait_for_ever(#[case] version: Version, #[case] hole: &str) 
     assert!(net.is_quiet(publisher));
     // Nobody knows how much there is.
     net.messages(subscriber);
-    let mut request = Fetch::new(name("a/u"));
-    request.params.fill_timeout = Some(ms(100));
+    let request =
+        Fetch::new(name("a/u")).with_params(FetchParameters::default().with_fill_timeout(ms(100)));
     net.request(subscriber, M::Fetch(request));
     net.wait(ms(100));
     assert_eq!(net.error(subscriber), RequestErrorCode::TIMEOUT);
@@ -1474,8 +1464,7 @@ fn a_fetch_waits_for_an_object_that_is_coming() {
     let (publisher, track, subscriber, _) = net.pair(Draft22, Draft22);
     net.begin(publisher, track, S, 0);
     net.object(publisher, track, S, 0, 0, "a");
-    let mut header = ObjectHeader::new(0, 1);
-    header.subgroup = Some(0);
+    let header = ObjectHeader::new(0, 1).with_subgroup(0);
     let begin = TrackItem::BeginObject {
         data_stream_id: S,
         header,
@@ -1499,18 +1488,16 @@ fn a_fetch_waits_for_an_object_that_is_coming() {
 /// a FETCH waited for them instead, it would get them only when the whole track has gone on.
 #[test]
 fn a_fetch_does_not_wait_for_an_object_that_is_not_cached() {
-    let mut cache = CacheSettings::default();
-    // Each object counts with 256 bytes before its first byte has come.
-    cache.max_cached_bytes = 1000;
-    let mut settings = RelaySettings::default();
-    settings.cache = Some(cache);
+    let cache = CacheSettings::default()
+        // Each object counts with 256 bytes before its first byte has come.
+        .with_max_cached_bytes(1000);
+    let settings = RelaySettings::default().with_cache(cache);
     let mut net = Net::with(settings);
     let (publisher, track, subscriber, live) = net.pair(Draft22, Draft22);
     for group in 0..5 {
         let stream = DataStreamId::new(group);
         net.begin(publisher, track, stream, group);
-        let mut header = ObjectHeader::new(group, 0);
-        header.subgroup = Some(0);
+        let header = ObjectHeader::new(group, 0).with_subgroup(0);
         let begin = TrackItem::BeginObject {
             data_stream_id: stream,
             header,
@@ -1574,8 +1561,7 @@ fn a_fill_brings_what_is_there_already(
     net.object(publisher, track, S, 1, 0, "b");
     let subscriber = net.connect(subscriber);
     let mut request = subscribe("a/t");
-    let mut fill = FillParameters::default();
-    fill.filter = Some(LocationFilter::RelativeStart(1));
+    let fill = FillParameters::default().with_filter(LocationFilter::RelativeStart(1));
     request.params.fill = Some(fill);
     let one = net.request(subscriber, M::Subscribe(request));
     net.object(publisher, track, S, 1, 1, "c");
@@ -1585,8 +1571,7 @@ fn a_fill_brings_what_is_there_already(
     assert!(net.is_quiet(publisher));
     // The end of the track comes behind the fill.
     let mut late = subscribe("a/t");
-    let mut fill = FillParameters::default();
-    fill.filter = Some(LocationFilter::None);
+    let fill = FillParameters::default().with_filter(LocationFilter::None);
     late.params.fill = Some(fill);
     let link = net.connect(Draft22);
     net.stall(link, true);
@@ -1609,8 +1594,7 @@ fn a_fill_that_fails_is_reset() {
     let publisher = net.publisher(Draft22, "a");
     let subscriber = net.connect(Draft22);
     let mut request = subscribe("a/t");
-    let mut fill = FillParameters::default();
-    fill.filter = Some(LocationFilter::None);
+    let mut fill = FillParameters::default().with_filter(LocationFilter::None);
     request.params.fill = Some(fill.clone());
     let one = net.request(subscriber, M::Subscribe(request));
     let (track, request) = net.incoming_subscribe(publisher);
@@ -1645,8 +1629,8 @@ fn without_a_cache_every_fetch_goes_to_the_publisher() {
     let (publisher, track, subscriber, _) = net.pair(Draft22, Draft22);
     net.group(publisher, track, 0, &["a"]);
     for order in [GroupOrder::OldestFirst, GroupOrder::NewestFirst] {
-        let mut request = Fetch::new(name("a/t"));
-        request.params.group_order = Some(order);
+        let request =
+            Fetch::new(name("a/t")).with_params(FetchParameters::default().with_group_order(order));
         let one = net.request(subscriber, M::Fetch(request));
         let (id, _) = net.incoming_fetch(publisher);
         net.answer_fetch(publisher, id, at(0, 0), &[(0, 0)]);
@@ -1671,10 +1655,10 @@ fn a_malformed_track_ends_for_everybody(#[values(Draft18, Draft22)] version: Ver
     );
     net.begin(publisher, track, S, 1);
     net.object(publisher, track, S, 1, 0, "b");
-    let mut header = ObjectHeader::new(1, 1);
-    header.subgroup = Some(0);
-    // It covers an object that is there.
-    header.extensions = properties(property::PRIOR_OBJECT_ID_GAP, 1);
+    let header = ObjectHeader::new(1, 1)
+        .with_subgroup(0)
+        // It covers an object that is there.
+        .with_extensions(properties(property::PRIOR_OBJECT_ID_GAP, 1));
     net.object_with(publisher, track, S, header, "");
     assert!(net.is_cancelled(publisher, track));
     assert_eq!(net.received(subscriber, two), ["fetch: 0.0=a end"]);
@@ -1693,13 +1677,13 @@ fn a_malformed_track_ends_for_everybody(#[values(Draft18, Draft22)] version: Ver
 /// The subscriber that does not read costs a limited amount, and nobody else notices.
 #[rstest]
 fn a_slow_subscriber_does_not_hold_up_the_others(#[values(Draft18, Draft22)] version: Version) {
-    let mut settings = RelaySettings::default();
-    settings.forwarder.max_bytes = 100_000;
-    settings.cache = Some(CacheSettings::default());
+    let settings = RelaySettings::default()
+        .with_forwarder(ForwarderSettings::default().with_max_bytes(100_000))
+        .with_cache(CacheSettings::default());
     let mut net = Net::with(settings);
     let (publisher, track, fast, one) = net.pair(Draft22, version);
-    let mut limits = MoQSettings::default();
-    limits.buffering_thresholds.per_session_send = 50_000;
+    let limits = MoQSettings::default()
+        .with_buffering_thresholds(BufferingThresholds::default().with_per_session_send(50_000));
     let slow = net.connect_with(version, limits);
     let (two, _) = net.subscribed(slow, subscribe("a/t"));
     net.stall(slow, true);
@@ -2293,8 +2277,8 @@ fn held_data_keeps_to_its_limit(
     #[case] has_stream: &[bool],
 ) {
     const SIZE: usize = 1_000;
-    let mut settings = RelaySettings::default();
-    settings.forwarder.max_datagrams = 10_000;
+    let settings = RelaySettings::default()
+        .with_forwarder(ForwarderSettings::default().with_max_datagrams(10_000));
     let mut net = Net::with(settings);
     let (publisher, track, subscriber, one) = net.pair(version, version);
     net.update(subscriber, one, forward(false));
@@ -2361,22 +2345,19 @@ fn level(level: u64) -> RangeFilter {
 }
 
 fn with_filters(filters: &[RangeFilter]) -> RequestUpdateParameters {
-    let mut params = RequestUpdateParameters::default();
-    params.range_filters = filters.to_vec();
-    params
+    RequestUpdateParameters::default().with_range_filters(filters.to_vec())
 }
 
 impl Net {
     fn subscribe_filtered_tracks(&mut self, link: usize, filters: &[RangeFilter]) -> RequestId {
-        let mut request = SubscribeTracks::new(namespace("a"));
-        request.params.range_filters = filters.to_vec();
+        let request = SubscribeTracks::new(namespace("a"))
+            .with_params(SubscribeTracksParameters::default().with_range_filters(filters.to_vec()));
         self.request(link, M::SubscribeTracks(request))
     }
 
     #[track_caller]
     fn published_with_level(&mut self, link: usize, track: &str, value: u64) -> RequestId {
-        let mut request = PublishRequest::new(name(track));
-        request.extensions = properties(LEVEL, value);
+        let request = PublishRequest::new(name(track)).with_extensions(properties(LEVEL, value));
         self.published_as(link, request)
     }
 }
@@ -2411,9 +2392,11 @@ fn each_subscriber_has_its_own_filters(#[values(Draft18, Draft22)] version: Vers
 
     // The cache has everything, whoever has asked for it.
     let with_filters = |filters: &[RangeFilter]| {
-        let mut request = Fetch::new(name("a/t"));
-        request.params.filter = Some(LocationFilter::None);
-        request.params.range_filters = filters.to_vec();
+        let request = Fetch::new(name("a/t")).with_params(
+            FetchParameters::default()
+                .with_filter(LocationFilter::None)
+                .with_range_filters(filters.to_vec()),
+        );
         M::Fetch(request)
     };
     let expected = "fetch: 0.1=b 0.2=c 2.1=g end";
@@ -2434,9 +2417,11 @@ fn a_fetch_with_filters_fills_the_cache(#[values(Draft18, Draft22)] version: Ver
     let mut net = Net::new();
     let publisher = net.publisher(version, "a");
     let subscriber = net.connect(Draft22);
-    let mut request = Fetch::new(name("a/t"));
-    request.params.filter = Some(objects(at(4, 0), at(4, 3)));
-    request.params.range_filters = vec![ids(1, 1)];
+    let request = Fetch::new(name("a/t")).with_params(
+        FetchParameters::default()
+            .with_filter(objects(at(4, 0), at(4, 3)))
+            .with_range_filters(vec![ids(1, 1)]),
+    );
     let one = net.request(subscriber, M::Fetch(request));
     let (id, request) = net.incoming_fetch(publisher);
     assert_eq!(request.params.range_filters, []);
@@ -2458,8 +2443,7 @@ fn a_fill_has_the_filters_of_its_subscription() {
     let subscriber = net.connect(Draft22);
     let mut request = subscribe("a/t");
     request.params.range_filters = vec![ids(1, 1)];
-    let mut fill = FillParameters::default();
-    fill.filter = Some(LocationFilter::None);
+    let fill = FillParameters::default().with_filter(LocationFilter::None);
     request.params.fill = Some(fill);
     let one = net.request(subscriber, M::Subscribe(request));
     net.group(publisher, track, 1, &["d", "e", "f"]);
@@ -2543,8 +2527,7 @@ fn an_update_of_the_filters_for_tracks() {
 /// 7.5: all subscribers together cannot make the relay compare for ever.
 #[test]
 fn there_are_not_too_many_filters_for_tracks() {
-    let mut settings = RelaySettings::default();
-    settings.max_tracks_filter_ranges = 3;
+    let settings = RelaySettings::default().with_max_tracks_filter_ranges(3);
     let mut net = Net::with(settings);
     let is_ok = |message: &M| matches!(message, M::SubscribeTracksOk(_));
     let two = [level(1), ids(0, 1)];
@@ -2635,8 +2618,7 @@ impl Alone {
         match kind {
             Kind::Subgroup => {
                 alone.says(1, track, subscribe_ok(None));
-                let mut header = ObjectHeader::new(0, 0);
-                header.subgroup = Some(0);
+                let header = ObjectHeader::new(0, 0).with_subgroup(0);
                 alone.sends(1, track, begin_group(S, 0));
                 items.push(TrackItem::BeginObject {
                     data_stream_id: S,

@@ -57,6 +57,27 @@ impl Default for CacheSettings {
 }
 
 impl CacheSettings {
+    /// Sets [`max_cached_tracks`](Self::max_cached_tracks).
+    #[must_use]
+    pub fn with_max_cached_tracks(mut self, max_cached_tracks: usize) -> Self {
+        self.max_cached_tracks = max_cached_tracks;
+        self
+    }
+
+    /// Sets [`max_cached_groups_per_track`](Self::max_cached_groups_per_track).
+    #[must_use]
+    pub fn with_max_cached_groups_per_track(mut self, max_cached_groups_per_track: usize) -> Self {
+        self.max_cached_groups_per_track = max_cached_groups_per_track;
+        self
+    }
+
+    /// Sets [`max_cached_bytes`](Self::max_cached_bytes).
+    #[must_use]
+    pub fn with_max_cached_bytes(mut self, max_cached_bytes: usize) -> Self {
+        self.max_cached_bytes = max_cached_bytes;
+        self
+    }
+
     /// Whether there is room for anything.
     pub(crate) fn is_on(&self) -> bool {
         self.max_cached_tracks > 0

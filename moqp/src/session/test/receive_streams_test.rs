@@ -59,8 +59,7 @@ impl Receiver {
         let mut bytes = BytesMut::new();
         let version = self.host.context.version();
         let mut writer = MoQObjectStreamWriter::subgroup(&mut bytes, version, header);
-        let mut object = ObjectHeader::new(0, 0);
-        object.subgroup = Some(0);
+        let object = ObjectHeader::new(0, 0).with_subgroup(0);
         writer.write_object(&mut bytes, &object, 3).unwrap();
         bytes.extend_from_slice(b"abc");
         let mut codec = MoQObjectStreamCodec::new(version, 64 << 10);

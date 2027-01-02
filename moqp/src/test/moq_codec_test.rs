@@ -148,8 +148,7 @@ fn subgroup_with_properties_and_status() {
         },
         has_extensions: true,
     };
-    let mut first = ObjectHeader::new(7, 5);
-    first.subgroup = Some(5);
+    let mut first = ObjectHeader::new(7, 5).with_subgroup(5);
     let mut second = first.clone();
     first.extensions = hex("3E 02");
     second.id = 9;
@@ -297,10 +296,10 @@ fn fetch_header() -> ObjectStreamItem {
 
 #[test]
 fn fetch_response() {
-    let mut with_properties = ObjectHeader::new(12, 9);
-    with_properties.subgroup = Some(4);
-    with_properties.priority = Some(8);
-    with_properties.extensions = hex("3E 02");
+    let with_properties = ObjectHeader::new(12, 9)
+        .with_subgroup(4)
+        .with_priority(8)
+        .with_extensions(hex("3E 02"));
     let items = [
         fetch_header(),
         object(10, Some(3), 5, Some(7), 1),
@@ -452,9 +451,7 @@ fn bad_fetch_objects() {
 fn the_writer_refuses_bad_objects_and_stays_usable() {
     let mut buf = BytesMut::new();
     let mut writer = MoQObjectStreamWriter::subgroup(&mut buf, Draft22, subgroup_header());
-    let mut good = ObjectHeader::new(0, 5);
-    good.subgroup = Some(0);
-    good.priority = Some(0);
+    let good = ObjectHeader::new(0, 5).with_subgroup(0).with_priority(0);
     writer.write_object(&mut buf, &good, 0).unwrap();
     let before = buf.clone();
     let change = |change: &dyn Fn(&mut ObjectHeader)| {
@@ -524,11 +521,10 @@ fn the_writer_refuses_bad_objects_and_stays_usable() {
 
 #[test]
 fn datagrams() {
-    let mut full = ObjectHeader::new(3, 9);
-    full.priority = Some(7);
-    full.extensions = hex("3E 02");
-    let mut status = ObjectHeader::new(3, 9);
-    status.status = ObjectStatus::EndOfTrack;
+    let full = ObjectHeader::new(3, 9)
+        .with_priority(7)
+        .with_extensions(hex("3E 02"));
+    let status = ObjectHeader::new(3, 9).with_status(ObjectStatus::EndOfTrack);
     for (header, last_in_group, payload, bytes) in [
         (ObjectHeader::new(3, 0), false, "ab", "0C 01 03 'ab"),
         (ObjectHeader::new(3, 0), true, "", "0E 01 03"),
@@ -582,8 +578,7 @@ fn bad_datagrams() {
         let error = parse_datagram(&hex(datagram)).expect_err(reason);
         assert_eq!(code(error), VIOLATION, "{reason}");
     }
-    let mut object = ObjectHeader::new(1, 1);
-    object.extensions = hex("01 05");
+    let object = ObjectHeader::new(1, 1).with_extensions(hex("01 05"));
     let mut buf = BytesMut::new();
     assert!(write_datagram(&mut buf, 1, &object, false, b"").is_err());
     assert!(buf.is_empty());

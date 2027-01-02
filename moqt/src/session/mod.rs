@@ -66,10 +66,11 @@ pub use self::track_publisher::TrackPublisher;
 /// use std::time::Duration;
 ///
 /// use moqt::Config;
+/// use moqt::proto::{MoQSettings, Setup};
 ///
-/// let mut config = Config::default();
-/// config.settings.setup_timeout = Duration::from_secs(10);
-/// config.setup.moqt_implementation = Some("player/1.0".into());
+/// let config = Config::default()
+///     .with_setup(Setup::default().with_moqt_implementation("player/1.0"))
+///     .with_settings(MoQSettings::default().with_setup_timeout(Duration::from_secs(10)));
 /// ```
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -91,6 +92,20 @@ impl Config {
     /// Creates a configuration from its two main parts.
     pub fn new(setup: Setup, settings: MoQSettings) -> Self {
         Self { setup, settings }
+    }
+
+    /// Sets [`setup`](Self::setup).
+    #[must_use]
+    pub fn with_setup(mut self, setup: Setup) -> Self {
+        self.setup = setup;
+        self
+    }
+
+    /// Sets [`settings`](Self::settings).
+    #[must_use]
+    pub fn with_settings(mut self, settings: MoQSettings) -> Self {
+        self.settings = settings;
+        self
     }
 
     /// Finds mistakes before anybody hears of us.

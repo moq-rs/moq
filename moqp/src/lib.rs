@@ -54,6 +54,25 @@
 //! - [`ObjectReceiver`] makes whole objects of the pieces that arrive.
 //! - [`TrackConsumerFilter`], [`ObjectFilter`] and [`RangeFilters`] choose among them.
 //!
+//! # Messages and settings
+//!
+//! Requests, answers, their parameters and the settings of a session may get more fields in later
+//! versions, so they cannot be written as struct literals outside of this crate. Begin with `new` or
+//! `default`, and set the rest with the methods `with_…`:
+//!
+//! ```
+//! use moqp::{FullTrackName, GroupOrder, SubscribeParameters, SubscribeRequest, TrackNamespace};
+//!
+//! let track = FullTrackName::new(TrackNamespace::new(["camera"]), "video");
+//! let params = SubscribeParameters::default()
+//!     .with_priority(10)
+//!     .with_group_order(GroupOrder::NewestFirst);
+//! let request = SubscribeRequest::new(track).with_params(params);
+//! ```
+//!
+//! A field that is an `Option` gets its value without the `Some`. All fields are public, to read them,
+//! and to change a value that is there already.
+//!
 //! # Two sessions in memory
 //!
 //! Here a client subscribes to a track, and the server sends one object. Two sessions are
@@ -129,8 +148,7 @@
 //!
 //!         let stream = DataStreamId::new(0);
 //!         let (subgroup, options) = (SubgroupIdFormat::Zero, BeginSubgroupOptions::default());
-//!         let mut header = ObjectHeader::new(1, 0);
-//!         header.subgroup = Some(0);
+//!         let header = ObjectHeader::new(1, 0).with_subgroup(0);
 //!         let mut data = server.at(now);
 //!         data.begin_subgroup(request_id, stream, 1, subgroup, None, options)?;
 //!         data.object(request_id, stream, header, "today".into(), now)?;
@@ -205,6 +223,7 @@ mod range_filters;
 mod reply_context;
 mod session;
 mod session_at;
+mod setters;
 mod stats;
 mod subscriber;
 #[cfg(test)]

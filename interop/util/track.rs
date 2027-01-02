@@ -340,9 +340,9 @@ async fn publish_objects(
         let mut stream = match open.remove(&(group, subgroup)) {
             Some(stream) => stream,
             None => {
-                let mut options = BeginSubgroupOptions::default();
-                options.begins_with_first_object = place.is_first_in_subgroup;
-                options.contains_last_in_group = place.is_with_last_in_group;
+                let options = BeginSubgroupOptions::default()
+                    .with_begins_with_first_object(place.is_first_in_subgroup)
+                    .with_contains_last_in_group(place.is_with_last_in_group);
                 let subgroup = SubgroupIdFormat::Present(subgroup);
                 let publisher = &mut track.publisher;
                 let stream = publisher.begin_subgroup(group, subgroup, priority, options);
@@ -383,9 +383,9 @@ pub async fn publish_to(
                 return forwarder.consume(SOURCE, item);
             };
             if place.is_first_in_subgroup {
-                let mut options = BeginSubgroupOptions::default();
-                options.begins_with_first_object = true;
-                options.contains_last_in_group = place.is_with_last_in_group;
+                let options = BeginSubgroupOptions::default()
+                    .with_begins_with_first_object(true)
+                    .with_contains_last_in_group(place.is_with_last_in_group);
                 let data_stream_id = DataStreamId::new(next_id);
                 streams.insert((group, subgroup), data_stream_id);
                 let item = TrackItem::BeginSubgroup {
@@ -530,8 +530,7 @@ pub async fn serve_fetch(
         let code = RequestErrorCode::INVALID_RANGE;
         return request.reject(RequestError::new(code, "nothing is there"));
     };
-    let mut ok = FetchOk::new(range.end, Some(range.end) == largest);
-    ok.extensions = extensions;
+    let ok = FetchOk::new(range.end, Some(range.end) == largest).with_extensions(extensions);
     let mut fetch = request.accept(ok)?;
     let stream = fetch.begin_fetch().await?;
     write_range(stream, objects, range, before_end).await

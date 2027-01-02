@@ -11,7 +11,7 @@ use std::time::Duration;
 use moqr::RelaySettings;
 use moqt::proto::{
     FullTrackName, PublishDone, PublishDoneStatusCode, PublishNamespace, SubscribeOk,
-    SubscribeRequest, TrackItem, TrackNamespace, Version,
+    SubscribeParameters, SubscribeRequest, TrackItem, TrackNamespace, Version,
 };
 use moqt::{Config, Error, MoQTSession, Request, Runtime, SmolRuntime, mode};
 use moqx::relay::Relay;
@@ -51,8 +51,9 @@ fn a_relay_on_smol(#[values(Version::Draft18, Version::Draft22)] version: Versio
         .detach();
         let subscriber = connect(version).await;
         let track = FullTrackName::new(TrackNamespace::new(["live"]), "one");
-        let mut request = SubscribeRequest::new(track.clone());
-        request.params.rendezvous_timeout = Some(Duration::from_millis(50));
+        let mut request = SubscribeRequest::new(track.clone()).with_params(
+            SubscribeParameters::default().with_rendezvous_timeout(Duration::from_millis(50)),
+        );
         let result = subscriber.subscribe(request.clone()).await;
         assert!(matches!(result, Err(Error::Request(_))), "{result:?}");
 

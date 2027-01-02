@@ -29,8 +29,7 @@ fn subgroup(consumer: &mut impl TrackConsumer, begin: TrackItem, objects: &[u64]
     };
     consumer.consume(REQUEST, begin).unwrap();
     for object in objects {
-        let mut header = ObjectHeader::new(group, *object);
-        header.subgroup = Some(objects[0]);
+        let header = ObjectHeader::new(group, *object).with_subgroup(objects[0]);
         let payload = Bytes::from_static(b"x");
         consumer
             .object(REQUEST, id, header, payload, Instant::now())
@@ -161,8 +160,7 @@ fn a_chain_ends_in_a_session(#[values(Version::Draft18, Version::Draft22)] versi
     let mut chain = TrackConsumerFilter::new(not_the_first, louder);
     chain.consume(REQUEST, begin(A, 0)).unwrap();
     for id in 0..3 {
-        let mut header = ObjectHeader::new(0, id);
-        header.subgroup = Some(0);
+        let header = ObjectHeader::new(0, id).with_subgroup(0);
         let payload = Bytes::from(format!("object {id}"));
         chain.object(REQUEST, A, header, payload, now).unwrap();
     }

@@ -102,14 +102,13 @@ use moqr::{CacheSettings, MoQRelay, RelaySettings};
 use moqp::TrackNamespace;
 use sansio::Protocol;
 
-let mut cache = CacheSettings::default();
-cache.max_cached_groups_per_track = 10;
-cache.max_cached_bytes = 64 << 20;
-
-let mut settings = RelaySettings::default();
-settings.cache = Some(cache);
-settings.allowed_namespace_prefix = TrackNamespace::new(["live"]);
-settings.max_rendezvous_timeout = Duration::from_secs(10);
+let cache = CacheSettings::default()
+    .with_max_cached_groups_per_track(10)
+    .with_max_cached_bytes(64 << 20);
+let settings = RelaySettings::default()
+    .with_cache(cache)
+    .with_allowed_namespace_prefix(TrackNamespace::new(["live"]))
+    .with_max_rendezvous_timeout(Duration::from_secs(10));
 
 let mut relay = MoQRelay::new(Instant::now(), settings);
 let session_id = relay.add_session();

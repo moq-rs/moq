@@ -92,8 +92,7 @@ fn a_request_that_is_gone(#[values(false, true)] is_reset: bool) {
 /// Before the setup, there is another timeout. This one begins after it.
 #[test]
 fn a_request_before_the_setup() {
-    let mut settings = MoQSettings::default();
-    settings.setup_timeout = TIMEOUT * 2;
+    let settings = MoQSettings::default().with_setup_timeout(TIMEOUT * 2);
     let quic = TransportType::Quic;
     let mut server = Solo::with(Draft22, Server, quic, Setup::default(), settings).unwrap();
     server.bidi(stream(0), &raw_subscribe(Draft22, 0)[..4], false);

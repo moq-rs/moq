@@ -1,4 +1,4 @@
-use moqp::{RequestId, RequestUpdateOk, SubscribeRequest};
+use moqp::{RequestId, RequestUpdateOk, SubscribeParameters, SubscribeRequest};
 
 use super::{at, datagram, key, name};
 use crate::ForwarderSettings;
@@ -13,8 +13,8 @@ fn subscribed(forward: bool) -> Tracks {
     let mut tracks = Tracks::default();
     tracks.insert(ID, name("a"));
     let track = tracks.get_mut(ID).unwrap();
-    let mut request = SubscribeRequest::new(name("a"));
-    request.params.forward = Some(forward);
+    let request = SubscribeRequest::new(name("a"))
+        .with_params(SubscribeParameters::default().with_forward(forward));
     track.add_waiting(key(1, 0), request);
     let ours = track.subscribe_request();
     assert_eq!(ours.params.forward, (!forward).then_some(false));
@@ -100,8 +100,7 @@ fn a_paused_publisher_starts_again() {
     }
     assert!(tracks.held_bytes() > 0);
     let track = tracks.get_mut(ID).unwrap();
-    let mut ok = RequestUpdateOk::default();
-    ok.largest = Some(at(4, 0));
+    let ok = RequestUpdateOk::default().with_largest(at(4, 0));
     assert!(track.on_updated(key(2, 9), &ok).is_none());
     let released = track.on_updated((key(2, 1).0, update), &ok).unwrap();
     assert_eq!((released.old.len(), released.new.len()), (1, 1));

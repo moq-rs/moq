@@ -105,8 +105,7 @@
 //!     for group in 0..10 {
 //!         let (subgroup, options) = (SubgroupIdFormat::Zero, BeginSubgroupOptions::default());
 //!         let mut stream = track.begin_subgroup(group, subgroup, None, options).await?;
-//!         let mut header = ObjectHeader::new(group, 0);
-//!         header.subgroup = Some(0);
+//!         let header = ObjectHeader::new(group, 0).with_subgroup(0);
 //!         stream.object(header, format!("number {group}").into()).await?;
 //!         stream.end_of_subgroup()?;
 //!     }
@@ -164,8 +163,7 @@
 //! async fn publish(mut track: TrackPublisher) -> Result<(), Error> {
 //!     let (subgroup, options) = (SubgroupIdFormat::Zero, BeginSubgroupOptions::default());
 //!     let mut stream = track.begin_subgroup(0, subgroup, None, options).await?;
-//!     let mut header = ObjectHeader::new(0, 0);
-//!     header.subgroup = Some(0);
+//!     let header = ObjectHeader::new(0, 0).with_subgroup(0);
 //!     stream.object(header, "hello".into()).await?;
 //!     stream.end_of_subgroup()?;
 //!     track.publish_done(PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, ""))

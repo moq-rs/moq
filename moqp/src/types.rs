@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
+use crate::setters::setters;
 use crate::{Extensions, RangeFilter};
 
 /// Names a request, such as a subscription or a FETCH, between the session and the application.
@@ -621,13 +622,17 @@ pub struct Setup {
 /// # Examples
 ///
 /// ```
-/// use moqp::{FullTrackName, LocationFilter, SubscribeRequest, TrackNamespace};
+/// use moqp::{
+///     FullTrackName, LocationFilter, SubscribeParameters, SubscribeRequest, TrackNamespace,
+/// };
 ///
 /// let track = FullTrackName::new(TrackNamespace::new(["clock"]), "date");
-/// let mut request = SubscribeRequest::new(track);
-/// // Begin with the current group.
-/// request.params.filter = Some(LocationFilter::RelativeStart(1));
-/// request.params.priority = Some(10);
+/// let params = SubscribeParameters::default()
+///     // Begin with the current group.
+///     .with_filter(LocationFilter::RelativeStart(1))
+///     .with_priority(10);
+/// let request = SubscribeRequest::new(track).with_params(params);
+/// assert_eq!(request.params.priority, Some(10));
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -861,8 +866,8 @@ pub struct PublishStateNotify {
 ///
 /// use moqp::{RequestError, RequestErrorCode};
 ///
-/// let mut error = RequestError::new(RequestErrorCode::EXCESSIVE_LOAD, "too many viewers");
-/// error.retry_interval = Some(Duration::from_secs(5));
+/// let error = RequestError::new(RequestErrorCode::EXCESSIVE_LOAD, "too many viewers")
+///     .with_retry_interval(Duration::from_secs(5));
 /// assert_eq!(error.error_code.name(), Some("EXCESSIVE_LOAD"));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -950,8 +955,7 @@ pub enum SubgroupIdFormat {
 /// ```
 /// use moqp::ObjectHeader;
 ///
-/// let mut header = ObjectHeader::new(12, 0);
-/// header.priority = Some(20);
+/// let header = ObjectHeader::new(12, 0).with_priority(20);
 /// assert_eq!((header.group, header.id), (12, 0));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1028,6 +1032,180 @@ constructors! {
     Goaway(new_session_uri: impl Into<String>, timeout: Option<Duration>);
 }
 
+// What a type cannot do without is in `new` alone, and what only the peer can send has no method.
+setters! {
+    SubscribeParameters {
+        with_filter(filter: LocationFilter),
+        with_forward(forward: bool),
+        with_priority(priority: u8),
+        with_group_order(group_order: GroupOrder),
+        with_object_delivery_timeout(object_delivery_timeout: Duration),
+        with_subgroup_delivery_timeout(subgroup_delivery_timeout: Duration),
+        with_rendezvous_timeout(rendezvous_timeout: Duration),
+        with_fill(fill: FillParameters),
+        with_new_group_request(new_group_request: u64),
+        with_include_properties(include_properties: bool),
+        with_range_filters(range_filters: Vec<RangeFilter>),
+        with_auth_tokens(auth_tokens: Vec<AuthToken>),
+    }
+    PublishParameters {
+        with_filter(filter: LocationFilter),
+        with_forward(forward: bool),
+        with_priority(priority: u8),
+        with_group_order(group_order: GroupOrder),
+        with_object_delivery_timeout(object_delivery_timeout: Duration),
+        with_subgroup_delivery_timeout(subgroup_delivery_timeout: Duration),
+        with_auth_tokens(auth_tokens: Vec<AuthToken>),
+    }
+    PublishOkParameters {
+        with_filter(filter: LocationFilter),
+        with_forward(forward: bool),
+        with_priority(priority: u8),
+        with_group_order(group_order: GroupOrder),
+        with_object_delivery_timeout(object_delivery_timeout: Duration),
+        with_subgroup_delivery_timeout(subgroup_delivery_timeout: Duration),
+        with_new_group_request(new_group_request: u64),
+    }
+    FetchParameters {
+        with_filter(filter: LocationFilter),
+        with_priority(priority: u8),
+        with_group_order(group_order: GroupOrder),
+        with_fill_timeout(fill_timeout: Duration),
+        with_include_properties(include_properties: bool),
+        with_range_filters(range_filters: Vec<RangeFilter>),
+        with_auth_tokens(auth_tokens: Vec<AuthToken>),
+    }
+    TrackStatusParameters {
+        with_include_properties(include_properties: bool),
+        with_auth_tokens(auth_tokens: Vec<AuthToken>),
+    }
+    SubscribeTracksParameters {
+        with_forward(forward: bool),
+        with_group_order(group_order: GroupOrder),
+        with_include_properties(include_properties: bool),
+        with_range_filters(range_filters: Vec<RangeFilter>),
+        with_auth_tokens(auth_tokens: Vec<AuthToken>),
+    }
+    RequestUpdateParameters {
+        with_filter(filter: LocationFilter),
+        with_forward(forward: bool),
+        with_priority(priority: u8),
+        with_object_delivery_timeout(object_delivery_timeout: Duration),
+        with_subgroup_delivery_timeout(subgroup_delivery_timeout: Duration),
+        with_fill(fill: FillParameters),
+        with_new_group_request(new_group_request: u64),
+        with_track_namespace_prefix(track_namespace_prefix: TrackNamespace),
+        with_range_filters(range_filters: Vec<RangeFilter>),
+        with_auth_tokens(auth_tokens: Vec<AuthToken>),
+    }
+    FillParameters {
+        with_filter(filter: LocationFilter),
+        with_priority(priority: u8),
+        with_group_order(group_order: GroupOrder),
+        with_fill_timeout(fill_timeout: Duration),
+        with_range_filters(range_filters: Vec<RangeFilter>),
+    }
+    Setup {
+        with_max_auth_token_cache_size(max_auth_token_cache_size: u64),
+        with_max_filter_ranges(max_filter_ranges: u64),
+        with_max_request_updates(max_request_updates: u64),
+        with_auth_tokens(auth_tokens: Vec<AuthToken>),
+    }
+    SubscribeRequest {
+        with_params(params: SubscribeParameters),
+    }
+    PublishRequest {
+        with_largest(largest: AbsoluteLocation),
+        with_expires(expires: Duration),
+        with_params(params: PublishParameters),
+        with_extensions(extensions: Extensions),
+    }
+    Fetch {
+        with_params(params: FetchParameters),
+    }
+    TrackStatus {
+        with_params(params: TrackStatusParameters),
+    }
+    PublishNamespace {
+        with_auth_tokens(auth_tokens: Vec<AuthToken>),
+    }
+    SubscribeNamespace {
+        with_auth_tokens(auth_tokens: Vec<AuthToken>),
+    }
+    SubscribeTracks {
+        with_params(params: SubscribeTracksParameters),
+    }
+    SubscribeOk {
+        with_largest(largest: AbsoluteLocation),
+        with_expires(expires: Duration),
+        with_extensions(extensions: Extensions),
+    }
+    PublishOk {
+        with_params(params: PublishOkParameters),
+        with_expires(expires: Duration),
+    }
+    FetchOk {
+        with_extensions(extensions: Extensions),
+    }
+    TrackStatusOk {
+        with_largest(largest: AbsoluteLocation),
+        with_track_properties(track_properties: Extensions),
+    }
+    PublishNamespaceOk {
+        with_expires(expires: Duration),
+    }
+    SubscribeNamespaceOk {
+        with_expires(expires: Duration),
+    }
+    SubscribeTracksOk {
+        with_expires(expires: Duration),
+    }
+    RequestUpdateOk {
+        with_largest(largest: AbsoluteLocation),
+        with_expires(expires: Duration),
+    }
+    PublishStateNotify {
+        with_largest(largest: AbsoluteLocation),
+        with_forward(forward: bool),
+        with_filter(filter: LocationFilter),
+    }
+    RequestError {
+        with_retry_interval(retry_interval: Duration),
+    }
+    Goaway {
+        with_timeout(timeout: Duration),
+    }
+    ObjectHeader {
+        with_subgroup(subgroup: u64),
+        with_priority(priority: u8),
+        with_status(status: ObjectStatus),
+        with_extensions(extensions: Extensions),
+    }
+}
+
+impl Setup {
+    /// Sets [`path`](Self::path).
+    #[must_use]
+    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.path = Some(path.into());
+        self
+    }
+
+    /// Sets [`authority`](Self::authority).
+    #[must_use]
+    pub fn with_authority(mut self, authority: impl Into<String>) -> Self {
+        self.authority = Some(authority.into());
+        self
+    }
+
+    /// Sets [`moqt_implementation`](Self::moqt_implementation).
+    #[must_use]
+    pub fn with_moqt_implementation(mut self, moqt_implementation: impl Into<String>) -> Self {
+        self.moqt_implementation = Some(moqt_implementation.into());
+        self
+    }
+}
+
 impl RequestUpdate {
     /// Creates an update of a request.
     pub fn new(existing_request_id: RequestId, params: RequestUpdateParameters) -> Self {
@@ -1059,6 +1237,13 @@ impl RequestError {
             retry_interval: None,
             redirect: None,
         }
+    }
+
+    /// Sets [`redirect`](Self::redirect).
+    #[must_use]
+    pub fn with_redirect(mut self, redirect: Redirect) -> Self {
+        self.redirect = Some(Box::new(redirect));
+        self
     }
 }
 
