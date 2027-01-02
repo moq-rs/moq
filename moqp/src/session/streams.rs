@@ -1,5 +1,7 @@
 //! What the peer sends, sorted by stream.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 
 use super::MoQSession;
@@ -17,6 +19,10 @@ use crate::{
     AuthToken, Direction, MoQStatsEvent, RequestError, RequestErrorCode, RequestId,
     ResetStreamErrorCode, SessionCloseErrorCode, StreamId, TransportAction,
 };
+
+/// How long a session may go on after the end of a control stream. That is enough for the end to
+/// arrive, and for what the transport still reads before it says so.
+pub(crate) const END_AFTER_CONTROL_STREAM: Duration = Duration::from_secs(5);
 
 impl MoQSession {
     /// Whether the transport has announced this stream before. It should not do that twice.
@@ -146,7 +152,10 @@ impl MoQSession {
             return self.on_unanswered_reset(stream_id);
         }
         match self.peer_streams.get(stream_id) {
-            Some(PeerStream::Control(_)) => self.violation("the control stream was reset"),
+            Some(PeerStream::Control(_)) => {
+                self.peer_streams.remove(stream_id);
+                self.on_control_stream_ended();
+            }
             Some(PeerStream::Request(_)) => {
                 self.output.cancel(TimerId::Request(stream_id));
                 self.peer_streams.remove(stream_id);
@@ -174,7 +183,7 @@ impl MoQSession {
 
     pub(super) fn on_stop_sending(&mut self, stream_id: StreamId, code: ResetStreamErrorCode) {
         if self.control.is_ours(stream_id) {
-            return self.violation("the peer does not read our control stream");
+            return self.on_control_stream_ended();
         }
         let is_request = self.peer_streams.is_request(stream_id);
         if is_request || self.requests.has_joining(stream_id) {
@@ -278,7 +287,10 @@ impl MoQSession {
         while let Some(PeerStream::Control(codec)) = self.peer_streams.get_mut(stream_id) {
             let (raw, message) = match codec.poll_raw_frame() {
                 Ok(Some(frame)) => frame,
-                Ok(None) if fin => return self.violation("the control stream has ended"),
+                Ok(None) if fin => {
+                    self.peer_streams.remove(stream_id);
+                    return self.on_control_stream_ended();
+                }
                 Ok(None) => return,
                 Err(error) => return self.close_on(error),
             };
@@ -289,6 +301,15 @@ impl MoQSession {
                 Ok(_) => self.violation("this message does not belong on the control stream"),
                 Err(error) => self.close_on(error),
             }
+        }
+    }
+
+    /// Either of the two. That breaks a rule (6.3), unless the session ends. A peer that closes a
+    /// session of WebTransport resets all its streams, and we may hear of that before we hear of the
+    /// end. What has arrived by then is not lost, so everything goes on until the end comes.
+    fn on_control_stream_ended(&mut self) {
+        if !self.output.is_armed(TimerId::ControlStreamEnded) {
+            self.arm(TimerId::ControlStreamEnded, END_AFTER_CONTROL_STREAM);
         }
     }
 

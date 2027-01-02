@@ -45,7 +45,7 @@ mod requests;
 pub(crate) mod send_streams;
 pub(crate) mod setup;
 mod stream_credit;
-mod streams;
+pub(crate) mod streams;
 mod subscribe;
 mod subscribe_namespace;
 mod subscribe_tracks;
@@ -797,6 +797,9 @@ impl sansio::Protocol<Timed<TransportInput>, Timed<TrackData>, Timed<Command>> f
                     SessionCloseErrorCode::CONTROL_MESSAGE_TIMEOUT,
                     "the setup took too long",
                 ),
+                TimerId::ControlStreamEnded => {
+                    self.violation("a control stream has ended, and the session has not");
+                }
                 TimerId::Goaway(None) => self.on_goaway_timeout(),
                 TimerId::Goaway(Some(id)) => self.on_request_goaway_timeout(id),
                 TimerId::Request(stream_id) => {

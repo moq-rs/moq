@@ -8,7 +8,8 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use moqt::proto::{
-    SendPriority, SessionCloseErrorCode, StreamId, Timed, TransportAction, TransportInput,
+    ResetStreamErrorCode, SendPriority, SessionCloseErrorCode, StreamId, Timed, TransportAction,
+    TransportInput,
 };
 use moqt::{Connection, Runtime};
 
@@ -157,6 +158,16 @@ impl Peer {
             data: Bytes::new(),
             fin: true,
         });
+    }
+
+    pub fn reset(&self, stream_id: StreamId, code: u64) {
+        let code = ResetStreamErrorCode::new(code);
+        self.act(TransportAction::ResetStream { stream_id, code });
+    }
+
+    pub fn stop(&self, stream_id: StreamId, code: u64) {
+        let code = ResetStreamErrorCode::new(code);
+        self.act(TransportAction::StopSending { stream_id, code });
     }
 
     pub async fn accept_uni(&self) -> StreamId {
