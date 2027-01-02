@@ -136,8 +136,7 @@ async fn serve_session(session: Result<MoQTSession, Error>) -> Result<(), Error>
 async fn publish(mut track: TrackPublisher) -> Result<(), Error> {
     let options = BeginSubgroupOptions::default();
     let mut stream = track.begin_subgroup(0, SubgroupIdFormat::Zero, None, options).await?;
-    let mut header = ObjectHeader::new(0, 0);
-    header.subgroup = Some(0);
+    let header = ObjectHeader::new(0, 0).with_subgroup(0);
     stream.object(header, "hello".into()).await?;
     stream.end_of_subgroup()?;
     track.publish_done(PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, ""))
@@ -215,15 +214,17 @@ publisher sends only those that pass:
 ```rust,no_run
 use std::iter::once;
 
-use moqt::proto::{FullTrackName, LocationFilter, RangeFilter, SubscribeRequest};
+use moqt::proto::{
+    FullTrackName, LocationFilter, RangeFilter, SubscribeParameters, SubscribeRequest,
+};
 use moqt::{Error, MoQTSession, SubscriptionHandle};
 
 /// The first object of each group, from now on.
 async fn thumbnails(session: &MoQTSession, track: FullTrackName) -> Result<SubscriptionHandle, Error> {
-    let mut request = SubscribeRequest::new(track);
-    request.params.filter = Some(LocationFilter::NextObject);
-    request.params.range_filters = vec![RangeFilter::object_id(0, once(0..=0))?];
-    session.subscribe(request).await
+    let params = SubscribeParameters::default()
+        .with_filter(LocationFilter::NextObject)
+        .with_range_filters(vec![RangeFilter::object_id(0, once(0..=0))?]);
+    session.subscribe(SubscribeRequest::new(track).with_params(params)).await
 }
 ```
 

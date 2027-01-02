@@ -71,6 +71,7 @@ use self::send_streams::SendStreams;
 use self::stream_credit::StreamCredit;
 use crate::error::ParseError;
 use crate::framer::{Frame, StreamContext};
+use crate::setters::setters;
 use crate::timers::TimerId;
 use crate::{
     Command, ControlMessage, Direction, Error, Event, MoQPublishError, RequestId,
@@ -156,11 +157,11 @@ pub enum TransportType {
 /// ```
 /// use std::time::Duration;
 ///
-/// use moqp::MoQSettings;
+/// use moqp::{EventSettings, MoQSettings};
 ///
-/// let mut settings = MoQSettings::default();
-/// settings.setup_timeout = Duration::from_secs(10);
-/// settings.events.stats = true;
+/// let settings = MoQSettings::default()
+///     .with_setup_timeout(Duration::from_secs(10))
+///     .with_events(EventSettings::default().with_stats(true));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -319,6 +320,37 @@ pub struct EventSettings {
     pub delivery: bool,
     /// Reports [`Event::Frame`].
     pub frames: bool,
+}
+
+setters! {
+    MoQSettings {
+        with_buffering_thresholds(buffering_thresholds: BufferingThresholds),
+        with_events(events: EventSettings),
+        with_setup_timeout(setup_timeout: Duration),
+        with_drain_flush_timeout(drain_flush_timeout: Duration),
+        with_request_timeout(request_timeout: Duration),
+        with_unknown_alias_timeout(unknown_alias_timeout: Duration),
+        with_max_unread_streams(max_unread_streams: usize),
+        with_unread_stream_timeout(unread_stream_timeout: Duration),
+        with_publish_done_stream_count_timeout(publish_done_stream_count_timeout: Duration),
+        with_max_publish_done_timeout(max_publish_done_timeout: Duration),
+        with_joining_fetch_timeout(joining_fetch_timeout: Duration),
+        with_max_namespace_bytes(max_namespace_bytes: usize),
+        with_max_object_properties(max_object_properties: usize),
+    }
+    BufferingThresholds {
+        with_per_stream_send(per_stream_send: usize),
+        with_per_session_send(per_session_send: usize),
+        with_per_stream_receive(per_stream_receive: usize),
+        with_per_request_receive(per_request_receive: usize),
+        with_per_session_receive(per_session_receive: usize),
+        with_per_session_receive_at_end(per_session_receive_at_end: usize),
+    }
+    EventSettings {
+        with_stats(stats: bool),
+        with_delivery(delivery: bool),
+        with_frames(frames: bool),
+    }
 }
 
 fn api_error(reason: &'static str) -> Error {

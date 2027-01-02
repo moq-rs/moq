@@ -54,17 +54,16 @@ pub enum RangeFilterType {
 /// ```
 /// use std::iter::once;
 ///
-/// use moqp::{Error, FullTrackName, RangeFilter, SubscribeRequest, TrackNamespace};
+/// use moqp::{Error, RangeFilter, SubscribeParameters};
 ///
 /// fn main() -> Result<(), Error> {
-///     let track = FullTrackName::new(TrackNamespace::new(["camera"]), "video");
-///     let mut request = SubscribeRequest::new(track);
 ///     // The first object of each group, or, up to object 9, what is important.
-///     request.params.range_filters = vec![
+///     let params = SubscribeParameters::default().with_range_filters(vec![
 ///         RangeFilter::object_id(0, once(0..=0))?,
 ///         RangeFilter::object_id(1, once(1..=9))?,
 ///         RangeFilter::priority(1, once(0..=100))?,
-///     ];
+///     ]);
+///     assert_eq!(params.range_filters.len(), 3);
 ///     Ok(())
 /// }
 /// ```

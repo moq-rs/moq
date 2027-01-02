@@ -45,6 +45,22 @@ impl Default for ForwarderSettings {
     }
 }
 
+impl ForwarderSettings {
+    /// Sets [`max_bytes`](Self::max_bytes).
+    #[must_use]
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Sets [`max_datagrams`](Self::max_datagrams).
+    #[must_use]
+    pub fn with_max_datagrams(mut self, max_datagrams: usize) -> Self {
+        self.max_datagrams = max_datagrams;
+        self
+    }
+}
+
 /// What waits in a [`MoQForwarder`], as [`TrackItem::buffered_size`](moqp::TrackItem::buffered_size)
 /// counts it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -112,8 +128,7 @@ pub enum ForwarderEvent {
 ///
 ///     // The source publishes one object. It is any `TrackConsumer` that writes to `at`.
 ///     let (source, stream) = (RequestId::Local(0), DataStreamId::new(1));
-///     let mut header = ObjectHeader::new(0, 0);
-///     header.subgroup = Some(0);
+///     let header = ObjectHeader::new(0, 0).with_subgroup(0);
 ///     let options = BeginSubgroupOptions::default();
 ///     let mut track = forwarder.at(now);
 ///     track.begin_subgroup(source, stream, 0, SubgroupIdFormat::Zero, None, options)?;
@@ -1051,8 +1066,7 @@ impl MoQForwarder {
         if remaining == 0
             && let (Some(id), Some(place)) = (subgroup.last_object, subgroup.place)
         {
-            let mut header = ObjectHeader::new(place.0, id);
-            header.subgroup = Some(place.1);
+            let header = ObjectHeader::new(place.0, id).with_subgroup(place.1);
             self.remember_object(&header);
         }
         self.push(key, item);
