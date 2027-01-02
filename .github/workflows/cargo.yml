@@ -28,6 +28,8 @@ jobs:
         run: cargo test --verbose
       - name: Run a session on smol
         run: cargo test -p moqt --features runtime-smol --test smol_test
+      - name: Run the relay over WebTransport and on smol
+        run: cargo test -p interop --features web-transport-quinn,runtime-smol --test relay --test relay_smol
 
   quic:
     name: Test over QUIC-Transports
@@ -40,13 +42,15 @@ jobs:
       - name: Run tests on `transport-quinn`
         run: |
           cargo test -p moqt --no-default-features --features transport-quinn,runtime-tokio,runtime-smol \
-            --lib --test transport_quinn --test tokio_test --test relay_test --test smol_test
+            --lib --test transport_quinn --test tokio_test --test smol_test
       # `quiche` reads the clock itself, so this takes real time. How late important data is
       # depends too much on the load of this computer: run `priority_tests` on your own.
       - name: Run tests on `transport-quiche`
         run: |
           cargo test -p moqt --features transport-quiche,runtime-smol \
-            --lib --test transport_quiche --test tokio_test --test relay_test --test smol_test -- --skip priority_tests
+            --lib --test transport_quiche --test tokio_test --test smol_test -- --skip priority_tests
+      - name: Run the relay on both
+        run: cargo test -p interop --features transport-quiche --test relay
 
   web_transport:
     name: Test over Web-Transports
@@ -57,12 +61,14 @@ jobs:
       - name: Run tests on `web-transport-quinn`
         run: |
           cargo test -p moqt --features web-transport-quinn,web-transport-quiche,runtime-smol \
-            --lib --test web_transport_quinn --test tokio_test --test relay_test --test smol_test
+            --lib --test web_transport_quinn --test tokio_test --test smol_test
       # It takes real time as well.
       - name: Run tests on `web-transport-quiche`
         run: |
           cargo test -p moqt --features web-transport-quiche \
             --test web_transport_quiche -- --skip priority_tests
+      - name: Run the relay on all transports
+        run: cargo test -p interop --features web-transport-quinn,web-transport-quiche --test relay
       # Here, because all features need BoringSSL. A broken link or a public item without
       # documentation fails.
       - name: Build the documentation

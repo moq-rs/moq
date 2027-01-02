@@ -15,7 +15,7 @@ use crate::{AsyncTimer, Error};
 /// So many inputs of the connection come before the timer has its turn.
 ///
 /// Each of them can have to wait until `quinn` has sent its packets, so few of them already take
-/// milliseconds under load. `benches/relay.rs` shows that.
+/// milliseconds under load. The benchmark of the relay shows that.
 pub(crate) const INPUTS: usize = 16;
 
 /// After so many rounds without a pause, other tasks get their turn. With two, one input does not

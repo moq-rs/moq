@@ -34,6 +34,8 @@ interop/facebookexperimental/moxygen/build.sh
 cargo test -p interop --features transport-quinn --test moxygen -- --ignored
 ```
 
+The tests of [our relay](#our-relay-by-itself) need no other program.
+
 What the scripts need is in the README of each peer. The builds go to `target/interop`. To test programs from
 elsewhere, name their folder in `QUICHE_BIN` or `MOXYGEN_BIN`. If a test fails, it shows the log of the peer.
 `RUST_LOG=debug` adds ours.
@@ -86,9 +88,24 @@ write none. The programs of QUICHE speak only WebTransport, and do little more t
 [`raw_moqt_bin.cc`](google/quiche/raw_moqt_bin.cc) is a small one around QUICHE's session. The protocol in
 it is all QUICHE's.
 
+## Our relay by itself
+
+[`relay`](relay) has the tests and the benchmark of the relay of [MoQ X Apps](../moqx) with sessions of ours on both
+sides, over real sockets. They are here and not in `moqt` or `moqx`, because they need both crates and the helpers of
+the tests of `moqt`, and this crate is never published. They use every transport whose feature is on:
+
+```bash
+cargo test -p interop --features web-transport-quinn,web-transport-quiche,runtime-smol
+```
+
+```bash
+cargo bench -p interop --bench relay
+```
+
 ## In CI
 
-CI runs all of this for every pull request, in [`interop.yml`](../.github/workflows/interop.yml). Each peer has a file
+CI runs all of this for every pull request, in [`interop.yml`](../.github/workflows/interop.yml), and the tests of
+our relay in [`cargo.yml`](../.github/workflows/cargo.yml). Each peer has a file
 `REVISION` with the commit that we test. A change there makes CI build it again, else the programs come from the
 cache.
 
@@ -97,7 +114,10 @@ cache.
 | File | What it is |
 | --- | --- |
 | `*/*/*_test.rs` | the tests of one peer |
-| `util/mod.rs` | what all tests share: ports, certificates, and our side of a session |
+| `relay/relay_test.rs` | our relay with our sessions |
+| `relay/relay_smol_test.rs` | the same on `smol` |
+| `relay/relay_bench.rs` | how long the relay keeps a thread, and how late live objects are |
+| `util/mod.rs` | what the tests of the peers share: ports, certificates, and our side of a session |
 | `util/peer.rs` | starts a program, reads what it prints, and ends it |
 | `util/track.rs` | the objects of a test track, how to publish them, and how to receive them |
 | `util/filters.rs` | our subscribers with range filters |

@@ -4,12 +4,10 @@
 // One range is not the numbers in it.
 #![allow(clippy::single_range_in_vec_init)]
 
-#[path = "../../moqx/src/relay.rs"]
-mod relay;
 #[macro_use]
-#[path = "common/sockets.rs"]
+#[path = "../../moqt/tests/common/sockets.rs"]
 mod sockets;
-#[path = "common/stock.rs"]
+#[path = "../../moqt/tests/common/stock.rs"]
 mod stock;
 
 use std::collections::BTreeSet;
@@ -31,13 +29,13 @@ use moqt::{
     Config, Error, MoQTSession, NamespaceEvent, PublishNamespaceHandle, Request, Runtime,
     SubscriptionHandle, TokioRuntime, TrackPublisher, Transport, mode,
 };
+use moqx::relay::Relay;
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 
 use Version::{Draft18, Draft22};
 
-use relay::Relay;
 use sockets::{Certificate, Kind};
 use stock::{Collector, Stock, collect, from_the_past};
 
