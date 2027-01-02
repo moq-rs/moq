@@ -215,8 +215,7 @@
 //! # Conventions
 //!
 //! Section numbers in this documentation are those of [draft 22][moqt-draft], unless it says
-//! otherwise. Names of types come from [moxygen](https://github.com/facebookexperimental/moxygen)
-//! first, and then from the draft.
+//! otherwise.
 //!
 //! Public types can get new fields and variants at any time, so they are `#[non_exhaustive]`: create
 //! them with `new` or `default`, and give every `match` a last arm for the rest.
