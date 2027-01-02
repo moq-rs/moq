@@ -16,7 +16,9 @@
 //! group has *objects*, for example the frames of a video. Its objects are in *subgroups*, and each
 //! of them is one stream. Every request, like a SUBSCRIBE, has its own answer and its own end.
 //!
-//! # A client
+//! # A client that subscribes
+//!
+//! It asks a relay, or a server, for a track, and reads the objects until the track ends:
 //!
 //! ```no_run
 //! use std::net::SocketAddr;
@@ -50,6 +52,74 @@
 //! documentation of its module. The [README](https://github.com/moq-rs/moq/tree/master/moqt) has a
 //! complete program.
 //!
+//! # A client that publishes
+//!
+//! A client can also have the tracks. It tells the relay its namespace, and then the relay comes with
+//! a SUBSCRIBE as soon as somebody wants a track of it. This one publishes the track that the client
+//! above reads:
+//!
+//! ```no_run
+//! use std::net::SocketAddr;
+//! use std::sync::Arc;
+//!
+//! use moqt::proto::{
+//!     BeginSubgroupOptions, FullTrackName, ObjectHeader, PublishDone, PublishDoneStatusCode,
+//!     PublishNamespace, RequestError, RequestErrorCode, SubgroupIdFormat, SubscribeOk,
+//!     TrackNamespace,
+//! };
+//! use moqt::{Config, Error, MoQTSession, Request, Runtime, TrackPublisher, Transport};
+//!
+//! async fn publish(
+//!     runtime: Arc<dyn Runtime>,
+//!     transport: &dyn Transport,
+//!     addr: SocketAddr,
+//! ) -> Result<(), Error> {
+//!     let uri = "moqt://relay.example.com:4433/live";
+//!     let config = Config::default();
+//!     let session = MoQTSession::connect(runtime.clone(), transport, addr, uri, config).await?;
+//!
+//!     let clock = TrackNamespace::new(["clock"]);
+//!     let date = FullTrackName::new(clock.clone(), "date");
+//!     // Keep it: the namespace is withdrawn when it is dropped.
+//!     let _namespace = session.publish_namespace(PublishNamespace::new(clock)).await?;
+//!
+//!     while let Some(request) = session.next_request().await? {
+//!         match request {
+//!             Request::Subscribe(request) if request.full_track_name == date => {
+//!                 let track = request.accept(SubscribeOk::default())?;
+//!                 // The next request does not wait for the end of this track.
+//!                 runtime.spawn(Box::pin(async {
+//!                     if let Err(error) = send(track).await {
+//!                         eprintln!("a track has ended: {error}");
+//!                     }
+//!                 }));
+//!             }
+//!             other => other.reject(RequestError::new(RequestErrorCode::DOES_NOT_EXIST, ""))?,
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//!
+//! /// Ten groups with one object each, and then the track ends.
+//! async fn send(mut track: TrackPublisher) -> Result<(), Error> {
+//!     for group in 0..10 {
+//!         let (subgroup, options) = (SubgroupIdFormat::Zero, BeginSubgroupOptions::default());
+//!         let mut stream = track.begin_subgroup(group, subgroup, None, options).await?;
+//!         let mut header = ObjectHeader::new(group, 0);
+//!         header.subgroup = Some(0);
+//!         stream.object(header, format!("number {group}").into()).await?;
+//!         stream.end_of_subgroup()?;
+//!     }
+//!     track.publish_done(PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, ""))
+//! }
+//! ```
+//!
+//! [`MoQTSession::publish`] offers a single track without waiting for a SUBSCRIBE. The peer can turn
+//! its `forward` off and on again, and a relay does so while nobody subscribes. In the meantime,
+//! [`begin_subgroup`](TrackPublisher::begin_subgroup) is an error.
+//! [`publish_ok`](TrackPublisher::publish_ok) and [`take_updates`](TrackPublisher::take_updates) say
+//! what the peer wants.
+//!
 //! # A server
 //!
 //! Each connection has a session of its own, and any number of them run at once. How many clients
@@ -58,7 +128,10 @@
 //! ```no_run
 //! use std::sync::Arc;
 //!
-//! use moqt::proto::{RequestError, RequestErrorCode, SubscribeOk};
+//! use moqt::proto::{
+//!     BeginSubgroupOptions, ObjectHeader, PublishDone, PublishDoneStatusCode, RequestError,
+//!     RequestErrorCode, SubgroupIdFormat, SubscribeOk,
+//! };
 //! use moqt::{Config, Error, MoQTSession, Request, Runtime, TrackPublisher, Transport};
 //!
 //! async fn serve(runtime: Arc<dyn Runtime>, transport: &dyn Transport) {
@@ -86,10 +159,20 @@
 //!     }
 //!     Ok(())
 //! }
-//! # async fn publish(_: TrackPublisher) -> Result<(), Error> { Ok(()) }
+//!
+//! /// One group with one object, and then the track ends.
+//! async fn publish(mut track: TrackPublisher) -> Result<(), Error> {
+//!     let (subgroup, options) = (SubgroupIdFormat::Zero, BeginSubgroupOptions::default());
+//!     let mut stream = track.begin_subgroup(0, subgroup, None, options).await?;
+//!     let mut header = ObjectHeader::new(0, 0);
+//!     header.subgroup = Some(0);
+//!     stream.object(header, "hello".into()).await?;
+//!     stream.end_of_subgroup()?;
+//!     track.publish_done(PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, ""))
+//! }
 //! ```
 //!
-//! [`TrackPublisher`] shows how to send the objects.
+//! [`TrackPublisher`] has more about how to send objects.
 //!
 //! # Features
 //!
