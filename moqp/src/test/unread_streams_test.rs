@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use rstest::rstest;
 
+use super::hex;
 use super::moq_session_test_common::*;
 use crate::session::receive_streams::MAX_HELD_STREAMS;
 use crate::*;
@@ -342,10 +343,7 @@ fn the_end_while_streams_wait(
         solo.uni(id, &subgroup_of(7, group, 1), group % 2 == 0);
     }
     if whole_session {
-        solo.input(TransportInput::ResetStream {
-            stream_id: CONTROL,
-            code: CANCELLED,
-        });
+        solo.data(CONTROL, &hex("3F 0000"), false); // There is no such message.
         assert!(solo.end.closed().is_some());
     } else {
         for id in 0..streams.len() as u64 {

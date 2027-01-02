@@ -535,11 +535,14 @@ async fn a_slow_subscriber_does_not_delay_the_others(client: Kind, server: Kind)
                 _ => {}
             }
         }
-        assert_eq!(resets, GROUPS, "{objects:?}");
+        // It hears of every stream that it knows. The relay may also give up a group before it has begun
+        // a stream for it.
+        let given_up = &objects[..GROUPS as usize];
+        assert!(given_up.iter().all(|count| *count < OBJECTS));
+        let begun = given_up.iter().filter(|count| **count > 0).count() as u64;
         assert!(
-            objects[..GROUPS as usize]
-                .iter()
-                .all(|count| *count < OBJECTS)
+            (begun.max(1)..=GROUPS).contains(&resets),
+            "{resets} resets, {objects:?}"
         );
         assert_eq!(objects.last(), Some(&1), "{objects:?}");
         for session in [fast, slow, publisher] {

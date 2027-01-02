@@ -11,6 +11,8 @@ homepage.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
+# They use the relay of `moqx` from its folder, which is not in the package.
+exclude = ["benches/relay.rs", "tests/relay_test.rs", "tests/smol_test.rs"]
 
 [package.metadata.docs.rs]
 all-features = true

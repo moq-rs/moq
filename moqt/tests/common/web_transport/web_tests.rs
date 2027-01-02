@@ -7,12 +7,15 @@ use std::task::Poll;
 use std::time::Duration;
 
 use moqt::mode::Endpoint;
-use moqt::proto::{SessionCloseErrorCode, StreamId, Version};
+use moqt::proto::{
+    PublishDoneStatusCode, SessionCloseErrorCode, StreamId, SubscribeRequest, TrackItem, Version,
+};
 use moqt::{Config, Error, MoQTSession, Runtime, Transport};
 use rstest::rstest;
 
 use Version::{Draft18, Draft22};
 
+use crate::common::live::full_track_name;
 use crate::common::runtime::{Slot, timeout};
 use crate::kind::{only_native_server, use_native_client};
 use crate::peer::Peer;
@@ -325,6 +328,87 @@ fn the_client_ends_the_session(#[case] capsule: Option<u32>, #[case] told: u64) 
         };
         assert_eq!((code, by_peer), (SessionCloseErrorCode::new(told), true));
         client.peer.closed().await;
+    });
+    simulation.finish();
+}
+
+/// A peer that closes a session has to reset all its streams, and moxygen does that before it sends
+/// the capsule. So the end of its control stream comes first, when the application has not read
+/// everything yet. Nothing is lost, also if the capsule comes a little later.
+#[rstest]
+fn the_streams_end_before_the_session(#[values(0, 300)] capsule_after_ms: u64) {
+    const GROUPS: u64 = 3;
+    const OBJECTS: usize = 40;
+    const SIZE: usize = 10_000; // The session takes 256 KiB, and then stops reading.
+    let simulation = Simulation::new(&Options::new(Draft22));
+    let accepted = Arc::new(Slot::default());
+    let same = accepted.clone();
+    simulation.accept_all(move |session| same.set(session.unwrap()));
+    let runtime = simulation.runtime.clone();
+    let peer = async move {
+        let client = Stranger::connect(&simulation).await;
+        let Stranger { peer, session, .. } = &client;
+        // Its SETUP is as good as any.
+        let their_control = peer.accept_uni().await;
+        let setup = peer.read(their_control).await;
+        let control = peer.open_uni();
+        peer.write(control, &setup);
+
+        let request = peer.accept_bidi().await;
+        peer.read(request).await;
+        // SUBSCRIBE_OK: the alias, and no parameters.
+        peer.write(request, &[4, 0, 2, 7, 0]);
+        // PUBLISH_DONE: the track has ended, the number of streams, and no reason.
+        peer.write(request, &[0xb, 0, 3, 2, GROUPS as u8, 0]);
+        peer.finish(request);
+        // Each comes right after the one before it.
+        let length = (SIZE as u16 | 0x8000).to_be_bytes();
+        let object = [&[0][..], &length, &[7; SIZE]].concat();
+        for group in 0..GROUPS {
+            let stream = peer.open_uni();
+            // The type, the alias, the group, the subgroup and the priority.
+            let header = [0x14, 7, group as u8, 0, 0x80];
+            peer.write(stream, &[&[0x40, 0x54, 0][..], &header].concat());
+            peer.write(stream, &object.repeat(OBJECTS));
+            peer.finish(stream);
+        }
+        simulation.runtime.sleep(5 * SECOND).await; // It takes 1 second.
+
+        peer.reset(control, NO_ERROR);
+        peer.stop(their_control, NO_ERROR);
+        let wait = Duration::from_millis(capsule_after_ms);
+        simulation.runtime.sleep(wait).await;
+        let capsule = frame(&[0x68, 0x43], &[0; 4]);
+        peer.write(*session, &frame(&[0], &capsule));
+        peer.finish(*session);
+        peer.closed().await;
+        drop(client);
+        simulation
+    };
+    let finished = Arc::new(Slot::default());
+    let same = finished.clone();
+    runtime.spawn(Box::pin(async move { same.set(peer.await) }));
+    let simulation = runtime.block_on(async {
+        let session = accepted.get().await;
+        let request = SubscribeRequest::new(full_track_name("video"));
+        let mut subscription = session.subscribe(request).await.unwrap();
+        runtime.sleep(8 * SECOND).await;
+        let (mut received, mut ended, mut done) = (0, 0, None);
+        while let Some(item) = subscription.next().await.unwrap() {
+            match item {
+                TrackItem::ObjectPayload { payload, .. } => received += payload.len(),
+                TrackItem::EndOfSubgroup { .. } => ended += 1,
+                TrackItem::PublishDone(publish_done) => done = Some(publish_done.status_code),
+                TrackItem::Reset { .. } => panic!("{item:?} after {received} bytes"),
+                _ => {}
+            }
+        }
+        let all = GROUPS as usize * OBJECTS * SIZE;
+        assert_eq!((received, ended), (all, GROUPS));
+        assert_eq!(done, Some(PublishDoneStatusCode::TRACK_ENDED));
+        let end = session.next_request().await;
+        assert!(matches!(end, Ok(None)), "{end:?}");
+        finished.get().await
     });
     simulation.finish();
 }

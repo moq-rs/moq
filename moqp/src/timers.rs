@@ -11,6 +11,8 @@ use crate::{DataStreamId, RequestId, StreamId};
 pub(crate) enum TimerId {
     /// Both SETUPs have to be through.
     Setup,
+    /// A control stream has ended, so the session should end as well.
+    ControlStreamEnded,
     /// `None`: the GOAWAY was for the whole session.
     Goaway(Option<RequestId>),
     /// The peer has opened a stream for a request, and the request is not complete.

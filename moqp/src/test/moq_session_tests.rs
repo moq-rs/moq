@@ -11,6 +11,7 @@ use crate::framer::{Frame, FrameType, StreamContext, write_padding_stream};
 use crate::session::peer_streams::MAX_EARLY_STREAMS;
 use crate::session::range_filters::DEFAULT_MAX_FILTER_RANGES;
 use crate::session::setup::{DEFAULT_MAX_REQUEST_UPDATES, is_authority, is_path};
+use crate::session::streams::END_AFTER_CONTROL_STREAM;
 use crate::*;
 
 use ControlMessage as Message;
@@ -520,10 +521,24 @@ fn control_streams_stay_open(
             });
         },
     ];
+    let moment = Duration::from_millis(1);
     for end in ends {
+        // It is a violation if the session goes on. The first end counts.
         let mut solo = Solo::connected(version, role);
         end(&mut solo);
+        solo.wait(END_AFTER_CONTROL_STREAM - moment);
+        ends[2](&mut solo);
+        solo.assert_open();
+        solo.wait(moment);
         assert_eq!(solo.closed_with(), Code::PROTOCOL_VIOLATION);
+
+        // But a peer that closes a session of WebTransport ends all its streams first.
+        let mut solo = Solo::connected(version, role);
+        end(&mut solo);
+        let code = Some(Code::NO_ERROR);
+        solo.input(TransportInput::SessionEnd { code });
+        assert_eq!(solo.end.closed(), Some((Code::NO_ERROR, true)));
+        assert_eq!(solo.end.session.poll_timeout(), None);
     }
     // Before its type has arrived, it is no control stream.
     let mut solo = Solo::new(version, role);

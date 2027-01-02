@@ -331,6 +331,8 @@ async fn relay_refuses_an_unknown_track(
 
 /// Between the objects of a test track.
 const TEST_INTERVAL: Duration = Duration::from_millis(5);
+/// For a second subscriber, which has to come before the track ends. Some have only 12 objects.
+const SLOW_INTERVAL: Duration = Duration::from_millis(40);
 /// For moxygen's test client, which wants the groups in order. Each one has a stream of its own,
 /// so a group must have arrived before the next one begins.
 const GROUP_BY_GROUP: Pace = Pace {
@@ -355,6 +357,7 @@ struct TestTrack {
     last_object: u64,
     size_of_first: usize,
     size_of_others: usize,
+    interval: Duration,
     group_increment: u64,
     object_increment: u64,
     ends_groups: bool,
@@ -373,7 +376,7 @@ impl TestTrack {
             OBJECTS_PER_GROUP,
             self.size_of_first as u64,
             self.size_of_others as u64,
-            TEST_INTERVAL.as_millis() as u64,
+            self.interval.as_millis() as u64,
             self.group_increment,
             self.object_increment,
             self.ends_groups.into(),
@@ -453,7 +456,7 @@ impl TestTrack {
             format!("--objects_per_group={OBJECTS_PER_GROUP}"),
             format!("--size_of_object_zero={}", self.size_of_first),
             format!("--size_of_object_greater_than_zero={}", self.size_of_others),
-            format!("--object_frequency={}", TEST_INTERVAL.as_millis()),
+            format!("--object_frequency={}", self.interval.as_millis()),
             format!("--group_increment={}", self.group_increment),
             format!("--object_increment={}", self.object_increment),
             format!("--send_end_of_group_markers={}", self.ends_groups),
@@ -470,6 +473,7 @@ const STREAM_PER_GROUP: TestTrack = TestTrack {
     last_object: 9,
     size_of_first: 200_000,
     size_of_others: 100_000,
+    interval: TEST_INTERVAL,
     group_increment: 1,
     object_increment: 1,
     ends_groups: false,
@@ -682,6 +686,36 @@ async fn moxygen_publishes(
         let received = Receiver::new(subscription).rest().await?;
         assert_same(&received, &track.objects(), TRACK_PRIORITY);
         publisher.succeed().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// The same, but we read nothing before moxygen has closed the session and has gone. It waits until we
+/// have acknowledged everything, so all of it has to be there. Our session stops reading at 256 KiB.
+#[rstest]
+#[case::stream_per_group(MEDIUM_STREAM_PER_GROUP)]
+#[case::stream_per_object(STREAM_PER_OBJECT)]
+#[case::two_streams_and_gaps(TWO_STREAMS_AND_GAPS)]
+#[tokio::test]
+#[ignore = "needs moxygen"]
+async fn moxygen_has_gone_before_we_read(
+    #[values(Version::Draft18, Version::Draft22)] version: Version,
+    #[case] track: TestTrack,
+) -> Result<()> {
+    in_time(async {
+        let server = Server::new(&[version])?;
+        let mut publisher = test_publisher(&track, version, server.port()?)?;
+        let session = server.accept().await?;
+        let Some(Request::Publish(request)) = session.next_request().await? else {
+            anyhow::bail!("not a PUBLISH");
+        };
+        let mut ok = PublishOk::default();
+        ok.params.forward = Some(true);
+        let subscription = request.accept(ok)?;
+        publisher.succeed().await?;
+        let received = Receiver::new(subscription).rest().await?;
+        assert_same(&received, &track.objects(), TRACK_PRIORITY);
         Ok(())
     })
     .await
@@ -1298,6 +1332,10 @@ async fn we_join(
     #[values(Version::Draft18, Version::Draft22)] version: Version,
     #[case] track: TestTrack,
 ) -> Result<()> {
+    let track = TestTrack {
+        interval: SLOW_INTERVAL,
+        ..track
+    };
     in_time(async {
         let server = TheirServer::start("moqtest_server", &[version], &[])?;
         let first = server.connect(TEST_PATH).await?;
@@ -1306,7 +1344,7 @@ async fn we_join(
         assert_eq!(status.largest, None, "nobody has subscribed yet");
         let subscription = first.subscribe(next_object(track.name())).await?;
         let mut receiver = Receiver::new(subscription);
-        receiver.take(8).await?;
+        receiver.take(2).await?;
         let status = second.track_status(TrackStatus::new(track.name())).await?;
         assert!(
             status.largest >= Some(AbsoluteLocation::new(0, 1)),
