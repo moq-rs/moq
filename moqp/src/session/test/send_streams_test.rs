@@ -103,8 +103,7 @@ fn a_stream_counts_until_it_is_acknowledged() {
     sender.open(name, OURS);
     assert_eq!(sender.send.by_stream(OURS), Some(A));
     let (context, output) = (&sender.host.context, &mut sender.host.output);
-    let mut header = ObjectHeader::new(0, 0);
-    header.subgroup = Some(0);
+    let header = ObjectHeader::new(0, 0).with_subgroup(0);
     let object = NewObject {
         header: &header,
         length: 0,

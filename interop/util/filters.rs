@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use moqt::proto::{
-    Error as ProtoError, Fetch, FullTrackName, LocationFilter, RangeFilter, SubscribeNamespace,
-    SubscribeRequest, SubscribeTracks, TrackNamespace, Version,
+    Error as ProtoError, Fetch, FetchParameters, FullTrackName, LocationFilter, RangeFilter,
+    SubscribeNamespace, SubscribeParameters, SubscribeRequest, SubscribeTracks,
+    SubscribeTracksParameters, TrackNamespace, Version,
 };
 use moqt::{Error, MoQTSession};
 use tokio::sync::oneshot;
@@ -46,10 +47,12 @@ pub async fn subscribe_filtered(
     filters: Vec<RangeFilter>,
 ) -> Result<JoinHandle<Result<Vec<Object>>>> {
     let session = relay.connect_with(&[Version::Draft22]).await?;
-    let mut request = SubscribeRequest::new(name);
-    request.params.filter = Some(LocationFilter::NextObject);
-    request.params.rendezvous_timeout = Some(Duration::from_secs(20));
-    request.params.range_filters = filters;
+    let request = SubscribeRequest::new(name).with_params(
+        SubscribeParameters::default()
+            .with_filter(LocationFilter::NextObject)
+            .with_rendezvous_timeout(Duration::from_secs(20))
+            .with_range_filters(filters),
+    );
     let (is_there, wait) = oneshot::channel();
     let task = tokio::spawn(async move {
         let mut subscribe = pin!(session.subscribe(request));
@@ -82,9 +85,11 @@ pub async fn fetch_filtered(
     range: LocationFilter,
     filters: Vec<RangeFilter>,
 ) -> Result<Vec<Object>> {
-    let mut request = Fetch::new(name);
-    request.params.filter = Some(range);
-    request.params.range_filters = filters;
+    let request = Fetch::new(name).with_params(
+        FetchParameters::default()
+            .with_filter(range)
+            .with_range_filters(filters),
+    );
     fetch_all(&mut session.fetch(request)?).await
 }
 
@@ -106,7 +111,7 @@ pub async fn ensure_no_filters_go_to(session: &MoQTSession) -> Result<()> {
     let mut fetch = Fetch::new(name);
     fetch.params.range_filters.clone_from(&filters);
     check(session.fetch(fetch))?;
-    let mut tracks = SubscribeTracks::new(namespace);
-    tracks.params.range_filters = filters;
+    let tracks = SubscribeTracks::new(namespace)
+        .with_params(SubscribeTracksParameters::default().with_range_filters(filters));
     check(session.subscribe_tracks(tracks).await)
 }

@@ -374,8 +374,7 @@ async fn only_the_latest_of_each_device_counts() {
 
 fn big_object(forwarder: &Forwarder, group: u64) {
     let data_stream_id = DataStreamId::new(group);
-    let mut options = BeginSubgroupOptions::default();
-    options.begins_with_first_object = true;
+    let options = BeginSubgroupOptions::default().with_begins_with_first_object(true);
     forwarder.with(|forwarder, now| {
         let mut source = forwarder.at(now);
         let id = RequestId::Local(0);
@@ -392,8 +391,7 @@ fn big_object(forwarder: &Forwarder, group: u64) {
             )
             .unwrap();
         let payload = Bytes::from(vec![group as u8; 50_000]);
-        let mut header = ObjectHeader::new(group, 0);
-        header.subgroup = Some(0);
+        let header = ObjectHeader::new(group, 0).with_subgroup(0);
         source
             .object(id, data_stream_id, header, payload, now)
             .unwrap();
@@ -409,8 +407,7 @@ async fn a_slow_subscriber_does_not_hold_up_the_others() {
     const MAX_BYTES: usize = 500_000;
     with_versions(async |version| {
         let name = FullTrackName::new(namespace(&["live"]), "video");
-        let mut settings = ForwarderSettings::default();
-        settings.max_bytes = MAX_BYTES;
+        let settings = ForwarderSettings::default().with_max_bytes(MAX_BYTES);
         let forwarder = MoQForwarder::new(name.clone()).with_settings(settings);
         let forwarder = Forwarder::new(forwarder);
         let server = Server::new();

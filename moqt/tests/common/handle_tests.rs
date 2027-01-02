@@ -38,9 +38,7 @@ fn wants(name: &'static str) -> SubscribeRequest {
 }
 
 pub fn header(group: u64, object: u64) -> ObjectHeader {
-    let mut header = ObjectHeader::new(group, object);
-    header.subgroup = Some(0);
-    header
+    ObjectHeader::new(group, object).with_subgroup(0)
 }
 
 fn ended() -> PublishDone {
@@ -272,11 +270,7 @@ fn updates_and_their_answers(#[values(Draft18, Draft22)] version: Version) {
     let runtime = &simulation.runtime;
     runtime.block_on(async {
         let (mut subscription, mut track) = subscribed(&client, &server, "a").await;
-        let params = |priority| {
-            let mut params = RequestUpdateParameters::default();
-            params.priority = Some(priority);
-            params
-        };
+        let params = |priority| RequestUpdateParameters::default().with_priority(priority);
         let mut updates = track.take_updates().unwrap();
         let accept = async |priority| {
             let update = updates.next().await.unwrap().unwrap();
@@ -501,8 +495,7 @@ async fn whole_session(simulation: &Simulation, step: &AtomicUsize) {
     };
     join(publish, receive).await;
     at(4);
-    let mut goaway = Goaway::default();
-    goaway.timeout = Some(SECOND);
+    let goaway = Goaway::default().with_timeout(SECOND);
     let other = async {
         let event = client.next_event().await.unwrap();
         assert!(matches!(event, Some(Event::Goaway(_))), "{event:?}");
@@ -938,8 +931,7 @@ fn a_server_that_goes_away(#[values(Draft18, Draft22)] version: Version) {
     let runtime = &simulation.runtime;
     runtime.block_on(async {
         let (mut subscription, track) = subscribed(&client, &server, "a").await;
-        let mut goaway = Goaway::default();
-        goaway.timeout = Some(5 * SECOND);
+        let goaway = Goaway::default().with_timeout(5 * SECOND);
         // It goes on if nobody waits for it.
         assert!(give_up_after(1, server.goaway(goaway)).await.is_none());
         let event = client.next_event().await.unwrap();
@@ -1002,8 +994,7 @@ fn a_client_that_does_not_go(#[values(Draft18, Draft22)] version: Version) {
     let (client, server) = simulation.sessions();
     simulation.runtime.block_on(async {
         let (subscription, _track) = subscribed(&client, &server, "a").await;
-        let mut goaway = Goaway::default();
-        goaway.timeout = Some(5 * SECOND);
+        let goaway = Goaway::default().with_timeout(5 * SECOND);
         let error = server.goaway(goaway).await.unwrap_err();
         let timeout = SessionCloseErrorCode::GOAWAY_TIMEOUT;
         assert!(matches!(error, Error::Closed { code, .. } if code == timeout));

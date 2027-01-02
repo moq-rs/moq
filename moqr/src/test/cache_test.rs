@@ -35,9 +35,7 @@ fn name(track: &str) -> FullTrackName {
 }
 
 fn header(group: u64, id: u64) -> ObjectHeader {
-    let mut header = ObjectHeader::new(group, id);
-    header.subgroup = Some(0);
-    header
+    ObjectHeader::new(group, id).with_subgroup(0)
 }
 
 fn with_status(mut header: ObjectHeader, status: ObjectStatus) -> ObjectHeader {
@@ -108,8 +106,8 @@ impl Test {
     }
 
     fn begin(&mut self, stream: DataStreamId, group: u64, contains_last_in_group: bool) {
-        let mut options = BeginSubgroupOptions::default();
-        options.contains_last_in_group = contains_last_in_group;
+        let options =
+            BeginSubgroupOptions::default().with_contains_last_in_group(contains_last_in_group);
         self.write(TrackItem::BeginSubgroup {
             data_stream_id: stream,
             group,

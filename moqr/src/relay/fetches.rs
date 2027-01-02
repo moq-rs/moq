@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 use moqp::{
-    AbsoluteLocation, DataStreamId, Fetch, FullTrackName, GroupOrder, LocationFilter,
-    MoQPublishError, RequestId, ResetStreamErrorCode, SubscribeRange, TrackItem, to_fetch_range,
+    AbsoluteLocation, DataStreamId, Fetch, FetchParameters, FullTrackName, GroupOrder,
+    LocationFilter, MoQPublishError, RequestId, ResetStreamErrorCode, SubscribeRange, TrackItem,
+    to_fetch_range,
 };
 
 use super::{RequestKey, SessionId, TrackId};
@@ -446,21 +447,24 @@ impl FetchState {
     /// Our FETCH for a part. `None`: for all that the subscriber wants, because nobody here knows
     /// how much that is.
     pub(super) fn request_for(&self, part: Option<SubscribeRange>) -> Fetch {
-        let mut request = Fetch::new(self.name.clone());
-        request.params.filter = Some(match part {
-            None => self.filter,
-            Some(part) if part.end == END => LocationFilter::AbsoluteStart(part.start),
-            Some(part) if part.end.object == u64::MAX => LocationFilter::AbsoluteStartGroupEnd {
-                start: part.start,
-                end_group: part.end.group,
-            },
-            Some(part) => LocationFilter::AbsoluteRange {
-                start: part.start,
-                end: part.end,
-            },
-        });
-        request.params.group_order = Some(self.order);
-        request
+        Fetch::new(self.name.clone()).with_params(
+            FetchParameters::default()
+                .with_filter(match part {
+                    None => self.filter,
+                    Some(part) if part.end == END => LocationFilter::AbsoluteStart(part.start),
+                    Some(part) if part.end.object == u64::MAX => {
+                        LocationFilter::AbsoluteStartGroupEnd {
+                            start: part.start,
+                            end_group: part.end.group,
+                        }
+                    }
+                    Some(part) => LocationFilter::AbsoluteRange {
+                        start: part.start,
+                        end: part.end,
+                    },
+                })
+                .with_group_order(self.order),
+        )
     }
 
     pub(super) fn set_upstream(&mut self, key: RequestKey, part: Option<SubscribeRange>) {

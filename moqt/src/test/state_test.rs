@@ -10,12 +10,13 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use bytes::Bytes;
 use moqp::{
-    BeginSubgroupOptions, Command, ControlMessage, DataStreamId, Event, FullTrackName, Goaway,
-    MoQPublishError, ObjectHeader, PublishDone, PublishDoneStatusCode, PublishRequest,
-    RequestErrorCode, RequestId, RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode,
-    Role, SessionCloseErrorCode, StreamId, SubgroupIdFormat, SubscribeNamespace,
-    SubscribeNamespaceOk, SubscribeOk, SubscribeRequest, Timed, TrackData, TrackItem,
-    TrackNamespace, TransportAction, TransportInput, TransportType, Version,
+    BeginSubgroupOptions, BufferingThresholds, Command, ControlMessage, DataStreamId, Event,
+    FullTrackName, Goaway, MoQPublishError, MoQSettings, ObjectHeader, PublishDone,
+    PublishDoneStatusCode, PublishRequest, RequestErrorCode, RequestId, RequestUpdateOk,
+    RequestUpdateParameters, ResetStreamErrorCode, Role, SessionCloseErrorCode, StreamId,
+    SubgroupIdFormat, SubscribeNamespace, SubscribeNamespaceOk, SubscribeOk, SubscribeRequest,
+    Timed, TrackData, TrackItem, TrackNamespace, TransportAction, TransportInput, TransportType,
+    Version,
 };
 use rstest::rstest;
 
@@ -262,9 +263,7 @@ pub(super) fn begin(
 }
 
 pub(super) fn header(group: u64, object: u64) -> ObjectHeader {
-    let mut header = ObjectHeader::new(group, object);
-    header.subgroup = Some(0);
-    header
+    ObjectHeader::new(group, object).with_subgroup(0)
 }
 
 pub(super) fn ended() -> PublishDone {
@@ -1007,8 +1006,7 @@ fn a_prefix_that_changes(
     publisher.namespace(&name(&["a", "b"])).unwrap();
     publisher.namespace(&name(&["a", "c"])).unwrap();
     pair.run();
-    let mut params = RequestUpdateParameters::default();
-    params.track_namespace_prefix = Some(name(&["a", "b"]));
+    let params = RequestUpdateParameters::default().with_track_namespace_prefix(name(&["a", "b"]));
     {
         let wakes = Arc::new(Wakes::default());
         let mut update = pin!(subscription.request_update(params));
@@ -1169,8 +1167,9 @@ fn a_relay_that_does_not_read_can_close(
 /// Nothing but one item is outside of the core, so the limits of the core count.
 #[test]
 fn a_relay_that_does_not_read_holds_up_the_peer() {
-    let mut config = Config::default();
-    config.settings.buffering_thresholds.per_session_receive = 10_000;
+    let config = Config::default().with_settings(MoQSettings::default().with_buffering_thresholds(
+        BufferingThresholds::default().with_per_session_receive(10_000),
+    ));
     let (mut pair, client, relay) = raw_pair(Version::Draft22, &config);
     let wakes = Arc::new(Wakes::default());
     let mut publish = pin!(client.publish(PublishRequest::new(wants("a").full_track_name)));
@@ -1243,8 +1242,10 @@ fn a_relay_that_does_not_read_holds_up_the_peer() {
 /// The relay hears when it can begin a stream that was refused.
 #[test]
 fn a_relay_learns_that_there_is_room() {
-    let mut config = Config::default();
-    config.settings.buffering_thresholds.per_session_send = 1000;
+    let config = Config::default().with_settings(
+        MoQSettings::default()
+            .with_buffering_thresholds(BufferingThresholds::default().with_per_session_send(1000)),
+    );
     let (mut pair, client, relay) = raw_pair(Version::Draft22, &config);
     let wakes = Arc::new(Wakes::default());
     let mut subscribe = pin!(client.subscribe(wants("a")));

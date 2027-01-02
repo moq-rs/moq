@@ -80,8 +80,9 @@ fn data_waits_for_its_alias(#[values(Draft18, Draft22)] version: Version) {
 
 #[rstest]
 fn datagrams_without_an_alias_have_a_limit(#[values(Draft18, Draft22)] version: Version) {
-    let mut settings = MoQSettings::default();
-    settings.buffering_thresholds.per_request_receive = 2 * MAX_HELD_DATAGRAM_BYTES;
+    let settings = MoQSettings::default().with_buffering_thresholds(
+        BufferingThresholds::default().with_per_request_receive(2 * MAX_HELD_DATAGRAM_BYTES),
+    );
     let quic = TransportType::Quic;
     let mut solo = Solo::with(version, Client, quic, Setup::default(), settings).unwrap();
     solo.uni(CONTROL, &setup(version, Setup::default()), false);
@@ -383,16 +384,13 @@ fn a_range_that_ends_inside_a_group(#[values(Draft18, Draft22)] version: Version
 
 #[rstest]
 fn the_publisher_keeps_to_the_filter(#[values(Draft18, Draft22)] version: Version) {
-    let mut params = SubscribeParameters::default();
-    params.filter = Some(LocationFilter::NextObject);
+    let params = SubscribeParameters::default().with_filter(LocationFilter::NextObject);
     let mut pair = Pair::connected(version, Options::default());
-    let mut request = SubscribeRequest::new(track("a"));
-    request.params = params;
+    let request = SubscribeRequest::new(track("a")).with_params(params);
     pair.control(Client, Local(0), Message::Subscribe(request))
         .unwrap();
     pair.run(&mut Choices::default());
-    let mut ok = SubscribeOk::default();
-    ok.largest = Some(AbsoluteLocation::new(4, 2));
+    let ok = SubscribeOk::default().with_largest(AbsoluteLocation::new(4, 2));
     pair.control(Server, Peer(0), Message::SubscribeOk(ok))
         .unwrap();
     let now = pair.now;
@@ -479,23 +477,20 @@ fn location_filters() {
 fn every_field_gets_through(#[values(Draft18, Draft22)] version: Version) {
     let mut pair = Pair::subscribed(version, Options::default());
     let now = pair.now;
-    let mut header = ObjectHeader::new(3, 5);
-    header.subgroup = Some(4);
-    header.priority = Some(17);
+    let mut header = ObjectHeader::new(3, 5).with_subgroup(4).with_priority(17);
     let gap = (0x3C, PropertyValue::Integer(2));
     header.extensions = encode_properties([gap]).unwrap();
-    let mut last = ObjectHeader::new(3, 9);
-    last.subgroup = Some(4);
-    last.priority = Some(17);
-    last.status = ObjectStatus::EndOfGroup;
+    let last = ObjectHeader::new(3, 9)
+        .with_subgroup(4)
+        .with_priority(17)
+        .with_status(ObjectStatus::EndOfGroup);
     let begin_object = |header: &ObjectHeader, length| TrackItem::BeginObject {
         data_stream_id: A,
         header: header.clone(),
         length,
         at: now,
     };
-    let mut in_datagram = ObjectHeader::new(4, 1);
-    in_datagram.priority = Some(1);
+    let in_datagram = ObjectHeader::new(4, 1).with_priority(1);
     let items = [
         TrackItem::BeginSubgroup {
             data_stream_id: A,
@@ -543,9 +538,11 @@ fn every_field_gets_through(#[values(Draft18, Draft22)] version: Version) {
 fn the_priority_of_a_stream(#[values(Draft18, Draft22)] version: Version) {
     let mut solo = Solo::connected(version, Server);
     solo.give_credit();
-    let mut request = SubscribeRequest::new(track("a"));
-    request.params.priority = Some(3);
-    request.params.group_order = Some(GroupOrder::NewestFirst);
+    let request = SubscribeRequest::new(track("a")).with_params(
+        SubscribeParameters::default()
+            .with_priority(3)
+            .with_group_order(GroupOrder::NewestFirst),
+    );
     let frame = Frame::Subscribe {
         request_id: 0,
         subscribe: request,
@@ -677,9 +674,9 @@ fn mistakes_in_track_data(#[values(Draft18, Draft22)] version: Version) {
     fails(&mut pair, end_of_subgroup(A));
     pair.write(Server, Peer(0), payload(A, b"c")).unwrap();
     fails(&mut pair, object(A, 1, 5, 0, now)); // Not in order.
-    let mut last = ObjectHeader::new(1, 7);
-    last.subgroup = Some(0);
-    last.status = ObjectStatus::EndOfTrack;
+    let last = ObjectHeader::new(1, 7)
+        .with_subgroup(0)
+        .with_status(ObjectStatus::EndOfTrack);
     let last = TrackItem::BeginObject {
         data_stream_id: A,
         header: last,
@@ -709,9 +706,11 @@ fn mistakes_in_track_data(#[values(Draft18, Draft22)] version: Version) {
 /// Without credit, data waits in the session, but not without end.
 #[rstest]
 fn unsent_data_has_a_limit(#[values(Draft18, Draft22)] version: Version) {
-    let mut settings = MoQSettings::default();
-    settings.buffering_thresholds.per_stream_send = 100;
-    settings.buffering_thresholds.per_session_send = 150;
+    let settings = MoQSettings::default().with_buffering_thresholds(
+        BufferingThresholds::default()
+            .with_per_stream_send(100)
+            .with_per_session_send(150),
+    );
     let options = Options {
         settings,
         uni_credit: [1, 1],
@@ -838,9 +837,11 @@ fn the_arrival_of_an_object(#[values(Draft18, Draft22)] version: Version) {
 /// The application does not read, so we do not either.
 #[rstest]
 fn a_slow_application(#[values(Draft18, Draft22)] version: Version) {
-    let mut settings = MoQSettings::default();
-    settings.buffering_thresholds.per_stream_receive = 1000;
-    settings.buffering_thresholds.per_session_receive = 1500;
+    let settings = MoQSettings::default().with_buffering_thresholds(
+        BufferingThresholds::default()
+            .with_per_stream_receive(1000)
+            .with_per_session_receive(1500),
+    );
     let quic = TransportType::Quic;
     let mut solo = Solo::with(version, Client, quic, Setup::default(), settings).unwrap();
     let setup = encoded(version, Frame::Setup(Setup::default()));
@@ -897,8 +898,9 @@ fn a_slow_application(#[values(Draft18, Draft22)] version: Version) {
 /// The same limit while nobody knows what the data is for.
 #[rstest]
 fn held_streams_have_a_limit(#[values(Draft18, Draft22)] version: Version) {
-    let mut settings = MoQSettings::default();
-    settings.buffering_thresholds.per_stream_receive = 4 * ITEM_BYTES;
+    let settings = MoQSettings::default().with_buffering_thresholds(
+        BufferingThresholds::default().with_per_stream_receive(4 * ITEM_BYTES),
+    );
     let quic = TransportType::Quic;
     let mut solo = Solo::with(version, Client, quic, Setup::default(), settings).unwrap();
     let setup = encoded(version, Frame::Setup(Setup::default()));
@@ -925,9 +927,11 @@ fn a_fetch_response_out_of_the_blue(#[values(Draft18, Draft22)] version: Version
 }
 
 fn with_limits(version: Version, per_stream: usize, per_session: usize) -> Solo {
-    let mut settings = MoQSettings::default();
-    settings.buffering_thresholds.per_stream_receive = per_stream;
-    settings.buffering_thresholds.per_session_receive = per_session;
+    let settings = MoQSettings::default().with_buffering_thresholds(
+        BufferingThresholds::default()
+            .with_per_stream_receive(per_stream)
+            .with_per_session_receive(per_session),
+    );
     let quic = TransportType::Quic;
     let mut solo = Solo::with(version, Client, quic, Setup::default(), settings).unwrap();
     let setup = encoded(version, Frame::Setup(Setup::default()));
@@ -1046,8 +1050,8 @@ fn datagrams_of_the_track_before(#[values(Draft18, Draft22)] version: Version) {
 /// The limit holds for headers too.
 #[rstest]
 fn many_streams_without_credit(#[values(Draft18, Draft22)] version: Version) {
-    let mut settings = MoQSettings::default();
-    settings.buffering_thresholds.per_session_send = 200;
+    let settings = MoQSettings::default()
+        .with_buffering_thresholds(BufferingThresholds::default().with_per_session_send(200));
     let options = Options {
         settings,
         uni_credit: [1, 1],

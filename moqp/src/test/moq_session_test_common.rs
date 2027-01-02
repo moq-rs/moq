@@ -157,8 +157,7 @@ pub(super) fn object(
     length: u64,
     at: Instant,
 ) -> TrackItem {
-    let mut header = ObjectHeader::new(group, id);
-    header.subgroup = Some(0);
+    let header = ObjectHeader::new(group, id).with_subgroup(0);
     TrackItem::BeginObject {
         data_stream_id,
         header,
@@ -1514,8 +1513,7 @@ impl Pair {
         params: SubscribeParameters,
     ) -> Self {
         let mut pair = Self::connected(version, options);
-        let mut subscribe = SubscribeRequest::new(track("a"));
-        subscribe.params = params;
+        let subscribe = SubscribeRequest::new(track("a")).with_params(params);
         let message = ControlMessage::Subscribe(subscribe);
         pair.control(Role::Client, RequestId::Local(0), message)
             .unwrap();

@@ -113,11 +113,12 @@ async fn viewer(
         let (h, data) = if session.version() == Version::Draft18
             && sub.subscribe_ok().is_some_and(|ok| ok.largest.is_some())
         {
-            let mut req = Fetch::new(source.name("catalog"));
-            req.params.filter = Some(LocationFilter::AbsoluteRange {
-                start: AbsoluteLocation::new(0, 0),
-                end: AbsoluteLocation::new(0, 0),
-            });
+            let req = Fetch::new(source.name("catalog")).with_params(
+                FetchParameters::default().with_filter(LocationFilter::AbsoluteRange {
+                    start: AbsoluteLocation::new(0, 0),
+                    end: AbsoluteLocation::new(0, 0),
+                }),
+            );
             let mut fetch = session.fetch(req)?;
             loop {
                 if let ReceivedItem::Object(o) =

@@ -106,8 +106,10 @@ impl Publisher {
             };
             match message {
                 Message::Subscribe(subscribe) => {
-                    let mut ok = SubscribeOk::default();
-                    ok.largest = self.largest;
+                    let ok = SubscribeOk {
+                        largest: self.largest,
+                        ..SubscribeOk::default()
+                    };
                     pair.control(Server, id, Message::SubscribeOk(ok)).unwrap();
                     let filter = subscribe.params.filter.unwrap_or(LocationFilter::None);
                     self.live.push((id, filter));
@@ -116,8 +118,10 @@ impl Publisher {
                     }
                 }
                 Message::RequestUpdate(update) => {
-                    let mut ok = RequestUpdateOk::default();
-                    ok.largest = self.largest;
+                    let ok = RequestUpdateOk {
+                        largest: self.largest,
+                        ..RequestUpdateOk::default()
+                    };
                     let ok = Message::RequestUpdateOk(ok);
                     pair.control(Server, id, ok).unwrap();
                     if let Some(fill) = update.params.fill {
@@ -210,10 +214,9 @@ fn locations(data: &[TrackData]) -> Vec<AbsoluteLocation> {
 
 /// 3.4: "each object exactly once" is the filter Next Object with a fill of what was before.
 fn subscribe_with_fill(start: LocationFilter) -> Message {
-    let mut subscribe = SubscribeRequest::new(track("a"));
-    subscribe.params.filter = Some(LocationFilter::NextObject);
-    let mut fill = FillParameters::default();
-    fill.filter = Some(start);
+    let mut subscribe = SubscribeRequest::new(track("a"))
+        .with_params(SubscribeParameters::default().with_filter(LocationFilter::NextObject));
+    let fill = FillParameters::default().with_filter(start);
     subscribe.params.fill = Some(fill);
     Message::Subscribe(subscribe)
 }
@@ -429,8 +432,7 @@ fn a_joining_fetch_is_refused_before_the_answer(#[values(true, false)] is_accept
         solo.assert_open();
         return;
     }
-    let mut subscribe_ok = SubscribeOk::default();
-    subscribe_ok.largest = Some(at(3, 4));
+    let subscribe_ok = SubscribeOk::default().with_largest(at(3, 4));
     let ok = Frame::SubscribeOk {
         track_alias: 1,
         subscribe_ok,
@@ -466,8 +468,7 @@ fn a_fill_that_fails(
         let subscribe = subscribe_with_fill(LocationFilter::None);
         pair.control(Client, Local(0), subscribe).unwrap();
         pair.run(choices);
-        let mut ok = SubscribeOk::default();
-        ok.largest = Some(at(1, 1));
+        let ok = SubscribeOk::default().with_largest(at(1, 1));
         pair.control(Server, Peer(0), Message::SubscribeOk(ok))
             .unwrap();
         pair.run(choices);
@@ -596,8 +597,7 @@ fn a_refused_subscription_with_a_fill(#[values(Draft18, Draft22)] version: Versi
 
 fn update_with_fill(existing: RequestId, filter: LocationFilter) -> Message {
     let mut params = RequestUpdateParameters::default();
-    let mut fill = FillParameters::default();
-    fill.filter = Some(filter);
+    let fill = FillParameters::default().with_filter(filter);
     params.fill = Some(fill);
     Message::RequestUpdate(RequestUpdate::new(existing, params))
 }
@@ -623,8 +623,7 @@ fn a_fill_and_its_subscription_have_an_order(
     }
     pair.control(Client, Local(0), subscribe).unwrap();
     pair.run(&mut Choices::default());
-    let mut ok = SubscribeOk::default();
-    ok.largest = Some(at(5, 1));
+    let ok = SubscribeOk::default().with_largest(at(5, 1));
     pair.control(Server, Peer(0), Message::SubscribeOk(ok))
         .unwrap();
     let next_group = DataStreamId::new(3);
@@ -705,8 +704,7 @@ fn a_paused_subscription_has_no_fill() {
     pair.control(Client, Local(0), Message::Subscribe(subscribe))
         .unwrap();
     pair.run(&mut Choices::default());
-    let mut ok = SubscribeOk::default();
-    ok.largest = Some(at(1, 1));
+    let ok = SubscribeOk::default().with_largest(at(1, 1));
     pair.control(Server, Peer(0), Message::SubscribeOk(ok))
         .unwrap();
     let begin = TrackItem::BeginFill {
@@ -738,8 +736,7 @@ fn mistakes_in_a_fill() {
     };
     let result = pair.write(Server, Peer(0), begin(A, None));
     assert!(is_api_error(&result.unwrap_err()), "not accepted yet");
-    let mut ok = SubscribeOk::default();
-    ok.largest = Some(at(1, 1));
+    let ok = SubscribeOk::default().with_largest(at(1, 1));
     pair.control(Server, Peer(0), Message::SubscribeOk(ok))
         .unwrap();
     let result = pair.write(Server, Peer(0), begin(A, Some(Peer(5))));
@@ -778,8 +775,7 @@ fn joining_fetch(request_id: u64, joining_request_id: u64, start: JoiningStart) 
 }
 
 fn subscribe_ok_at(largest: AbsoluteLocation) -> Message {
-    let mut ok = SubscribeOk::default();
-    ok.largest = Some(largest);
+    let ok = SubscribeOk::default().with_largest(largest);
     Message::SubscribeOk(ok)
 }
 
@@ -858,15 +854,17 @@ fn joining_fetches_that_are_refused() {
         solo.bidi(SUBSCRIBE, &raw_subscribe(Draft18, 0), false);
         let start = JoiningStart::Absolute(4);
         solo.bidi(FETCH, &joining_fetch(2, 0, start), true);
-        let mut ok = SubscribeOk::default();
-        ok.largest = largest;
+        let ok = SubscribeOk {
+            largest,
+            ..SubscribeOk::default()
+        };
         solo.control(Peer(0), Message::SubscribeOk(ok)).unwrap();
         assert_eq!(refused_with(&solo), RequestErrorCode::INVALID_RANGE);
     }
     // 10.12.2: the subscription is paused.
     let mut solo = Solo::connected(Draft18, Server);
-    let mut subscribe = SubscribeRequest::new(track("b"));
-    subscribe.params.forward = Some(false);
+    let subscribe = SubscribeRequest::new(track("b"))
+        .with_params(SubscribeParameters::default().with_forward(false));
     let frame = Frame::Subscribe {
         request_id: 0,
         subscribe,
@@ -882,16 +880,15 @@ fn joining_fetches_that_are_refused() {
 #[test]
 fn a_joining_fetch_behind_an_update() {
     let mut solo = Solo::connected(Draft18, Server);
-    let mut subscribe = SubscribeRequest::new(track("b"));
-    subscribe.params.forward = Some(false);
+    let subscribe = SubscribeRequest::new(track("b"))
+        .with_params(SubscribeParameters::default().with_forward(false));
     let frame = Frame::Subscribe {
         request_id: 0,
         subscribe,
     };
     solo.bidi(SUBSCRIBE, &encoded(Draft18, frame), false);
     solo.control(Peer(0), subscribe_ok_at(at(2, 1))).unwrap();
-    let mut params = RequestUpdateParameters::default();
-    params.forward = Some(true);
+    let params = RequestUpdateParameters::default().with_forward(true);
     let update = Frame::RequestUpdate {
         request_id: 2,
         params,
@@ -900,8 +897,7 @@ fn a_joining_fetch_behind_an_update() {
     solo.data(SUBSCRIBE, &update, false);
     solo.bidi(FETCH, &joining_fetch(4, 0, JoiningStart::Relative(0)), true);
     assert_eq!(fetch_filter(&solo, 2), None, "it waits for the update");
-    let mut ok = RequestUpdateOk::default();
-    ok.largest = Some(at(5, 3));
+    let ok = RequestUpdateOk::default().with_largest(at(5, 3));
     solo.control(Peer(1), Message::RequestUpdateOk(ok)).unwrap();
     let range = LocationFilter::AbsoluteRange {
         start: at(5, 0),

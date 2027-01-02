@@ -16,13 +16,13 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use moqr::MoQForwarder;
 use moqt::proto::{
-    AbsoluteLocation, AuthToken, Event, Extensions, Fetch, FillParameters, FullTrackName, Goaway,
-    GroupOrder, LocationFilter, ObjectStatus, PropertyValue, PublishNamespace, PublishNamespaceOk,
-    PublishOk, PublishRequest, PublishStateNotify, RangeFilter, RequestError, RequestErrorCode,
-    RequestUpdateOk, RequestUpdateParameters, ResetStreamErrorCode, SessionCloseErrorCode,
-    SubscribeNamespace, SubscribeNamespaceOk, SubscribeOk, SubscribeRequest, SubscribeTracks,
-    TrackNamespace, TrackStatus, TrackStatusOk, Version, encode_properties, property,
-    to_fetch_range,
+    AbsoluteLocation, AuthToken, Event, Extensions, Fetch, FetchParameters, FillParameters,
+    FullTrackName, Goaway, GroupOrder, LocationFilter, ObjectStatus, PropertyValue,
+    PublishNamespace, PublishNamespaceOk, PublishOk, PublishRequest, PublishStateNotify,
+    RangeFilter, RequestError, RequestErrorCode, RequestUpdateOk, RequestUpdateParameters,
+    ResetStreamErrorCode, SessionCloseErrorCode, SubscribeNamespace, SubscribeNamespaceOk,
+    SubscribeOk, SubscribeRequest, SubscribeTracks, SubscribeTracksParameters, TrackNamespace,
+    TrackStatus, TrackStatusOk, Version, encode_properties, property, to_fetch_range,
 };
 use moqt::{
     Error, MoQTSession, NamespaceEvent, NamespacePublishHandle, Request, RequestNotice,
@@ -322,8 +322,7 @@ async fn we_pause_and_resume(
         let mut receiver = Receiver::new(subscription);
         let mut received = receiver.take(4).await?;
 
-        let mut params = RequestUpdateParameters::default();
-        params.forward = Some(false);
+        let params = RequestUpdateParameters::default().with_forward(false);
         receiver.subscription().request_update(params).await?;
         // What was under way still comes, but no more than that.
         let pause = tokio::time::sleep(INTERVAL * 8);
@@ -338,8 +337,7 @@ async fn we_pause_and_resume(
         let late = received.len() - before;
         assert!(late <= 2, "{late} objects while paused");
 
-        let mut params = RequestUpdateParameters::default();
-        params.forward = Some(true);
+        let params = RequestUpdateParameters::default().with_forward(true);
         receiver.subscription().request_update(params).await?;
         let rest = receiver.rest().await?;
         let objects = test_track(mode, 6, 0);
@@ -717,8 +715,7 @@ async fn properties(
         peer.succeed().await?;
 
         let (mut peer, session) = serve(version, mode, &[]).await?;
-        let mut request = PublishRequest::new(track_name());
-        request.extensions = track_properties()?;
+        let request = PublishRequest::new(track_name()).with_extensions(track_properties()?);
         let track = session.publish(request).await?;
         publish(track, wanted.clone(), true, INTERVAL).await?;
         peer.wait_for("sub: publish done").await?;
@@ -840,9 +837,7 @@ async fn goaway_differs_at_draft_18() -> Result<()> {
 const HUGE: usize = 1 << 20;
 
 fn fetch_request(filter: LocationFilter) -> Fetch {
-    let mut request = Fetch::new(track_name());
-    request.params.filter = Some(filter);
-    request
+    Fetch::new(track_name()).with_params(FetchParameters::default().with_filter(filter))
 }
 
 /// What each object has of its own. QUICHE always writes the priority into a FETCH.
@@ -904,8 +899,7 @@ async fn we_fetch(#[values(Mode::Spg, Mode::Spo, Mode::Datagram)] mode: Mode) ->
         fetch.fetch_ok().await?;
         if big > 0 {
             // Long before the end. The priority can change, and QUICHE answers that.
-            let mut params = RequestUpdateParameters::default();
-            params.priority = Some(3);
+            let params = RequestUpdateParameters::default().with_priority(3);
             fetch.request_update(params).await?;
         }
         let received = fetch_all(&mut fetch).await?;
@@ -1023,9 +1017,9 @@ async fn track_status(
             anyhow::bail!("not a TRACK_STATUS");
         };
         assert_eq!(request.full_track_name, track_name());
-        let mut ok = TrackStatusOk::default();
-        ok.largest = Some(last);
-        ok.track_properties = track_properties()?;
+        let ok = TrackStatusOk::default()
+            .with_largest(last)
+            .with_track_properties(track_properties()?);
         request.accept(ok)?;
         let lines = peer.succeed().await?;
         let wanted = "status: largest (2; 5), properties e=200".to_owned();
@@ -1054,8 +1048,7 @@ async fn track_status(
 async fn quiche_has_no_fills() -> Result<()> {
     in_time(async {
         let version = Version::Draft22;
-        let mut fill = FillParameters::default();
-        fill.filter = Some(LocationFilter::RelativeStart(1));
+        let fill = FillParameters::default().with_filter(LocationFilter::RelativeStart(1));
         let (mut peer, session) = serve(version, Mode::Spg, &[]).await?;
         let mut request = subscribe_request(version);
         request.params.fill = Some(fill.clone());
@@ -1118,9 +1111,9 @@ async fn publish_state_notify() -> Result<()> {
         let mut peer = start(version, Mode::Spg, server.port()?, &args)?;
         let session = server.accept().await?;
         let mut track = accept_subscribe(&session).await?;
-        let mut notify = PublishStateNotify::default();
-        notify.forward = Some(true);
-        notify.filter = Some(LocationFilter::AbsoluteStart(AbsoluteLocation::new(0, 0)));
+        let notify = PublishStateNotify::default()
+            .with_forward(true)
+            .with_filter(LocationFilter::AbsoluteStart(AbsoluteLocation::new(0, 0)));
         track.publish_state_notify(notify)?;
         let objects = test_track(Mode::Spg, GROUPS, 0);
         publish(track, objects.clone(), true, INTERVAL).await?;
@@ -1211,14 +1204,12 @@ async fn we_publish_namespaces(
 ) -> Result<()> {
     in_time(async {
         let (mut peer, session) = serve(version, Mode::Spg, &[]).await?;
-        let mut request = PublishNamespace::new(namespace("live/a"));
-        request.auth_tokens = token("first");
+        let request = PublishNamespace::new(namespace("live/a")).with_auth_tokens(token("first"));
         let mut first = session.publish_namespace(request.clone()).await?;
         // The same one again, while there is the first.
         let again = session.publish_namespace(request).await;
         refused(again, RequestErrorCode::INTERNAL_ERROR);
-        let mut params = RequestUpdateParameters::default();
-        params.auth_tokens = token("second");
+        let params = RequestUpdateParameters::default().with_auth_tokens(token("second"));
         first.request_update(params).await?;
         let request = PublishNamespace::new(namespace("live/b"));
         let second = session.publish_namespace(request).await?;
@@ -1331,14 +1322,13 @@ async fn we_subscribe_to_namespaces(
 ) -> Result<()> {
     in_time(async {
         let (mut peer, session) = serve(version, Mode::Spg, &[]).await?;
-        let mut request = SubscribeNamespace::new(namespace("live"));
-        request.auth_tokens = token("secret");
+        let request = SubscribeNamespace::new(namespace("live")).with_auth_tokens(token("secret"));
         let mut namespaces = session.subscribe_namespace(request).await?;
         for wanted in [came("live/a"), came("live/b/c"), went("live/a")] {
             assert_eq!(namespaces.next().await?, wanted);
         }
-        let mut params = RequestUpdateParameters::default();
-        params.track_namespace_prefix = Some(namespace("later/on"));
+        let params =
+            RequestUpdateParameters::default().with_track_namespace_prefix(namespace("later/on"));
         namespaces.request_update(params).await?;
         assert_eq!(namespaces.next().await?, came("later/on/d"));
 
@@ -1873,8 +1863,8 @@ async fn our_relay_does_not_offer_a_track_of_quiche(
             vec![RangeFilter::track_property(0, LEVEL, once(1..=1))?],
         ] {
             let session = relay.connect_with(&[Version::Draft22]).await?;
-            let mut request = SubscribeTracks::new(TrackNamespace::default());
-            request.params.range_filters = filters;
+            let request = SubscribeTracks::new(TrackNamespace::default())
+                .with_params(SubscribeTracksParameters::default().with_range_filters(filters));
             let tracks = session.subscribe_tracks(request).await?;
             sessions.push((session, tracks));
         }
@@ -1889,8 +1879,8 @@ async fn our_relay_does_not_offer_a_track_of_quiche(
         publisher.succeed().await?;
 
         let ours = relay.connect().await?;
-        let mut request = PublishRequest::new(FullTrackName::new(namespace("live"), "ours"));
-        request.extensions = encode_properties([(LEVEL, PropertyValue::Integer(1))])?;
+        let request = PublishRequest::new(FullTrackName::new(namespace("live"), "ours"))
+            .with_extensions(encode_properties([(LEVEL, PropertyValue::Integer(1))])?);
         let _track = ours.publish(request).await?;
         for (session, _) in &sessions {
             let Some(Request::Publish(request)) = session.next_request().await? else {
@@ -2071,9 +2061,9 @@ async fn our_relay_answers_quiche(
         let Some(Request::TrackStatus(request)) = publisher.next_request().await? else {
             anyhow::bail!("not a TRACK_STATUS");
         };
-        let mut ok = TrackStatusOk::default();
-        ok.largest = Some(AbsoluteLocation::new(4, 2));
-        ok.track_properties = track_properties()?;
+        let ok = TrackStatusOk::default()
+            .with_largest(AbsoluteLocation::new(4, 2))
+            .with_track_properties(track_properties()?);
         request.accept(ok)?;
         let lines = peer.succeed().await?;
         let wanted = "status: largest (4; 2), properties e=200".to_owned();

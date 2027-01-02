@@ -40,9 +40,8 @@ fn namespace(name: &'static str) -> TrackNamespace {
 }
 
 fn subscribe_with(filters: &[RangeFilter]) -> SubscribeRequest {
-    let mut subscribe = SubscribeRequest::new(track("a"));
-    subscribe.params.range_filters = filters.to_vec();
-    subscribe
+    SubscribeRequest::new(track("a"))
+        .with_params(SubscribeParameters::default().with_range_filters(filters.to_vec()))
 }
 
 fn subscribed(filters: &[RangeFilter]) -> Pair {
@@ -51,8 +50,7 @@ fn subscribed(filters: &[RangeFilter]) -> Pair {
 }
 
 fn update_to(filters: &[RangeFilter]) -> Message {
-    let mut params = RequestUpdateParameters::default();
-    params.range_filters = filters.to_vec();
+    let params = RequestUpdateParameters::default().with_range_filters(filters.to_vec());
     Message::RequestUpdate(RequestUpdate::new(Local(0), params))
 }
 
@@ -145,28 +143,29 @@ impl Place {
 
 /// What the peer answers to such a request. `None`: it leaves it to the application.
 fn refused(place: Place, max: Option<u64>, filters: Vec<RangeFilter>) -> Option<RequestErrorCode> {
-    let mut setup = Setup::default();
-    setup.max_filter_ranges = max;
+    let setup = Setup {
+        max_filter_ranges: max,
+        ..Setup::default()
+    };
     let settings = MoQSettings::default();
     let mut solo = Solo::with(Draft22, Server, TransportType::Quic, setup, settings).unwrap();
     solo.uni(CONTROL, &self::setup(Draft22, Setup::default()), false);
     solo.give_credit();
-    let mut fill = FillParameters::default();
-    fill.range_filters.clone_from(&filters);
+    let fill = FillParameters::default().with_range_filters(filters.clone());
     let mut subscribe = SubscribeRequest::new(track("a"));
     let mut params = RequestUpdateParameters::default();
     let frame = match place {
         Place::Fetch => {
-            let mut fetch = Fetch::new(track("a"));
-            fetch.params.range_filters = filters;
+            let fetch = Fetch::new(track("a"))
+                .with_params(FetchParameters::default().with_range_filters(filters));
             Frame::Fetch {
                 request_id: 0,
                 fetch,
             }
         }
         Place::Tracks => {
-            let mut subscribe_tracks = SubscribeTracks::new(namespace("a"));
-            subscribe_tracks.params.range_filters = filters;
+            let subscribe_tracks = SubscribeTracks::new(namespace("a"))
+                .with_params(SubscribeTracksParameters::default().with_range_filters(filters));
             Frame::SubscribeTracks {
                 request_id: 0,
                 subscribe_tracks,
@@ -249,8 +248,7 @@ fn what_the_peer_may_ask_for(
 /// The limit is for all filters of a subscription, also after an update.
 #[test]
 fn the_limit_counts_what_is_there() {
-    let mut setup = Setup::default();
-    setup.max_filter_ranges = Some(3);
+    let setup = Setup::default().with_max_filter_ranges(3);
     let settings = MoQSettings::default();
     let mut solo = Solo::with(Draft22, Server, TransportType::Quic, setup, settings).unwrap();
     solo.uni(CONTROL, &self::setup(Draft22, Setup::default()), false);
@@ -265,8 +263,7 @@ fn the_limit_counts_what_is_there() {
     solo.control(Peer(0), subscribe_ok()).unwrap();
     solo.take_actions();
     let mut update = |request_id, filters: Vec<RangeFilter>| {
-        let mut params = RequestUpdateParameters::default();
-        params.range_filters = filters;
+        let params = RequestUpdateParameters::default().with_range_filters(filters);
         let frame = Frame::RequestUpdate { request_id, params };
         let data = encoded_on(Draft22, FrameType::Subscribe, true, frame);
         solo.end.events.clear();
@@ -292,13 +289,12 @@ fn the_limit_counts_what_is_there() {
 #[rstest]
 fn what_the_application_may_ask_for(#[values(Draft18, Draft22)] version: Version) {
     let filters = [ids(&[(0, 1), (5, 6)])];
-    let mut tracks = SubscribeTracks::new(namespace("a"));
-    tracks.params.range_filters = filters.to_vec();
-    let mut fetch = Fetch::new(track("a"));
-    fetch.params.range_filters = filters.to_vec();
+    let tracks = SubscribeTracks::new(namespace("a"))
+        .with_params(SubscribeTracksParameters::default().with_range_filters(filters.to_vec()));
+    let fetch = Fetch::new(track("a"))
+        .with_params(FetchParameters::default().with_range_filters(filters.to_vec()));
     let mut filled = SubscribeRequest::new(track("a"));
-    let mut fill = FillParameters::default();
-    fill.range_filters = filters.to_vec();
+    let fill = FillParameters::default().with_range_filters(filters.to_vec());
     filled.params.fill = Some(fill.clone());
     let requests = [
         Message::Subscribe(subscribe_with(&filters)),
@@ -309,8 +305,7 @@ fn what_the_application_may_ask_for(#[values(Draft18, Draft22)] version: Version
     let with_limit = |limit| {
         let mut solo = Solo::new(version, Client);
         solo.give_credit();
-        let mut setup = Setup::default();
-        setup.max_filter_ranges = Some(limit);
+        let setup = Setup::default().with_max_filter_ranges(limit);
         solo.uni(CONTROL, &self::setup(version, setup), false);
         solo
     };
@@ -352,8 +347,7 @@ fn what_the_application_may_ask_for(#[values(Draft18, Draft22)] version: Version
     );
     assert!(is_api_error(&result.unwrap_err()), "65 again");
     // A fill may count as well.
-    let mut params = RequestUpdateParameters::default();
-    params.fill = Some(fill);
+    let params = RequestUpdateParameters::default().with_fill(fill);
     let update = Message::RequestUpdate(RequestUpdate::new(Local(0), params));
     let result = pair.control(Client, Local(2), update);
     assert!(is_api_error(&result.unwrap_err()));
@@ -507,7 +501,9 @@ fn the_priority_of_the_track_counts() {
 /// A new stream starts blocked, and applications wait for the event.
 #[test]
 fn the_application_may_write_before_an_object_passes() {
-    let mut options = Options::default();
+    let mut options = Options {
+        ..Options::default()
+    };
     // One for the control stream, and nothing for data.
     options.uni_credit = [10, 1];
     let params = subscribe_with(&[ids(&[(2, 9)])]).params;
@@ -715,8 +711,7 @@ fn the_subscriber_takes_only_what_passes() {
 /// Its peer takes filters.
 fn subscriber() -> Solo {
     let mut solo = Solo::new(Draft22, Client);
-    let mut setup = Setup::default();
-    setup.max_filter_ranges = Some(9);
+    let setup = Setup::default().with_max_filter_ranges(9);
     solo.uni(CONTROL, &self::setup(Draft22, setup), false);
     solo.give_credit();
     solo.end.events.clear();
@@ -808,8 +803,8 @@ fn fetched(pair: &Pair, id: u64) -> TrackItem {
 #[test]
 fn a_fetch_with_filters() {
     let mut pair = Pair::connected(Draft22, Options::default());
-    let mut fetch = Fetch::new(track("a"));
-    fetch.params.range_filters = vec![ids(&[(1, 1), (6, 6)])];
+    let fetch = Fetch::new(track("a"))
+        .with_params(FetchParameters::default().with_range_filters(vec![ids(&[(1, 1), (6, 6)])]));
     pair.control(Client, Local(0), Message::Fetch(fetch))
         .unwrap();
     pair.run(&mut Choices::default());
@@ -871,9 +866,9 @@ fn a_fill_inherits_filters(#[values(false, true)] in_update: bool) {
         ),
     ];
     for (filters, expected) in cases {
-        let mut fill = FillParameters::default();
-        fill.range_filters = filters;
-        fill.filter = Some(LocationFilter::None);
+        let fill = FillParameters::default()
+            .with_range_filters(filters)
+            .with_filter(LocationFilter::None);
         let mut pair = if in_update {
             // The one in the same message counts already.
             subscribed(&[ids(&[(0, 0)])])
@@ -884,22 +879,20 @@ fn a_fill_inherits_filters(#[values(false, true)] in_update: bool) {
             pair.control(Client, Local(0), Message::Subscribe(subscribe))
                 .unwrap();
             pair.run(&mut Choices::default());
-            let mut ok = SubscribeOk::default();
-            ok.largest = Some(at(0, 3));
+            let ok = SubscribeOk::default().with_largest(at(0, 3));
             pair.control(Server, Peer(0), Message::SubscribeOk(ok))
                 .unwrap();
             pair
         };
         let mut update = None;
         if in_update {
-            let mut params = RequestUpdateParameters::default();
-            params.range_filters = vec![ids(&[(1, 2)])];
-            params.fill = Some(fill);
+            let params = RequestUpdateParameters::default()
+                .with_range_filters(vec![ids(&[(1, 2)])])
+                .with_fill(fill);
             let message = Message::RequestUpdate(RequestUpdate::new(Local(0), params));
             pair.control(Client, Local(1), message).unwrap();
             pair.run(&mut Choices::default());
-            let mut ok = RequestUpdateOk::default();
-            ok.largest = Some(at(0, 3));
+            let ok = RequestUpdateOk::default().with_largest(at(0, 3));
             pair.control(Server, Peer(1), Message::RequestUpdateOk(ok))
                 .unwrap();
             update = Some(Peer(1));
@@ -924,15 +917,14 @@ fn a_fill_inherits_filters(#[values(false, true)] in_update: bool) {
 // SUBSCRIBE_TRACKS
 
 fn publish(name: &str, extensions: Extensions) -> Message {
-    let mut publish = PublishRequest::new(track(name));
-    publish.extensions = extensions;
+    let publish = PublishRequest::new(track(name)).with_extensions(extensions);
     Message::Publish(publish)
 }
 
 fn subscribed_to_tracks(filters: &[RangeFilter]) -> Pair {
     let mut pair = Pair::connected(Draft22, Options::default());
-    let mut subscribe = SubscribeTracks::new(track("a").track_namespace);
-    subscribe.params.range_filters = filters.to_vec();
+    let subscribe = SubscribeTracks::new(track("a").track_namespace)
+        .with_params(SubscribeTracksParameters::default().with_range_filters(filters.to_vec()));
     pair.control(Client, Local(0), Message::SubscribeTracks(subscribe))
         .unwrap();
     pair.run(&mut Choices::default());
@@ -992,8 +984,7 @@ fn a_track_has_to_pass_too() {
     assert_eq!(published(&mut pair, Local(2), Peer(2)), [2, 3, 4]);
 
     // The filters of the subscription can change on their own.
-    let mut params = RequestUpdateParameters::default();
-    params.range_filters = vec![ids(&[(7, 8)])];
+    let params = RequestUpdateParameters::default().with_range_filters(vec![ids(&[(7, 8)])]);
     let update = Message::RequestUpdate(RequestUpdate::new(Peer(2), params));
     pair.control(Client, Local(1), update).unwrap();
     pair.run(&mut Choices::default());
@@ -1046,8 +1037,7 @@ fn a_subscriber_that_does_not_want_properties() {
     pair.control(Client, Local(0), Message::Subscribe(subscribe))
         .unwrap();
     pair.run(&mut Choices::default());
-    let mut ok = SubscribeOk::default();
-    ok.extensions = priority(5).unwrap();
+    let ok = SubscribeOk::default().with_extensions(priority(5).unwrap());
     pair.control(Server, Peer(0), Message::SubscribeOk(ok))
         .unwrap();
     pair.run(&mut Choices::default());
@@ -1079,14 +1069,16 @@ fn a_subscriber_that_does_not_want_properties() {
     assert_eq!(pair.received(Client, Local(0)), expected);
 
     let mut pair = Pair::connected(Draft22, Options::default());
-    let mut subscribe = SubscribeTracks::new(track("a").track_namespace);
-    subscribe.params.include_properties = Some(false);
-    subscribe.params.range_filters = vec![
-        wants_level(0, 1),
-        ids(&[(0, 1)]),
-        wants_level(1, 2),
-        RangeFilter::object_id(1, [2..=4]).unwrap(),
-    ];
+    let subscribe = SubscribeTracks::new(track("a").track_namespace).with_params(
+        SubscribeTracksParameters::default()
+            .with_include_properties(false)
+            .with_range_filters(vec![
+                wants_level(0, 1),
+                ids(&[(0, 1)]),
+                wants_level(1, 2),
+                RangeFilter::object_id(1, [2..=4]).unwrap(),
+            ]),
+    );
     pair.control(Client, Local(0), Message::SubscribeTracks(subscribe))
         .unwrap();
     pair.run(&mut Choices::default());
@@ -1107,8 +1099,8 @@ fn a_subscriber_that_does_not_want_properties() {
     assert!(publish.extensions.is_empty());
     assert_eq!(published(&mut pair, Local(0), Peer(0)), [2, 3, 4]);
     // It cannot tell which of its filters count, and what an update does to them.
-    let mut params = RequestUpdateParameters::default();
-    params.range_filters = vec![RangeFilter::subgroup(0, [0..=0]).unwrap()];
+    let params = RequestUpdateParameters::default()
+        .with_range_filters(vec![RangeFilter::subgroup(0, [0..=0]).unwrap()]);
     let update = Message::RequestUpdate(RequestUpdate::new(Peer(0), params));
     pair.control(Client, Local(1), update).unwrap();
     pair.run(&mut Choices::default());

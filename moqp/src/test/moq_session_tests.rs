@@ -392,9 +392,11 @@ fn early_streams_have_a_limit(#[values(Draft18, Draft22)] version: Version) {
 
 #[rstest]
 fn early_streams_do_not_fill_the_memory(#[values(Draft18, Draft22)] version: Version) {
-    let mut settings = MoQSettings::default();
-    settings.buffering_thresholds.per_stream_receive = 100;
-    settings.buffering_thresholds.per_session_receive = 250;
+    let settings = MoQSettings::default().with_buffering_thresholds(
+        BufferingThresholds::default()
+            .with_per_stream_receive(100)
+            .with_per_session_receive(250),
+    );
     let mut solo = Solo::with(
         version,
         Role::Server,
@@ -632,8 +634,7 @@ fn reserved_namespaces_are_refused(
     #[values(Draft18, Draft22)] version: Version,
     #[values(Role::Client, Role::Server)] role: Role,
 ) {
-    let mut settings = MoQSettings::default();
-    settings.events.stats = true;
+    let settings = MoQSettings::default().with_events(EventSettings::default().with_stats(true));
     let transport_type = TransportType::Quic;
     let mut solo = Solo::with(version, role, transport_type, Setup::default(), settings).unwrap();
     solo.uni(CONTROL, &setup(version, Setup::default()), false);
@@ -1167,8 +1168,7 @@ fn frames_are_reported_if_asked_for(#[values(Draft18, Draft22)] version: Version
 
 #[test]
 fn slow_applications_lose_only_optional_events() {
-    let mut settings = MoQSettings::default();
-    settings.events.stats = true;
+    let settings = MoQSettings::default().with_events(EventSettings::default().with_stats(true));
     let now = Instant::now();
     let mut session = MoQSession::new(
         now,
@@ -1252,11 +1252,13 @@ fn random_input_never_breaks_a_session(
     let mut connected = 0;
     for round in 0..rounds {
         let mut random = Choices::random(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(round + 1));
-        let mut settings = MoQSettings::default();
-        settings.events.frames = true;
-        settings.events.stats = true;
-        settings.buffering_thresholds.per_stream_receive = 50;
-        settings.buffering_thresholds.per_session_receive = 200;
+        let settings = MoQSettings::default()
+            .with_events(EventSettings::default().with_frames(true).with_stats(true))
+            .with_buffering_thresholds(
+                BufferingThresholds::default()
+                    .with_per_stream_receive(50)
+                    .with_per_session_receive(200),
+            );
         let mut solo = Solo::with(
             version,
             role,

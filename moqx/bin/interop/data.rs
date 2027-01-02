@@ -7,7 +7,8 @@ use bytes::Bytes;
 use moqt::proto::{
     BeginSubgroupOptions, FullTrackName, GroupOrder, ObjectHeader, ObjectStatus, Properties,
     PropertyValue, PublishDone, PublishDoneStatusCode, PublishNamespace, ReceivedItem,
-    SubgroupIdFormat, SubscribeOk, SubscribeRequest, TrackItem, TrackNamespace, property,
+    SubgroupIdFormat, SubscribeOk, SubscribeParameters, SubscribeRequest, TrackItem,
+    TrackNamespace, property,
 };
 use moqt::{MoQTSession, Request, SubscriptionHandle, TrackPublisher};
 use tokio::time::sleep;
@@ -28,8 +29,8 @@ pub(super) async fn test(run: &mut Run<'_>, prefix: TrackNamespace) -> Result<()
     .await??;
     let subscriber = run.connect("subscriber").await?;
     let namespace = prefix.join(&TrackNamespace::new(TUPLE.split('/')));
-    let mut req = SubscribeRequest::new(FullTrackName::new(namespace, "track"));
-    req.params.group_order = Some(GroupOrder::OldestFirst);
+    let req = SubscribeRequest::new(FullTrackName::new(namespace, "track"))
+        .with_params(SubscribeParameters::default().with_group_order(GroupOrder::OldestFirst));
     let subscribe = async { Ok(subscriber.subscribe(req).await?) };
     let ((track, tuple), subscription) =
         wait_for(PHASE, "upstream and downstream SUBSCRIBE", async {
@@ -74,8 +75,7 @@ async fn send(mut track: TrackPublisher, tuple: TrackNamespace) -> Result<()> {
     let rest = Bytes::from(vec![b't'; number(8)? as usize]);
     let interval = Duration::from_millis(number(9)?);
     for group in 0..=last_group {
-        let mut options = BeginSubgroupOptions::default();
-        options.begins_with_first_object = true;
+        let options = BeginSubgroupOptions::default().with_begins_with_first_object(true);
         let mut stream = track
             .begin_subgroup(group, SubgroupIdFormat::Zero, Some(128), options)
             .await?;
@@ -83,9 +83,9 @@ async fn send(mut track: TrackPublisher, tuple: TrackNamespace) -> Result<()> {
             if (group, id) != (0, 0) {
                 sleep(interval).await;
             }
-            let mut header = ObjectHeader::new(group, id);
-            header.subgroup = Some(0);
-            header.priority = Some(128);
+            let header = ObjectHeader::new(group, id)
+                .with_subgroup(0)
+                .with_priority(128);
             let payload = if id == 0 { &first } else { &rest };
             stream.object(header, payload.clone()).await?;
         }

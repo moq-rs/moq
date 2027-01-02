@@ -20,9 +20,9 @@ const MS: Duration = Duration::from_millis(1);
 
 /// A client whose peer may not have many streams that wait.
 fn solo(version: Version, change: impl FnOnce(&mut MoQSettings)) -> Solo {
-    let mut settings = MoQSettings::default();
-    settings.events.stats = true;
-    settings.max_unread_streams = 4;
+    let mut settings = MoQSettings::default()
+        .with_events(EventSettings::default().with_stats(true))
+        .with_max_unread_streams(4);
     change(&mut settings);
     let quic = TransportType::Quic;
     let mut solo = Solo::with(version, Client, quic, Setup::default(), settings).unwrap();
@@ -362,17 +362,18 @@ fn the_end_while_streams_wait(
 /// It has more than a stream may have, but all of it is for nobody.
 #[test]
 fn a_held_stream_that_is_for_nobody() {
-    let mut settings = MoQSettings::default();
-    settings.buffering_thresholds.per_stream_receive = 1_000;
+    let settings = MoQSettings::default()
+        .with_buffering_thresholds(BufferingThresholds::default().with_per_stream_receive(1_000));
     let quic = TransportType::Quic;
     let mut solo = Solo::with(Draft22, Client, quic, Setup::default(), settings).unwrap();
-    let mut theirs = Setup::default();
-    theirs.max_filter_ranges = Some(1);
+    let theirs = Setup::default().with_max_filter_ranges(1);
     solo.uni(CONTROL, &setup(Draft22, theirs), false);
     solo.give_credit();
     solo.take_actions();
-    let mut subscribe = SubscribeRequest::new(track("a"));
-    subscribe.params.range_filters = vec![RangeFilter::object_id(0, [100..=200]).unwrap()];
+    let subscribe = SubscribeRequest::new(track("a")).with_params(
+        SubscribeParameters::default()
+            .with_range_filters(vec![RangeFilter::object_id(0, [100..=200]).unwrap()]),
+    );
     solo.control(Local(0), Message::Subscribe(subscribe))
         .unwrap();
     let request = created(&solo.take_actions());

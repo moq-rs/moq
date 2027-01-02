@@ -35,8 +35,7 @@ async fn publish(server: Arc<dyn Transport>) -> Result<(), Error> {
     let options = BeginSubgroupOptions::default();
     let stream = track.begin_subgroup(0, SubgroupIdFormat::Zero, None, options);
     let mut stream = stream.await?;
-    let mut header = ObjectHeader::new(0, 0);
-    header.subgroup = Some(0);
+    let header = ObjectHeader::new(0, 0).with_subgroup(0);
     stream.object(header, Bytes::from(vec![7; SIZE])).await?;
     stream.end_of_subgroup()?;
     track.publish_done(PublishDone::new(PublishDoneStatusCode::TRACK_ENDED, ""))?;

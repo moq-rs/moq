@@ -50,8 +50,7 @@ fn cancelled(request_id: RequestId, code: Option<ResetStreamErrorCode>) -> Event
 }
 
 fn new_prefix(existing: RequestId, prefix: &str) -> Message {
-    let mut params = RequestUpdateParameters::default();
-    params.track_namespace_prefix = Some(namespace(prefix));
+    let params = RequestUpdateParameters::default().with_track_namespace_prefix(namespace(prefix));
     Message::RequestUpdate(RequestUpdate::new(existing, params))
 }
 
@@ -274,8 +273,10 @@ fn ends_that_cross(
     #[values(None, Some(CANCELLED))] code: Option<ResetStreamErrorCode>,
 ) {
     for_random_orders(300, |choices| {
-        let mut options = Options::default();
-        options.bidi_credit = [choices.next(2) as u64, 0];
+        let options = Options {
+            bidi_credit: [choices.next(2) as u64, 0],
+            ..Options::default()
+        };
         let mut pair = Pair::connected(version, options);
         pair.split = choices.next(4);
         pair.control(Client, Local(0), about.request("a")).unwrap();
@@ -488,8 +489,8 @@ fn tracks_that_are_skipped(#[values(Draft18, Draft22)] version: Version) {
         pair.control(Server, Peer(0), message.clone()).unwrap();
     }
     // The others come as requests of their own, and go on when this one has ended.
-    let mut publish = PublishRequest::new(FullTrackName::new(namespace("a/b"), "three"));
-    publish.params.forward = Some(false);
+    let publish = PublishRequest::new(FullTrackName::new(namespace("a/b"), "three"))
+        .with_params(PublishParameters::default().with_forward(false));
     let publish = Message::Publish(publish);
     pair.control(Server, Local(0), publish.clone()).unwrap();
     pair.run(&mut Choices::default());
@@ -938,8 +939,7 @@ fn updates_that_do_not_fit(#[values(Draft18, Draft22)] version: Version) {
     let result = pair.control(Client, Local(1), new_prefix(Local(0), "b"));
     assert!(is_api_error(&result.unwrap_err()));
     let forward = |request_id| {
-        let mut params = RequestUpdateParameters::default();
-        params.forward = Some(false);
+        let params = RequestUpdateParameters::default().with_forward(false);
         Message::RequestUpdate(RequestUpdate::new(request_id, params))
     };
     let result = pair.control(Client, Local(1), forward(Local(0)));
@@ -967,8 +967,8 @@ fn updates_that_do_not_fit(#[values(Draft18, Draft22)] version: Version) {
 #[rstest]
 fn the_parameters_of_subscribe_tracks(#[values(Draft18, Draft22)] version: Version) {
     let mut pair = Pair::connected(version, Options::default());
-    let mut subscribe = SubscribeTracks::new(namespace("a"));
-    subscribe.params.forward = Some(false);
+    let mut subscribe = SubscribeTracks::new(namespace("a"))
+        .with_params(SubscribeTracksParameters::default().with_forward(false));
     let both = subscribe.clone();
     subscribe.params.priority = Some(3);
     let result = pair.control(Client, Local(0), Message::SubscribeTracks(subscribe));

@@ -181,8 +181,7 @@ impl Pair {
             },
         );
         for id in 0..objects {
-            let mut header = ObjectHeader::new(group, id);
-            header.subgroup = Some(0);
+            let header = ObjectHeader::new(group, id).with_subgroup(0);
             self.write(
                 track,
                 TrackItem::BeginObject {

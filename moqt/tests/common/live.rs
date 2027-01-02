@@ -31,8 +31,7 @@ pub struct Track {
 impl Track {
     /// Kilobits per second.
     pub fn new(name: &'static str, priority: u8, kbps: u64, objects_per_second: u64) -> Self {
-        let mut params = SubscribeParameters::default();
-        params.priority = Some(priority);
+        let params = SubscribeParameters::default().with_priority(priority);
         Self {
             name,
             params,
@@ -299,8 +298,7 @@ async fn publish_group(
             break;
         }
         stage.runtime.sleep_until(at).await;
-        let mut header = ObjectHeader::new(group, object);
-        header.subgroup = Some(0);
+        let header = ObjectHeader::new(group, object).with_subgroup(0);
         // It may have been made long before there is room for it.
         stream
             .begin_object(header, track.object_size as u64, at)
@@ -318,8 +316,8 @@ async fn publish_group(
 // --- The subscriber
 
 async fn subscribe(stage: Arc<Stage>, client: MoQTSession, track: Track, orders: Arc<Slot<Order>>) {
-    let mut request = SubscribeRequest::new(full_track_name(track.name));
-    request.params = track.params.clone();
+    let request =
+        SubscribeRequest::new(full_track_name(track.name)).with_params(track.params.clone());
     let mut subscription = client.subscribe(request).await.unwrap();
     drop(client);
     let mut receiver = Receiver::new(&stage, &track);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::BufferingThresholds;
 use crate::session::peer_streams::{MAX_EARLY_STREAMS, PeerStream, PeerStreams};
 use crate::session::request_stream::RequestStream;
 
@@ -16,8 +17,8 @@ fn only_requests_keep_the_session_open() {
 
 #[test]
 fn an_early_stream_is_paused_when_it_is_full() {
-    let mut settings = MoQSettings::default();
-    settings.buffering_thresholds.per_stream_receive = 10;
+    let settings = MoQSettings::default()
+        .with_buffering_thresholds(BufferingThresholds::default().with_per_stream_receive(10));
     let mut host = Host::with(settings);
     let (context, output) = (&host.context, &mut host.output);
     let mut streams = PeerStreams::default();

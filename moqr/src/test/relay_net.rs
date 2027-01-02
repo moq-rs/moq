@@ -502,9 +502,9 @@ impl Net {
         stream: DataStreamId,
         group: u64,
     ) {
-        let mut options = BeginSubgroupOptions::default();
-        options.contains_last_in_group = true;
-        options.begins_with_first_object = true;
+        let options = BeginSubgroupOptions::default()
+            .with_contains_last_in_group(true)
+            .with_begins_with_first_object(true);
         let begin = TrackItem::BeginSubgroup {
             data_stream_id: stream,
             group,
@@ -525,8 +525,7 @@ impl Net {
         id: u64,
         text: &str,
     ) {
-        let mut header = ObjectHeader::new(group, id);
-        header.subgroup = Some(0);
+        let header = ObjectHeader::new(group, id).with_subgroup(0);
         self.object_with(link, request_id, stream, header, text);
     }
 

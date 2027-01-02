@@ -7,7 +7,7 @@ use std::task::Poll;
 use moqp::{
     AbsoluteLocation, Goaway, LocationFilter, MoQPublishError, PublishOk, PublishRequest,
     PublishStateNotify, RequestError, RequestErrorCode, RequestUpdateOk, RequestUpdateParameters,
-    SessionCloseErrorCode, TrackItem, TransportInput, Version,
+    SessionCloseErrorCode, Setup, TrackItem, TransportInput, Version,
 };
 use rstest::rstest;
 
@@ -45,9 +45,7 @@ fn published(
 }
 
 fn priority(priority: u8) -> RequestUpdateParameters {
-    let mut params = RequestUpdateParameters::default();
-    params.priority = Some(priority);
-    params
+    RequestUpdateParameters::default().with_priority(priority)
 }
 
 /// Sends an update, and does not wait for its answer.
@@ -188,10 +186,10 @@ fn changes_of_the_state_come_together() {
     notify(Some(at(3, 4)), Some(true), None);
     notify(Some(at(5, 0)), None, Some(start));
     notify(None, Some(false), None);
-    let mut merged = PublishStateNotify::default();
-    merged.largest = Some(at(5, 0));
-    merged.forward = Some(false);
-    merged.filter = Some(start);
+    let merged = PublishStateNotify::default()
+        .with_largest(at(5, 0))
+        .with_forward(false)
+        .with_filter(start);
     let next = now_or_never(notices.next()).unwrap();
     assert_eq!(next, Some(RequestNotice::PublishStateNotify(merged)));
 
@@ -375,8 +373,7 @@ fn receivers_at_the_end_of_the_session(
 /// can be behind them. So it has to read them.
 #[rstest]
 fn an_answer_behind_an_update(#[values(false, true)] is_future_dropped: bool) {
-    let mut config = Config::default();
-    config.setup.max_request_updates = Some(1);
+    let config = Config::default().with_setup(Setup::default().with_max_request_updates(1));
     let (mut pair, client, server) = Pair::new(Draft18, &config);
     let (mut track, mut subscription) = published(&mut pair, &client, &server);
     let mut theirs = subscription.take_updates().unwrap();

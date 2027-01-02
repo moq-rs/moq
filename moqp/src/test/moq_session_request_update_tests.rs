@@ -15,14 +15,12 @@ use SessionCloseErrorCode as Code;
 use Version::{Draft18, Draft22};
 
 fn update(request_id: RequestId, forward: bool) -> Message {
-    let mut params = RequestUpdateParameters::default();
-    params.forward = Some(forward);
+    let params = RequestUpdateParameters::default().with_forward(forward);
     Message::RequestUpdate(RequestUpdate::new(request_id, params))
 }
 
 fn update_to(request_id: RequestId, filter: LocationFilter) -> Message {
-    let mut params = RequestUpdateParameters::default();
-    params.filter = Some(filter);
+    let params = RequestUpdateParameters::default().with_filter(filter);
     Message::RequestUpdate(RequestUpdate::new(request_id, params))
 }
 
@@ -123,8 +121,7 @@ fn answers_go_out_in_order(#[values(Draft18, Draft22)] version: Version) {
             send_update(&mut solo, 2 * id);
         }
         for id in order {
-            let mut ok = RequestUpdateOk::default();
-            ok.largest = Some(AbsoluteLocation::new(id, 0));
+            let ok = RequestUpdateOk::default().with_largest(AbsoluteLocation::new(id, 0));
             let result = solo.control(Peer(id), Message::RequestUpdateOk(ok));
             assert_eq!(result, Ok(()));
             let sent = solo.sent_frames(StreamId::Peer(1), UPDATE_ANSWER).len();
@@ -303,8 +300,7 @@ fn updates_and_the_end_cross(#[values(Draft18, Draft22)] version: Version) {
 /// SET-18 and SET-19. Draft 18 has no such limit, so there the rest waits.
 #[rstest]
 fn too_many_updates(#[values(Draft18, Draft22)] version: Version) {
-    let mut setup = Setup::default();
-    setup.max_request_updates = Some(2);
+    let setup = Setup::default().with_max_request_updates(2);
     let mut solo = serving(version, setup.clone());
     for id in 1..=2 {
         send_update(&mut solo, 2 * id);
@@ -366,8 +362,7 @@ fn updates_that_are_refused(#[values(Draft18, Draft22)] version: Version) {
     assert!(is_api_error(&result.unwrap_err()), "not the subscriber");
     if version == Draft18 {
         // It has none, and there is nothing that could stand in for it.
-        let mut params = RequestUpdateParameters::default();
-        params.fill = Some(FillParameters::default());
+        let params = RequestUpdateParameters::default().with_fill(FillParameters::default());
         let fill = Message::RequestUpdate(RequestUpdate::new(Local(0), params));
         let result = pair.control(Client, Local(1), fill);
         assert!(matches!(result, Err(Error::NotSupported(_))));
@@ -431,8 +426,8 @@ fn a_filter_on_its_way() {
     // Two of them share an alias, so the session has to look at each object.
     let mut streams = Vec::new();
     for id in 0..2 {
-        let mut subscribe = SubscribeRequest::new(track("a"));
-        subscribe.params.filter = Some(range(id));
+        let subscribe = SubscribeRequest::new(track("a"))
+            .with_params(SubscribeParameters::default().with_filter(range(id)));
         solo.take_actions();
         solo.control(Local(id), Message::Subscribe(subscribe))
             .unwrap();
@@ -506,8 +501,7 @@ fn a_new_group(
         encode_properties([(property::DYNAMIC_GROUPS, value)]).unwrap()
     });
     let properties = properties.unwrap_or_default();
-    let mut params = RequestUpdateParameters::default();
-    params.new_group_request = Some(4);
+    let params = RequestUpdateParameters::default().with_new_group_request(4);
 
     let mut pair = Pair::connected(version, Options::default());
     let mut subscribe = SubscribeRequest::new(track("a"));
@@ -516,8 +510,7 @@ fn a_new_group(
     pair.control(Client, Local(0), Message::Subscribe(subscribe))
         .unwrap();
     pair.run(&mut Choices::default());
-    let mut ok = SubscribeOk::default();
-    ok.extensions = properties.clone();
+    let ok = SubscribeOk::default().with_extensions(properties.clone());
     pair.control(Server, Peer(0), Message::SubscribeOk(ok))
         .unwrap();
     pair.run(&mut Choices::default());
@@ -526,13 +519,12 @@ fn a_new_group(
     assert_eq!(result.is_ok(), is_allowed, "{result:?}");
 
     if include_properties.is_none() {
-        let mut publish = PublishRequest::new(track("b"));
-        publish.extensions = properties;
+        let publish = PublishRequest::new(track("b")).with_extensions(properties);
         pair.control(Server, Local(0), Message::Publish(publish))
             .unwrap();
         pair.run(&mut Choices::default());
-        let mut ok = PublishOk::default();
-        ok.params.new_group_request = Some(4);
+        let ok = PublishOk::default()
+            .with_params(PublishOkParameters::default().with_new_group_request(4));
         let result = pair.control(Client, Peer(0), Message::PublishOk(ok));
         assert_eq!(result.is_ok(), is_allowed, "{result:?}");
     }

@@ -76,8 +76,7 @@ fn stream(version: Version, objects: &[(usize, &[u8])]) -> Vec<u8> {
     };
     let mut writer = MoQObjectStreamWriter::subgroup(&mut data, version, header);
     for (id, (len, payload)) in objects.iter().enumerate() {
-        let mut header = ObjectHeader::new(0, id as u64);
-        header.subgroup = Some(0);
+        let mut header = ObjectHeader::new(0, id as u64).with_subgroup(0);
         if *len > 0 {
             header.extensions = properties(*len);
         }
@@ -274,9 +273,9 @@ fn streams_with_an_unfinished_header(
 /// They count, but not as what the application can read, and other streams go on.
 #[rstest]
 fn unfinished_headers_are_reported(#[values(Draft18, Draft22)] version: Version) {
-    let mut settings = MoQSettings::default();
-    settings.events.stats = true;
-    settings.buffering_thresholds.per_session_receive = 800;
+    let settings = MoQSettings::default()
+        .with_events(EventSettings::default().with_stats(true))
+        .with_buffering_thresholds(BufferingThresholds::default().with_per_session_receive(800));
     let mut solo = Solo::with(
         version,
         Client,
@@ -319,8 +318,7 @@ fn unfinished_headers_are_reported(#[values(Draft18, Draft22)] version: Version)
 #[rstest]
 fn a_limit_for_the_properties_of_an_object(#[values(Draft18, Draft22)] version: Version) {
     for (len, is_open) in [(100, true), (101, false)] {
-        let mut settings = MoQSettings::default();
-        settings.max_object_properties = 100;
+        let settings = MoQSettings::default().with_max_object_properties(100);
         let quic = TransportType::Quic;
         let mut solo = Solo::with(version, Client, quic, Setup::default(), settings).unwrap();
         solo.uni(CONTROL, &setup(version, Setup::default()), false);
@@ -437,8 +435,9 @@ fn messages_and_early_objects_at_the_end(
     #[values(false, true)] is_early: bool,
 ) {
     const PIECE: usize = 4 * KIB;
-    let mut settings = MoQSettings::default();
-    settings.buffering_thresholds.per_stream_receive = MAX_UNREAD_REQUEST_BYTES;
+    let settings = MoQSettings::default().with_buffering_thresholds(
+        BufferingThresholds::default().with_per_stream_receive(MAX_UNREAD_REQUEST_BYTES),
+    );
     let quic = TransportType::Quic;
     let mut server = Solo::with(version, Server, quic, Setup::default(), settings).unwrap();
     let payload = vec![7; 200 * KIB];

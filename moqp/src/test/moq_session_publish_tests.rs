@@ -30,8 +30,7 @@ fn publish_ok() -> Message {
 /// The client publishes `track("a")`, and the server has not answered.
 fn published(version: Version, params: PublishParameters) -> Pair {
     let mut pair = Pair::connected(version, Options::default());
-    let mut request = PublishRequest::new(track("a"));
-    request.params = params;
+    let request = PublishRequest::new(track("a")).with_params(params);
     pair.control(Client, Local(0), Message::Publish(request))
         .unwrap();
     pair.run(&mut Choices::default());
@@ -75,8 +74,7 @@ fn an_update_after_the_end(#[values(Draft18, Draft22)] version: Version) {
     let mut solo = accepted(version, MoQSettings::default());
     receive_done(&mut solo, Some(1));
     solo.take_actions();
-    let mut params = RequestUpdateParameters::default();
-    params.forward = Some(false);
+    let params = RequestUpdateParameters::default().with_forward(false);
     let update = Message::RequestUpdate(RequestUpdate::new(Peer(0), params));
     assert_eq!(solo.control(Local(0), update), Err(Error::UnknownId));
     assert!(solo.take_actions().is_empty());
@@ -402,8 +400,7 @@ fn publish_done_with_all_streams(#[values(Draft18, Draft22)] version: Version) {
 /// Late objects may take as long as their delivery timeout, within reason.
 #[rstest]
 fn the_wait_follows_the_delivery_timeout(#[values(Draft18, Draft22)] version: Version) {
-    let mut settings = MoQSettings::default();
-    settings.max_publish_done_timeout = 8 * ONE_SECOND;
+    let settings = MoQSettings::default().with_max_publish_done_timeout(8 * ONE_SECOND);
     for (timeout, wait) in [
         (ONE_SECOND, GRACE),
         (5 * ONE_SECOND, 5 * ONE_SECOND),
@@ -456,17 +453,18 @@ fn the_end_of_the_filter(#[values(Draft18, Draft22)] version: Version) {
 /// 9.8: at draft 18 they are in the answer, at 22 in a REQUEST_UPDATE.
 #[rstest]
 fn the_subscriber_changes_what_was_proposed(#[values(Draft18, Draft22)] version: Version) {
-    let mut params = PublishParameters::default();
-    params.forward = Some(false);
+    let params = PublishParameters::default().with_forward(false);
     let mut pair = published(version, params);
     let result = pair.write(Client, Local(0), begin(A, 0));
     assert!(is_api_error(&result.unwrap_err()), "paused");
 
     let filter = LocationFilter::AbsoluteStart(AbsoluteLocation::new(3, 0));
-    let mut ok = PublishOk::default();
-    ok.params.filter = Some(filter);
-    ok.params.forward = Some(true);
-    ok.params.priority = Some(9);
+    let ok = PublishOk::default().with_params(
+        PublishOkParameters::default()
+            .with_filter(filter)
+            .with_forward(true)
+            .with_priority(9),
+    );
     pair.control(Server, Peer(0), Message::PublishOk(ok.clone()))
         .unwrap();
     pair.run(&mut Choices::default());
@@ -522,8 +520,7 @@ fn the_subscriber_changes_what_was_proposed(#[values(Draft18, Draft22)] version:
 /// as "on", so there it is always in the answer.
 #[rstest]
 fn the_subscriber_agrees_to_what_was_proposed(#[values(Draft18, Draft22)] version: Version) {
-    let mut params = PublishParameters::default();
-    params.forward = Some(false);
+    let params = PublishParameters::default().with_forward(false);
     let mut pair = published(version, params);
     pair.control(Server, Peer(0), publish_ok()).unwrap();
     pair.run(&mut Choices::default());
@@ -538,8 +535,8 @@ fn the_subscriber_agrees_to_what_was_proposed(#[values(Draft18, Draft22)] versio
 #[rstest]
 fn the_group_order_of_a_publish(#[values(Draft18, Draft22)] version: Version) {
     let mut pair = published(version, PublishParameters::default());
-    let mut ok = PublishOk::default();
-    ok.params.group_order = Some(GroupOrder::NewestFirst);
+    let ok = PublishOk::default()
+        .with_params(PublishOkParameters::default().with_group_order(GroupOrder::NewestFirst));
     let result = pair.control(Server, Peer(0), Message::PublishOk(ok));
     match version {
         Draft18 => assert_eq!(result, Ok(())),
@@ -706,8 +703,7 @@ fn publishing(version: Version, params: PublishParameters) -> (Solo, StreamId) {
     let mut solo = Solo::connected(version, Client);
     solo.give_credit();
     solo.take_actions();
-    let mut request = PublishRequest::new(track("a"));
-    request.params = params;
+    let request = PublishRequest::new(track("a")).with_params(params);
     solo.control(Local(0), Message::Publish(request)).unwrap();
     solo.end.events.clear();
     let stream_id = created(&solo.take_actions());
@@ -747,8 +743,7 @@ fn publish_done_behind_a_stopped_stream(#[values(Draft18, Draft22)] version: Ver
 /// 10.2.12 of draft 18: without FORWARD, the answer means "on".
 #[rstest]
 fn an_answer_without_parameters(#[values(Draft18, Draft22)] version: Version) {
-    let mut params = PublishParameters::default();
-    params.forward = Some(false);
+    let params = PublishParameters::default().with_forward(false);
     let (mut solo, stream_id) = publishing(version, params);
     let frame = Frame::PublishOk(PublishOk::default());
     let data = encoded_on(version, FrameType::Publish, false, frame);
@@ -816,8 +811,7 @@ fn an_answer_that_nobody_reads(#[values(Draft18, Draft22)] version: Version) {
     solo.input(TransportInput::StopSending { stream_id, code });
     solo.uni(StreamId::Peer(5), &subgroup(), true);
     solo.take_actions();
-    let mut ok = PublishOk::default();
-    ok.params.priority = Some(3);
+    let ok = PublishOk::default().with_params(PublishOkParameters::default().with_priority(3));
     solo.control(Peer(0), Message::PublishOk(ok)).unwrap();
     assert_eq!(solo.actions, []);
     receive_done(&mut solo, Some(1));

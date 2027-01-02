@@ -16,7 +16,8 @@ use moqt::proto::{
     BeginSubgroupOptions, DataStreamId, FullTrackName, LocationFilter, ObjectHeader, ObjectStatus,
     PublishDone, PublishDoneStatusCode, PublishNamespace, PublishNamespaceOk, ReceivedItem,
     RequestError, RequestErrorCode, RequestId, SubgroupIdFormat, SubscribeNamespace,
-    SubscribeNamespaceOk, SubscribeRequest, TrackConsumer, TrackItem, TrackNamespace,
+    SubscribeNamespaceOk, SubscribeParameters, SubscribeRequest, TrackConsumer, TrackItem,
+    TrackNamespace,
 };
 use moqt::{Error, IncomingRequest, MoQTSession, NamespaceEvent, NamespacePublishHandle, Request};
 use tokio::sync::{mpsc, watch};
@@ -162,12 +163,12 @@ impl Chat {
         let group = *next_group;
         *next_group += 1;
         let data_stream_id = DataStreamId::new(group);
-        let mut options = BeginSubgroupOptions::default();
-        options.begins_with_first_object = true;
-        options.contains_last_in_group = true;
-        let mut header = ObjectHeader::new(group, 0);
-        header.status = status;
-        header.subgroup = Some(0);
+        let options = BeginSubgroupOptions::default()
+            .with_begins_with_first_object(true)
+            .with_contains_last_in_group(true);
+        let header = ObjectHeader::new(group, 0)
+            .with_status(status)
+            .with_subgroup(0);
         let payload = Bytes::copy_from_slice(text.as_bytes());
         let mut items = vec![
             TrackItem::BeginSubgroup {
@@ -401,8 +402,8 @@ impl Chat {
         namespace: TrackNamespace,
         over: Over,
     ) {
-        let mut request = SubscribeRequest::new(track_name(namespace));
-        request.params.filter = Some(LocationFilter::NextObject);
+        let request = SubscribeRequest::new(track_name(namespace))
+            .with_params(SubscribeParameters::default().with_filter(LocationFilter::NextObject));
         let mut subscription = match session.subscribe(request).await {
             Ok(subscription) => subscription,
             Err(error) => return log::info!("cannot hear {person:?}: {error}"),

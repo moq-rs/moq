@@ -37,9 +37,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use moqr::RelaySettings;
 use moqt::proto::{
-    AbsoluteLocation, BeginSubgroupOptions, Fetch, FetchOk, FullTrackName, LocationFilter,
-    ObjectHeader, PublishNamespace, SubgroupIdFormat, SubscribeNamespace, SubscribeOk,
-    SubscribeRequest, TrackItem, TrackNamespace, TrackStatusOk, Version,
+    AbsoluteLocation, BeginSubgroupOptions, Fetch, FetchOk, FetchParameters, FullTrackName,
+    LocationFilter, ObjectHeader, PublishNamespace, SubgroupIdFormat, SubscribeNamespace,
+    SubscribeOk, SubscribeRequest, TrackItem, TrackNamespace, TrackStatusOk, Version,
 };
 use moqt::transport::quic::quinn::quinn;
 use moqt::{
@@ -211,9 +211,7 @@ fn payload(start: Instant, size: usize) -> Bytes {
 }
 
 fn header(group: u64, object: u64) -> ObjectHeader {
-    let mut header = ObjectHeader::new(group, object);
-    header.subgroup = Some(0);
-    header
+    ObjectHeader::new(group, object).with_subgroup(0)
 }
 
 /// A group for each second. The tracks are not all due at the same time.
@@ -268,8 +266,8 @@ async fn serve(session: MoQTSession, workload: Workload, start: Instant) -> Resu
             }
             // The relay asks how far the track goes, if it does not know.
             Request::TrackStatus(request) => {
-                let mut ok = TrackStatusOk::default();
-                ok.largest = Some(AbsoluteLocation::new(0, workload.old_objects.0 - 1));
+                let ok = TrackStatusOk::default()
+                    .with_largest(AbsoluteLocation::new(0, workload.old_objects.0 - 1));
                 request.accept(ok)?;
             }
             other => panic!("{other:?}"),
@@ -320,11 +318,12 @@ async fn subscribe(
 
 /// With this range, the relay does not have to ask how far the track goes.
 fn fetch(session: &MoQTSession, name: String, objects: u64) -> Result<FetchHandle, Error> {
-    let mut fetch = Fetch::new(track_name("old", name));
-    fetch.params.filter = Some(LocationFilter::AbsoluteRange {
-        start: AbsoluteLocation::new(0, 0),
-        end: AbsoluteLocation::new(0, objects - 1),
-    });
+    let fetch = Fetch::new(track_name("old", name)).with_params(
+        FetchParameters::default().with_filter(LocationFilter::AbsoluteRange {
+            start: AbsoluteLocation::new(0, 0),
+            end: AbsoluteLocation::new(0, objects - 1),
+        }),
+    );
     session.fetch(fetch)
 }
 

@@ -168,11 +168,10 @@ impl Source {
         Output::new(self.publisher.publish(request).await?)
     }
     async fn subscribe(&self, s: &MoQTSession, name: &'static str) -> Result<SubscriptionHandle> {
-        let mut req = SubscribeRequest::new(self.name(name));
-        req.params.group_order = Some(GroupOrder::OldestFirst);
+        let mut req = SubscribeRequest::new(self.name(name))
+            .with_params(SubscribeParameters::default().with_group_order(GroupOrder::OldestFirst));
         if name == "catalog" && s.version() == Version::Draft22 {
-            let mut fill = FillParameters::default();
-            fill.filter = Some(LocationFilter::RelativeStart(1));
+            let fill = FillParameters::default().with_filter(LocationFilter::RelativeStart(1));
             req.params.fill = Some(fill);
         }
         Ok(s.subscribe(req).await?)
@@ -205,10 +204,9 @@ async fn next(sub: &mut SubscriptionHandle) -> Result<Option<Object>> {
 }
 
 fn header(group: u64, id: u64) -> ObjectHeader {
-    let mut h = ObjectHeader::new(group, id);
-    h.subgroup = Some(0);
-    h.priority = Some(128);
-    h
+    ObjectHeader::new(group, id)
+        .with_subgroup(0)
+        .with_priority(128)
 }
 
 // A track that the relay can turn on and off.
@@ -254,8 +252,7 @@ impl Output {
                 continue;
             }
             if stream.is_none() {
-                let mut opts = BeginSubgroupOptions::default();
-                opts.begins_with_first_object = i == 0;
+                let opts = BeginSubgroupOptions::default().with_begins_with_first_object(i == 0);
                 stream = Some(
                     self.track
                         .begin_subgroup(group, SubgroupIdFormat::Zero, Some(128), opts)

@@ -95,8 +95,7 @@ fn a_host_may_do_things_in_any_order(#[values(Draft18, Draft22)] version: Versio
             }
             // A second GOAWAY timeout has nothing to wait for.
             _ => {
-                let mut goaway = Goaway::default();
-                goaway.timeout = Some(Duration::from_secs(1));
+                let goaway = Goaway::default().with_timeout(Duration::from_secs(1));
                 let goaway = Command::Goaway(goaway);
                 random.pair.command(client, goaway).unwrap();
                 random.pair.wait(Duration::from_secs(10));

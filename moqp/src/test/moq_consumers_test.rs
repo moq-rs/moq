@@ -120,8 +120,8 @@ fn an_item_counts_its_extensions_and_its_payload() {
     let at = Instant::now();
     let end = AbsoluteLocation::new(3, 5);
     let payload = Bytes::from_static(b"object");
-    let mut header = ObjectHeader::new(3, 5);
-    header.extensions = encode_properties([(0x3c, PropertyValue::Integer(1))]).unwrap();
+    let header = ObjectHeader::new(3, 5)
+        .with_extensions(encode_properties([(0x3c, PropertyValue::Integer(1))]).unwrap());
     let extensions = header.extensions.len();
     assert!(extensions > 0);
     let begin = |header: &ObjectHeader| TrackItem::BeginObject {

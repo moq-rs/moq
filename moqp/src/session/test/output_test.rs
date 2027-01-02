@@ -1,6 +1,6 @@
 use super::*;
-use crate::SessionCloseErrorCode;
 use crate::timers::TimerId;
+use crate::{EventSettings, SessionCloseErrorCode};
 
 const CODE: SessionCloseErrorCode = SessionCloseErrorCode::NO_ERROR;
 const SECOND: Duration = Duration::from_secs(1);
@@ -55,8 +55,8 @@ fn reports_are_only_for_those_who_want_them() {
     let request_id = crate::RequestId::Peer(0);
     let event = crate::MoQStatsEvent::DatagramDropped;
     for stats in [false, true] {
-        let mut settings = MoQSettings::default();
-        settings.events.stats = stats;
+        let settings =
+            MoQSettings::default().with_events(EventSettings::default().with_stats(stats));
         let mut host = Host::with(settings);
         host.output
             .publisher_stats(&host.context, request_id, event.clone());

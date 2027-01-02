@@ -23,10 +23,8 @@ pub struct RelayServer {
 impl RelayServer {
     /// It listens when this returns. Its cache has room for all of the tests' tracks.
     pub fn new(versions: &[Version]) -> Result<Self> {
-        let mut cache = CacheSettings::default();
-        cache.max_cached_groups_per_track = 100;
-        let mut settings = RelaySettings::default();
-        settings.cache = Some(cache);
+        let cache = CacheSettings::default().with_max_cached_groups_per_track(100);
+        let settings = RelaySettings::default().with_cache(cache);
         Self::with_settings(versions, settings)
     }
 
