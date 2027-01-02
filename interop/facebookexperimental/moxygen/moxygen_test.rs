@@ -8,7 +8,7 @@ use std::iter::once;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use moqr::MoQSubscriptionForwarder;
+use moqr::MoQForwarder;
 use moqt::proto::{
     AbsoluteLocation, Event, Extensions, Fetch, FillParameters, FullTrackName, Goaway, GroupOrder,
     LocationFilter, ObjectStatus, Properties, PropertyValue, PublishDone, PublishDoneStatusCode,
@@ -1894,7 +1894,7 @@ async fn we_forward_to_several_subscribers(
     in_time(async {
         let relay = TheirServer::relay(BOTH)?;
         let server = Server::new(BOTH)?;
-        let forwarder = Forwarder::new(MoQSubscriptionForwarder::new(track_name()));
+        let forwarder = Forwarder::new(MoQForwarder::new(track_name()));
         let mut clients = Vec::new();
         for version in [Version::Draft18, Version::Draft22, Version::Draft18] {
             clients.push(text_client(version, server.port()?)?);
@@ -1984,7 +1984,7 @@ async fn we_forward_from_moxygen_to_moxygen(
         };
         ensure!(request.full_track_name == track_name());
         let (largest, extensions) = (request.largest, request.extensions.clone());
-        let forwarder = MoQSubscriptionForwarder::with_track(track_name(), largest, extensions);
+        let forwarder = MoQForwarder::with_track(track_name(), largest, extensions);
         let forwarder = Forwarder::new(forwarder);
         let mut subscription = request.accept(PublishOk::default())?;
         let forward = forward(&forwarder, &mut subscription);

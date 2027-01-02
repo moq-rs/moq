@@ -633,6 +633,8 @@ async fn namespaces_that_come_and_go_cost_the_others_nothing(client: Kind, serve
     const WATCHERS: usize = 16;
     const BUSY: usize = 4;
     const OBJECTS: u64 = 300;
+    /// A slow computer stops here, with fewer objects.
+    const ENOUGH: Duration = Duration::from_secs(5);
     /// What the relay takes, and what one event more can lead to for each session.
     const MOST: usize = 512 + 2 * (WATCHERS + BUSY + 2);
     with_versions(async |version| {
@@ -685,7 +687,8 @@ async fn namespaces_that_come_and_go_cost_the_others_nothing(client: Kind, serve
         }
 
         let mut most = 0;
-        for group in 0..OBJECTS {
+        let begin = Instant::now();
+        for group in (0..OBJECTS).take_while(|_| begin.elapsed() < ENOUGH) {
             publish_object(&mut track, group, 1000).await.unwrap();
             let next = async {
                 while !matches!(

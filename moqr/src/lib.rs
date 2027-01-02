@@ -5,8 +5,8 @@
 //!
 //! - [`MoQRelay`], the whole relay: it finds the publisher of a track, joins subscriptions, passes
 //!   on objects, and answers requests for the past;
-//! - [`MoQSubscriptionForwarder`], which gives one track to many subscribers. It also works without
-//!   a relay, for a publisher that serves its subscribers itself;
+//! - [`MoQForwarder`], which gives one track to many subscribers. It also works without a relay,
+//!   for a publisher that serves its subscribers itself;
 //! - [`MoQCache`], which keeps the objects of the relay.
 //!
 //! Nothing here has sockets or tasks, or reads a clock. The sessions come from [`moqp`], or from
@@ -143,21 +143,20 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 mod cache;
+mod forwarder;
 mod item_queue;
 mod location_ranges;
 mod relay;
-mod subscription_forwarder;
 #[cfg(test)]
 mod test;
 mod timers;
 
 pub use cache::{CacheSettings, CachedObject, MoQCache};
+pub use forwarder::{
+    ForwarderAt, ForwarderBacklog, ForwarderEvent, ForwarderSettings, MoQForwarder, SubscriberId,
+};
 pub use relay::{
     MoQRelay, PublisherPolicy, RelayAction, RelayBacklog, RelaySettings, SessionId, SessionMessage,
-};
-pub use subscription_forwarder::{
-    ForwarderAt, ForwarderBacklog, ForwarderEvent, ForwarderSettings, MoQSubscriptionForwarder,
-    SubscriberId,
 };
 
 /// The examples in the README have to work, too.

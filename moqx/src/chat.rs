@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use moqr::MoQSubscriptionForwarder;
+use moqr::MoQForwarder;
 use moqt::proto::{
     BeginSubgroupOptions, DataStreamId, FullTrackName, LocationFilter, ObjectHeader, ObjectStatus,
     PublishDone, PublishDoneStatusCode, PublishNamespace, PublishNamespaceOk, ReceivedItem,
@@ -123,7 +123,7 @@ impl Chat {
         let prefix = TrackNamespace::new(["moq-chat", id].map(str::to_owned));
         let rest = [user.to_owned(), device.to_owned(), since.to_string()];
         let namespace = prefix.join(&TrackNamespace::new(rest));
-        let track = MoQSubscriptionForwarder::new(track_name(namespace.clone()));
+        let track = MoQForwarder::new(track_name(namespace.clone()));
         Self(Arc::new(Shared {
             user: user.to_owned(),
             prefix,

@@ -15,7 +15,7 @@ use moqp::{
 use super::{RequestKey, SessionId, TrackId};
 use crate::cache::Verdict;
 use crate::item_queue::ItemQueue;
-use crate::{ForwarderBacklog, ForwarderSettings, MoQSubscriptionForwarder, SubscriberId};
+use crate::{ForwarderBacklog, ForwarderSettings, MoQForwarder, SubscriberId};
 
 /// Of the data that waits until the publisher has answered.
 const MAX_HELD_BYTES: usize = 64 << 10;
@@ -32,7 +32,7 @@ pub(super) struct Tracks {
 pub(super) struct Track {
     name: FullTrackName,
     /// As soon as a publisher has told what the track is like.
-    forwarder: Option<MoQSubscriptionForwarder>,
+    forwarder: Option<MoQForwarder>,
     upstream: Option<Upstream>,
     subscribers: BTreeMap<SubscriberId, Subscriber>,
     /// They get their answer when the publisher has given its own.
@@ -200,7 +200,7 @@ impl Tracks {
     /// What waits for the subscribers of each track.
     pub(super) fn backlogs(&self) -> impl Iterator<Item = ForwarderBacklog> + '_ {
         let forwarders = self.tracks.values().flat_map(|track| &track.forwarder);
-        forwarders.map(MoQSubscriptionForwarder::backlog)
+        forwarders.map(MoQForwarder::backlog)
     }
 
     /// What waits for answers of the publishers.
@@ -617,7 +617,7 @@ impl Track {
             }
             None => {
                 let name = self.name.clone();
-                let forwarder = MoQSubscriptionForwarder::with_track(name, largest, extensions);
+                let forwarder = MoQForwarder::with_track(name, largest, extensions);
                 self.forwarder = Some(forwarder.with_settings(settings));
             }
         }

@@ -11,7 +11,7 @@
 //! | Crate | For |
 //! | --- | --- |
 //! | [`moqt`](https://docs.rs/moqt) | applications that want a connection: an async API over QUIC or WebTransport |
-//! | [`moqr`](https://docs.rs/moqr) | relays |
+//! | [`moqr`](https://docs.rs/moqr) | relays, and publishers that serve many subscribers themselves: routing, forwarder and cache, as a Sans-IO library |
 //! | `moqp`, this one | whoever builds such a layer: another runtime, another transport, a simulation, a test |
 //!
 //! Whoever uses `moqt` finds this crate there as `moqt::proto`, because the messages are the same.

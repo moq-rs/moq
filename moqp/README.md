@@ -39,7 +39,7 @@ no task and knows no QUIC library. Bytes go in, bytes and events come out.
 | Crate | For |
 | --- | --- |
 | [`moqt`](https://crates.io/crates/moqt) | applications: an async API over QUIC and WebTransport |
-| [`moqr`](https://crates.io/crates/moqr) | relays |
+| [`moqr`](https://crates.io/crates/moqr) | relays, and publishers that serve many subscribers themselves: routing, forwarder and cache, as a Sans-IO library |
 | `moqp` | whoever builds such a layer: another runtime, another transport, a simulation, a test |
 
 `moqt` has this crate as `moqt::proto`, so an application need not depend on it.

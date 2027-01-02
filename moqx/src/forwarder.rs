@@ -1,12 +1,11 @@
-//! A `MoQSubscriptionForwarder` with tasks: one for each subscriber, and one for each of its
-//! streams.
+//! A `MoQForwarder` with tasks: one for each subscriber, and one for each of its streams.
 
 use std::collections::HashMap;
 use std::future::pending;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use moqr::{MoQSubscriptionForwarder, SubscriberId};
+use moqr::{MoQForwarder, SubscriberId};
 use moqt::proto::{DataStreamId, ResetStreamErrorCode, SubscribeRequest, TrackItem};
 use moqt::{Error, IncomingRequest, StreamPublisher};
 use tokio::sync::{Notify, oneshot};
@@ -18,7 +17,7 @@ pub struct Forwarder(Arc<Shared>);
 
 #[derive(Debug)]
 struct Shared {
-    forwarder: Mutex<MoQSubscriptionForwarder>,
+    forwarder: Mutex<MoQForwarder>,
     changed: Notify,
 }
 
@@ -33,7 +32,7 @@ impl Drop for Subscriber<'_> {
 }
 
 impl Forwarder {
-    pub fn new(forwarder: MoQSubscriptionForwarder) -> Self {
+    pub fn new(forwarder: MoQForwarder) -> Self {
         Self(Arc::new(Shared {
             forwarder: Mutex::new(forwarder),
             changed: Notify::new(),
@@ -41,7 +40,7 @@ impl Forwarder {
     }
 
     /// For the source: `forwarder.at(now)` takes its items. Everybody looks what is new after this.
-    pub fn with<T>(&self, action: impl FnOnce(&mut MoQSubscriptionForwarder, Instant) -> T) -> T {
+    pub fn with<T>(&self, action: impl FnOnce(&mut MoQForwarder, Instant) -> T) -> T {
         let forwarder = self.0.forwarder.lock();
         let mut forwarder = forwarder.unwrap_or_else(PoisonError::into_inner);
         let result = action(&mut forwarder, Instant::now());
@@ -51,7 +50,7 @@ impl Forwarder {
     }
 
     /// Until `poll` finds something. Nothing is lost if the future is dropped.
-    async fn next<T>(&self, mut poll: impl FnMut(&mut MoQSubscriptionForwarder) -> Option<T>) -> T {
+    async fn next<T>(&self, mut poll: impl FnMut(&mut MoQForwarder) -> Option<T>) -> T {
         loop {
             let mut changed = std::pin::pin!(self.0.changed.notified());
             changed.as_mut().enable();
