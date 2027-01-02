@@ -12,9 +12,6 @@ use crate::object::DataStreamId;
 /// come only if [`EventSettings::stats`](crate::settings::EventSettings::stats) turns them on.
 /// Latencies are the time from a request to its answer, and only the side that has made the request
 /// reports them.
-///
-/// The names are those of the methods in moxygen's `MoQPublisherStatsCallback` and
-/// `MoQSubscriberStatsCallback`, without the `on`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MoQStatsEvent {
